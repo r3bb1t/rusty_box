@@ -4,7 +4,7 @@ This is a standalone downstream Cargo workspace. Its lockfile pins the example d
 
 ## Lend custom RAM to the x86 interpreter
 
-Run `external_ram --direct` for a downstream provider that owns separate code, data, and stack allocations. The guest uses all three and the caller verifies its stores after the session ends. The provider constructs a `DirectMemory` map by lending the existing slices and one stamp per 4 KiB page. [Direct memory contract](../../docs/vnext/direct-x86-backing.md)
+Run `external_ram --direct` for a downstream provider that owns separate code, data, and stack allocations. The guest uses all three and the caller verifies its stores after the session ends. The provider constructs a `DirectMemory` map by lending the existing slices and one stamp per 4 KiB page. [Direct memory contract](../../docs/README.md#choose-memory)
 
 Run `external_ram` without arguments to see indirect data RAM implemented with two independent byte lanes. A real paged x86 workload writes and reads those bytes through `MemorySession`. The demonstration replaces warm direct backing, checks that a host code write invalidates a cached instruction, reads across two provider pages, and verifies that instruction fetch requires direct backing.
 
@@ -27,7 +27,7 @@ cargo run --locked --release --manifest-path examples/execution_workflows/Cargo.
 cargo run --locked --release --manifest-path examples/execution_workflows/Cargo.toml --bin external_ram -- --bench
 ```
 
-The benchmark rotates dense, mapped, multi-backing direct, indirect-copy, and byte-lane memory through the same paged guest loop. `RB_MEMORY_COUNT` sets dispatches per sample. [Memory contracts and implementation comparison](../../docs/vnext/direct-x86-backing.md)
+The benchmark rotates dense, mapped, multi-backing direct, indirect-copy, and byte-lane memory through the same paged guest loop. `RB_MEMORY_COUNT` sets dispatches per sample. [Memory options](../../docs/README.md#choose-memory)
 
 ## Measure CPU-only execution and instrumentation
 
@@ -35,11 +35,23 @@ The benchmark rotates dense, mapped, multi-backing direct, indirect-copy, and by
 cargo run --locked --release --manifest-path examples/execution_workflows/Cargo.toml --bin cpu_perf
 ```
 
-`cpu_perf` reports the ordinary ALU loop with the same tracer's execution mask disabled or enabled. It also compares short warm runs with checked code writes followed by refetch. `RB_CPU_COUNTS` and `RB_CACHE_BATCHES` set the per-sample budgets. [Performance review procedure](../../docs/vnext/api-consolidation.md#performance-review-procedure)
+`cpu_perf` reports the ordinary ALU loop with the same tracer's execution mask disabled or enabled. It also compares short warm runs with checked code writes followed by refetch. `RB_CPU_COUNTS` and `RB_CACHE_BATCHES` set the per-sample budgets. [Performance review procedure](../../docs/performance.md#x86)
 
 ## Sample Linux tasks from the emulator host
 
-Download the pinned Debian installer image and unpack the BusyBox package as described below. Use `--host-only` to build a guest with an ordinary shell and two executables. COM1 launches each command and checks its output and exit code. At a kernel breakpoint the host reads the active task and page-directory root from emulator-visible registers and RAM. [Design and scope](../../docs/vnext/linux-host-observation.md)
+Download the pinned Debian installer image and unpack the BusyBox package as described below. Use `--host-only` to build a guest with an ordinary shell and two executables. COM1 launches each command and checks its output and exit code. At a kernel breakpoint the host reads the active task and page-directory root from emulator-visible registers and RAM.
+
+This example samples a pending return to user mode on the i386 `iret` path.
+It can miss other return paths and does not establish a successful exec.
+The [observer](src/linux/host) reads CPU 0's current task at each pause and
+checks the task's page-directory root against CR3. Processes can share or
+reuse that root. The optional [mapping walk](src/linux/host/maps.rs) selects
+executable regions backed by the main executable's file object. A saved
+`AT_ENTRY` can differ from the current instruction pointer.
+
+Use a single CPU and the pinned non-PAE Debian kernel with `nokaslr`.
+An unknown kernel build, inconsistent mapping or unavailable page can prevent
+observation. [Verify the kernel layout](#verify-the-kernel-layout) if needed.
 
 ```sh
 sh examples/execution_workflows/guest/build_observation.sh \
@@ -89,7 +101,14 @@ cargo test --locked --release --manifest-path examples/execution_workflows/Cargo
   --test linux_observation -- --ignored
 ```
 
-The observer relies on ptrace and procfs in the controlled Linux/i386 guest. Its typed events describe the two supervised execs. [Design and boundaries](../../docs/vnext/linux-semantic-observation.md)
+The observer relies on ptrace and procfs in the controlled Linux/i386 guest. Its typed events describe the two supervised execs.
+
+The [supervisor](guest/observe_exec.c) holds one child at a successful exec.
+It sends the PID, mappings and initial registers over COM1. The
+[host observer](src/linux/semantic.rs) checks EIP and ESP at a breakpoint
+on the reported user entry and records the live CR3. This assumes one CPU
+and a program that starts at `AT_ENTRY`. A dynamic loader can start elsewhere.
+The [typed event workflow](../../docs/events.md) uses the serial report directly.
 
 ## Boot Linux and replace `/bin/cat`
 
@@ -135,4 +154,22 @@ cargo test --locked --release --manifest-path examples/execution_workflows/Cargo
 cargo test --locked --release --manifest-path examples/execution_workflows/Cargo.toml --features libafl
 cargo test --locked --release --manifest-path examples/execution_workflows/Cargo.toml \
   --lib measure_resolution_and_delivery -- --ignored --nocapture
+```
+
+## Verify the kernel layout
+
+Use the versioned installer kernel from the [downstream instructions](#boot-linux-and-replace-bincat). Boot image SHA-256 is `c77cd9c37609b8b1b1cdfbb91b644a44d606d3d75da8656a0c79635be0b89c21`. The matching GNU build ID is `e53bebc4fd9b0992c212d7b0f7f84237a970890d`. The checked-in profile is generated from this boot ELF's note and load addresses and the matching Debian debug ELF's symbols and DWARF member offsets. The generator checks x86 ELF class, endianness, type, note identity and address, unique symbol values and field sizes before accepting the layout. [Layout generator](guest/extract_i386_layout.py) · [Generated profile](src/linux/host/layout.rs)
+
+```sh
+curl -fL 'https://deb.debian.org/debian/pool/main/l/linux/linux-image-6.1.0-50-686-dbg_6.1.176-1_i386.deb' -o "$RB_WORK/kernel-dbg.deb"
+printf '%s  %s\n' '4625e3cd446ff2ade7776492bfdecd60b2fb6a72b8b99a97e04f0e472dfeeb84' "$RB_WORK/kernel-dbg.deb" | sha256sum -c -
+dpkg-deb --fsys-tarfile "$RB_WORK/kernel-dbg.deb" |
+  tar -xO --wildcards '*/vmlinux-6.1.0-50-686' > "$RB_WORK/vmlinux"
+curl -fL 'https://raw.githubusercontent.com/gregkh/linux/v6.1.176/scripts/extract-vmlinux' -o "$RB_WORK/extract-vmlinux"
+sh "$RB_WORK/extract-vmlinux" "$RB_WORK/linux" > "$RB_WORK/boot.elf"
+python3 -m venv "$RB_WORK/layout-tools"
+"$RB_WORK/layout-tools/bin/pip" install 'pyelftools==0.32'
+"$RB_WORK/layout-tools/bin/python" examples/execution_workflows/guest/extract_i386_layout.py \
+  "$RB_WORK/linux" "$RB_WORK/boot.elf" "$RB_WORK/vmlinux" > "$RB_WORK/layout.rs"
+diff -u examples/execution_workflows/src/linux/host/layout.rs "$RB_WORK/layout.rs"
 ```

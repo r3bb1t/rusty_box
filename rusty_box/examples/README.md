@@ -15,21 +15,7 @@ files relative to the current directory.
 
 ## Typed events
 
-### Start with one handler
-
-The first example registers an ordinary function and prints the process ID it stored in application state. [Read the example](typed_events.rs)
-
-```sh
-cargo run --locked --release -p rusty_box --no-default-features --example typed_events
-```
-
-1. Define an event such as `SelectProcess` and an application state type.
-2. Register the handler with `.route(select_process)`. The `&SelectProcess` argument selects the event, and the pattern gives the handler its `pid`.
-3. Give the app its state with `.with_state()`, then call `.dispatch(&SelectProcess(12))`. The app calls the handler immediately and lends it the state so it can update the selected process ID.
-
-Handlers can also take just `&Event` if they need no state. Returning `()` means the handler makes no execution request.
-
-The handler argument uses the same Rust destructuring syntax as Axum's `Path(id)` examples. Rusty Box lends the event to the handler, so the pattern starts with `&`. [Axum handler examples](https://docs.rs/axum/latest/axum/extract/#common-extractors)
+[Start with one handler](../../docs/events.md) to learn how to register a function, supply state and deliver an event. The first example requires no guest files.
 
 ### Extract process metadata while Linux runs
 
@@ -56,7 +42,7 @@ fn print_process(_: &ExecReported, process: &LoadedProcess, state: &mut ProcessC
 
 Register it with `.route(print_process)`. `LoadedProcess` implements `FromEvent<ExecReported>` because it reads the guest report. The app can lend the handler that result and its mutable process counter at the same time. Add `--events-only` after the initramfs path to run the same guest programs with zero process extractions.
 
-The guest supervisor obtains the PID and entry address through Linux `ptrace` and reports the executable path from procfs. The driver checks that both guest programs exited successfully. [Application event guide](../../docs/vnext/application-events.md)
+The guest supervisor obtains the PID and entry address through Linux `ptrace` and reports the executable path from procfs. The driver checks that both guest programs exited successfully. [Application event guide](../../docs/events.md)
 
 To sample tasks from the emulator host using an ordinary guest shell, run `linux_host_observe`. Its process handler receives a lightweight sample. Its two image handlers share one executable mapping walk when registered. [Host-side Linux example](../../examples/execution_workflows/README.md#sample-linux-tasks-from-the-emulator-host)
 

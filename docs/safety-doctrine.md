@@ -809,7 +809,7 @@ not stored closures.
 - `EventRef` in `rusty_box_core/src/events/app.rs` borrows `&dyn Any` during an opt-in
   `ReadyApp` delivery. An open set of independently defined events needs an exact type check
   before a handler receives its typed reference. The reference stays private and allocation-free.
-  Handlers and their storage are statically dispatched. [Application event design](vnext/application-events.md)
+  Handlers and their storage are statically dispatched. [Application event design](events.md)
 
 **Sanctioned borrowed erasure for indirect x86 RAM:**
 

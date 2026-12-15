@@ -2,6 +2,8 @@
 
 Rusty Box is a Rust port of the [Bochs](https://bochs.sourceforge.io/) x86 emulator: a whole 32/64-bit x86 PC. It runs guests on its own software interpreter on every host, or on the Windows Hypervisor Platform (WHP) on Windows. Its front end, Rusty Box Workstation, is a VMware-style VM shell that runs on the desktop, on Android and in the browser, and runs several VMs at once.
 
+**[Rust API guide](docs/README.md)** · [Run x86 code](docs/README.md#run-x86-code) · [Handle events](docs/events.md) · [Build an AArch64 board](docs/aarch64-composable-machines.md)
+
 ## What runs today
 
 | Guest | What works | Engine |
@@ -277,15 +279,7 @@ It needs the rustup targets `x86_64-unknown-none`, `x86_64-unknown-uefi` and `wa
 - [docs/getting-started.md](docs/getting-started.md) -- using the shell: the guests and their settings, the VM file, pacing, CPU topology, disks, display
 - [rusty_box_gui/README.md](rusty_box_gui/README.md) -- the shell in full: the VM library, pages, engines, disk images, Android, browser
 - [docs/automation.md](docs/automation.md) -- driving a guest from Rust: boot it headless, read the screen, type at it, watch what it does
-- Start with one typed handler, then extract process metadata while a real Linux guest runs. [Beginner walkthrough](rusty_box/examples/README.md#typed-events) · [Application event guide](docs/vnext/application-events.md)
-- Embed the CPU, attach devices, or observe a Linux guest through the public APIs. [Application integration and readiness](docs/vnext/application-integration.md)
-- Build an AArch64 board from typed devices and connect two guest controllers. [Compose a machine](docs/aarch64-composable-machines.md)
-- Run x86 with an owned emulator or over a caller-owned RAM slice. [Owned CPU](rusty_box/examples/cpu_facade/main.rs) · [Borrowed RAM](rusty_box/examples/cpu_only/main.rs)
-- Review the Rust emulator API, branch ancestry, and x86 performance procedure. [API consolidation](docs/vnext/api-consolidation.md)
-- Lend independent executable, data, and stack allocations to the x86 CPU-only interpreter, with optional indirect RAM. [External memory providers and API readiness](docs/vnext/external-memory-providers.md)
-- Execute static Linux/i386 ELF programs with application-owned standard streams and no boot image. [User-mode execution](rusty_box_linux_user/README.md)
-- Observe two supervised Linux guest programs through typed application handlers. [Linux semantic observation](docs/vnext/linux-semantic-observation.md)
-- Sample the active Linux/i386 task and its executable VMAs from the emulator host. [Host-side Linux observation](docs/vnext/linux-host-observation.md)
+- [Rust API guide](docs/README.md) covers CPU execution, memory, devices, events and runnable examples.
 - [docs/aarch64-automation.md](docs/aarch64-automation.md) -- the same for the AArch64 `virt` machine ([rusty_box_aarch64](rusty_box_aarch64/README.md)): boot UEFI or a Linux kernel, the serial console and its keyboard, registers, snapshots
 - [docs/whp-guest-capabilities.md](docs/whp-guest-capabilities.md) -- what a machine on the hypervisor may advertise to its guest
 
