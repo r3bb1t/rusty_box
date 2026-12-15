@@ -1,4 +1,6 @@
-# Getting Started with Rusty Box
+# Rusty Box Workstation on x86
+
+[Embed an emulator in Rust](README.md) · [Run an Arm guest](aarch64-automation.md)
 
 This guide covers the `rusty_box_gui` launcher: where its firmware comes from,
 how to set up a first VM, the settings each known guest needs, how the window
@@ -17,9 +19,7 @@ serial pane and mouse capture, in `rusty_box/src/gui/`.
 - **A guest image**, meaning a bootable ISO (an installer, say) and/or a
   hard-disk image. The launcher can create a blank disk image for you. For a
   first VM, use the Alpine Linux **Virtual** x86_64 ISO,
-  `alpine-virt-3.24.1-x86_64.iso`; the front page's
-  [Firmware and disk images](../README.md#firmware-and-disk-images)
-  says where to download it.
+  [`alpine-virt-3.24.1-x86_64.iso`](https://alpinelinux.org/downloads/).
 
 ### Getting the firmware
 
@@ -106,10 +106,15 @@ page.
 
 ## Running guests
 
-These are the guests with a recorded milestone, with the settings on record
-for each. The front page's [What runs today](../README.md#what-runs-today)
-table lists the same guests. DLX Linux, the last row there, is booted by the
-`dlxlinux` example rather than from the shell.
+| Guest | Recorded result | Engine |
+| --- | --- | --- |
+| Alpine Linux 3.24.1 | Root shell | Interpreter and WHP |
+| Ubuntu Server 26.04 | Installer | Interpreter and WHP |
+| Windows XP | Installs and runs | Interpreter |
+| Windows 7 SP1 | Setup reaches the edition picker | Interpreter |
+| Windows 10 22H2 | Setup reached “Please wait” on a phone and stayed there for 15 hours | Interpreter |
+
+The headless [DLX example](../rusty_box/examples/boot.md) also reaches a login prompt on the interpreter.
 
 ### A new VM's defaults
 
@@ -162,8 +167,7 @@ needs a network works in the guest.
 the ISO, and open it with
 `cargo run --release -p rusty_box_gui -- --config alpine.toml`. It opens as a
 temporary VM named `alpine`. Add `engine = "whp"` under `[emulator]` to run
-it on WHP. The front page's [Quick start](../README.md#quick-start) gives the
-same machine as flags.
+it on WHP. [Command-line flags](#command-line-flags) shows how to start the same machine directly.
 
 ```toml
 [emulator]
@@ -316,18 +320,20 @@ third-party build of it) and took about 20 minutes to reach the picker.
 
 ## The machine the guest sees
 
-- **The processor** is always the Intel Core i7 Skylake-X model. No flag, key
-  or shell control chooses another; see
-  [The emulated PC](../README.md#the-emulated-pc) for its extensions and the
-  device list.
-- **The devices** are a PS/2 keyboard and mouse, IDE disks and an ATAPI
-  CD-ROM with bus-master DMA, one serial port (COM1 — there is no COM2 to
-  COM4), VGA with the Bochs VBE extensions, and the PCI, ACPI, HPET and APIC
-  chipset around them.
-- **There is no network adapter, no sound card, no USB controller and no
-  floppy controller.** No guest has networking; the mouse is a PS/2 mouse,
-  never a USB tablet; and a floppy image the floppy maker writes cannot be
-  attached.
+The launcher uses the Intel Core i7 Skylake-X model. The interpreter supports
+x87 via Berkeley SoftFloat, SSE4.2, AVX2, AVX-512 (F, DQ, CD, BW, VL),
+AES-NI, SHA, BMI1/BMI2, VMX and System Management Mode. The AMD Ryzen
+model is available for CPU tests. The launcher and MachineBuilder select Skylake-X.
+
+| Hardware | Devices |
+| --- | --- |
+| Chipset | i440FX PCI host bridge, PIIX3 PCI-to-ISA bridge, PIIX4 ACPI with S3 and S5, SMBus, A20 and fast reset, QEMU `fw_cfg` |
+| Interrupts and timers | 8259 PIC pair, I/O APIC, local APIC per processor, x2APIC, 8254 PIT, CMOS clock, HPET |
+| Storage | 8237 DMA, PIIX3 IDE with bus-master DMA, ATAPI CD-ROM |
+| Input and display | 8042 with PS/2 keyboard and mouse, VGA with Bochs VBE extensions and optional PCI registration |
+| Serial | 16550A on COM1 at `0x3F8`–`0x3FF` |
+
+There is no network adapter, sound card, USB controller or floppy controller.
 
 ## The window
 
@@ -845,8 +851,7 @@ Choose the interpreter for everything else:
   same on every host;
 - **Android and the browser**, which have no other engine.
 
-The front page's [Execution engines](../README.md#execution-engines) section
-summarizes the measurement.
+[Workstation measurements](../rusty_box_gui/README.md) include the host and guest versions.
 
 ### How a machine on WHP differs
 

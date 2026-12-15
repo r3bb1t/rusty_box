@@ -1,118 +1,69 @@
-# Embedding Rusty Box in Rust
+# Embed Rusty Box
 
-[Browse runnable examples](../examples/README.md)
+## Run two guest programs
 
-Choose what your guest needs. Run the commands below from the workspace root.
+Choose one column. Each link opens a complete program with its run command on the first line.
+The interpreter runs both programs on your host. You don't need a cross-compiler, firmware or disk.
 
-| I want to… | Start here | Working example |
+| Start here | x86 | Arm (AArch64) |
 | --- | --- | --- |
-| Execute x86 instructions without booting a PC | [`CpuEmulator`](#run-x86-code) | [Call a guest function](../rusty_box/examples/owned_memory.rs) |
-| Use my own RAM | [`MemorySession`](#choose-memory) | [Borrow a slice](../rusty_box/examples/borrowed_memory.rs) |
-| React to events and keep application state | [`App` and extractors](events.md) | [One handler](../rusty_box/examples/observe_device.rs) |
-| Add a peripheral to a PC | [`MmioWindow`](#attach-a-pc-device) | [One register](../rusty_box/examples/observe_device.rs) |
-| Build a board or connect two controllers | [`Aarch64Machine`](aarch64-composable-machines.md) | [Two controllers](../examples/embedded_controller/src/main.rs) |
-| Boot an existing machine | [x86 PC](automation.md) or [AArch64 virt](aarch64-automation.md) | [Linux guest workflows](../examples/execution_workflows/README.md#sample-linux-tasks-from-the-emulator-host) |
-| Run a static Linux/i386 ELF without a kernel | [Supported ABI](../rusty_box_linux_user/README.md) | [Build the guest programs](../rusty_box_linux_user/README.md#build-and-run-the-two-guest-executables) |
+| 1. Put a result in your own RAM | [borrowed_memory](../rusty_box/examples/borrowed_memory.rs) | [aarch64_borrowed_memory](../rusty_box_aarch64/examples/aarch64_borrowed_memory.rs) |
+| 2. React to writes during execution | [observe_device](../rusty_box/examples/observe_device.rs) | [aarch64_observe_device](../rusty_box_aarch64/examples/aarch64_observe_device.rs) |
 
-## Run x86 code
+### 1. Start with RAM
 
-Start with three instructions in 32-bit protected mode. The CPU owns the RAM.
-Your program supplies the bytes, a starting register value and a budget.
+The host lends a byte array to the emulator and puts `39` in a CPU register.
+The guest adds `3` and stores the result. After the loan ends, Rust reads `42` from the original array.
+Change `39` to `10` and run again. Both the register and the array should contain `13`.
 
-```rust
-use rusty_box::config::BxPhyAddress;
-use rusty_box::cpu::CpuEmulator;
-use rusty_box::cpu::registers::EAX;
+| | x86 | AArch64 |
+| --- | --- | --- |
+| Code runs in | `MemorySession` with `FlatMemory` | `Aarch64Machine` with only `Ram` |
+| Guest writes | `EAX` to address `0x2000` | `W0` to the address in `X1`, here `0x100` |
+| Why it returns | The guest executes `hlt` | The two-instruction budget runs out |
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let mut cpu = CpuEmulator::builder()
-        .ram(0x3000)
-        .entry(0x1000)
-        .stack(0x2ffc)
-        .build()?;
+### 2. Map an LED register
 
-    let code = [
-        0x83, 0xc0, 3, // add eax, 3
-        0x40,          // inc eax
-        0xf4,          // hlt
-    ];
-    cpu.memory().write_phys(BxPhyAddress::new(0x1000), &code)?;
-    cpu.regs().write(EAX, 38);
+In the second program, address `0x90000` controls an LED. The CPU still executes ordinary stores and loads.
+The board sends accesses at that address to Rust methods on `Led`. This is **memory-mapped I/O** (MMIO).
 
-    let run = cpu.run(8);
-    println!("EAX = {}, stop = {:?}", cpu.regs().read(EAX), run.stop);
-    Ok(())
-}
+1. The guest stores `25`. The device saves the brightness and returns `Some(BrightnessSet(25))`.
+2. The emulator calls `show` immediately. The app counts writes separately from the brightness stored in the device.
+3. The guest stores `80` and then reads the LED. The host prints the register after the run returns.
+
+```text
+Write 1 set brightness to 25
+Write 2 set brightness to 80
+Guest read 80
 ```
 
-Expect `EAX = 42, stop = Inactive(Halted)`. To use this in your own Cargo project,
-add the local crate with `cargo add --path /path/to/rusty_box/rusty_box --no-default-features --features alloc`.
+Try returning `None` after saving the brightness in `Led::write`. The first two lines disappear. The guest still reads `80`.
 
-For a complete example with a tracer, a return address and port output, run
+[How to implement a device and attach handlers](events.md) · [Connect two Arm boards](aarch64-composable-machines.md)
+
+## Use your own project
+
+Create a Cargo binary next to this checkout. Copy one linked file into `src/main.rs`.
+From that new project, run **one** of these commands to add its dependency, then run `cargo run`.
 
 ```sh
-cargo run --locked -p rusty_box --no-default-features --features alloc --example owned_memory
+# x86
+cargo add --path ../rusty_box/rusty_box --no-default-features --features std
+
+# Arm
+cargo add --path ../rusty_box/rusty_box_aarch64 --features custom-board
 ```
-
-### Decide when to resume
-
-Check [`SessionStop`](../rusty_box/src/cpu/memory_session/control.rs) after each
-`step()` or `run(budget)`. The budget counts engine work. Repeated string
-operations and exception restarts can make this differ from retired instructions.
-
-| Stop | What the host should do |
-| --- | --- |
-| `Budget` | Read results or supply another budget. |
-| `Breakpoint` or `Observer` | Inspect registers and adjust the breakpoint or hook before resuming. |
-| `Inactive` | Check the activity. A halted CPU needs a wakeup or reset to make progress. |
-| `Exit(error)` | Check the specific error before retrying. For supported scalar port I/O, use `service_scalar_io` to complete the operation once. |
-| `Yielded` | Check progress before trying again. Avoid an unbounded retry loop. |
-
-Use `build_with_tracer` and implement `Instrumentation` for instruction callbacks.
-Select the hooks you need with `active_hooks`. To notify application handlers
-when a meaningful operation completes, [publish a typed event](events.md).
 
 ## Choose memory
 
-| Storage you have | API |
-| --- | --- |
-| Let the CPU allocate contiguous RAM | [`CpuEmulator`](../rusty_box/src/cpu/memory_session/owned.rs) with the `alloc` feature |
-| One contiguous slice | [`FlatMemory`](../rusty_box/src/memory/flat.rs) |
-| One allocation mapped at scattered guest addresses | [`MappedMemory`](../rusty_box/src/memory/mapped.rs) |
-| Separate code, data and stack slices | [`DirectMemory`](../rusty_box/src/memory/direct.rs) |
-| Data stored behind callbacks | Add [`IndirectRam`](../rusty_box/src/memory/indirect.rs) to a borrowed map |
+| Guest | What you have | What to use |
+| --- | --- | --- |
+| AArch64 | Borrowed RAM, optional ROM and devices | [`AddressSpace`](../rusty_box_aarch64/src/board/address_space.rs) with `custom-board` |
+| AArch64 | A Linux kernel or UEFI firmware | [`MachineBuilder` for virt](aarch64-automation.md) |
+| x86 | Let the CPU allocate contiguous RAM | [`CpuEmulator`](../rusty_box/examples/owned_memory.rs) with `alloc` |
+| x86 | One slice, contiguous or scattered | [`FlatMemory`](../rusty_box/src/memory/flat.rs) or [`MappedMemory`](../rusty_box/src/memory/mapped.rs) |
+| x86 | Separate slices for code, data and stack | [`DirectMemory`](../rusty_box/src/memory/direct.rs) |
+| x86 | Data stored behind callbacks | [`IndirectRam`](../rusty_box/src/memory/indirect.rs) on a borrowed map |
+| x86 | A complete PC | [`MachineBuilder` for the PC](automation.md) |
 
-For borrowed memory, create a CPU with `BxCpuBuilder`, then use
-`MemorySession::new(&mut cpu, memory.loan())`. Call `reset_at` to set the entry
-mode, instruction pointer and stack, then `run_controlled` with a budget.
-The session borrows both CPU and storage exclusively. End its scope to access
-the original slices or replace the map. This path works without an allocator.
-
-- **Direct regions** lend 1–16 nonempty regions in ascending physical address order. Use disjoint whole 4 KiB guest pages and supply a separate `u32` code stamp per page. Host slices need no special alignment. Check `DirectMemory::MAX_REGION_LEN`. ROM supports fetch and ignores guest writes.
-- **Indirect RAM** adds one disjoint range via `with_indirect_ram`. Its provider must support infallible data access and satisfy `Send + Sync`. Keep executable bytes in direct storage.
-- **Host edits** go through `memory().write_phys` so modified code gets refetched. A checked host transfer must fit one backing. After editing page tables call `invalidate_translations()` before resuming. Starting a new session clears cached translations and decoded code.
-- **Missing memory** can fail a checked host read even where a guest data read sees open bus. Unavailable instruction fetch can cause a host exit. Guest page faults follow architectural exception delivery.
-
-[Run the independent RAM example](../examples/execution_workflows/README.md#lend-custom-ram-to-the-x86-interpreter)
-
-## Attach a PC device
-
-The [register bank](../examples/device_models/src/register_bank.rs) exposes read and write functions.
-Use `MmioWindow::registers` for a simple device or `register_window` to supply
-a typed app. [Watch two guest writes in one run](events.md).
-
-Join windows with `then` before installation. If a join fails, the error owns
-both windows so you can correct placement. [Compose several windows](../rusty_box/examples/hardware_topology.rs)
-
-Choose one [device trait](../rusty_box_devices/src/composition.rs) for more complex devices.
-Implement `IrqMmioModel` if writes need an interrupt line. Implement `MmioModel`
-if they also need DMA. Both work with `MmioWindow::with_model` and require
-`Send` for this PC attachment. The [GPU example](../rusty_box/examples/observe_dma.rs)
-shows how to publish a completed DMA write and acknowledge its interrupt.
-
-## Reference
-
-Generate local API docs with `cargo doc --no-deps -p rusty_box -p rusty_box_core -p rusty_box_devices -p rusty_box_aarch64 --features rusty_box_aarch64/custom-board`.
-Open `target/doc/rusty_box/index.html` for x86 and `target/doc/rusty_box_aarch64/index.html` for boards.
-
-[Safety rules](safety-doctrine.md) · [Performance checks](performance.md) · [Desktop application](getting-started.md)
+[Examples](../examples/README.md) · [x86 memory and resume rules](../rusty_box/examples/README.md) · [Arm board rules](aarch64-composable-machines.md) · [Safety](safety-doctrine.md)

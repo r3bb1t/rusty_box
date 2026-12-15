@@ -1,16 +1,27 @@
 # rusty_box_aarch64
 
-A deterministic AArch64 (ARMv8.0-A) interpreter and a board compatible with
-QEMU's `virt` machine, built the way rusty_box is: `no_std`, no `unsafe`,
-time counted in retired instructions, and allocation-free unless asked to
-own its memory.
+Run 64-bit Arm instructions in Rust with your own RAM, build a custom board,
+or boot a QEMU `virt` compatible guest. The interpreter supports `no_std` and
+caller-owned storage without a heap. It implements AArch64 only.
 
-It boots unmodified UEFI firmware — Ubuntu's stock EDK2 `ArmVirtQemu` build
-(`/usr/share/AAVMF/AAVMF_CODE.no-secboot.fd`) — to the UEFI Shell, with
-console output up to `Shell> ` byte-for-byte what QEMU prints for the same
-firmware; and it boots a Linux kernel directly, as QEMU's `-kernel` does —
-Alpine Linux 3.23 (kernel 6.18) to a root shell that runs pipelines, checksums
-and `apk`, reboots through PSCI, and powers off.
+## Start with a byte array
+
+From the repository root, run either example without firmware or a disk.
+
+```sh
+cargo run --locked -p rusty_box_aarch64 --features custom-board --example aarch64_borrowed_memory
+cargo run --locked -p rusty_box_aarch64 --features custom-board --example aarch64_observe_device
+```
+
+[Read a guest result from RAM](examples/aarch64_borrowed_memory.rs) · [Watch a guest control an LED](examples/aarch64_observe_device.rs) · [Build and connect boards](../docs/aarch64-composable-machines.md)
+
+For the built-in board, see [Rust automation](../docs/aarch64-automation.md), [supported hardware](#what-is-modelled), [verification](#verification) and [limitations](#not-implemented).
+
+## Boot UEFI or Linux
+
+The built-in board boots Ubuntu's EDK2 `ArmVirtQemu` firmware to the UEFI Shell.
+It can also boot a kernel directly. Alpine Linux 3.23 (kernel 6.18) reaches a root shell,
+runs pipelines, checksums and `apk`, reboots through PSCI and powers off.
 
 ```text
 cargo run --release -p rusty_box_aarch64 --example uefi_virt --features std -- \

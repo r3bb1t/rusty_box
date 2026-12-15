@@ -1,3 +1,13 @@
+//! Run x86 code with your own memory or build a complete PC.
+//!
+//! - [`cpu::memory_session::MemorySession`] borrows a CPU and its physical memory.
+//!   With `alloc`, `cpu::CpuEmulator` can own the RAM for you.
+//! - [`emulator::MachineBuilder`] assembles a PC with firmware and devices.
+//! - [`emulator::hardware::MmioWindow`] connects guest loads and stores to a device.
+//!   Its writes can publish events to a typed [`events::App`] during execution.
+//!
+//! The AArch64 interpreter and board APIs live in `rusty_box_aarch64`.
+
 #![cfg_attr(not(feature = "std"), no_std)]
 
 #[cfg(feature = "alloc")]

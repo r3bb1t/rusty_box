@@ -1,71 +1,80 @@
-# Compose an AArch64 machine
+# Build and connect Arm boards
 
-The embedded controller is a separate crate that uses only public APIs. Its AArch64 firmware configures a temperature threshold, waits in `WFI`, then reads the alarm and acknowledges the IRQ. The handler reads the GPIO inputs, writes an output, and sends that value over a digital link. The second controller wakes for the incoming frame and writes the value to its own GPIO.
+Start with [a CPU and RAM](../rusty_box_aarch64/examples/aarch64_borrowed_memory.rs).
+Add [one LED](../rusty_box_aarch64/examples/aarch64_observe_device.rs) to see a guest store reach a Rust method.
+Both files use `rusty_box_aarch64` with `custom-board`. The board API works without `std` or `alloc`.
+
+## Build one board
+
+| Step | What your code supplies |
+| --- | --- |
+| Map memory | `Ram` borrows a mutable slice. Optional `Rom` borrows firmware bytes. |
+| Add a peripheral | Implement `IrqMmioModel` for register access and `ClockedDevice` for reset and optional deadlines. [LED walkthrough](events.md) |
+| Place the peripheral | `MappedDevice::new` takes an address range, an access width and the device. Offsets start at zero. Use `.with_events(app)` to observe committed writes. |
+| Assemble | `AddressSpace::new` takes RAM, optional ROM and either `()`, one device or a `DevicePair`. Overlapping ranges fail before execution. A refused join returns the resources. |
+| Run | `Aarch64Machine::new(cpu, board)` owns the pair. Call `step` with a `RunBudget` and inspect `run.stop`. |
+
+Use `RunBudget::Instructions` to bound retired instructions. Use `RunBudget::Ticks` to bound
+elapsed virtual time, including time spent waiting for interrupts in `WFI`.
+
+## Connect two boards
 
 ```sh
-cargo run --locked --release -p rusty_box_embedded_controller
-cargo test --locked --release -p rusty_box_embedded_controller
-cargo test --locked --release -p rusty_box_aarch64 --features custom-board --doc
+cargo run --locked -p rusty_box_embedded_controller
 ```
 
-B’s GPIO handler prints `B wrote GPIO 95` before the pair returns and the host prints `Delivered 1 frame`. Start with the executable for assembly, host control and the connection. The controller and its digital protocol are purpose-built examples. The guest tests follow the documented register map and AArch64 instruction semantics. [Executable](../examples/embedded_controller/src/main.rs) · [Board and firmware](../examples/embedded_controller/src/lib.rs)
+```text
+B wrote GPIO 95
+Delivered 1 frame
+```
 
-## Assemble a board
+[main.rs](../examples/embedded_controller/src/main.rs) owns both machines and their link.
+[lib.rs](../examples/embedded_controller/src/lib.rs) contains this package's firmware, board and devices.
 
-Enable the AArch64 crate's `custom-board` feature. It works without `std` and `alloc`. The controller crate enables it on its dependency. A standalone build of the built-in VirtMachine can leave the feature off.
+1. Both guests set an alarm threshold of 85 and wait for an interrupt.
+2. The host sets A's temperature to 90 and its digital input to 5. Four virtual ticks later the sensor raises an interrupt.
+3. A's guest adds the inputs and sends 95. At the end of the round the link transfers the value.
+4. B's guest wakes, reads the frame and writes 95 to its output register. That write calls the handler in `main.rs`.
 
-1. Construct `Ram` and optional `Rom` from caller-owned slices. `AddressRange` checks each extent. `MappedDevice` pairs a model with a range and one naturally aligned scalar access width.
-2. Join devices with `DevicePair::new` and put the tree into `AddressSpace::new`. Both validate before mounting. If validation fails, `MappingRefused` gives you a `reason` and the original `resources`. `MappedDevice::new` also returns the original model if its range and access width are incompatible.
-3. Move the checked board and `Cpu` into `Aarch64Machine::new`. Call `step` with `RunBudget::Ticks` to advance virtual time even during `WFI`. `RunBudget::Instructions` bounds retirement, so a waiting processor with recurring deadlines may keep advancing time with that budget. The runtime settles IRQs, architectural outputs, PMU bounds, and device deadlines, then runs the existing static trace engine. A guest PSCI reset request returns control to the host, which can decide whether to call `reset`.
+Change `set_inputs(pair.first_mut(), 90, 5)` to use `7` for the last argument. B should print `97`.
 
-Use `MachineBoard` to supply another board policy. Its `PhysBus` handles data accesses, instruction fetch and translation descriptors. The runtime passes timer, PMU and DCC outputs to the board at synchronization boundaries. The board chooses which physical and virtual interrupt levels to return. The supplied `AddressSpace` uses a level-OR direct IRQ for its mapped devices. A board that needs an interrupt controller can implement its own routing with `MachineBoard`.
+## Control devices between runs
 
-RAM and ROM may supply stable instruction fetches. MMIO fetches and page-table reads fault, and a descriptor compare-and-swap uses the exclusive bus loan for both operations. Guest stores use the CPU's usual cache-coherence path. `with_board_mut` clears cached code, translations and the exclusive reservation before the host edits the board. A custom bus that writes memory on behalf of a device marks that effect in `BoardInputs::memory_changed` and leaves `devices_touched()` set if a guest access triggered it. That causes invalidation before the next guest instruction. A subsequent machine run always settles any host-driven IRQ or deadline changes.
-
-## Implement and control a device
-
-Implement `IrqMmioModel` for scalar registers. `WindowOffset` is relative to the mount, so the model works at any aligned base. `ClockedDevice::advance` receives the machine clock and a single interrupt output. Consume any work due at that time and return the next strictly future deadline. A deadline still due after synchronization produces `InvalidDeadline`. The machine can advance to the earliest scheduled deadline while the processor waits. `reset` runs at the current virtual time and the map clears each mounted IRQ. The example resets its peripheral registers and keeps its RAM.
-
-Name slots once where you define the tree. For a layout of `(sensor, (gpio, wire))`, the host can edit models like this.
+`with_devices_mut` lends just the mounted models. The controller names positions in its fixed device tree
+with `TemperatureSlot`, `GpioSlot` and `WireSlot`. The position selects a model in the machine you borrow.
 
 ```rust
-use rusty_box_aarch64::board::address_space::{First, Mounted, Second};
-
-type TemperatureSlot = First<Mounted>;
-type GpioSlot = Second<First<Mounted>>;
-
-let clock = controller.clock();
-controller.with_devices_mut(|mut devices| {
-    devices.get::<TemperatureSlot>().set(90, clock);
-    devices.get::<GpioSlot>().set_input(5);
+let clock = machine.clock();
+machine.with_devices_mut(|mut devices| {
+    devices.get::<TemperatureSlot>().set(degrees, clock);
+    devices.get::<GpioSlot>().set_input(input);
 });
 ```
 
-`with_devices_mut` lends only mounted models. It preserves warmed code, translations and the exclusive reservation. The next run settles the resulting IRQs and deadlines before executing a guest instruction. Use `with_board_mut` when the edit needs memory or other board state. `First` and `Second` describe positions in a static tree, so two instances of the same model can have distinct names. Names select a position within the machine you borrow. Placement stays fixed and there are no detachable handles. The [15-peripheral test](../examples/embedded_controller/tests/large_board.rs) assembles three reusable banks alongside the original controller, reads two GPIO instances from guest firmware, and publishes a typed event from its IRQ handler.
+The next run synchronizes interrupts and deadlines before executing guest code.
+`ClockedDevice::advance` handles due work once and returns the next future deadline or `None`.
+A deadline still due after synchronization produces `InvalidDeadline`.
+Reset clears mounted interrupt lines and calls each device's `reset` at the current virtual time. The controller keeps its RAM.
 
-The map grants device models IRQ and time capabilities. Use `.with_events(sink)` for an infallible `Emit` sink, including `Subscriptions` or an app with an infallible delivery type. The register write commits before subscribers run. A subscriber can ask the runtime to stop at that boundary.
+## Delivery order and replay
 
-## Connect two machines
+`Link::new` pairs a transmit port and a receive port of the same protocol.
+`ConnectedPair::run` advances A, then B, to a common tick boundary. A terminal stop prevents transfer.
+At the boundary it moves up to one frame from A to B, then one in the optional reverse direction.
+A full receiver leaves the frame queued. The guest sees incoming data on the next round.
 
-A protocol marker names its frame type. `Protocol`, `Transmit`, `Receive` and the generic `Port` projection live in `rusty_box_core::connection`. Any caller with exclusive loans to matching registers can use `Transmit::deliver_to` at a delivery boundary it controls. The AArch64 link module re-exports the endpoint types and specializes `Port` to the checked board loan.
+Replay requires identical initial state, tick rates, quantum and inputs applied in the same order at the same virtual ticks.
+The pair rejects incompatible rates and clock skew. It supports two EL1 AArch64 `AddressSpace` machines.
+There is no delivery within a quantum, hot-plug or mixed-architecture scheduler.
 
-For checked AArch64 boards, `Link::new` connects two device-tree ports. `Port::new` takes one mutable projection through `DevicesMut`. It runs once for the sender and, when a frame is pending, once for the receiver. The same selected endpoints are used for backpressure and moving the frame. Pumping the link uses only device loans and preserves each processor's cached state. The projection adapter is specific to the checked board loan, while the endpoints and transfer rule are shared.
+## When to write a custom bus
 
-```rust
-let link = Link::new(
-    Port::new(|devices| &mut devices.select::<WireSlot>().tx),
-    Port::new(|devices| &mut devices.select::<WireSlot>().rx),
-);
-```
+The supplied map has one RAM bank, optional ROM, fixed scalar device registers and a shared level-triggered interrupt.
+It rejects instruction fetch and translation descriptors in MMIO. Descriptor swaps hold an exclusive bus loan.
+Host memory edits through `with_board_mut` invalidate cached code, translations and exclusive reservations.
 
-`ConnectedPair::run` advances the first machine, then the second, for one tick quantum at a time. Both must reach the same target time before any frame moves. First-to-second delivery precedes an optional return transfer. Each direction can move one pending frame, and a full receiver leaves it queued at the sender. Guests can consume incoming data on the next round. A terminal stop ends the round without transferring, and clock skew or incompatible rates produce an error. Choose a quantum for the delivery granularity, since this link does not model sub-quantum propagation.
+For other address maps or interrupt routing implement `MachineBoard` and `PhysBus`. The runtime supplies timer,
+PMU and debug outputs. Report device memory writes through `BoardInputs::memory_changed` and keep
+`devices_touched()` set for guest-triggered changes so the runtime invalidates caches before the next instruction.
 
-### Control external inputs in virtual time
-
-The custom runner and connection use virtual ticks for every deadline and delivery. To replay a run, start from the same machine and link state, keep the same clock rates and quantum, and apply the same host edits in the same order at the same ticks between runs. A board must consume work due at a tick once, even when it synchronizes more than once there. Devices, event sinks and observers that affect execution must use the supplied virtual time and explicit inputs. If an application uses a live source, it can record the sampled value and the virtual tick where it applies it.
-
-Call `step` with a bounded tick budget or return a synchronous stop request at a committed device effect to regain control. The custom runner has no asynchronous stop flag, so host thread timing cannot select the guest instruction that ends a batch. The connection test applies identical inputs and compares one two-round call with two one-round calls.
-
-`ConnectedPair` supports two checked EL1 AArch64 `AddressSpace` machines with an equal tick rate. Custom `MachineBoard` implementations can use the shared registers under their own board-specific delivery boundary. The board runner itself also accepts AArch64 CPUs with EL2. The checked map covers one RAM bank, one optional ROM bank, fixed scalar MMIO mounts and direct IRQ. Multiple programmable interrupt domains, hot-plug, a device DMA loan on the supplied map, fallible event sinks, and mixed-architecture scheduling are outside this slice. [Safety doctrine](safety-doctrine.md) · [LLVMKit Type-Safety Doctrine](https://github.com/r3bb1t/llvmkit/blob/21b7e165b4b99e87eaa23b78fc68d12ba14957f5/README.md#type-safety-doctrine)
-
-[API guide](README.md) · [Performance and regression checks](performance.md#aarch64)
+[Guest tests](../examples/embedded_controller/tests/controller.rs) · [Mapping tests](../examples/embedded_controller/tests/mapping.rs) · [Larger board](../examples/embedded_controller/tests/large_board.rs) · [Performance](performance.md#aarch64)

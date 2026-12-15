@@ -1,58 +1,74 @@
-# Observe a running guest
+# Handle device writes while the guest runs
 
-[Run the example](../examples/README.md) · [Read the source](../rusty_box/examples/observe_device.rs)
+[Complete x86 example](../rusty_box/examples/observe_device.rs) · [Complete AArch64 example](../rusty_box_aarch64/examples/aarch64_observe_device.rs)
 
-A guest store changes a device register. The device returns a `RegisterChanged`
-event. The emulator calls the handler before continuing to the next instruction.
-Both writes and the final read happen inside one `emu_start` call.
+A guest store calls `Led::write`. Its return value tells the emulator what to publish.
+`Some(BrightnessSet(level))` sends one event. `None` sends nothing.
+The handler finishes before the next guest instruction. Both examples run the whole sequence in one call.
 
-```text
-Write 1 = 7
-Write 2 = 12
-Guest read 12
+## What do I implement?
+
+**x86 PC.** Write two ordinary methods on `Led`. No trait is required for a simple register.
+
+```rust
+let app = App::fallible().route(show).with_state(0);
+MmioWindow::registers(Led(0), Led::read, Led::write)
+    .with_events(app)
+    .install(&mut pc, BxPhyAddress::new(LED.into()))?;
 ```
 
-1. Register a function with `App::fallible().route(log_write)`. Its first argument selects the event type. The PC window accepts fallible delivery.
-2. Call `.with_state(0)`. Each invocation gets exclusive access to that counter.
-3. Pass the app to `register_window` and install the window. Guest writes now drive delivery.
+`install` assigns the device one 4 KiB page starting at `LED`. The device sees offsets from that address.
+Here only a one-byte access at offset zero controls brightness. `App::fallible` matches the PC's
+`SubscriberError` type even when `show` cannot fail. Install the app before any local handlers.
+The PC owns the installed device and app, so they must be `Send + 'static`.
 
-Handlers run synchronously in registration order. A handler takes time on the
-emulator thread. Ordinary delivery needs no breakpoint or host resume.
+**Arm custom board.** Implement `IrqMmioModel` for `read` and `write`, plus `ClockedDevice` for `reset`.
+The LED ignores the interrupt output and uses the default timer behavior.
 
-## Choose a source
+```rust
+let app = App::new().route(show).with_state(0);
+let address = AddressRange::new(PhysAddr::new(LED), 1)?;
+let led = MappedDevice::new(address, AccessWidth::Byte, Led(0))?.with_events(app);
+```
 
-| Source | Connect the app |
+Pass `led` to `AddressSpace::new` alongside RAM. The board checks the byte width before calling the device.
+This board accepts infallible event handlers.
+
+## What does the handler own?
+
+`.route(show)` uses the first argument of `show` to select the event type.
+`.with_state(0)` moves the counter into the app. `.with_events(app)` moves that app into the device mapping.
+
+```rust
+fn show(&BrightnessSet(level): &BrightnessSet, writes: &mut u32) {
+    *writes += 1;
+    println!("Write {writes} set brightness to {level}");
+}
+```
+
+Matching handlers run in registration order. Each gets a fresh borrow of the same state.
+Use `.with_state(())` if no state is needed. A stop request lets later handlers finish.
+The first error skips remaining handlers and overrides a pending stop. Earlier effects stay committed.
+The event source decides when to return control to the host.
+
+## When to add an extractor
+
+If some handlers need expensive data, implement [`FromEvent`](../rusty_box_core/src/events/app.rs)
+for the extra value. Only a matching handler that asks for it runs the extractor.
+
+| Handler arguments | What the extractor can borrow |
 | --- | --- |
-| [CPU branches](../rusty_box/examples/observe_execution.rs) | Implement `Instrumentation`, enable `HookMask::BRANCH` and forward the event with `emit`. |
-| [Device with an IRQ](../rusty_box/examples/observe_dma.rs) | Use `Subscriptions::forward` for the app and `on_with` for the subscriber that borrows the IRQ line. |
-| [AArch64 GPIO](../examples/embedded_controller/src/main.rs) | Attach the app with `MappedDevice::with_events` when assembling the board. |
+| `&Event` or `&Event, &mut State` | No extractor runs |
+| `&Event, &Value` | `FromEvent<Event, State>` can borrow the event or state |
+| `&Event, &Value, &mut State` | `FromEvent<Event>` can borrow the event. The handler holds the exclusive state loan. |
 
-Use `App::new()` for infallible handlers. Use `.with_state(())` when no state is needed.
-If you retain ownership, `state()` borrows the state between calls and `into_state()` recovers it.
+One handler can request one extractor. To share work, cache the result on the event.
+The [Linux serial example](../rusty_box/examples/linux_serial/main.rs) reads the path directly and
+[parses the PID and entry](../rusty_box/examples/linux_serial/guest.rs) on demand.
+[Run it with `--events-only`](../examples/execution_workflows/README.md#linux-observation) to skip parsing.
 
-## Extract data only when requested
+## Other sources
 
-The [serial example](../rusty_box/examples/linux_serial/main.rs) prints paths as
-a Linux helper reports them. Only the second handler requests an `ExecHeader`.
-[Its extractor](../rusty_box/examples/linux_serial/guest.rs) parses the reported
-PID and entry once per report. Run with `--events-only` to skip parsing.
-
-| Handler arguments | Requirement |
-| --- | --- |
-| `&Event` or `&Event, &mut State` | An ordinary function or closure |
-| `&Event, &Value` | Implement `FromEvent<Event, State>` for `Value`. It can borrow either input. |
-| `&Event, &Value, &mut State` | Implement `FromEvent<Event>` for `Value`. The extractor borrows the event and receives unit in place of state. |
-
-Each handler can request one extractor. A reference into state cannot coexist
-with an exclusive loan of that state. Use separate handlers. The
-[Linux debugger example](../examples/execution_workflows/src/bin/linux_host_observe.rs)
-shares one mapping walk across two handlers while the machine is paused.
-
-## Stops and errors
-
-A stop request lets later handlers finish. The publisher controls when execution
-returns. The branch and serial hooks signal the next machine batch boundary.
-The first error skips remaining handlers and overrides a pending stop.
-Earlier effects remain committed. There is no replay.
-
-[Event API](../rusty_box_core/src/events/app.rs) · [Linux setup and observation limits](../examples/execution_workflows/README.md#linux-observation)
+- [x86 branches](../rusty_box/examples/observe_execution.rs) use an `Instrumentation` hook to forward selected events with `emit`.
+- [x86 DMA](../rusty_box/examples/observe_dma.rs) uses `MmioModel` for access to guest RAM and `on_with_irq` to acknowledge the interrupt after delivery.
+- [Arm GPIO](../examples/embedded_controller/src/main.rs) reports what a second guest wrote after receiving a frame.
