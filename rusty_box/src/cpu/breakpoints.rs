@@ -6,7 +6,7 @@
 //! boundary while `cpu_loop_debugger` runs one instruction per trace
 //! (cpu.cc `dbg_instruction_epilog`, `dbg_check_code_bpoints`,
 //! `dbg_code_bp_after_fetch`). This port keeps whole traces instead
-//! (divergence D20 in `docs/bochs-parity-divergences.md`): while a set is
+//! (divergence D20 in `docs/maintainers/bochs-parity.md`): while a set is
 //! armed, a trace is cut before every instruction that sits at a
 //! breakpoint's page offset and no trace is merged or linked, so every
 //! breakpoint address begins a trace; the loop checks the boundary at each

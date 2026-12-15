@@ -16,6 +16,10 @@ indent_size = 2
 [*.md]
 trim_trailing_whitespace = false
 
+[*.patch]
+trim_trailing_whitespace = false
+insert_final_newline = unset
+
 [cpp_orig/**]
 # The Bochs sources are kept as they came.
 charset = unset

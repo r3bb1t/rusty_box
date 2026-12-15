@@ -1,3 +1,2 @@
-# Upstream patches are applied with `git apply` / `git am` against the Bochs
-# tree, which uses LF; they must reach the working tree byte for byte.
-docs/*.patch -text
+# Preserve upstream patch payloads byte for byte, including diff context.
+upstream/*/patches/*.patch -text

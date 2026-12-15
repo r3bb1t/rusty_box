@@ -1806,8 +1806,8 @@ impl<T: crate::cpu::instrumentation::Instrumentation> BxCpuC<T> {
     /// `clear_intr` from `BxPcSystemC`, and a snapshot restore — and a gate
     /// applied at three of them is a gate the fourth walks around.
     ///
-    /// **The gate is the divergence from Bochs** (`docs/bochs-parity-divergences.md`
-    /// D6, and `docs/bochs-upstream-bugs.md`). Bochs wires the 8259 straight to
+    /// **The gate is the divergence from Bochs** (`docs/maintainers/bochs-parity.md`
+    /// D6, and `upstream/bochs/issues.md`). Bochs wires the 8259 straight to
     /// this event from `bx_pc_system_c::raise_INTR`, so LVT0 gates nothing there
     /// and a guest that masks LINT0 keeps taking legacy interrupts. Linux's
     /// `check_timer()` decides whether its I/O APIC works by masking LINT0 and

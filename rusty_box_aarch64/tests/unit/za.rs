@@ -445,7 +445,7 @@ fn bfmopa_adds_the_pairs_products_and_bfmops_subtracts_them() {
 
 /// LD1W to a vertical slice loads element `e` from `X[n] + (X[m] + e) * 4`
 /// where it is active and zeroes it where not, the elements after the last
-/// active one included (docs/qemu-upstream-bugs.md, entry 15); the rest of
+/// active one included (upstream/qemu/issues.md, entry 15); the rest of
 /// each vector keeps its contents.
 #[test]
 fn ld1w_to_a_vertical_slice_zeroes_every_inactive_element() {

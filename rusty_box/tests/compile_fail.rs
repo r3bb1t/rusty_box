@@ -1,4 +1,4 @@
-//! The doctrine fixture registry (docs/safety-doctrine.md, R9's mechanical half).
+//! The doctrine fixture registry (docs/maintainers/safety-doctrine.md, R9's mechanical half).
 //!
 //! Each fixture pins a TYPE-LEVEL guarantee: the claim is not that the code is
 //! wrong, but that it CANNOT COMPILE — and the .stderr golden records the exact

@@ -774,7 +774,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         // a 32-bit stack releases a sign-extended count. Hardware zero-extends
         // it; the sign extension is kept for parity until the owner rules on
         // the "RETF imm16 in real mode sign-extends the immediate on a 32-bit
-        // stack" entry of docs/bochs-upstream-bugs.md — read it before
+        // stack" entry of upstream/bochs/issues.md — read it before
         // changing this.
         let imm16 = instr.iw();
 

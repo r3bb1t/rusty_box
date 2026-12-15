@@ -439,7 +439,7 @@ pub(crate) fn park_request(exit_requested: &AtomicBool, cancel: &impl CancelRun)
 /// `blocked`, and while that stands every request cancels again rather than
 /// returning early. The reason is measured: `WHvX64RegisterDeliverabilityNotifications`
 /// never produces an interrupt-window exit under an emulated local APIC
-/// (`docs/internal/records/whp-interrupt-window-2026-09-06.md`, probe P10 — the same guest under
+/// (`docs/maintainers/whp/whp-interrupt-window-2026-09-06.md`, probe P10 — the same guest under
 /// `LocalApicEmulationMode::None` takes the window exit on its own), so nothing
 /// tells this engine that a blocked guest became ready. A guest that clears its
 /// own `IF` for a handler and returns with `IRET` — which is no exit at all —
@@ -950,7 +950,7 @@ impl<T: Instrumentation + Send + 'static> VcpuThread<T> {
             // and read back under an emulated APIC and never produces an
             // interrupt-window exit — measured against a working control in
             // `None` mode (probe P10,
-            // docs/internal/records/whp-interrupt-window-2026-09-06.md).
+            // docs/maintainers/whp/whp-interrupt-window-2026-09-06.md).
             // With this set, every later republication of the pin cancels the
             // run again instead of being deduplicated away, which is what
             // catches the ordinary case: a guest that took one interrupt, is

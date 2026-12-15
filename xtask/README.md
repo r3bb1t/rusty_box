@@ -39,7 +39,7 @@ This is the local gate suite, defined in `xtask/src/ci.rs`. It runs its steps in
 
 ### Step 1: doctrine ratchets
 
-This step is an in-process text scan, not a cargo command. It enforces the Safety Doctrine counts (`docs/safety-doctrine.md`) over ten source trees: `rusty_box`, `rusty_box_decoder`, `rusty_box_core`, `rusty_box_devices`, `rusty_box_aarch64`, `rusty_box_whp_sys`, `rusty_box_whp`, `rusty_box_whp_engine`, `rusty_box_gui` and `rusty_box_symbols`. It checks four counts:
+This step is an in-process text scan, not a cargo command. It enforces the Safety Doctrine counts (`docs/maintainers/safety-doctrine.md`) over ten source trees: `rusty_box`, `rusty_box_decoder`, `rusty_box_core`, `rusty_box_devices`, `rusty_box_aarch64`, `rusty_box_whp_sys`, `rusty_box_whp`, `rusty_box_whp_engine`, `rusty_box_gui` and `rusty_box_symbols`. It checks four counts:
 
 - **`unsafe` tokens per crate (R1)**, with comment lines stripped, against `UNSAFE_TOKEN_BASELINES`. A count above its baseline fails the step. A count below it passes, but prints a reminder to lower the baseline in the same commit.
 - **`unsafe impl … Send` / `Sync` lines in `rusty_box/src` (R6).** Baseline zero.

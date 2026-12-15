@@ -1497,7 +1497,7 @@ mod tests {
     /// into bit 0, core into bits 1-2 and socket into bit 3 — and shifting by
     /// the core width alone strands the top core bit inside the package id,
     /// splitting each socket in two. This test therefore fails against the
-    /// upstream formula; see docs/bochs-parity-divergences.md.
+    /// upstream formula; see docs/maintainers/bochs-parity.md.
     #[test]
     fn cpuid_leaf_b_core_shift_separates_sockets_as_software_reads_it() {
         const PACKAGES: u32 = 2;

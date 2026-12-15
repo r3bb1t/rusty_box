@@ -7,7 +7,7 @@
 //! show (R9): the words Arm does not allocate, FPCR.FZ16 as a guest sets it
 //! and the exceptions it changes, pinned to the Arm ARM's FPUnpack, FPRound
 //! and FPMulAddH, the enable checks after decode, and the forms QEMU 8.2.2
-//! gets wrong (docs/qemu-upstream-bugs.md), pinned to their pages.
+//! gets wrong (upstream/qemu/issues.md), pinned to their pages.
 //!
 //! The words are GNU as's (`-march=armv8.4-a+fp16+fp16fml`, objdump -d).
 

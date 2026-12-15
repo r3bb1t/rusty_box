@@ -132,4 +132,4 @@ A window starts at one page. Use `with_pages` to resize it and `then` to place a
 second window immediately after it. Each device sees its own offset zero. A failed
 join returns both devices and their handlers so you can correct the wiring.
 
-[Run the hardware examples](../examples/README.md#x86) · [Boot media and flags](examples/README.md) · [Bochs compatibility](../docs/bochs-parity-divergences.md)
+[Run the hardware examples](../examples/README.md#x86) · [Boot media and flags](examples/README.md) · [Bochs compatibility](../docs/maintainers/bochs-parity.md)

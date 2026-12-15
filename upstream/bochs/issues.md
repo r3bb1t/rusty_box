@@ -7,13 +7,13 @@ snapshot rebases.
 
 Each entry also says what Rusty Box does about the bug, and the answer differs
 from bug to bug. Where the architectural behaviour is the better side, the port
-implements it and registers the difference in `docs/bochs-parity-divergences.md`.
+implements it and registers the difference in `docs/maintainers/bochs-parity.md`.
 Some bugs are reproduced bug-for-bug for parity instead: the mouse `0xE6`
 scaling, the HPET restore epoch, VRSQRT14's power-of-two case, the unreferenced
 EVEX groups, the unbacked PMU leaf, the stale IA32_SPEC_CTRL shadow and, until
 it is ruled on, the sign-extended RETF immediate.
 
-Three entries are fixed upstream inside the reference `docs/bochs-reference.md`
+Three entries are fixed upstream inside the reference `upstream/bochs/reference.md`
 pins, and each names its commit: VRSQRT14's power-of-two case, KSHIFTLW and
 KSHIFTRW by 15, and the quadword shifts by 64. The port adopts those fixes in
 the reference sync.
@@ -121,7 +121,7 @@ Alternatively bound-check `irq_no` inside `bx_pic_c::raise_irq`/`lower_irq`.
 
 **Rusty Box behavior**: delivers only the IOAPIC pin for routes 16–23
 (`rusty_box/src/emulator/timers.rs` `drain_hpet_pending`). Registered as
-divergence D12 in `docs/bochs-parity-divergences.md`. The owner ratified the
+divergence D12 in `docs/maintainers/bochs-parity.md`. The owner ratified the
 deviation on 2026-07-25 as a closed decision, not an open item.
 
 **Filing status**: NOT FILED. The text above is issue-ready for
@@ -202,7 +202,7 @@ restore) for parity — see the snapshot section's `restore` for `BxHpetC`
 **Fixed upstream**: `a0d1ee9a2` ("fixed corner case correctness issue for
 VRSQRTSH/VRSQRTPH and VRSQRT14* instructions") looks the table up for an exact
 power of two unless the exponent's parity makes the result one, in all three
-widths. The reference pinned in `docs/bochs-reference.md` includes it; the code
+widths. The reference pinned in `upstream/bochs/reference.md` includes it; the code
 below is the reference before it.
 **Rusty Box**: reproduces the bug, as the previous reference did, until the
 reference sync ports `a0d1ee9a2`; see `rusty_box/src/cpu/avx512_rcp14.rs` and
@@ -342,7 +342,7 @@ Sub-leaf 2's `ilog2(nprocessors-1)+1` is the shift *above* the package, where no
 higher level is enumerated, so nothing depends on it.
 
 **Not reproduced in rusty** — see divergence D2 in
-`docs/bochs-parity-divergences.md`, pinned by
+`docs/maintainers/bochs-parity.md`, pinned by
 `cpuid_leaf_b_core_shift_separates_sockets_as_software_reads_it`
 (`cpu/soft_int.rs`), which fails against the upstream formula.
 
@@ -402,7 +402,7 @@ The burst then ends on the deadline instead of running up to a page of elements
 past it.
 
 **Not reproduced in rusty** — see divergence D3 in
-`docs/bochs-parity-divergences.md`. Cost there is one extra `min` per chunk.
+`docs/maintainers/bochs-parity.md`. Cost there is one extra `min` per chunk.
 
 ---
 
@@ -526,7 +526,7 @@ does *not* inherit. Both halves are implemented: the routing at
 `BxCpuC::set_legacy_intr_level` (`cpu/cpu.rs`) and the INTA in
 `acknowledge_external_interrupt` (`cpu/event.rs`), the preset at
 `BxLocalApic::preset_lint0` (`cpu/apic.rs`). See divergence D6 in
-`docs/bochs-parity-divergences.md` for the argument, pinned by
+`docs/maintainers/bochs-parity.md` for the argument, pinned by
 `a_masked_lint0_refuses_the_legacy_line_without_spending_it` and
 `a_fixed_mode_lint0_does_not_acknowledge_the_8259` (`emulator/tests.rs`),
 `reset_leaves_the_virtual_wire_on_the_bootstrap_processor_alone` and
@@ -564,13 +564,13 @@ where the SDM gives `1`.
 **Fix**: `if (count < 16)` in both handlers.
 
 **Not reproduced in rusty** — see divergence D8 in
-`docs/bochs-parity-divergences.md`. `cpu/avx512_mask.rs`
+`docs/maintainers/bochs-parity.md`. `cpu/avx512_mask.rs`
 `kshiftlw_kgw_kew_ib_r` / `kshiftrw_kgw_kew_ib_r` write zero only for
 `count >= 16`.
 
 **Filing status**: not needed. Fixed upstream in `2c1dca87d` ("Fix KSHIFTW
 behavior for a shift count of 15", `count < 16` in both handlers), which the
-reference pinned in `docs/bochs-reference.md` includes.
+reference pinned in `upstream/bochs/reference.md` includes.
 
 ---
 
@@ -612,14 +612,14 @@ element's sign bit, replicated, for VPSRAVQ.
 **Rusty Box behavior**: every XMM-register form gives the SDM's answers
 (`cpu/sse.rs` `psrlq_vdq_wdq` / `psrlq_udq_ib`; `cpu/avx.rs` `vpsrlq_reg` /
 `vpsrlq_imm`; `cpu/avx512.rs` `evex_vpsrlq_imm`, `evex_vpsrlq_reg`,
-`evex_vpsravq`) — divergence D9 in `docs/bochs-parity-divergences.md`.
+`evex_vpsravq`) — divergence D9 in `docs/maintainers/bochs-parity.md`.
 `rusty_box/tests/sse_qword_shift_count.rs` pins the SSE2 forms at a count of
 64.
 
 **Filing status**: not needed. Fixed upstream in `be01ec83e` ("Fix PSRLQ
 behavior for a shift count of 64", `xmm_psrlq`) and `8908f189d` ("fix another
 UB with shift count == 64", `xmm_psravq`), both `> 63`, which the reference
-pinned in `docs/bochs-reference.md` includes.
+pinned in `upstream/bochs/reference.md` includes.
 
 ---
 
@@ -725,7 +725,7 @@ else {
 not run in the guest's paging mode.
 
 **Rusty Box behavior**: implements the SDM rule — divergence D18 in
-`docs/bochs-parity-divergences.md`. `cpu/vmx.rs`
+`docs/maintainers/bochs-parity.md`. `cpu/vmx.rs`
 `vmenter_load_check_guest_state` makes both checks, pinned by
 `a_64_bit_guest_needs_a_canonical_rip` and
 `a_compatibility_mode_guest_needs_a_rip_below_4_gib`, each of which runs a
@@ -839,9 +839,9 @@ as `int16_t` (`target/i386/tcg/emit.c.inc` `gen_RET` / `gen_RETF`), so it
 sign-extends on 32-bit stacks too.
 
 **Fix**: `Bit16u imm16 = i->Iw();` — prepared as
-`docs/patches/bochs/bochs-retf16-imm16-fix.patch` (`git am`-ready, with a HISTORY line).
+`upstream/bochs/patches/bochs-retf16-imm16-fix.patch` (`git am`-ready, with a HISTORY line).
 
-**Reproduction**: `docs/bochs-retf16-imm16-probe.S`, a 512-byte boot sector
+**Reproduction**: `upstream/bochs/probes/bochs-retf16-imm16-probe.S`, a 512-byte boot sector
 built with GNU binutils alone; it prints ESP after each return to port 0xE9
 and the VGA screen, then writes `Shutdown` to port 0x8900.
 
@@ -851,7 +851,7 @@ Taking the hardware behaviour would be a divergence entry, like D18; not yet
 decided.
 
 **Filing status**: NOT FILED. The PR body, filing steps and verification notes
-are in `docs/bochs-upstream-pr-retf16-imm16.md`.
+are in `upstream/bochs/submissions/retf16-imm16.md`.
 
 ---
 
@@ -907,17 +907,17 @@ the processor, and `rusty_box_whp_engine` intercepts only #GP, so each #UD came
 from the CPU. The probe image was loaded by a temporary test, since deleted.
 
 **Fix**: add `| ATTR_MODC0` to all twenty rows. This is prepared as
-`docs/patches/bochs/bochs-vex-shift-imm-memory-fix.patch` (`git am`-ready, with a HISTORY
+`upstream/bochs/patches/bochs-vex-shift-imm-memory-fix.patch` (`git am`-ready, with a HISTORY
 line). The patch was built and verified against master `f87c5e226`.
 
-**Reproduction**: `docs/bochs-vex-shift-imm-memory-probe.S`, a 512-byte boot
+**Reproduction**: `upstream/bochs/probes/bochs-vex-shift-imm-memory-probe.S`, a 512-byte boot
 sector built with GNU binutils alone. It prints one result per test to port
 0xE9, then writes `Shutdown` to port 0x8900.
 
 **Rusty Box behavior**: implements the hardware behaviour, and registers it as
-divergence D19 in `docs/bochs-parity-divergences.md`. The VEX path decodes
+divergence D19 in `docs/maintainers/bochs-parity.md`. The VEX path decodes
 through the legacy table's register-only row (`opmap.rs` `BxOpcodeTable0F71`
 and its siblings), so the memory form raises #UD.
 
 **Filing status**: NOT FILED. The PR body, filing steps and verification notes
-are in `docs/bochs-upstream-pr-vex-shift-imm-memory.md`.
+are in `upstream/bochs/submissions/vex-shift-imm-memory.md`.

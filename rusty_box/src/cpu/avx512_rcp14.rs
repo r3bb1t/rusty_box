@@ -173,7 +173,7 @@ pub(super) fn approximate_rsqrt14_f32(op: Float32, daz: bool) -> Float32 {
         // entry 0 (~0.4142) instead, so Bochs answers 1.0 for rsqrt14(2.0)
         // where hardware answers ~0.7071 — and likewise for 8.0, 32.0, 0.5
         // and every other exact power of two with an odd unbiased exponent.
-        // See docs/bochs-upstream-bugs.md.
+        // See upstream/bochs/issues.md.
         exp += 1;
     }
     pack_to_f32(false, exp, sig << 7)
@@ -283,7 +283,7 @@ mod tests {
         // the square root of the *next* power of two: 1.0 for 2.0, 0.5 for
         // 8.0. Hardware returns ~0.7071 and ~0.35355. Reproduced deliberately
         // — parity with upstream is the invariant here — and recorded in
-        // docs/bochs-upstream-bugs.md.
+        // upstream/bochs/issues.md.
         for (v, bochs) in [(2.0f32, 1.0f32), (8.0, 0.5), (0.5, 2.0), (32.0, 0.25)] {
             assert_eq!(
                 approximate_rsqrt14_f32(v.to_bits(), false),

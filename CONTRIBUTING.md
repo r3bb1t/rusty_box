@@ -1,6 +1,15 @@
 # Contributing to Rusty Box
 
-The binding project rules are in [CLAUDE.md](CLAUDE.md), the [Safety Doctrine](docs/safety-doctrine.md) (R0-R9) and the [Bochs parity divergence registry](docs/bochs-parity-divergences.md). This page summarises them and adds the mechanics.
+The binding project rules are in [CLAUDE.md](CLAUDE.md), the [Safety Doctrine](docs/maintainers/safety-doctrine.md) (R0-R9) and the [Bochs parity divergence registry](docs/maintainers/bochs-parity.md). This page summarises them and adds the mechanics.
+
+## Map of the repository
+
+| Task | Where to start |
+| --- | --- |
+| Embed a processor or board | [x86 and Arm tutorials](docs/README.md) · [Runnable examples](examples/README.md) |
+| Check a design or measure a change | [Safety rules](docs/maintainers/safety-doctrine.md) · [Benchmarks](docs/maintainers/performance.md) · [CI](xtask/README.md) |
+| Compare an implementation with its reference | [Bochs parity decisions](docs/maintainers/bochs-parity.md) · [Arm and QEMU](rusty_box_aarch64/REFERENCE.md#where-the-references-differ) · [WHP](docs/maintainers/whp/guest-capabilities.md) |
+| Find reports, standalone probes and patch files | [Upstream projects](upstream/README.md) |
 
 ## Setup
 
@@ -58,9 +67,9 @@ Put the ISO in the repository root. `alpine_direct` defaults to `alpine-virt-3.2
 
 ## Rules
 
-1. **Bochs parity.** Every behavioural divergence from Bochs is a bug. Purely idiomatic Rust structure (an enum instead of a magic integer, bitflags, RAII) is allowed when it changes nothing observable. Deliberate exceptions are registered, with evidence, in [docs/bochs-parity-divergences.md](docs/bochs-parity-divergences.md); add an entry there, never just a code comment. If a Bochs feature is too large for your change, say so explicitly instead of leaving a stub.
+1. **Bochs parity.** Every behavioural divergence from Bochs is a bug. Purely idiomatic Rust structure (an enum instead of a magic integer, bitflags, RAII) is allowed when it changes nothing observable. Deliberate exceptions are registered, with evidence, in [docs/maintainers/bochs-parity.md](docs/maintainers/bochs-parity.md); add an entry there, never just a code comment. If a Bochs feature is too large for your change, say so explicitly instead of leaving a stub.
 2. **Thread safety over Bochs literalness.** Shared, cross-thread state uses atomics or locks even where Bochs assumes a single thread.
-3. **The Safety Doctrine.** R0-R9 in [docs/safety-doctrine.md](docs/safety-doctrine.md), each with a code sample from the tree and an illustration of the violation, govern every API and safety seam. Cite the rule ids in commit messages and reviews when a change turns on one. Among them: no `dyn` in signatures outside the doctrine's named exemption registry (R8), generics and trait bounds instead; `unsafe` only ratchets down, and every block names who owns its invariant (R1); tests assert guest-visible properties (R9).
+3. **The Safety Doctrine.** R0-R9 in [docs/maintainers/safety-doctrine.md](docs/maintainers/safety-doctrine.md), each with a code sample from the tree and an illustration of the violation, govern every API and safety seam. Cite the rule ids in commit messages and reviews when a change turns on one. Among them: no `dyn` in signatures outside the doctrine's named exemption registry (R8), generics and trait bounds instead; `unsafe` only ratchets down, and every block names who owns its invariant (R1); tests assert guest-visible properties (R9).
 4. **No partial work.** No `TODO`, `FIXME`, stub or skeleton implementations. If a change is too large to finish, stop and discuss it.
 5. **Never discard a `Result`** with `let _ =`. Propagate it with `?` or match every variant. The same goes for any meaningful return value.
 6. **Comments state the invariant the code maintains** and cite the Bochs file and symbol they mirror (e.g. `// Bochs cet.cc INCSSPD`), never a line number. They do not narrate history; that belongs in the commit message.

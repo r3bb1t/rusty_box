@@ -21,7 +21,7 @@
 //! configuration in which every `BX_PREPARE_AVX` instruction #UDs.
 //!
 //! With AVX state enabled, the file also holds divergence D19
-//! (`docs/bochs-parity-divergences.md`): a VEX shift by immediate with a
+//! (`docs/maintainers/bochs-parity.md`): a VEX shift by immediate with a
 //! memory operand is #UD, as on hardware, where Bochs executes it.
 
 #![cfg(feature = "std")]
@@ -286,7 +286,7 @@ const SHIFT_BY_IMMEDIATE_GROUPS: [ShiftByImmediateGroup; 3] = [
 /// Divergence D19: every VEX shift by immediate, VEX.128 and VEX.256, retires
 /// in its register form and raises #UD in its memory form. The SDM lists the
 /// VEX forms register-only, and an i5-12450H raised #UD for the five forms
-/// docs/bochs-vex-shift-imm-memory-probe.S asks it about (one per group and
+/// upstream/bochs/probes/bochs-vex-shift-imm-memory-probe.S asks it about (one per group and
 /// vector length). Bochs executes the memory form because its VEX groups lack
 /// ATTR_MODC0.
 #[test]

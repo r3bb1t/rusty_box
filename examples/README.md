@@ -1,7 +1,7 @@
 # Run the examples
 
-Run these commands from the repository root with stable Rust. All the examples
-on this page include their own guest instructions. You can run them in any order.
+Run these commands from the repository root with stable Rust. The Arm and x86
+examples below include their guest instructions. You can run them in any order.
 
 For a step-by-step explanation start with [your first program](../docs/README.md) or
 [handling device writes](../docs/events.md).
@@ -79,6 +79,11 @@ Each `--example` name is the filename without `.rs` in [the x86 directory](../ru
 or [the Arm directory](../rusty_box_aarch64/examples/). [The connected controllers](embedded_controller/)
 form one Cargo package containing the board and its firmware.
 
-## Programs that need guest files
+## Other ways to run a guest
 
-[Boot Arm virt](../rusty_box_aarch64/README.md#boot-uefi-or-linux) · [Boot a PC](../rusty_box/examples/README.md) · [Observe Linux on x86](execution_workflows/README.md#linux-observation) · [Run a static i386 program](../rusty_box_linux_user/README.md)
+| Goal | Guide |
+| --- | --- |
+| Boot firmware or an operating system | [Arm virt](../rusty_box_aarch64/README.md#boot-uefi-or-linux) · [x86 PC](../rusty_box/examples/README.md) |
+| Run a standalone Rust integration | [Custom x86 RAM](execution_workflows/README.md#lend-custom-ram-to-the-x86-interpreter) · [Linux observation](execution_workflows/README.md#linux-observation) |
+| Use a different host | [WebAssembly](rusty_box_web/README.md) · [UEFI without an allocator](rusty_box_uefi/README.md) |
+| Load a static Linux program | [i386 user mode](../rusty_box_linux_user/README.md) |

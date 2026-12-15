@@ -893,7 +893,7 @@ paused; it is the narrower one and refuses more.
 
 **Interpreter only.** Snapshots, the instrumentation hooks, `mmio_map` and
 `mem_protect`. What a guest may do on the hypervisor is listed in
-[whp-guest-capabilities.md](whp-guest-capabilities.md).
+[WHP guest capabilities](maintainers/whp/guest-capabilities.md).
 
 ---
 
@@ -921,7 +921,7 @@ launcher — power the VM on before a guest console exists.
 
 ## Where to look next
 
-[PC boot recipes and flags](../rusty_box/examples/README.md) · [Publish device events](events.md) · [Bochs compatibility](bochs-parity-divergences.md)
+[PC boot recipes and flags](../rusty_box/examples/README.md) · [Publish device events](events.md) · [Bochs compatibility](maintainers/bochs-parity.md)
 
 To compile the software PC examples in this page, run
 `cargo test --locked -p rusty_box --no-default-features --features std --doc`.

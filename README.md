@@ -58,7 +58,7 @@ cargo test --locked -p rusty_box --no-default-features --features std --test har
 cargo test --locked -p rusty_box_embedded_controller
 ```
 
-[API reference](docs/README.md#local-api-reference) · [Contributing](CONTRIBUTING.md) · [Safety](docs/safety-doctrine.md) · [Performance](docs/performance.md) · [CI](xtask/README.md)
+[API reference](docs/README.md#local-api-reference) · [Contributing](CONTRIBUTING.md) · [Safety](docs/maintainers/safety-doctrine.md) · [Performance](docs/maintainers/performance.md) · [CI](xtask/README.md)
 
 ## License
 

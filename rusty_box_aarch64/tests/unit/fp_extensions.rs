@@ -6,7 +6,7 @@
 //! (`tests/vectors/qemu_max.txt`); this file holds what those vectors cannot
 //! show (R9): the sizes the decode pseudocode refuses, the half-precision
 //! forms of FCMA without FEAT_FP16, the cases QEMU 8.2.2 gets wrong
-//! (docs/qemu-upstream-bugs.md) and the ones random inputs rarely reach,
+//! (upstream/qemu/issues.md) and the ones random inputs rarely reach,
 //! each pinned to the Arm ARM's pseudocode (FPToFixedJS, FPRoundIntN,
 //! FPConvertBF, BFDotAdd, BFMulAddH), and the enable checks after decode.
 //!

@@ -1,4 +1,4 @@
-// User-mode probe for the QEMU AArch64 bugs docs/qemu-upstream-bugs.md lists
+// User-mode probe for the QEMU AArch64 bugs upstream/qemu/issues.md lists
 // as fixed upstream since QEMU 8.2.2, and for the open ones a Linux program
 // reaches. Each case prints one line: what the instruction did, and what the
 // Arm ARM's pseudocode says it must do.
@@ -12,13 +12,13 @@
 // last two abort QEMU (scalar FABS's word, 0x5ef8f820, aborts; FNEG's,
 // 0x7ef8f820, executes); on 11.1.2 every one agrees with Arm. Open:
 // fneg_vector_ah (entry 12), which prints DIFFERS on 11.1.2 and agrees with
-// docs/patches/qemu/qemu-afp-vector-fabs-fneg.patch; sve_fcmla_idx_ah (entry 13), which
+// upstream/qemu/patches/qemu-afp-vector-fabs-fneg.patch; sve_fcmla_idx_ah (entry 13), which
 // prints DIFFERS on 11.1.2 and agrees with
-// docs/patches/qemu/qemu-sve-fcmla-indexed-ah.patch; sve_fmad_size00 and
+// upstream/qemu/patches/qemu-sve-fcmla-indexed-ah.patch; sve_fmad_size00 and
 // sve_fsubr_size00 (entry 14), which execute on 11.1.2 where Arm raises
-// SIGILL, the first until docs/patches/qemu/qemu-sve-fmad-size00.patch, the second
+// SIGILL, the first until upstream/qemu/patches/qemu-sve-fmad-size00.patch, the second
 // until master's f2bfb1cf; sme_ld1_vertical_tail (entry 15), which prints
-// DIFFERS on 11.1.2 and agrees with docs/patches/qemu/qemu-sme-ld1-vertical-tail.patch;
+// DIFFERS on 11.1.2 and agrees with upstream/qemu/patches/qemu-sme-ld1-vertical-tail.patch;
 // sme2_movt (entry 16), which executes on 11.1.2 and master where Arm
 // raises SIGILL.
 #include <signal.h>

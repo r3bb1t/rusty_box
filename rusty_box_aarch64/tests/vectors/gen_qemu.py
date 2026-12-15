@@ -24,7 +24,7 @@ and FEAT_FP8FMA's FMLALL by element (`fp16_elem`), and FEAT_FP8's F1CVTL,
 F2CVTL, BF1CVTL and BF2CVTL (`simd_misc_fp_afp`). Those families' fixups
 turn such a word into an instruction this core has. QEMU 8.2.2 gets
 instructions of five families wrong against the Arm ARM's pseudocode,
-which 11.1.2 gets right (docs/qemu-upstream-bugs.md lists them).
+which 11.1.2 gets right (upstream/qemu/issues.md lists them).
 
 The program runs at EL0 with the MMU on, over Normal memory: families keep
 every access aligned (the replay runs at EL1 with the MMU off, over Device
@@ -35,8 +35,8 @@ appended, never reordered, as in gen_unicorn.py.
 Needs an AArch64 Linux C compiler that links statically (CC, default
 aarch64-linux-gnu-gcc) and QEMU's user-mode emulator (QEMU, default
 qemu-aarch64). The vectors in the tree were made with QEMU 11.1.2 with
-docs/patches/qemu/qemu-afp-vector-fabs-fneg.patch applied: QEMU's vector FABS and FNEG
-ignore FPCR.AH, and the `_afp` families set it (docs/qemu-upstream-bugs.md);
+upstream/qemu/patches/qemu-afp-vector-fabs-fneg.patch applied: QEMU's vector FABS and FNEG
+ignore FPCR.AH, and the `_afp` families set it (upstream/qemu/issues.md);
 the patch changes nothing with FPCR.AH = 0, so every other family is as
 QEMU 11.1.2 makes it.
 

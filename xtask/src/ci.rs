@@ -78,7 +78,7 @@ const AARCHMRS_VAR: &str = "RUSTY_BOX_AARCHMRS";
 /// (`tests/unit/spec.rs`, `tests/unit/sysreg_spec.rs`).
 const AARCHMRS_FILES: [&str; 3] = ["Features.json", "Instructions.json", "Registers.json"];
 
-/// Doctrine R1/R6 ratchet baselines (docs/safety-doctrine.md). Counts may only
+/// Doctrine R1/R6 ratchet baselines (docs/maintainers/safety-doctrine.md). Counts may only
 /// DECREASE; a commit that removes unsafe tightens the matching constant in the
 /// same commit. An increase fails ci.
 const UNSAFE_TOKEN_BASELINES: &[(&str, usize)] = &[
@@ -275,7 +275,7 @@ const UNSAFE_TOKEN_BASELINES: &[(&str, usize)] = &[
     // carries a targeted `#[expect]` of its own, is outside this count. A rise
     // means a Java call that went around the helper, or unsafe that escaped
     // `android.rs`. The crate is host FFI outside a named leaf; see the R1
-    // registry in docs/safety-doctrine.md.
+    // registry in docs/maintainers/safety-doctrine.md.
     ("rusty_box_gui/src", 2),
     // The symbol engine reads untrusted files (PDBs, ELF, cabinets) and the
     // network, so it is `#![forbid(unsafe_code)]` from its first line.

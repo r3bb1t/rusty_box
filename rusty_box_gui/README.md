@@ -255,8 +255,8 @@ line `--engine` overrides `emulator.engine`.
 | Guest CPU capabilities | `preset` by default | Always `host-shared` |
 
 Use the interpreter for instruction-level observation. To compare guest behavior,
-see [WHP capability limits](../docs/whp-guest-capabilities.md) and
-[guest-visible differences](../docs/bochs-parity-divergences.md). Only one
+see [WHP capability limits](../docs/maintainers/whp/guest-capabilities.md) and
+[guest-visible differences](../docs/maintainers/bochs-parity.md). Only one
 running VM in a process can use WHP. See [several VMs](#several-vms-at-once).
 
 ## PC timing and topology

@@ -7,7 +7,7 @@
 //!
 //! QEMU is a comparison, not the reference: what this core does is checked
 //! against Arm's accessors in `sysreg_spec.rs`, and the generator leaves out
-//! the cases where QEMU departs from Arm (docs/qemu-upstream-bugs.md has
+//! the cases where QEMU departs from Arm (upstream/qemu/issues.md has
 //! the evidence) or where the two may legitimately differ, each with its
 //! reason.
 

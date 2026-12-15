@@ -4,7 +4,7 @@ Deviations from `cpp_orig/bochs/` are bugs. This file is the registry of the
 handful that are **not** — each one deliberate, argued, and measured, so the
 question does not have to be re-researched.
 
-Doctrine: R7 (parity provenance) in `docs/safety-doctrine.md`. Rules for adding
+Doctrine: R7 (parity provenance) in `docs/maintainers/safety-doctrine.md`. Rules for adding
 an entry:
 
 - Cite the Bochs file + symbol the divergence departs from (never a line number).
@@ -138,7 +138,7 @@ The test fails against the upstream formula — swap
 **Status:** open and deliberate. Single-threaded topologies (`nthreads == 1`)
 are bit-identical to Bochs, so the divergence is invisible on the default
 uniprocessor configuration and on every current boot gate. Written up for
-upstream in `docs/bochs-upstream-bugs.md`.
+upstream in `upstream/bochs/issues.md`.
 
 ---
 
@@ -195,7 +195,7 @@ overrun. Not applied: it changes boot-path timing and would need its own boot
 gates plus an A/B, and the cliff is a throughput dip, not a correctness problem.
 
 **Status:** open and deliberate. Written up for upstream in
-`docs/bochs-upstream-bugs.md`.
+`upstream/bochs/issues.md`.
 
 ---
 
@@ -417,7 +417,7 @@ needs no term of its own — it masks every LVT entry where it happens
   the same literal `0x700` until it was removed in 2015, which broke coreboot
   within days and is why KVM's quirk still exists.
 
-The Bochs side of it is filed in `docs/bochs-upstream-bugs.md` ("The legacy
+The Bochs side of it is filed in `upstream/bochs/issues.md` ("The legacy
 8259's INTR bypasses the local APIC, so LVT0 (LINT0) gates nothing").
 
 ### What the guest observes
@@ -631,10 +631,10 @@ case in either direction.
 
 **Status:** closed upstream. `2c1dca87d` changes both bounds to
 `count < 16`, which is what this port does, and the reference
-`docs/bochs-reference.md` pins includes it. The entry retires when the
+`upstream/bochs/reference.md` pins includes it. The entry retires when the
 reference sync confirms the port matches that commit; until then it records
 the difference from the previous reference. Written up in
-`docs/bochs-upstream-bugs.md`.
+`upstream/bochs/issues.md`.
 
 ---
 
@@ -678,10 +678,10 @@ count of 64.
 
 **Status:** closed upstream. `be01ec83e` bounds `xmm_psrlq` and `8908f189d`
 bounds `xmm_psravq` at `> 63`, which is what this port does, and the reference
-`docs/bochs-reference.md` pins includes both. The entry retires when the
+`upstream/bochs/reference.md` pins includes both. The entry retires when the
 reference sync confirms the port matches them; until then it records the
 difference from the previous reference. Written up in
-`docs/bochs-upstream-bugs.md`.
+`upstream/bochs/issues.md`.
 
 ---
 
@@ -889,7 +889,7 @@ four faults and nothing else. No test pins a route of 16 or above in either
 direction.
 
 **Status:** deliberate. The owner ratified it on 2026-07-25 as a closed
-decision. Written up for upstream as entry 1 of `docs/bochs-upstream-bugs.md`.
+decision. Written up for upstream as entry 1 of `upstream/bochs/issues.md`.
 
 ---
 
@@ -1158,7 +1158,7 @@ Deleting one branch. Tests pin both rules on a real VMLAUNCH:
 
 **Status:** open and deliberate (owner ruling, 2026-10-04: implement the
 hardware behaviour, register it, and record the Bochs gap upstream). Written
-up in `docs/bochs-upstream-bugs.md`, to be confirmed by further checks before
+up in `upstream/bochs/issues.md`, to be confirmed by further checks before
 it is filed.
 
 ---
@@ -1186,7 +1186,7 @@ included), behave as in Bochs.
 ### Why the divergence is the correct side
 
 The processor raises #UD. This was measured on 2026-10-09 with
-`docs/bochs-vex-shift-imm-memory-probe.S`. The probe was run four ways: on an
+`upstream/bochs/probes/bochs-vex-shift-imm-memory-probe.S`. The probe was run four ways: on an
 Intel Core i5-12450H through the Windows Hypervisor Platform, on stock Bochs
 `f87c5e226`, on Bochs with the patch, and on the port's interpreter. The last
 was a temporary test that booted the same image and is now deleted.
@@ -1203,8 +1203,8 @@ and both vector lengths. The other fifteen rest on two things: the SDM, which
 lists every VEX form as register-only, and the fact that the same attribute
 omission covers all twenty rows. The opcodes' own names (`*_UdqIb`) also say
 register-only. Bochs with
-`docs/patches/bochs/bochs-vex-shift-imm-memory-fix.patch` prints the hardware
-row. The upstream report is in `docs/bochs-upstream-bugs.md`.
+`upstream/bochs/patches/bochs-vex-shift-imm-memory-fix.patch` prints the hardware
+row. The upstream report is in `upstream/bochs/issues.md`.
 
 ### Price of closing it
 
@@ -1219,7 +1219,7 @@ fails if the restriction is lost.
 
 **Status:** deliberate (owner ruling, 2026-10-09: record it and prepare the
 upstream PR). The PR is prepared and NOT FILED; see
-`docs/bochs-upstream-pr-vex-shift-imm-memory.md`.
+`upstream/bochs/submissions/vex-shift-imm-memory.md`.
 
 ---
 
@@ -1701,7 +1701,7 @@ it has VMX or SVM will use it, and this engine can honour neither:
   property on its partition.
 
 The measurement recorded when the withholding was added
-(`docs/whp-guest-capabilities.md`, 2026-08-31): with `ECX[5]` advertised, the
+(`docs/maintainers/whp/guest-capabilities.md`, 2026-08-31): with `ECX[5]` advertised, the
 Bochs BIOS believed it and wrote `IA32_FEATURE_CONTROL` to lock VMX on. The
 platform refused the write, in firmware that had no interrupt descriptor table
 yet, and the guest triple-faulted at `0xE1E80` in `rombios32` before the boot
@@ -1834,7 +1834,7 @@ silicon that has none is not a software matter, and `MONITOR`/`MWAIT` has no
 partition property at all.
 
 Full reasoning, the three terms that bound what may be offered, the two `CPUID`
-answer paths, and what other hypervisors do: `docs/whp-guest-capabilities.md`.
+answer paths, and what other hypervisors do: `docs/maintainers/whp/guest-capabilities.md`.
 
 ## H5 — Device time is host time, and a tick is a unit rather than an instruction
 
@@ -1878,7 +1878,7 @@ Every guest-visible clock must be a fixed-ratio function of ONE monotonic time
 base. On this engine two of them are settled before the device clock gets a
 vote: the TSC is the host's (H2) and the LAPIC timer is the hypervisor's. Putting
 the device clock on any other base is the two-clocks failure, enumerated in
-`docs/internal/records/whp-research-2026-09-03/05-guest-timekeeping.md` §4 — Linux's `check_timer`
+`docs/maintainers/whp/whp-research-2026-09-03/05-guest-timekeeping.md` §4 — Linux's `check_timer`
 panics with "IO-APIC + timer doesn't work!" when the PIT lags TSC-time;
 `pit_hpet_ptimer_calibrate_cpu` reports "PIT calibration deviates" and keeps a
 `tsc_khz` that is wrong by the PIT/TSC ratio, which then scales `udelay`,
@@ -1962,7 +1962,7 @@ write the timer this way; on a host clock it is a thread that has to be woken.
 
 **The cost of one such wake is not measured here.** No figure in this tree
 covers it — the ≈ 4 µs in
-`docs/internal/records/whp-research-2026-09-03/05-guest-timekeeping.md` is the cost of a halt exit
+`docs/maintainers/whp/whp-research-2026-09-03/05-guest-timekeeping.md` is the cost of a halt exit
 to the VMM and does not transfer to a device-thread wake — so this entry rests on
 the structural claim above and on nothing numeric. A measured wake cost, or a
 wake count observed over a boot, would settle it permanently; until one exists,
@@ -2124,7 +2124,7 @@ is the same `service` the fabric already runs on every other request.
 `ioapic_eoi_broadcast` is not a bare re-service: it defers roughly 10 ms
 (`timer_mod_anticipate`) once about ten thousand successive interrupts have
 arrived on the same vector (`SUCCESSIVE_IRQ_MAX_COUNT`), recorded in
-`docs/internal/records/whp-research-2026-09-03/02-qemu-whpx.md`. This port borrows the function
+`docs/maintainers/whp/whp-research-2026-09-03/02-qemu-whpx.md`. This port borrows the function
 without that back-off, and that omission is deliberate rather than overlooked, so
 its consequence belongs here: a level line that the handler cannot quiesce
 becomes an EOI → re-deliver loop with nothing damping it, where the Bochs rule
@@ -2222,4 +2222,4 @@ These rules preserve device state and interrupt wiring across reconfiguration.
 They only affect guest behavior when a host mapping would be displaced. Real
 instruction tests exercise PCI configuration I/O, BAR sizing and readback,
 and an x86 exception handler returning from a conflicting `WRMSR`.
-[Guest regressions](../rusty_box/tests/hardware_topology.rs)
+[Guest regressions](../../rusty_box/tests/hardware_topology.rs)

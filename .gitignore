@@ -58,11 +58,13 @@
 /docs/whp-alpine-handoff.md
 /docs/bochs-cpudb-cpuid-audit-2026-07-13.md
 /docs/bochs-upstream-issue-tsc-cpuid.md
+# Keep owner-local research out of Git in older checkouts too.
+/docs/internal/records/whp-research-2026-09-03/*
 # The divergence registry cites two of the WHP research reports as evidence,
 # so those stay tracked; the rest of that research set is local.
-/docs/internal/records/whp-research-2026-09-03/*
-!/docs/internal/records/whp-research-2026-09-03/02-qemu-whpx.md
-!/docs/internal/records/whp-research-2026-09-03/05-guest-timekeeping.md
+/docs/maintainers/whp/whp-research-2026-09-03/*
+!/docs/maintainers/whp/whp-research-2026-09-03/02-qemu-whpx.md
+!/docs/maintainers/whp/whp-research-2026-09-03/05-guest-timekeeping.md
 
 # Claude Code local state (worktrees, settings, locks). Project skills are tracked.
 .claude/*
@@ -104,6 +106,12 @@ examples/rusty_box_uefi/alpine.iso
 /c.img
 /.clangd
 /compile_commands.json
+
+# Local products of the standalone upstream comparisons
+/upstream/bochs/probes/*.o
+/upstream/bochs/probes/*.img
+/upstream/qemu/probes/qemu-aarch64-probe
+/upstream/qemu/probes/qemu-aarch64-probe-user
 
 # Python bytecode from the scripts/ generators
 __pycache__/

@@ -1,4 +1,4 @@
-// R2 (docs/safety-doctrine.md): states are types. A CPU with no machine behind
+// R2 (docs/maintainers/safety-doctrine.md): states are types. A CPU with no machine behind
 // it cannot execute — `execute_instruction` lives on ExecCtx, so the
 // wired-to-nothing state is unrepresentable rather than checked at runtime.
 fn main() {

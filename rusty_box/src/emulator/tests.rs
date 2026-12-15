@@ -2717,7 +2717,7 @@ fn hlt_wait_step_uses_exact_next_timer_deadline() {
 /// The step lands on a pending deadline exactly, never past it — the
 /// property that keeps timer delivery identical to Bochs while the halted
 /// machine skips the idle ticks between deadlines (divergence D1,
-/// `docs/bochs-parity-divergences.md`).
+/// `docs/maintainers/bochs-parity.md`).
 #[test]
 fn hlt_wait_step_respects_near_pc_system_timer() {
     std::thread::Builder::new()

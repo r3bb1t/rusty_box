@@ -197,7 +197,7 @@ impl DebugPort<'_> {
 /// dma.cc), which is what makes them free for firmware to scribble on; the
 /// guest keeps them, and this only reads what went past. Bochs has no such
 /// stream — it is a host observation this port adds (R7), registered as D16
-/// in `docs/bochs-parity-divergences.md`.
+/// in `docs/maintainers/bochs-parity.md`.
 pub struct PostCodes<'m> {
     devices: &'m mut BxDevicesC,
 }

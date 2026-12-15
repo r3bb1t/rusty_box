@@ -629,7 +629,7 @@ Automation readers are adapters over parity-faithful state, never parallel paths
 reads exactly what `get_text_snapshot` reads).
 
 Divergences that are deliberate rather than idiomatic-restructuring live in
-`docs/bochs-parity-divergences.md`, one entry each, carrying the measurement or platform
+`docs/maintainers/bochs-parity.md`, one entry each, carrying the measurement or platform
 constraint that justifies them. Declaring one there is what makes it a decision instead of a
 defect; a code comment alone does not.
 
@@ -809,7 +809,7 @@ not stored closures.
 - `EventRef` in `rusty_box_core/src/events/app.rs` borrows `&dyn Any` during an opt-in
   `ReadyApp` delivery. An open set of independently defined events needs an exact type check
   before a handler receives its typed reference. The reference stays private and allocation-free.
-  Handlers and their storage are statically dispatched. [Application event design](events.md)
+  Handlers and their storage are statically dispatched. [Application event design](../events.md)
 
 **Sanctioned borrowed erasure for indirect x86 RAM:**
 

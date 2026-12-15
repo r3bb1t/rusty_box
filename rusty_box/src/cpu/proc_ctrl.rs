@@ -3105,7 +3105,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             // SS: (star >> 48) + 8) | 3, then the whole flat segment the SDM
             // writes — base 0, limit 4G, G=1, B=1 (Intel SDM vol. 2 SYSRET;
             // divergence "SYSRET writes the flat SS the SDM describes" in
-            // docs/bochs-parity-divergences.md — Bochs leaves base, limit and
+            // docs/maintainers/bochs-parity.md — Bochs leaves base, limit and
             // granularity as they were, which is AMD's reading, leaves a
             // 4-GiB limit claiming byte granularity when the previous SS came
             // from a hypervisor's null-segment convention, and is the same

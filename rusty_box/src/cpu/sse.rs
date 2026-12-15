@@ -855,7 +855,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         // and EVEX forms use. Bochs simd_int.h xmm_psrlq clears only for
         // `> 64`, which leaves a count of 64 to a C++ shift by the operand's
         // full width — undefined behaviour; the port follows the SDM there,
-        // registered as D9 in docs/bochs-parity-divergences.md.
+        // registered as D9 in docs/maintainers/bochs-parity.md.
         if count > 63 {
             op1 = BxPackedXmmRegister::default();
         } else {
@@ -1039,7 +1039,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         // and EVEX forms use. Bochs simd_int.h xmm_psrlq clears only for
         // `> 64`, which leaves a count of 64 to a C++ shift by the operand's
         // full width — undefined behaviour; the port follows the SDM there,
-        // registered as D9 in docs/bochs-parity-divergences.md.
+        // registered as D9 in docs/maintainers/bochs-parity.md.
         if shift > 63 {
             op = BxPackedXmmRegister::default();
         } else {

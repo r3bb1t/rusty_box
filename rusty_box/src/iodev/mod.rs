@@ -1075,7 +1075,7 @@ impl BxDevicesC {
     ///
     /// Provenance (R7): Bochs has no POST-code stream. This is a host
     /// observation this port adds, registered as D16 in
-    /// `docs/bochs-parity-divergences.md`; the guest cannot tell it is there.
+    /// `docs/maintainers/bochs-parity.md`; the guest cannot tell it is there.
     #[inline]
     fn watch_post_code(&mut self, port: IoPort, value: u32, io_len: u8) {
         if io_len == 1 && matches!(port.get(), 0x0080 | 0x0084) {

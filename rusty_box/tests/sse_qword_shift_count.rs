@@ -5,7 +5,7 @@
 //! `xmm_psrlq` bounds at `> 64`, which leaves a count of exactly 64 to a C++
 //! shift by the operand's full width — undefined behaviour, not a modelled
 //! result. The port answers 64 with the SDM's zero, the same bound as its VEX
-//! and EVEX forms; `docs/bochs-parity-divergences.md` D9 registers that
+//! and EVEX forms; `docs/maintainers/bochs-parity.md` D9 registers that
 //! choice. A count of 63 is still an ordinary shift.
 
 #![cfg(feature = "std")]

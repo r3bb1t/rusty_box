@@ -35,7 +35,7 @@ The benchmark rotates dense, mapped, multi-backing direct, indirect-copy, and by
 cargo run --locked --release --manifest-path examples/execution_workflows/Cargo.toml --bin cpu_perf
 ```
 
-`cpu_perf` reports the ordinary ALU loop with the same tracer's execution mask disabled or enabled. It also compares short warm runs with checked code writes followed by refetch. `RB_CPU_COUNTS` and `RB_CACHE_BATCHES` set the per-sample budgets. [Performance review procedure](../../docs/performance.md#x86)
+`cpu_perf` reports the ordinary ALU loop with the same tracer's execution mask disabled or enabled. It also compares short warm runs with checked code writes followed by refetch. `RB_CPU_COUNTS` and `RB_CACHE_BATCHES` set the per-sample budgets. [Performance review procedure](../../docs/maintainers/performance.md#x86)
 
 ## Linux observation
 

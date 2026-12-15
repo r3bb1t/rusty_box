@@ -198,4 +198,4 @@ translations and exclusive reservations. For another bus or interrupt policy imp
 `PhysBus` and `MachineBoard`. Signal device memory writes in `BoardInputs::memory_changed`
 and keep `devices_touched()` set for guest-triggered changes.
 
-[Arm API](../rusty_box_aarch64/README.md) · [Performance](performance.md#aarch64)
+[Arm API](../rusty_box_aarch64/README.md) · [Performance](maintainers/performance.md#aarch64)

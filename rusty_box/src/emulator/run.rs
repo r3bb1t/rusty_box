@@ -549,7 +549,7 @@ impl<'a, T: Instrumentation, E: SliceEngine<T>> Emulator<T, E> {
     /// `bx_serial_c::rx_timer` offers the UART one host byte at a time and
     /// only while the receiver has room. Registered as divergences D14
     /// (keyboard) and D11 (the serial rate that is still not paced) in
-    /// `docs/bochs-parity-divergences.md`.
+    /// `docs/maintainers/bochs-parity.md`.
     ///
     /// Called from the active step loop AND from inside the HLT/MWAIT idle waits.
     /// The idle path is the important one: a tickless (NO_HZ) guest raises no

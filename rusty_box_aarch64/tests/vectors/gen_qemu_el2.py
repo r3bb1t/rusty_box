@@ -4,7 +4,7 @@
 A comparison, not a reference: Arm's pseudocode decides what is right
 (tests/unit/sysreg_spec.rs checks every System register access against
 Arm's accessors), and where QEMU disagrees with Arm the replay follows Arm
-and docs/qemu-upstream-bugs.md says so. What these vectors add is a second
+and upstream/qemu/issues.md says so. What these vectors add is a second
 implementation's view of the same cases end to end: the exception each
 access or instruction takes and the state it is taken with, under EL2's
 traps and routing.
@@ -40,7 +40,7 @@ registers only IL1DATA0_EL1, for HCR_EL2.TIDCP's trap of it, no read
 whose value depends on time or on an earlier case, and no value of a bit
 the two may legitimately hold differently (a stateful RES0 or RES1 bit,
 an AArch32 trap). DBGPRCR_EL1 is left out: QEMU does not have it
-(docs/qemu-upstream-bugs.md, entry 17).
+(upstream/qemu/issues.md, entry 17).
 
 Needs an AArch64 bare-metal toolchain (CC, default aarch64-linux-gnu-gcc)
 and QEMU's system emulator (QEMU, default qemu-system-aarch64). The vectors

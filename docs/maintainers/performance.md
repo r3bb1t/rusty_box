@@ -1,6 +1,6 @@
 # Measuring interpreter performance
 
-[API guide](README.md) · [Controller setup](aarch64-composable-machines.md) · [Historical design reports and raw measurements](https://github.com/r3bb1t/rusty_box/tree/91638d2da7eefd1c6ae9a99a2a2a73fc967203f4/docs/vnext)
+[API guide](../README.md) · [Controller setup](../aarch64-composable-machines.md) · [Historical design reports and raw measurements](https://github.com/r3bb1t/rusty_box/tree/91638d2da7eefd1c6ae9a99a2a2a73fc967203f4/docs/vnext)
 
 ## x86
 

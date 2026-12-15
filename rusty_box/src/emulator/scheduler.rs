@@ -582,7 +582,7 @@ impl<'a, T: Instrumentation, E: SliceEngine<T>> Emulator<T, E> {
     /// its place. Timers fire at their exact deadlines inside `tickn` either
     /// way, and a fully idle machine has no other event source, so the guest
     /// cannot observe which loop moved the clock. Declared divergence D1 in
-    /// `docs/bochs-parity-divergences.md`, which records the measurement that
+    /// `docs/maintainers/bochs-parity.md`, which records the measurement that
     /// rules out adopting the tick granularity here.
     #[inline]
     pub(super) fn hlt_wait_step_ticks(&self) -> u32 {

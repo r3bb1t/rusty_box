@@ -1,4 +1,4 @@
-// Bare-metal EL1 probe for the QEMU AArch64 bugs in docs/qemu-upstream-bugs.md
+// Bare-metal EL1 probe for the QEMU AArch64 bugs in upstream/qemu/issues.md
 // that need system mode. Each case prints one line on the PL011.
 //
 //   aarch64-linux-gnu-gcc -march=armv8.7-a+pauth -nostdlib -static \

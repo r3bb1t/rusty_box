@@ -28,7 +28,7 @@ const DEFAULT_LOG_LEVEL: LogLevel = LogLevel::Warn;
 /// The launcher's PC has its VGA on the PCI bus, as a Bochs configuration with
 /// `pci: slot1=pcivga` does: modern X servers and KMS drivers find a display
 /// only there. The library keeps Bochs's own default, off
-/// (`EmulatorConfig::pci_vga`); `docs/bochs-parity-divergences.md` D25.
+/// (`EmulatorConfig::pci_vga`); `docs/maintainers/bochs-parity.md` D25.
 const DEFAULT_PCI_VGA: bool = true;
 
 #[derive(Debug, Clone, Default, serde::Deserialize, serde::Serialize)]

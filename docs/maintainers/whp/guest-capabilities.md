@@ -2,11 +2,11 @@
 
 The failures under "What went wrong" were measured on 2026-08-31 against the
 Windows Hypervisor Platform engine, on a 12th Gen Core i5-12450H; that record is
-a companion to `docs/internal/records/whp-platform-probe-2026-08-27.md`. The rest
+a companion to `docs/maintainers/whp/whp-platform-probe-2026-08-27.md`. The rest
 of this page describes the code as it stands and is kept current with it. The
 departures from Bochs that it describes are registered divergences: the VMX and
 SVM withholding is H3 and the narrowing is H4, in
-[`bochs-parity-divergences.md`](bochs-parity-divergences.md).
+[Bochs parity registry](../bochs-parity.md).
 
 ## The rule
 

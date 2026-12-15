@@ -2,7 +2,7 @@
 //!
 //! ## Why a shadow processor is not an optimisation
 //!
-//! Measured on this host (`docs/internal/records/whp-platform-probe-2026-08-27.md`): a memory
+//! Measured on this host (`docs/maintainers/whp/whp-platform-probe-2026-08-27.md`): a memory
 //! exit reports `InstructionLength = 0`, does not advance `RIP`, and for a
 //! write to a read-only window carries no instruction bytes either. There is
 //! therefore no way to finish a trapped access by stepping over it, and no

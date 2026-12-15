@@ -134,3 +134,9 @@ cargo doc --locked --no-deps -p rusty_box -p rusty_box_aarch64 --no-default-feat
 
 Open `target/doc/rusty_box/index.html` or `target/doc/rusty_box_aarch64/index.html`.
 For an executable you can run directly from the checkout, see the [example catalog](../examples/README.md).
+
+## Run a full machine
+
+For a guest that expects firmware, storage or a console, use the
+[x86 PC guide](automation.md) or the [Arm virt guide](aarch64-automation.md).
+To open a VM in the desktop app, follow the [Workstation guide](getting-started.md).

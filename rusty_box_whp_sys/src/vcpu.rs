@@ -550,7 +550,7 @@ impl ApicVector {
 ///
 /// - The order of the two remaining bitmaps is **measured**, by the platform
 ///   probe's P9 (`whp_probe.rs`, `q18_in_service_versus_trigger_mode`;
-///   recorded in `docs/internal/records/whp-platform-probe-2026-09-03.md`). A symmetric test
+///   recorded in `docs/maintainers/whp/whp-platform-probe-2026-09-03.md`). A symmetric test
 ///   cannot settle it — a conversion that reads and writes through one wrong
 ///   mapping agrees with itself — so the probe took two observations in which
 ///   the platform treats the two fields differently, and both select this

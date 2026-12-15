@@ -26,15 +26,15 @@ was found by reading the source has not been run on QEMU; each says which
 master it was checked against.
 
 Reproducers:
-- `docs/qemu-aarch64-probe.S`: a bare-metal EL1 program for
+- [Bare-metal EL1 assembly](probes/qemu-aarch64-probe.S) for
   `qemu-system-aarch64 -M virt`, one line of output per case (A to T). Its
   header gives the commands and the expected and observed output.
-- `docs/qemu-aarch64-probe-user.c`: a static Linux program for
+- [Static Linux C program](probes/qemu-aarch64-probe-user.c) for
   `qemu-aarch64 -cpu max`, one case per argument, for the entries fixed
   upstream and for entries 12 to 16.
 
-What `rusty_box_aarch64` does about each entry is in its README, "Where the
-references differ".
+See the [Arm compatibility record](../../rusty_box_aarch64/REFERENCE.md#where-the-references-differ)
+for how the interpreter handles these differences.
 
 ---
 
@@ -74,7 +74,7 @@ uses the TxSZ of the half `selbit` names, and the extension field is
     Arm:          C 3106208000001000
     QEMU 11.1.2:  C 3106200000001000     bits 43:39 left zero (T1SZ's 54:44)
 
-**Fix**: `docs/patches/qemu/qemu-insertpac-selbit.patch`: a `pauth_selbit()` helper
+**Fix**: `upstream/qemu/patches/qemu-insertpac-selbit.patch`: a `pauth_selbit()` helper
 following `InsertPAC()`, and the bottom bit and extension from `selbit`'s
 half. `AuthPAC()` needs no change: it uses `ptr<55>`, which `InsertPAC()`
 has set to `selbit`. Tested: probe case C prints Arm's value, and
@@ -112,7 +112,7 @@ holds the PAN the return set.
     Arm:          A 000000003a000000 00000000005003c5
     QEMU 11.1.2:  A 000000003a000000 00000000001003c5     bit 22 clear
 
-**Fix**: `docs/patches/qemu/qemu-illegal-return-pan.patch` restores PAN too when the
+**Fix**: `upstream/qemu/patches/qemu-illegal-return-pan.patch` restores PAN too when the
 CPU has FEAT_PAN. Tested with probe case A. (QEMU implements none of
 FEAT_EBEP, FEAT_SPE_EXC and FEAT_TRBE_EXC, so PM needs nothing yet.)
 
@@ -191,7 +191,7 @@ raw value said 256 KiB and its comment 512 KiB.
 cortex-a57 -m 256M -nic none` writes `d-cache-sets = <0x80>` (4 ways); a
 guest reads the same from `CCSIDR_EL1` with `CSSELR_EL1` = 0.
 
-**Fix**: `docs/patches/qemu/qemu-cortex-cache-geometry.patch` restores the values from
+**Fix**: `upstream/qemu/patches/qemu-cortex-cache-geometry.patch` restores the values from
 before 9.2 (and the A72 comment). Tested: the `virt` device tree has
 `d-cache-sets = <0x100>` for `cortex-a57`.
 
@@ -214,7 +214,7 @@ level above L1 (no `-machine smp-cache` description, the default),
 cortex-a57 -m 256M -nic none`, then `dtc -I dtb virt.dtb`:
 `next-level-cache = <0x00>;` in `/cpus/cpu@0`.
 
-**Fix**: `docs/patches/qemu/qemu-virt-next-level-cache.patch` writes the property only
+**Fix**: `upstream/qemu/patches/qemu-virt-next-level-cache.patch` writes the property only
 when a next-level node exists. Tested with the same dump.
 
 ### 6. The PL011 in loopback writes past its receive FIFO
@@ -239,7 +239,7 @@ UARTDR read until UARTFR.RXFE.
     PL011:        D abcdefghijklmnop
     QEMU 11.1.2:  D qbcdefghijklmnopq
 
-**Fix**: `docs/patches/qemu/qemu-pl011-loopback-overrun.patch`: `pl011_fifo_rx_put()`
+**Fix**: `upstream/qemu/patches/qemu-pl011-loopback-overrun.patch`: `pl011_fifo_rx_put()`
 drops a character that finds `read_count` at the FIFO's depth and flags
 the overrun in UARTRSR.OE and the overrun interrupt (INT_OE); a read of
 UARTDR keeps UARTRSR.OE, which only a write of UARTECR clears. Loopback
@@ -299,7 +299,7 @@ fault, `AArch64_DC()` sets `fault.vaddress` to the register's value, and
     Arm:          G none
     QEMU 11.1.2:  G 000000009600000d 00000000c0000100
 
-**Fix**: `docs/patches/qemu/qemu-dc-cvap-fault.patch`. `dccvap_writefn()` probes the
+**Fix**: `upstream/qemu/patches/qemu-dc-cvap-fault.patch`. `dccvap_writefn()` probes the
 line with the current regime's index without PAN (`dc_mmu_idx()`) and
 without faulting (`probe_access_flags()` with `nonfault`). On a miss,
 `dc_clean_fault()` translates the register's value with `get_phys_addr()`,
@@ -349,7 +349,7 @@ ERET to EL0, with SCTLR_EL1.nTWE clear.
     Arm:          J 0000000056000000 ...   (the SVC after the WFE)
     QEMU 11.1.2:  J 0000000007e00001 ...   (the WFE trapped)
 
-**Fix**: `docs/patches/qemu/qemu-eret-event.patch` sets the Event Register in
+**Fix**: `upstream/qemu/patches/qemu-eret-event.patch` sets the Event Register in
 `HELPER(exception_return)`, ahead of the illegal-return branch so both
 paths send it. Tested: case J prints the SVC's syndrome; Alpine 3.23
 boots to its login prompt.
@@ -378,7 +378,7 @@ a delay with CNTKCTL_EL1.EVNTEN set and EVNTI = 0, then WFE.
     Arm:          K 0000000056000000 ...
     QEMU 11.1.2:  K 0000000007e00001 ...   (the WFE trapped)
 
-**Fix**: `docs/patches/qemu/qemu-event-stream-fold.patch`. A new
+**Fix**: `upstream/qemu/patches/qemu-event-stream-fold.patch`. A new
 `gt_fold_event_stream()` sets the Event Register when a stream has made a
 selected transition (`gt_evt_between()`) between the system counter value
 it was last brought up to, a new `CPUARMState.evt_folded_to`, and now,
@@ -424,7 +424,7 @@ timeout of all ones while the virtual timer's interrupt is pending
 With the timer's interrupt not pending, QEMU 11.1.2 traps as Arm does
 (`0000000007e00027`).
 
-**Fix**: `docs/patches/qemu/qemu-wfet-trap-order.patch` moves the `cpu_has_work()`
+**Fix**: `upstream/qemu/patches/qemu-wfet-trap-order.patch` moves the `cpu_has_work()`
 return after the trap check. Tested: case L prints the WFET's syndrome;
 Alpine 3.23 boots to its login prompt.
 
@@ -461,7 +461,7 @@ prints the register's value: NSID 0b10 and, with FEAT_Debugv8p4, NSNID
     Arm:          M 000000000000000e
     QEMU 11.1.2:  M 0000000002000000 ...   (UNDEFINED)
 
-**Fix**: `docs/patches/qemu/qemu-dbgauthstatus.patch` adds DBGAUTHSTATUS_EL1 to
+**Fix**: `upstream/qemu/patches/qemu-dbgauthstatus.patch` adds DBGAUTHSTATUS_EL1 to
 `debug_cp_reginfo` (op0 2, op1 0, CRn 7, CRm 14, op2 6; for AArch32,
 DBGAUTHSTATUS on cp14): read-only from EL1, trapped by MDCR_EL2.TDA and
 MDCR_EL3.TDA (`access_tda()`) and by HDFGRTR_EL2.DBGAUTHSTATUS_EL1, whose
@@ -492,12 +492,12 @@ each element, and both return the operand unchanged when it is a NaN and
 `IsFeatureImplemented(FEAT_AFP) && !UsingAArch32() && fpcr.AH == '1'`
 ("When fpcr.AH=1, sign of NaN has no consequence").
 
-**Reproduce**: `docs/qemu-aarch64-probe-user.c`, case `fneg_vector_ah`.
+**Reproduce**: `upstream/qemu/probes/qemu-aarch64-probe-user.c`, case `fneg_vector_ah`.
 
     Arm:          fneg v2.4s of 0x7fc00001 = 0x7fc00001, fabs v5.4s of 0xffc00001 = 0xffc00001
     QEMU 11.1.2:  fneg v2.4s of 0x7fc00001 = 0xffc00001, fabs v5.4s of 0xffc00001 = 0x7fc00001
 
-**Fix**: `docs/patches/qemu/qemu-afp-vector-fabs-fneg.patch`: under FPCR.AH, expand
+**Fix**: `upstream/qemu/patches/qemu-afp-vector-fabs-fneg.patch`: under FPCR.AH, expand
 each element with the scalar forms' `gen_vfp_ah_abs*` and
 `gen_vfp_ah_neg*` (an element at a time; a gvec helper like SVE's would
 be faster). Built and tested on `v11.1.2`: the probe agrees, and
@@ -527,12 +527,12 @@ one (`trans_FCMLA_vi()` in `translate-a64.c`) passes `(s->fpcr_ah << 4) |
 `elt2_b` when `neg_i`, and FPNeg returns a NaN unchanged when
 `IsFeatureImplemented(FEAT_AFP) && !UsingAArch32() && fpcr.AH == '1'`.
 
-**Reproduce**: `docs/qemu-aarch64-probe-user.c`, case `sve_fcmla_idx_ah`.
+**Reproduce**: `upstream/qemu/probes/qemu-aarch64-probe-user.c`, case `sve_fcmla_idx_ah`.
 
     Arm:          fcmla z0.h, z1.h, z2.h[0], #90 of 1.0 by NaN 0xffc1: z0.h[0] = 0xffc1
     QEMU 11.1.2:  z0.h[0] = 0x7fc1 (Advanced SIMD fcmla v3.8h: 0xffc1)
 
-**Fix**: `docs/patches/qemu/qemu-sve-fcmla-indexed-ah.patch`: pass FPCR.AH in bit 4, as
+**Fix**: `upstream/qemu/patches/qemu-sve-fcmla-indexed-ah.patch`: pass FPCR.AH in bit 4, as
 the Advanced SIMD form does. Built and tested on `v11.1.2`: the probe
 agrees, and `rusty_box_aarch64`'s SVE vectors were generated with it.
 
@@ -563,13 +563,13 @@ QEMU 11.1.2 does the same for FSUBR (vectors, predicated) with `size =
 that with f2bfb1cf ("Split decode of BFloat SVE FADD, FSUB, FMUL, FMIN*,
 FMAX*", 2026-09-01), which is in no release yet.
 
-**Reproduce**: `docs/qemu-aarch64-probe-user.c`, cases `sve_fmad_size00`
+**Reproduce**: `upstream/qemu/probes/qemu-aarch64-probe-user.c`, cases `sve_fmad_size00`
 and `sve_fsubr_size00`.
 
     Arm:          SIGILL (UNDEFINED), both
     QEMU 11.1.2:  0x65228020 (fmad, size = 00) executed; 0x65038020 (fsubr, size = 00) executed
 
-**Fix**: `docs/patches/qemu/qemu-sve-fmad-size00.patch`: decode the four as their own
+**Fix**: `upstream/qemu/patches/qemu-sve-fmad-size00.patch`: decode the four as their own
 names and refuse `esz = MO_8` for them. Built and tested on `v11.1.2`:
 `sve_fmad_size00` raises SIGILL, and `rusty_box_aarch64`'s SVE vectors
 were generated with it.
@@ -600,13 +600,13 @@ inactive element `e` from 0 to `dim - 1`, then writes the whole slice,
 `ZAslice{VL}(t, esize, vertical, slice) = result`; LD1B, LD1H, LD1D and
 LD1Q are the same.
 
-**Reproduce**: `docs/qemu-aarch64-probe-user.c`, case
+**Reproduce**: `upstream/qemu/probes/qemu-aarch64-probe-user.c`, case
 `sme_ld1_vertical_tail`.
 
     Arm:          ld1w {za0v.s[w12, 0]}, p0/z with element 0 alone active: element 1 = 0
     QEMU 11.1.2:  element 1 = 0xffffffff, its value before the load
 
-**Fix**: `docs/patches/qemu/qemu-sme-ld1-vertical-tail.patch`: clear the whole slice
+**Fix**: `upstream/qemu/patches/qemu-sme-ld1-vertical-tail.patch`: clear the whole slice
 before loading, vertical or horizontal, which makes the per-element
 clears redundant. Built and tested on `v11.1.2`: the probe agrees, and
 `rusty_box_aarch64`'s ZA vectors were generated with it.
@@ -634,14 +634,14 @@ every state it has.
 EndOfDecode(Decode_UNDEF); end;`, and `Halted()` is TRUE only in Debug
 state.
 
-**Reproduce**: `docs/qemu-aarch64-probe-user.c`, case `sme2_movt`.
+**Reproduce**: `upstream/qemu/probes/qemu-aarch64-probe-user.c`, case `sme2_movt`.
 
     Arm:          SIGILL (UNDEFINED)
     QEMU 11.1.2:  0xc04c03e0 (movt x0, zt0[0]) executed
 
 QEMU master as of 2026-10-27 has the same `do_movt()`.
 
-**Fix**: `docs/patches/qemu/qemu-sme2-movt-debug-state.patch`: the two encodings'
+**Fix**: `upstream/qemu/patches/qemu-sme2-movt-debug-state.patch`: the two encodings'
 translators return false, which raises the Undefined Instruction
 exception. Built and tested on `v11.1.2`: the probe raises SIGILL, and
 the other cases print what they did before.
@@ -707,7 +707,7 @@ QEMU master as of 2026-10-27 has the same: `aarch64_max_v8_tcg_initfn()`
 (`target/arm/cpu-max.c`), which sets `arm,cortex-a57`, and resets only
 the MIDR.
 
-**Fix**: `docs/patches/qemu/qemu-max-dtb-compatible.patch` sets `arm,armv8` after the
+**Fix**: `upstream/qemu/patches/qemu-max-dtb-compatible.patch` sets `arm,armv8` after the
 MIDR (in master, the same line in `aarch64_max_v8_tcg_initfn()`). Built
 and tested on `v11.1.2`: the dump has `compatible = "arm,armv8";`, and an
 Alpine 3.23 kernel (Linux 6.18) boots to `login:` on `-cpu max` as
@@ -755,7 +755,7 @@ event gives 8.
 
 QEMU master as of 2026-10-27 has the same `gt_recalc_one_evt()`.
 
-**Fix**: `docs/patches/qemu/qemu-event-stream-wake-timer.patch`. The wake-up count
+**Fix**: `upstream/qemu/patches/qemu-event-stream-wake-timer.patch`. The wake-up count
 is the system counter's current value plus the distance, and the mask is
 the bits below the selected one, `target_bit - 1`. The physical stream is
 judged on the physical count, and the virtual stream on the count less
@@ -802,7 +802,7 @@ ahead. It prints how many whole timeouts the count moved by.
 
 QEMU master as of 2026-10-27 creates the timer the same way.
 
-**Fix**: `docs/patches/qemu/qemu-wfxt-timer-scale.patch` creates the timer with
+**Fix**: `upstream/qemu/patches/qemu-wfxt-timer-scale.patch` creates the timer with
 `timer_new(QEMU_CLOCK_VIRTUAL, gt_cntfrq_period_ns(cpu), ...)`, as the
 generic timers are. Built and tested on `v11.1.2`: on `-M virt-9.0`,
 case O prints 1, a WFIT with a timeout 2^24 counts ahead waits
@@ -903,7 +903,7 @@ on QEMU.
 
 Found on QEMU 11.1.2, and in master as of 2026-10-28 (73294d0).
 
-**Fix**: `docs/patches/qemu/qemu-sme2-rshr-streaming-check.patch`: the
+**Fix**: `upstream/qemu/patches/qemu-sme2-rshr-streaming-check.patch`: the
 SME2-only forms take `sme_sm_enabled_check()`, the three forms SVE2.1
 shares keep `sve_access_check()`. It applies to master as of 2026-10-28;
 not yet built or tested.
@@ -937,7 +937,7 @@ big-endian host).
 
 Found on QEMU 11.1.2, and in master as of 2026-10-28.
 
-**Fix**: `docs/patches/qemu/qemu-sme2-narrow-bytes-host-order.patch`:
+**Fix**: `upstream/qemu/patches/qemu-sme2-narrow-bytes-host-order.patch`:
 `H1` for the six byte forms. It applies to master as of 2026-10-28; not
 yet built or tested.
 
@@ -2170,7 +2170,7 @@ feature patch.
 ## Fixed upstream since 8.2.2
 
 Each was reproduced on 8.2.2 and checked fixed on 11.1.2 (the user-mode
-cases with `docs/qemu-aarch64-probe-user.c`). The release is the first to
+cases with `upstream/qemu/probes/qemu-aarch64-probe-user.c`). The release is the first to
 contain the fix.
 
 | Bug in 8.2.2 | Fixed by | Release |
