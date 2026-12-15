@@ -1,173 +1,181 @@
-# Driving an AArch64 guest from Rust
+# Automate Arm virt from Rust
 
-`rusty_box_aarch64` runs QEMU's `virt` board — a Cortex-A57-shaped ARMv8.0
-processor or an Armv9.2 one with SME2, a GICv2, a PL011 UART, flash, an RTC
-and a power button, and,
-when asked, QEMU's virtio display, keyboard and tablet — without a human at
-the console. A program builds a machine, boots UEFI firmware or a Linux
-kernel on it, reads the serial console or the screen, types at it, points
-at it, and watches what it does, all in process.
+[First program](README.md#arm) · [Custom boards](aarch64-composable-machines.md) · [x86 PC](automation.md) · [Workstation](getting-started.md#start-an-arm-vm)
 
-The verbs are the ones [automation.md](automation.md) teaches for the x86
-machine: `step` with a `RunBudget`, `serial(n)` and `keyboard()` handles,
-registers and memory by name, an observer type parameter, snapshots. Where
-the two machines share a word — `RunBudget`, `Progress`, the key vocabulary
-and the `KeyboardInput` trait — it is the same type, from `rusty_box_core`,
-so code written against it drives either.
+Use `VirtMachine` to run a guest built for a `virt` board. The builder supplies a
+processor, interrupt controller, timer and serial console. Choose UEFI, direct Linux
+boot or a bare machine before building. Add a display, input devices or a disk if
+your guest needs them.
 
-Every Rust block here is compiled by
-`cargo test -p rusty_box_aarch64 --features std --doc`.
+| Task | Jump to |
+| --- | --- |
+| Start the machine | [Build](#1-build-a-machine) · [UEFI](#uefi) · [Linux](#linux) · [Bare RAM](#5-memory-and-registers) |
+| Interact | [Serial console](#2-the-serial-console) · [Keys](#3-keys-and-text) · [Display and pointer](#8-a-screen-a-keyboard-and-a-pointer) · [Disk](#9-a-disk) |
+| Control execution | [Budgets and stops](#4-run-step-and-stop) · [Instrumentation](#6-watch-what-the-guest-does) · [Save and restore](#7-save-and-restore) |
+| Support both architectures | [Shared machine operations](#code-for-any-machine) · [Differences from x86](#how-this-compares-with-the-x86-machine) |
 
-```toml
-[dependencies]
-rusty_box_aarch64 = { git = "https://github.com/r3bb1t/rusty_box", features = ["std"] }
+## Setup
+
+In a Cargo project next to this checkout, enable `std` for the full board.
+
+```sh
+cargo add --path ../rusty_box/rusty_box_aarch64 --features std
 ```
 
-Without `std` (or `alloc`) the crate still builds everything here except
-`build()` and `StopHandle`: a `no_std` host lends the machine its memory with
-`build_in` and stops it through a `&'static AtomicBool`.
-
----
+Expand a listing to see the Rust code. Programs with `fn main` can replace
+`src/main.rs`. Use `cargo run --release` for a boot workload. Several programs
+use a 16 MiB stack to accommodate a large machine in debug builds. For an
+allocator-free embedded host use `build_in` with your own storage.
 
 ## 1. Build a machine
 
-`MachineBuilder` assembles one. Its type records how the guest starts, so a
-builder that has not been told cannot build, and a kernel command line
-cannot be handed to firmware.
+`MachineBuilder` records the boot method in its type. You must select a boot
+method before building. Only the Linux builder accepts a kernel command line.
 
-UEFI firmware built for QEMU's `virt` (EDK2 `ArmVirtQemu`, Debian's AAVMF):
+### UEFI
+
+Install `qemu-efi-aarch64` on Debian or Ubuntu for these AAVMF images.
+The program prints `Initial ticks: 0`. The firmware starts on the first step.
+
+<details>
+<summary>Start at the UEFI reset vector</summary>
 
 ```rust,no_run
 use rusty_box_aarch64::{MachineBuilder, RamSize, VirtConfig};
 
-let code = std::fs::read("/usr/share/AAVMF/AAVMF_CODE.no-secboot.fd")?;
-let vars = std::fs::read("/usr/share/AAVMF/AAVMF_VARS.fd")?;
-let mut machine = MachineBuilder::new(VirtConfig::default())
-    .ram(RamSize::mib(512).expect("a size the board maps"))
-    .firmware(&code)
-    .variables(&vars)
-    .build()?;
-// Nothing has run: the processor sits at the reset vector.
-assert_eq!(machine.ticks(), 0);
-# Ok::<(), Box<dyn std::error::Error>>(())
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let code = std::fs::read("/usr/share/AAVMF/AAVMF_CODE.no-secboot.fd")?;
+    let vars = std::fs::read("/usr/share/AAVMF/AAVMF_VARS.fd")?;
+    let machine = MachineBuilder::new(VirtConfig::default())
+        .ram(RamSize::mib(512).expect("a size the board maps"))
+        .firmware(&code)
+        .variables(&vars)
+        .build()?;
+    // Nothing has run: the processor sits at the reset vector.
+    println!("Initial ticks: {}", machine.ticks());
+    Ok(())
+}
 ```
 
-A Linux kernel, loaded without firmware as Linux's arm64 boot protocol
-(`Documentation/arch/arm64/booting.rst`) asks: the `Image` at its
-`text_offset` above the base of RAM; the device tree, with `/chosen` filled
-in, in the 2 MiB block at the first 2 MiB boundary after the kernel's
-`image_size`; the initramfs at the next 2 MiB boundary; and the processor at
-the kernel's entry with `x0` pointing at the tree, `x1` to `x3` zero, and
-every other register as reset leaves it: `xn` holds the board's fill,
-0xA5A5_A5A5_A5A5_00nn, where the protocol leaves the value open. An `Image`
-too old to give its size (before
-v3.17) loads at 0x80000, with the tree in the last 2 MiB block below the end
-of RAM or 512 MiB, whichever is lower, and the initramfs just below it,
-leaving the kernel the most room. `BuildError::Placement` names what does
-not fit. The UART is
-left as firmware leaves a console it has set up — 115200 baud, eight data
-bits, no parity, one stop bit, FIFOs on, transmitter and receiver enabled
-(`boot::DIRECT_BOOT_CONSOLE_BAUD`) — where QEMU leaves it at reset: a PL011
-sends nothing until it is enabled, and `earlycon=pl011` writes to it as it
-finds it.
+</details>
+
+### Linux
+
+Put an uncompressed arm64 `Image` and `initramfs.cpio.gz` in the working directory.
+The builder parses the kernel, places the initramfs and device tree, and starts the
+CPU at the kernel entry with a pointer to the tree in `X0`. Use `step` to start
+execution and [read the serial console](#2-the-serial-console) between batches.
+
+<details>
+<summary>Kernel placement and serial settings</summary>
+
+For a modern arm64 kernel, the image begins at its `text_offset` above RAM base.
+The device tree occupies the first aligned 2 MiB block after `image_size`. The
+initramfs follows at the next 2 MiB boundary. A pre-3.17 image without a size
+loads at offset `0x80000`, with the tree below the end of RAM or 512 MiB,
+whichever is lower, and the initramfs below the tree. `BuildError::Placement`
+identifies a range that could not fit.
+
+At entry `X1` through `X3` are zero. Other unspecified registers retain the
+board's reset values. The direct boot path enables the PL011 UART at 115200 baud,
+eight data bits, no parity and one stop bit, with FIFOs, transmitter and receiver
+enabled so Linux's early console can write immediately.
+
+</details>
+
+<details>
+<summary>Load Linux and an initramfs</summary>
 
 ```rust,no_run
 use rusty_box_aarch64::boot::{LinuxImage, SERIAL_CONSOLE_COMMAND_LINE};
 use rusty_box_aarch64::{MachineBuilder, VirtConfig};
 
-let kernel = std::fs::read("Image")?;
-let initrd = std::fs::read("initramfs.cpio.gz")?;
-let mut machine = MachineBuilder::new(VirtConfig::default())
-    .linux(LinuxImage::parse(&kernel)?)
-    .initrd(&initrd)
-    .command_line(SERIAL_CONSOLE_COMMAND_LINE)
-    .build()?;
-# Ok::<(), Box<dyn std::error::Error>>(())
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let kernel = std::fs::read("Image")?;
+    let initrd = std::fs::read("initramfs.cpio.gz")?;
+    let machine = MachineBuilder::new(VirtConfig::default())
+        .linux(LinuxImage::parse(&kernel)?)
+        .initrd(&initrd)
+        .command_line(SERIAL_CONSOLE_COMMAND_LINE)
+        .build()?;
+    println!("Initial ticks: {}", machine.ticks());
+    Ok(())
+}
 ```
 
-Or nothing at all: a bare machine starts at the base of RAM, for a host that
-writes its own code there (section 5).
+</details>
 
-The device tree is the board's own, written from the board
-(`src/boot/tree.rs`): generic node names (`serial@8020000`,
-`interrupt-controller@8001000`, `virtio@8050000`, `clock`, ...), the
-processor's caches as `CCSIDR_EL1` reports them, `/psci` for PSCI 1.0 and
-0.2 on the conduit the firmware answers on, and `/chosen` with its console,
-command line and initrd but no boot entropy, which a deterministic machine
-would repeat on every boot. `device_tree(..)` gives another,
-which keeps its own processor and GIC nodes, as QEMU's `-dtb` does, and is
-edited as QEMU's `arm_load_dtb` edits a tree: its memory nodes are replaced
-by one for the RAM the machine has, `/chosen` is added where it has none,
-and its `/psci` node is replaced by the board's. Either way its `/model`
-and root `compatible` are the machine's identity's (below), and it has no
-`fw-cfg` or `platform-bus` node, as the board has neither device;
-`machine.device_tree()` returns what the guest was given.
-`boot::fdt::property` reads a property back out of it.
+### Bare machine
 
-**The machine's name.** Everything a guest reads that says who made the
-machine — the device tree's `/model` and root `compatible`, every
-virtio-mmio transport's `VendorID`, the GIC's `GICD_IIDR` and `GICC_IIDR`
-(which `GICV_IIDR` repeats), the GICv2m frame's `MSI_IIDR`, the flash
-devices' manufacturer and device codes (`FlashIdentity`; a manufacturer
-as `FlashManufacturer::jep106`, a JEP106 number of bank 1, by default
-`FlashManufacturer::NONE`), the
-virtio keyboard's and tablet's names, vendor, products and versions, and
-the virtio display's EDID maker, product, name and date — comes from a
-`BoardIdentity`, by default
-`BoardIdentity::RUSTY_BOX`. `BoardIdentity::new` takes a host's names as
-`IdentityNames`, checks each against what its field can carry (printable
-ASCII within the field's size, a `compatible` list of one string or more,
-most specific first, each by dt-schema's pattern, the numbers as types that
-hold only what EDID or virtio can give) and copies
-them into the identity, with no allocator; `MachineBuilder::identity`
-names the machine with it. The identity is part of the machine's shape: a
-snapshot restores only into a machine of the same identity (section 7).
+Use `.bare()` for [code you load into RAM](#5-memory-and-registers).
+The processor starts at the base of RAM.
+
+### Device tree and board identity
+
+The builder generates a device tree describing the CPU, RAM, interrupt controller
+and peripherals. Read the exact bytes with `machine.device_tree()`. To inspect a
+single property, use `boot::fdt::property`.
+
+Supplying a tree with `.device_tree(..)` keeps your CPU and interrupt controller
+nodes. The loader updates RAM, `/chosen`, PSCI and board identity to match the
+machine. See the [board reference](../rusty_box_aarch64/REFERENCE.md) for the layout.
+
+Keep `BoardIdentity::RUSTY_BOX` unless the guest needs a different model or vendor.
+`BoardIdentity::new` validates the names and numbers you supply. Pass the result
+to `.identity(..)` and use the same identity when restoring a snapshot.
+
+<details>
+<summary>Set the board identity</summary>
 
 ```rust
-# std::thread::Builder::new().stack_size(16 << 20).spawn(|| {
 use rusty_box_aarch64::boot::fdt;
 use rusty_box_aarch64::{
-    BoardIdentity, EdidDate, EdidWeek, EdidWeekNumber, EdidYear, IdentityNames,
-    MachineBuilder, RamSize, VirtConfig,
+    BoardIdentity, EdidDate, EdidWeek, EdidWeekNumber, EdidYear, IdentityNames, MachineBuilder,
+    RamSize, VirtConfig,
 };
 
-let made = EdidDate::Manufactured {
-    week: EdidWeek::Of(EdidWeekNumber::new(12)?),
-    year: EdidYear::new(2026)?,
-};
-let identity = BoardIdentity::new(IdentityNames {
-    model: "Acme Board",
-    compatible: &["acme,board-1", "acme,board"],
-    display_date: made,
-    ..IdentityNames::RUSTY_BOX
-})?;
-let machine = MachineBuilder::new(VirtConfig::default())
-    .ram(RamSize::mib(16).expect("a size the board maps"))
-    .identity(identity)
-    .firmware(&[0x00, 0x00, 0x00, 0x14]) // b .
-    .build()?;
-let model = fdt::property(machine.device_tree(), "", "model")?;
-assert_eq!(model, Some(&b"Acme Board\0"[..]));
-# Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
-# }).expect("a thread for the example").join().expect("the example runs")?;
-# Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
+fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let made = EdidDate::Manufactured {
+        week: EdidWeek::Of(EdidWeekNumber::new(12)?),
+        year: EdidYear::new(2026)?,
+    };
+    let identity = BoardIdentity::new(IdentityNames {
+        model: "Acme Board",
+        compatible: &["acme,board-1", "acme,board"],
+        display_date: made,
+        ..IdentityNames::RUSTY_BOX
+    })?;
+    let machine = MachineBuilder::new(VirtConfig::default())
+        .ram(RamSize::mib(16).expect("a size the board maps"))
+        .identity(identity)
+        .firmware(&[0x00, 0x00, 0x00, 0x14]) // b .
+        .build()?;
+    let model = fdt::property(machine.device_tree(), "", "model")?;
+    assert_eq!(model, Some(&b"Acme Board\0"[..]));
+    Ok(())
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    std::thread::Builder::new()
+        .stack_size(16 << 20)
+        .spawn(run)?
+        .join()
+        .map_err(|_| "machine thread panicked")?
+}
 ```
 
-**The processor.** `VirtConfig::cpu` picks it: `CpuModel::CortexA57`, the
-default, QEMU's `cortex-a57` cut down to EL0 and EL1 (and EL2 with
-`with_el2()`); or
-`CpuModel::Armv9p2`, an Armv9.2 processor with SME and SME2 (and no SVE)
-that reports itself as a software model. The model decides what the ID
-registers advertise, `MIDR_EL1` and the device tree's `compatible` for the
-processor; the system counter runs at 1 GHz for both by default, the rate
-Armv8.6 and later require. `CpuModel::name` spells
-a model for a command line or a file (`"cortex-a57"`, `"armv9.2"`), and
-`str::parse` reads one back, or an `UnknownCpuModel` that names the models
-there are.
+</details>
 
-**The board's other choices.** Where Arm's documents leave a value to the
-implementation, `VirtConfig` holds it in a type that takes only the values
-they allow, its default the board's:
+### Processor and board settings
+
+`VirtConfig::cpu` defaults to `CpuModel::CortexA57`. Choose `CpuModel::Armv9p2`
+for SME and SME2. The model determines the CPU's ID registers and device tree
+entry. Both use a 1 GHz system counter by default.
+
+<details>
+<summary>Counter, interrupt controller and board layout options</summary>
+
+`VirtConfig` checks these settings when you build the machine.
 
 - `counter`, a `CounterRate`: 1 GHz, or for the Cortex-A57 any rate from
   BSA's 10 MHz (`CounterRate::MIN_HZ`) to what `CNTFRQ_EL0` holds
@@ -238,81 +246,112 @@ they allow, its default the board's:
   says of the speculation workarounds, `NotRequired` (the default, true of
   an interpreter), `Mitigated` or `Unreported`.
 
-A snapshot records each, and a machine built with another refuses it.
+Restoring a snapshot requires matching settings.
+
+</details>
+
+<details>
+<summary>Select an Armv9.2 processor</summary>
 
 ```rust
-# std::thread::Builder::new().stack_size(16 << 20).spawn(|| {
 use rusty_box_aarch64::boot::fdt;
 use rusty_box_aarch64::{CpuModel, MachineBuilder, RamSize, SysReg, VirtConfig};
 
-let config = VirtConfig {
-    cpu: CpuModel::Armv9p2,
-    ..VirtConfig::default()
+fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let config = VirtConfig {
+        cpu: CpuModel::Armv9p2,
+        ..VirtConfig::default()
+    };
+    let machine = MachineBuilder::new(config)
+        .ram(RamSize::mib(16).expect("a size the board maps"))
+        .firmware(&[0; 4])
+        .build()?;
+    assert_eq!(machine.sysreg_read(SysReg::MIDR_EL1), Ok(0x000F_0520));
+    assert_eq!(machine.sysreg_read(SysReg::CNTFRQ_EL0), Ok(1_000_000_000));
+    let compatible = fdt::property(machine.device_tree(), "cpus/cpu@0", "compatible")?;
+    assert_eq!(compatible, Some(&b"arm,armv8\0"[..]));
+    Ok(())
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    std::thread::Builder::new()
+        .stack_size(16 << 20)
+        .spawn(run)?
+        .join()
+        .map_err(|_| "machine thread panicked")?
+}
+```
+
+</details>
+
+### Virtualization
+
+Use `.with_el2()` to boot a hypervisor. The processor resets at EL2 and the
+guest uses `SMC` for PSCI. The builder adds the GIC virtualization interfaces
+and maintenance interrupt to the device tree. Only `VirtMachine<S, WithEl2>`
+exposes `sp_el2()` and `set_sp_el2()`. The default `NoEl2` machine omits that state.
+
+<details>
+<summary>Enable exception level 2</summary>
+
+```rust
+use rusty_box_aarch64::{
+    El, LentStorage, MachineBuilder, MemoryLoan, RamSize, VirtConfig, VirtMachine, WithEl2,
 };
-let machine = MachineBuilder::new(config)
-    .ram(RamSize::mib(16).expect("a size the board maps"))
-    .firmware(&[0; 4])
-    .build()?;
-assert_eq!(machine.sysreg_read(SysReg::MIDR_EL1), Ok(0x000F_0520));
-assert_eq!(machine.sysreg_read(SysReg::CNTFRQ_EL0), Ok(1_000_000_000));
-let compatible = fdt::property(machine.device_tree(), "cpus/cpu@0", "compatible")?;
-assert_eq!(compatible, Some(&b"arm,armv8\0"[..]));
-# Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
-# }).expect("a thread for the example").join().expect("the example runs")?;
-# Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut ram = vec![0u8; 16 << 20];
+    let machine: VirtMachine<LentStorage<'_>, WithEl2> = MachineBuilder::new(VirtConfig::DEFAULT)
+        .ram(RamSize::mib(16).expect("a valid size"))
+        .bare()
+        .with_el2()
+        .build_in(MemoryLoan {
+            ram: &mut ram,
+            vars: &mut [],
+        })?;
+    assert_eq!(machine.pstate().el, El::El2);
+    Ok(())
+}
 ```
 
-**Virtualization.** `with_el2()` gives the processor EL2, the level a
-hypervisor runs at (QEMU's `virtualization=on`): it resets there, and PSCI is
-called with `SMC`, `HVC` being the hypervisor's own. The level set is part of
-the machine's type, `VirtMachine<S, NoEl2>` or `VirtMachine<S, WithEl2>`: a
-machine without EL2 holds no EL2 state and runs no EL2 check. Only a
-`WithEl2` machine has `sp_el2()` and `set_sp_el2()`, and `set_pstate`
-refuses EL2 (`PstateRefusal::AbsentLevel`) on one without it. Its GIC has
-the Virtualization Extensions (IHI 0048B chapter 5): the virtual interface
-control registers (`GICH`) at `board::GIC_HYP_BASE` and the virtual CPU
-interface (`GICV`) at `board::GIC_VCPU_BASE`, 8 KiB each, with four List
-registers, and the maintenance interrupt on PPI 9 (INTID 25). The device
-tree's GIC node gains both frames in its `reg` and the maintenance
-interrupt in `interrupts`, as QEMU's `virtualization=on` gives them; a
-machine without EL2 has neither frame, and an access there aborts.
+</details>
+
+### Memory ownership
+
+`build()` allocates storage that moves with the machine. `build_in` borrows the
+RAM, writable firmware variables and images you provide. Keep those buffers
+alive until you drop the machine. In both cases, leave several MiB of stack for
+construction, particularly in debug builds and on hosts without `alloc`.
+
+<details>
+<summary>Lend RAM to the board</summary>
 
 ```rust
-use rusty_box_aarch64::{El, LentStorage, MachineBuilder, MemoryLoan, RamSize, VirtConfig, VirtMachine, WithEl2};
-
-let mut ram = vec![0u8; 16 << 20];
-let machine: VirtMachine<LentStorage<'_>, WithEl2> = MachineBuilder::new(VirtConfig::DEFAULT)
-    .ram(RamSize::mib(16).expect("a valid size"))
-    .bare()
-    .with_el2()
-    .build_in(MemoryLoan { ram: &mut ram, vars: &mut [] })?;
-assert_eq!(machine.pstate().el, El::El2);
-# Ok::<(), rusty_box_aarch64::BuildError>(())
-```
-
-**Owned or lent.** `build()` gives a machine that owns its memory
-(`VirtMachine<OwnedStorage, L>`, movable to another thread). `build_in` runs in
-memory the caller lends, and borrows the firmware and kernel images where
-they are (either way the machine itself, without its RAM, is built and
-returned by value: about 170 KiB with `alloc`, whose trace cache is on the
-heap, and about half a megabyte without, whose smaller trace cache is in
-place — so build and run it on a thread with a few megabytes of stack
-rather than on a 1 MiB Windows main thread; the examples use 16 MiB):
-
-```rust
-# std::thread::Builder::new().stack_size(16 << 20).spawn(|| {
 use rusty_box_aarch64::{MachineBuilder, MemoryLoan, RamSize, VirtConfig};
 
-let mut ram = vec![0u8; 16 << 20];
-let machine = MachineBuilder::new(VirtConfig::default())
-    .ram(RamSize::mib(16).expect("a valid size"))
-    .bare()
-    .build_in(MemoryLoan { ram: &mut ram, vars: &mut [] })?;
-# drop(machine);
-# Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
-# }).expect("a thread for the example").join().expect("the example runs")?;
-# Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
+fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let mut ram = vec![0u8; 16 << 20];
+    let machine = MachineBuilder::new(VirtConfig::default())
+        .ram(RamSize::mib(16).expect("a valid size"))
+        .bare()
+        .build_in(MemoryLoan {
+            ram: &mut ram,
+            vars: &mut [],
+        })?;
+    drop(machine);
+    Ok(())
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    std::thread::Builder::new()
+        .stack_size(16 << 20)
+        .spawn(run)?
+        .join()
+        .map_err(|_| "machine thread panicked")?
+}
 ```
+
+</details>
 
 **Limits.** RAM is a whole number of pages from 64 KiB up to the 255 GiB the
 board can map. A flash image may be shorter than its 64 MiB bank: the rest
@@ -329,33 +368,52 @@ writes once the guest has enabled its transmitter (`UARTCR.UARTEN` and
 `RXE`): firmware and Linux do, a directly booted kernel finds both on, and
 code on a bare machine has to switch them on itself.
 
-```rust,no_run
-# use rusty_box_aarch64::{MachineBuilder, VirtConfig};
-# let mut ram = vec![0u8; 16 << 20];
-# let mut machine = MachineBuilder::new(VirtConfig::default())
-#     .ram(rusty_box_aarch64::RamSize::mib(16).unwrap()).bare()
-#     .build_in(rusty_box_aarch64::MemoryLoan { ram: &mut ram, vars: &mut [] })?;
-if let Some(mut console) = machine.serial(0) {
-    let bytes: Vec<u8> = console.take_output().collect();
-    print!("{}", String::from_utf8_lossy(&bytes));
+<details>
+<summary>Read and write the serial port</summary>
 
-    // Input waits where a QEMU character backend's would and reaches the
-    // UART's FIFO as the guest reads, so a whole line goes in at once.
-    let line = b"uname -a\r";
-    let sent = console.send(line);
-    if sent < line.len() {
-        println!("the guest stopped reading; send {:?} later", &line[sent..]);
+```rust,no_run
+use rusty_box_aarch64::{MachineBuilder, VirtConfig};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut ram = vec![0u8; 16 << 20];
+    let mut machine = MachineBuilder::new(VirtConfig::default())
+        .ram(rusty_box_aarch64::RamSize::mib(16).unwrap())
+        .bare()
+        .build_in(rusty_box_aarch64::MemoryLoan {
+            ram: &mut ram,
+            vars: &mut [],
+        })?;
+    if let Some(mut console) = machine.serial(0) {
+        let bytes: Vec<u8> = console.take_output().collect();
+        print!("{}", String::from_utf8_lossy(&bytes));
+
+        // Input waits where a QEMU character backend's would and reaches the
+        // UART's FIFO as the guest reads, so a whole line goes in at once.
+        let line = b"uname -a\r";
+        let sent = console.send(line);
+        if sent < line.len() {
+            println!("the guest stopped reading; send {:?} later", &line[sent..]);
+        }
     }
+    Ok(())
 }
-# Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
+</details>
+
 Waiting for a prompt is a loop of "step a little, look":
+
+<details>
+<summary>Wait for a serial prompt</summary>
 
 ```rust,no_run
 use rusty_box_aarch64::{GuestStorage, Levels, RunBudget, VirtMachine};
 
-fn wait_for<S: GuestStorage, L: Levels>(machine: &mut VirtMachine<S, L>, needle: &str, rounds: usize) -> bool {
+fn wait_for<S: GuestStorage, L: Levels>(
+    machine: &mut VirtMachine<S, L>,
+    needle: &str,
+    rounds: usize,
+) -> bool {
     let mut seen = Vec::new();
     for _ in 0..rounds {
         let outcome = machine.step(RunBudget::Ticks(5_000_000));
@@ -372,6 +430,8 @@ fn wait_for<S: GuestStorage, L: Levels>(machine: &mut VirtMachine<S, L>, needle:
     false
 }
 ```
+
+</details>
 
 **Limits.** The output buffer holds 64 KiB; a host that never drains loses
 the oldest bytes, never stalls the guest. Input is bounded too but never
@@ -390,8 +450,10 @@ Ctrl as control codes, cursor and function keys as escape sequences. It
 implements `KeyboardInput`, the trait the x86 machine's PS/2 keyboard
 implements too:
 
+<details>
+<summary>Send keys and pasted text</summary>
+
 ```rust
-# std::thread::Builder::new().stack_size(16 << 20).spawn(|| {
 use rusty_box_aarch64::{Key, KeyAction, KeyboardInput, Typed};
 
 /// Log in on any machine's keyboard, x86 or AArch64.
@@ -399,27 +461,42 @@ fn log_in<K: KeyboardInput>(keyboard: &mut K) -> bool {
     matches!(keyboard.type_text("root\n"), Typed::All { .. })
 }
 
-# use rusty_box_aarch64::{MachineBuilder, MemoryLoan, RamSize, VirtConfig};
-# let mut ram = vec![0u8; 16 << 20];
-# let mut machine = MachineBuilder::new(VirtConfig::default())
-#     .ram(RamSize::mib(16).unwrap()).bare()
-#     .build_in(MemoryLoan { ram: &mut ram, vars: &mut [] })?;
-assert!(log_in(&mut machine.keyboard()));
+use rusty_box_aarch64::{MachineBuilder, MemoryLoan, RamSize, VirtConfig};
 
-// Each verb says whether the input took it. Nothing runs on this bare
-// machine to read it, but the 4 KiB input buffer has room for all of these.
-let mut keyboard = machine.keyboard();
-assert!(keyboard.tap(Key::Up)); // ESC [ A
-assert!(keyboard.key(Key::CtrlL, KeyAction::Press));
-assert!(keyboard.tap(Key::C)); // 0x03
-assert!(keyboard.key(Key::CtrlL, KeyAction::Release));
-// Bytes no key produces, as a paste would send them.
-let pasted = keyboard.bytes("é".as_bytes());
-assert_eq!(pasted, 2, "both bytes of the character fit");
-# Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
-# }).expect("a thread for the example").join().expect("the example runs")?;
-# Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
+fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let mut ram = vec![0u8; 16 << 20];
+    let mut machine = MachineBuilder::new(VirtConfig::default())
+        .ram(RamSize::mib(16).unwrap())
+        .bare()
+        .build_in(MemoryLoan {
+            ram: &mut ram,
+            vars: &mut [],
+        })?;
+    assert!(log_in(&mut machine.keyboard()));
+
+    // Each verb says whether the input took it. Nothing runs on this bare
+    // machine to read it, but the 4 KiB input buffer has room for all of these.
+    let mut keyboard = machine.keyboard();
+    assert!(keyboard.tap(Key::Up)); // ESC [ A
+    assert!(keyboard.key(Key::CtrlL, KeyAction::Press));
+    assert!(keyboard.tap(Key::C)); // 0x03
+    assert!(keyboard.key(Key::CtrlL, KeyAction::Release));
+    // Bytes no key produces, as a paste would send them.
+    let pasted = keyboard.bytes("é".as_bytes());
+    assert_eq!(pasted, 2, "both bytes of the character fit");
+    Ok(())
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    std::thread::Builder::new()
+        .stack_size(16 << 20)
+        .spawn(run)?
+        .join()
+        .map_err(|_| "machine thread panicked")?
+}
 ```
+
+</details>
 
 **Limits.** `type_text` maps a US layout and reports a character with no key
 (`Typed::Unmappable`) rather than guessing; send its bytes with `bytes`.
@@ -433,90 +510,142 @@ byte.
 
 ## 4. Run, step and stop
 
-A run is bounded by a budget and ends with a reason.
+Use `RunBudget::Instructions` to count retired instructions. Switch to
+`RunBudget::Ticks` to advance virtual time when the guest waits for an interrupt
+in `WFI`. During the wait, timers advance while the instruction count stays still.
+
+`VirtMachine` spends exactly the requested budget when it returns
+`BudgetExhausted`. A stop request, halt or guest shutdown can return control
+earlier. Check `outcome.stop` and `outcome.progress` after each call.
+
+<details>
+<summary>Handle stop reasons</summary>
 
 ```rust
-# std::thread::Builder::new().stack_size(16 << 20).spawn(|| {
-# use rusty_box_aarch64::{MachineBuilder, MemoryLoan, RamSize, VirtConfig};
-use rusty_box_aarch64::{RunBudget, StopReason};
-# let mut ram = vec![0u8; 16 << 20];
-# let mut machine = MachineBuilder::new(VirtConfig::default())
-#     .ram(RamSize::mib(16).unwrap()).bare()
-#     .build_in(MemoryLoan { ram: &mut ram, vars: &mut [] })?;
-// Instructions, when counting work; ticks, when waiting for guest time.
-let outcome = machine.step(RunBudget::Instructions(1_000));
-println!("retired {:?}", outcome.progress.instructions());
-let outcome = machine.step(RunBudget::Ticks(1_000));
+use rusty_box_aarch64::{MachineBuilder, MemoryLoan, RamSize, RunBudget, StopReason, VirtConfig};
 
-match outcome.stop {
-    StopReason::BudgetExhausted => {}          // keep going
-    StopReason::Halted => {}                   // WFI with nothing scheduled
-    StopReason::ExitReached => {}              // an exit address (section 5)
-    StopReason::StopRequested => {}            // a stop handle fired
-    StopReason::PoweredOff => {}               // PSCI SYSTEM_OFF
-    StopReason::ResetRequested => {}           // PSCI SYSTEM_RESET, if asked to stop on it
-    StopReason::ProcessorOff => {}             // PSCI CPU_OFF
-    StopReason::Undefined(_) | StopReason::BusFault { .. } => {} // debug stops
+fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let mut ram = vec![0u8; 16 << 20];
+    let mut machine = MachineBuilder::new(VirtConfig::default())
+        .ram(RamSize::mib(16).unwrap())
+        .bare()
+        .build_in(MemoryLoan {
+            ram: &mut ram,
+            vars: &mut [],
+        })?;
+    // Instructions, when counting work; ticks, when waiting for guest time.
+    let outcome = machine.step(RunBudget::Instructions(1_000));
+    println!("retired {:?}", outcome.progress.instructions());
+    if outcome.is_terminal() {
+        println!("stopped at {:?}", outcome.stop);
+        return Ok(());
+    }
+    let outcome = machine.step(RunBudget::Ticks(1_000));
+
+    match outcome.stop {
+        StopReason::BudgetExhausted => {} // keep going
+        StopReason::Halted => {}          // WFI with nothing scheduled
+        StopReason::ExitReached => {}     // an exit address (section 5)
+        StopReason::StopRequested => {}   // a stop handle fired
+        StopReason::PoweredOff => {}      // PSCI SYSTEM_OFF
+        StopReason::ResetRequested => {}  // PSCI SYSTEM_RESET, if asked to stop on it
+        StopReason::ProcessorOff => {}    // PSCI CPU_OFF
+        StopReason::Undefined(_) | StopReason::BusFault { .. } => {} // debug stops
+    }
+    if outcome.is_terminal() {
+        println!("done");
+    }
+    Ok(())
 }
-if outcome.is_terminal() {
-    println!("done");
+
+fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    std::thread::Builder::new()
+        .stack_size(16 << 20)
+        .spawn(run)?
+        .join()
+        .map_err(|_| "machine thread panicked")?
 }
-# Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
-# }).expect("a thread for the example").join().expect("the example runs")?;
-# Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
 ```
 
-A waiting machine says how far it may skip, and a stop handle ends a run
-from another thread:
+</details>
+
+Use the next timer deadline to decide how far a waiting guest can advance.
+A stop handle also lets a person cancel the run. Interactive cancellation
+depends on when the input arrives. For replay, use virtual time and deliver
+recorded inputs at the same guest boundaries.
+
+<details>
+<summary>Wait for a timer or request a stop</summary>
 
 ```rust,no_run
-# use rusty_box_aarch64::{MachineBuilder, VirtConfig, RunBudget, StopReason};
-# let mut machine = MachineBuilder::new(VirtConfig::default()).bare().build()?;
-if let Some(ticks) = machine.ticks_to_next_timer_deadline() {
-    let woken = machine.step(RunBudget::Ticks(ticks));
-    println!("after the deadline: {:?}", woken.stop);
-}
+use rusty_box_aarch64::{MachineBuilder, RunBudget, StopReason, VirtConfig};
 
-let handle = machine.stop_handle();
-std::thread::spawn(move || {
-    std::thread::sleep(std::time::Duration::from_secs(5));
-    handle.stop();
-});
-let outcome = machine.step(RunBudget::Instructions(u64::MAX));
-if outcome.stop == StopReason::StopRequested {
-    println!("stopped after {:?} instructions", outcome.progress.instructions());
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut machine = MachineBuilder::new(VirtConfig::default()).bare().build()?;
+    if let Some(ticks) = machine.ticks_to_next_timer_deadline() {
+        let woken = machine.step(RunBudget::Ticks(ticks));
+        println!("after the deadline: {:?}", woken.stop);
+    }
+
+    let handle = machine.stop_handle();
+    println!("Press Enter to request a stop.");
+    std::thread::spawn(move || {
+        let mut line = String::new();
+        if let Ok(1..) = std::io::stdin().read_line(&mut line) {
+            handle.stop();
+        }
+    });
+    let outcome = machine.step(RunBudget::Instructions(100_000_000));
+    if outcome.stop == StopReason::StopRequested {
+        println!(
+            "stopped after {:?} instructions",
+            outcome.progress.instructions()
+        );
+    }
+    Ok(())
 }
-# Ok::<(), Box<dyn std::error::Error>>(())
 ```
+
+</details>
 
 The power controls:
 
+<details>
+<summary>Press the power button and reset</summary>
+
 ```rust
-# std::thread::Builder::new().stack_size(16 << 20).spawn(|| {
-# use rusty_box_aarch64::{MachineBuilder, MemoryLoan, RamSize, VirtConfig};
-use rusty_box_aarch64::PowerState;
-# let mut ram = vec![0u8; 16 << 20];
-# let mut machine = MachineBuilder::new(VirtConfig::default())
-#     .ram(RamSize::mib(16).unwrap()).bare()
-#     .build_in(MemoryLoan { ram: &mut ram, vars: &mut [] })?;
-assert_eq!(machine.power().state(), PowerState::Running);
-// A gpio-key on the GPIO's first line (line 3, QEMU's, with
-// `DeviceLayout::QemuVirt`), held for 100 ms of guest time. A guest
-// that handles KEY_POWER shuts down; one that does not keeps running.
-machine.power().press_power_button();
-// A system reset: firmware from its reset vector, or a direct kernel loaded
-// afresh with its initrd and device tree.
-machine.power().reset();
-# Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
-# }).expect("a thread for the example").join().expect("the example runs")?;
-# Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
+use rusty_box_aarch64::{MachineBuilder, MemoryLoan, PowerState, RamSize, VirtConfig};
+
+fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let mut ram = vec![0u8; 16 << 20];
+    let mut machine = MachineBuilder::new(VirtConfig::default())
+        .ram(RamSize::mib(16).unwrap())
+        .bare()
+        .build_in(MemoryLoan {
+            ram: &mut ram,
+            vars: &mut [],
+        })?;
+    assert_eq!(machine.power().state(), PowerState::Running);
+    // A gpio-key on the GPIO's first line (line 3, QEMU's, with
+    // `DeviceLayout::QemuVirt`), held for 100 ms of guest time. A guest
+    // that handles KEY_POWER shuts down; one that does not keeps running.
+    machine.power().press_power_button();
+    // A system reset: firmware from its reset vector, or a direct kernel loaded
+    // afresh with its initrd and device tree.
+    machine.power().reset();
+    Ok(())
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    std::thread::Builder::new()
+        .stack_size(16 << 20)
+        .spawn(run)?
+        .join()
+        .map_err(|_| "machine thread panicked")?
+}
 ```
 
-**Limits.** An instruction budget retires exactly that many instructions,
-across calls as within one; a tick budget advances guest time exactly. A
-processor in `WFI` retires nothing, so give a waiting guest ticks. Time is
-the instruction count at `VirtConfig::ips`, never the host clock: the same
-inputs give the same run however it is sliced.
+</details>
 
 ---
 
@@ -524,32 +653,50 @@ inputs give the same run however it is sliced.
 
 A bare machine is the shortest path to running your own code:
 
+<details>
+<summary>Run two instructions and stop before the third</summary>
+
 ```rust
-# std::thread::Builder::new().stack_size(16 << 20).spawn(|| {
 use rusty_box_aarch64::board::RAM_BASE;
 use rusty_box_aarch64::{MachineBuilder, MemoryLoan, RamSize, Reg, StopReason, VirtConfig};
 
-let mut ram = vec![0u8; 16 << 20];
-let mut machine = MachineBuilder::new(VirtConfig::default())
-    .ram(RamSize::mib(16).expect("a valid size"))
-    .bare()
-    .build_in(MemoryLoan { ram: &mut ram, vars: &mut [] })?;
+fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let mut ram = vec![0u8; 16 << 20];
+    let mut machine = MachineBuilder::new(VirtConfig::default())
+        .ram(RamSize::mib(16).expect("a valid size"))
+        .bare()
+        .build_in(MemoryLoan {
+            ram: &mut ram,
+            vars: &mut [],
+        })?;
 
-// mov x0, #42 ; add x0, x0, #1 ; b .
-for (i, word) in [0xD280_0540u32, 0x9100_0400, 0x1400_0000].iter().enumerate() {
-    machine.mem_write(RAM_BASE + 4 * i as u64, &word.to_le_bytes())?;
+    // mov x0, #42 ; add x0, x0, #1 ; b .
+    for (i, word) in [0xD280_0540u32, 0x9100_0400, 0x1400_0000]
+        .iter()
+        .enumerate()
+    {
+        machine.mem_write(RAM_BASE + 4 * i as u64, &word.to_le_bytes())?;
+    }
+    // Unicorn's uc_emu_start: from `begin` until `until`, or `count` instructions.
+    let outcome = machine.emu_start(RAM_BASE, Some(RAM_BASE + 8), None);
+    assert_eq!(outcome.stop, StopReason::ExitReached);
+    assert_eq!(machine.reg_read(Reg::X0), 43);
+
+    // Exit addresses end every run before the instruction there executes.
+    machine.set_exits(&[RAM_BASE + 4])?;
+    Ok(())
 }
-// Unicorn's uc_emu_start: from `begin` until `until`, or `count` instructions.
-let outcome = machine.emu_start(RAM_BASE, Some(RAM_BASE + 8), None);
-assert_eq!(outcome.stop, StopReason::ExitReached);
-assert_eq!(machine.reg_read(Reg::X0), 43);
 
-// Exit addresses end every run before the instruction there executes.
-machine.set_exits(&[RAM_BASE + 4])?;
-# Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
-# }).expect("a thread for the example").join().expect("the example runs")?;
-# Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
+fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    std::thread::Builder::new()
+        .stack_size(16 << 20)
+        .spawn(run)?
+        .join()
+        .map_err(|_| "machine thread panicked")?
+}
 ```
+
+</details>
 
 Physical and virtual addresses are different verbs. A virtual access walks
 the guest's current page tables as a data access would — stage 2's too
@@ -559,23 +706,40 @@ tables, never the TLB, so a mapping the guest rewrote without a `TLBI`
 already shows its new translation here. One that does not translate is
 `NoTranslation`: the walk's fault and the stage it arose in.
 
+<details>
+<summary>Translate a guest address</summary>
+
 ```rust
-# std::thread::Builder::new().stack_size(16 << 20).spawn(|| {
-# use rusty_box_aarch64::board::RAM_BASE;
-# use rusty_box_aarch64::{MachineBuilder, MemoryLoan, RamSize, VirtConfig};
-# let mut ram = vec![0u8; 16 << 20];
-# let mut machine = MachineBuilder::new(VirtConfig::default())
-#     .ram(RamSize::mib(16).unwrap()).bare()
-#     .build_in(MemoryLoan { ram: &mut ram, vars: &mut [] })?;
-let mut buf = [0u8; 4];
-machine.mem_read(RAM_BASE, &mut buf)?;           // guest-physical RAM
-machine.virt_read(RAM_BASE, &mut buf)?;          // through the page tables
-let phys = machine.virt_to_phys(RAM_BASE)?;      // walk without reading
-assert_eq!(phys, RAM_BASE, "the MMU is off out of reset");
-# Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
-# }).expect("a thread for the example").join().expect("the example runs")?;
-# Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
+use rusty_box_aarch64::board::RAM_BASE;
+use rusty_box_aarch64::{MachineBuilder, MemoryLoan, RamSize, VirtConfig};
+
+fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let mut ram = vec![0u8; 16 << 20];
+    let mut machine = MachineBuilder::new(VirtConfig::default())
+        .ram(RamSize::mib(16).unwrap())
+        .bare()
+        .build_in(MemoryLoan {
+            ram: &mut ram,
+            vars: &mut [],
+        })?;
+    let mut buf = [0u8; 4];
+    machine.mem_read(RAM_BASE, &mut buf)?; // guest-physical RAM
+    machine.virt_read(RAM_BASE, &mut buf)?; // through the page tables
+    let phys = machine.virt_to_phys(RAM_BASE)?; // walk without reading
+    assert_eq!(phys, RAM_BASE, "the MMU is off out of reset");
+    Ok(())
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    std::thread::Builder::new()
+        .stack_size(16 << 20)
+        .spawn(run)?
+        .join()
+        .map_err(|_| "machine thread panicked")?
+}
 ```
+
+</details>
 
 Registers are named by `Reg`, SIMD&FP registers by `VReg`, and system
 registers by encoding (`SysReg`, with constants for the common ones). A host
@@ -588,32 +752,50 @@ identification register
 reads the processor's own value (`MIDR_EL1`, `MPIDR_EL1`), not the one
 `VPIDR_EL2` or `VMPIDR_EL2` gives EL1:
 
-```rust
-# std::thread::Builder::new().stack_size(16 << 20).spawn(|| {
-# use rusty_box_aarch64::{MachineBuilder, MemoryLoan, RamSize, VirtConfig};
-use rusty_box_aarch64::{Reg, SysReg, SysRegRefusal, VReg};
-# let mut ram = vec![0u8; 16 << 20];
-# let mut machine = MachineBuilder::new(VirtConfig::default())
-#     .ram(RamSize::mib(16).unwrap()).bare()
-#     .build_in(MemoryLoan { ram: &mut ram, vars: &mut [] })?;
-machine.reg_write(Reg::X1, 0x1234);
-machine.vreg_write(VReg::new(0).expect("V0"), 1 << 100);
-assert_eq!(machine.sysreg_read(SysReg::MIDR_EL1), Ok(0x411F_D073));
+<details>
+<summary>Read registers and handle a refused write</summary>
 
-match machine.sysreg_write(SysReg::MIDR_EL1, 0) {
-    Ok(()) => {}
-    Err(SysRegRefusal::Absent) => println!("this processor has no such register"),
-    Err(SysRegRefusal::ReadOnly) => println!("read-only"),
-    Err(SysRegRefusal::WriteOnly) => println!("write-only"),
+```rust
+use rusty_box_aarch64::{
+    MachineBuilder, MemoryLoan, RamSize, Reg, SysReg, SysRegRefusal, VReg, VirtConfig,
+};
+
+fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let mut ram = vec![0u8; 16 << 20];
+    let mut machine = MachineBuilder::new(VirtConfig::default())
+        .ram(RamSize::mib(16).unwrap())
+        .bare()
+        .build_in(MemoryLoan {
+            ram: &mut ram,
+            vars: &mut [],
+        })?;
+    machine.reg_write(Reg::X1, 0x1234);
+    machine.vreg_write(VReg::new(0).expect("V0"), 1 << 100);
+    assert_eq!(machine.sysreg_read(SysReg::MIDR_EL1), Ok(0x411F_D073));
+
+    match machine.sysreg_write(SysReg::MIDR_EL1, 0) {
+        Ok(()) => {}
+        Err(SysRegRefusal::Absent) => println!("this processor has no such register"),
+        Err(SysRegRefusal::ReadOnly) => println!("read-only"),
+        Err(SysRegRefusal::WriteOnly) => println!("write-only"),
+    }
+
+    // The whole architectural state at one moment.
+    let state = machine.cpu_snapshot();
+    println!("pc={:#x} at EL{}", state.pc, state.pstate.el.index());
+    Ok(())
 }
 
-// The whole architectural state at one moment.
-let state = machine.cpu_snapshot();
-println!("pc={:#x} at EL{}", state.pc, state.pstate.el.index());
-# Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
-# }).expect("a thread for the example").join().expect("the example runs")?;
-# Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
+fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    std::thread::Builder::new()
+        .stack_size(16 << 20)
+        .spawn(run)?
+        .join()
+        .map_err(|_| "machine thread panicked")?
+}
 ```
+
+</details>
 
 **Limits.** `mem_read` and `mem_write` reach RAM only; a device window is
 the guest's to touch, since a host read of a UART register would consume the
@@ -626,8 +808,10 @@ byte it returned.
 An observer is a type, not a callback list: it rides in the machine's own
 type, so a machine that observes nothing pays nothing.
 
+<details>
+<summary>Count instructions, exceptions and accesses</summary>
+
 ```rust
-# std::thread::Builder::new().stack_size(16 << 20).spawn(|| {
 use rusty_box_aarch64::instrumentation::{ExceptionTaken, MemoryAccess};
 use rusty_box_aarch64::{Instrumentation, MachineBuilder, MemoryLoan, RamSize, VirtConfig};
 
@@ -642,27 +826,42 @@ impl Instrumentation for Counter {
     fn before_execution(&mut self, _pc: u64, _insn: u32) {
         self.executed += 1;
     }
+
     fn exception(&mut self, _taken: ExceptionTaken) {
         self.exceptions += 1;
     }
+
     fn memory_access(&mut self, _access: MemoryAccess) {
         self.accesses += 1;
     }
 }
 
-let mut ram = vec![0u8; 16 << 20];
-let mut machine = MachineBuilder::new(VirtConfig::default())
-    .ram(RamSize::mib(16).expect("a valid size"))
-    .bare()
-    .instrumentation(Counter::default())
-    .build_in(MemoryLoan { ram: &mut ram, vars: &mut [] })?;
-let outcome = machine.step(rusty_box_aarch64::RunBudget::Instructions(8));
-assert_eq!(outcome.progress.instructions(), Some(8));
-println!("{} instructions", machine.instrumentation().executed);
-# Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
-# }).expect("a thread for the example").join().expect("the example runs")?;
-# Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
+fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let mut ram = vec![0u8; 16 << 20];
+    let mut machine = MachineBuilder::new(VirtConfig::default())
+        .ram(RamSize::mib(16).expect("a valid size"))
+        .bare()
+        .instrumentation(Counter::default())
+        .build_in(MemoryLoan {
+            ram: &mut ram,
+            vars: &mut [],
+        })?;
+    let outcome = machine.step(rusty_box_aarch64::RunBudget::Instructions(8));
+    assert_eq!(outcome.progress.instructions(), Some(8));
+    println!("{} instructions", machine.instrumentation().executed);
+    Ok(())
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    std::thread::Builder::new()
+        .stack_size(16 << 20)
+        .spawn(run)?
+        .join()
+        .map_err(|_| "machine thread panicked")?
+}
 ```
+
+</details>
 
 The hooks: `before_execution`, `after_execution`, `branch` and
 `wait_for_interrupt` for execution; `exception` for every synchronous
@@ -688,21 +887,38 @@ A snapshot is the whole machine — processor (TLB included), devices, RAM and
 the variable store — written to any `SnapWrite` and read back from any
 `SnapRead`. A `Vec<u8>` is one, and so is a byte slice.
 
+<details>
+<summary>Restore a saved machine</summary>
+
 ```rust
-# std::thread::Builder::new().stack_size(16 << 20).spawn(|| {
-# use rusty_box_aarch64::{MachineBuilder, MemoryLoan, RamSize, VirtConfig};
-# let mut ram = vec![0u8; 16 << 20];
-# let mut machine = MachineBuilder::new(VirtConfig::default())
-#     .ram(RamSize::mib(16).unwrap()).bare()
-#     .build_in(MemoryLoan { ram: &mut ram, vars: &mut [] })?;
-let mut image = Vec::new();
-machine.save_snapshot(&mut image)?;
-// ... run on, then go back:
-machine.restore_snapshot(&mut image.as_slice())?;
-# Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
-# }).expect("a thread for the example").join().expect("the example runs")?;
-# Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
+use rusty_box_aarch64::{MachineBuilder, MemoryLoan, RamSize, VirtConfig};
+
+fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let mut ram = vec![0u8; 16 << 20];
+    let mut machine = MachineBuilder::new(VirtConfig::default())
+        .ram(RamSize::mib(16).unwrap())
+        .bare()
+        .build_in(MemoryLoan {
+            ram: &mut ram,
+            vars: &mut [],
+        })?;
+    let mut image = Vec::new();
+    machine.save_snapshot(&mut image)?;
+    // ... run on, then go back:
+    machine.restore_snapshot(&mut image.as_slice())?;
+    Ok(())
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    std::thread::Builder::new()
+        .stack_size(16 << 20)
+        .spawn(run)?
+        .join()
+        .map_err(|_| "machine thread panicked")?
+}
 ```
+
+</details>
 
 **Limits.** Firmware and kernel images are recorded by hash, not copied, so
 an image restores only into a machine built the same way — the same RAM,
@@ -729,40 +945,55 @@ A board with them has non-legacy transports (QEMU's
 `-global virtio-mmio.force-legacy=false`): these are virtio 1.0 devices,
 which Linux's drivers refuse on a legacy transport.
 
+<details>
+<summary>Attach a display, keyboard and tablet</summary>
+
 ```rust
-# std::thread::Builder::new().stack_size(16 << 20).spawn(|| {
 use rusty_box_aarch64::{
     MachineBuilder, NullDisplay, PointerInput, PointerPos, Refreshed, Resolution, VirtConfig,
 };
 
-let mut machine = MachineBuilder::new(VirtConfig::default())
-    .bare()
-    .virtio_display(Resolution::new(1024, 768))
-    .virtio_keyboard()
-    .virtio_tablet()
-    .build()?;
+fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let mut machine = MachineBuilder::new(VirtConfig::default())
+        .bare()
+        .virtio_display(Resolution::new(1024, 768))
+        .virtio_keyboard()
+        .virtio_tablet()
+        .build()?;
 
-let mut display = machine.display().expect("built with a display");
-// The size the display asks the guest for, as a QEMU window of that size
-// would: in its display information and its EDID.
-assert_eq!(display.preferred_resolution(), Some(Resolution::new(1024, 768)));
-// No driver has set a scanout yet: the screen is blank at that size.
-assert_eq!(display.resolution(), None);
-assert_eq!(display.refresh(&mut NullDisplay), Refreshed::Frame);
-assert_eq!(display.refresh(&mut NullDisplay), Refreshed::Unchanged);
-// A window resized: a display event the guest's driver answers by
-// changing mode.
-display.request_resolution(Resolution::new(1280, 800));
+    let mut display = machine.display().expect("built with a display");
+    // The size the display asks the guest for, as a QEMU window of that size
+    // would: in its display information and its EDID.
+    assert_eq!(
+        display.preferred_resolution(),
+        Some(Resolution::new(1024, 768))
+    );
+    // No driver has set a scanout yet: the screen is blank at that size.
+    assert_eq!(display.resolution(), None);
+    assert_eq!(display.refresh(&mut NullDisplay), Refreshed::Frame);
+    assert_eq!(display.refresh(&mut NullDisplay), Refreshed::Unchanged);
+    // A window resized: a display event the guest's driver answers by
+    // changing mode.
+    display.request_resolution(Resolution::new(1280, 800));
 
-// The tablet places the pointer anywhere on the picture, whatever its size.
-let mut pointer = machine.pointer().expect("built with a tablet");
-let middle = PointerPos::from_pixel(512, 384, 1024, 768);
-// Nothing has driven the tablet on this bare machine, so it takes nothing.
-assert!(!pointer.move_to(middle));
-# Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
-# }).expect("a thread for the example").join().expect("the example runs")?;
-# Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
+    // The tablet places the pointer anywhere on the picture, whatever its size.
+    let mut pointer = machine.pointer().expect("built with a tablet");
+    let middle = PointerPos::from_pixel(512, 384, 1024, 768);
+    // Nothing has driven the tablet on this bare machine, so it takes nothing.
+    assert!(!pointer.move_to(middle));
+    Ok(())
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    std::thread::Builder::new()
+        .stack_size(16 << 20)
+        .spawn(run)?
+        .join()
+        .map_err(|_| "machine thread panicked")?
+}
 ```
+
+</details>
 
 `refresh` pushes what changed since the last refresh into any
 `DisplaySink` — the trait the x86 machine's VGA pushes into, so a front end
@@ -794,28 +1025,40 @@ display and input devices (up from the first, or down from the last with
 host memory (`Disk::memory`) or a host file read and written in place
 (`Disk::file`, with `std`), and the machine keeps it.
 
+<details>
+<summary>Attach a memory disk</summary>
+
 ```rust
-# std::thread::Builder::new().stack_size(16 << 20).spawn(|| {
 use rusty_box_aarch64::{Disk, MachineBuilder, VirtConfig};
 
-let mut machine = MachineBuilder::new(VirtConfig::default())
-    .bare()
-    .virtio_disk(Disk::memory(vec![0; 1 << 20]))
-    .build()?;
+fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let mut machine = MachineBuilder::new(VirtConfig::default())
+        .bare()
+        .virtio_disk(Disk::memory(vec![0; 1 << 20]))
+        .build()?;
 
-let disk = machine.disk().expect("built with a disk");
-assert_eq!(disk.sectors(), 2048);
-// What the guest wrote, for a memory disk.
-assert_eq!(disk.memory_bytes().map(<[u8]>::len), Some(1 << 20));
-// A file disk: make what the guest wrote durable before the host lets go of
-// it, and hear of any host error a guest request met.
-let disk = machine.disk_mut().expect("built with a disk");
-assert!(disk.take_io_error().is_none());
-disk.flush()?;
-# Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
-# }).expect("a thread for the example").join().expect("the example runs")?;
-# Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
+    let disk = machine.disk().expect("built with a disk");
+    assert_eq!(disk.sectors(), 2048);
+    // What the guest wrote, for a memory disk.
+    assert_eq!(disk.memory_bytes().map(<[u8]>::len), Some(1 << 20));
+    // A file disk: make what the guest wrote durable before the host lets go of
+    // it, and hear of any host error a guest request met.
+    let disk = machine.disk_mut().expect("built with a disk");
+    assert!(disk.take_io_error().is_none());
+    disk.flush()?;
+    Ok(())
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    std::thread::Builder::new()
+        .stack_size(16 << 20)
+        .spawn(run)?
+        .join()
+        .map_err(|_| "machine thread panicked")?
+}
 ```
+
+</details>
 
 The device is the one QEMU makes for a drive given every default: one queue
 of 256 entries, a write-back cache the driver may turn off, discard requests
@@ -840,10 +1083,17 @@ asks only how far it got and whether it is finished. An x86 machine on the
 hypervisor engine is deliberately not a `Machine`: it has its own driver, and
 the type system keeps it out rather than a `step` that refuses at run time.
 
+<details>
+<summary>Use a shared keyboard and serial helper</summary>
+
 ```rust
 use rusty_box_aarch64::{KeyboardInput, Machine, RunBudget, RunOutcome, SerialPort, Typed};
 
-fn type_after_prompt<M: Machine>(machine: &mut M, prompt: &[u8], text: &str) -> Result<bool, M::Error> {
+fn type_after_prompt<M: Machine>(
+    machine: &mut M,
+    prompt: &[u8],
+    text: &str,
+) -> Result<bool, M::Error> {
     let mut seen = Vec::new();
     for _ in 0..1_000 {
         let outcome = machine.step(RunBudget::Ticks(1_000_000))?;
@@ -851,7 +1101,10 @@ fn type_after_prompt<M: Machine>(machine: &mut M, prompt: &[u8], text: &str) -> 
             seen.extend(console.take_output());
         }
         if seen.windows(prompt.len()).any(|w| w == prompt) {
-            return Ok(matches!(machine.keyboard().type_text(text), Typed::All { .. }));
+            return Ok(matches!(
+                machine.keyboard().type_text(text),
+                Typed::All { .. }
+            ));
         }
         if outcome.is_terminal() {
             break;
@@ -861,6 +1114,8 @@ fn type_after_prompt<M: Machine>(machine: &mut M, prompt: &[u8], text: &str) -> 
 }
 ```
 
+</details>
+
 An AArch64 machine's runs always end with an outcome, so its `Error` is
 `Infallible`; the x86 machine's is `rusty_box::Error`.
 
@@ -868,7 +1123,7 @@ An AArch64 machine's runs always end with an outcome, so its `Error` is
 
 | | x86 (`rusty_box`) | AArch64 (`rusty_box_aarch64`) |
 |---|---|---|
-| Budget and progress | `RunBudget`, `Progress` | the same types |
+| `RunBudget` and `Progress` | [PC tick limits are checked between batches](automation.md#5-run-step-and-stop) | `virt` stops at the requested tick on budget exhaustion |
 | Shared verbs | `Machine`, `RunOutcome`, `SerialPort` | the same traits |
 | Keyboard | PS/2 scancodes, `KeyboardInput` | xterm bytes on the UART, or the virtio keyboard; `KeyboardInput` |
 | Screen | VGA text and graphics, into a `DisplaySink` | the serial console, or virtio-gpu into a `DisplaySink` |
@@ -915,9 +1170,6 @@ moved the counts.
 
 ## Where to look next
 
-- `rusty_box_aarch64/examples/` — `uefi_virt` boots EDK2 to the UEFI shell
-  and `linux_virt` boots a kernel to a login prompt, each with a console
-  script (`--until`, `--type`).
-- `rusty_box_aarch64/tests/api.rs` — this API exercised with assertions.
-- [rusty_box_aarch64/README.md](../rusty_box_aarch64/README.md) — what the
-  processor and board implement, and how they are verified.
+[Boot commands](../rusty_box_aarch64/README.md#boot-uefi-or-linux) · [Connect boards](aarch64-composable-machines.md) · [Hardware and verification](../rusty_box_aarch64/REFERENCE.md)
+
+Run `cargo test --locked -p rusty_box_aarch64 --features std --doc` to check this guide.

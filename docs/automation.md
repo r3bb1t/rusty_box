@@ -1,63 +1,79 @@
-# Driving a guest from Rust
+# Automate an x86 PC from Rust
 
-Rusty Box runs a PC without a human at the keyboard. A program builds a
-machine, boots it, reads what is on the screen, types at it, and watches what
-it does — all in process, with no window open.
+[First program](README.md#x86) · [CPU sessions](../rusty_box/README.md) · [Arm virt](aarch64-automation.md) · [Workstation](getting-started.md)
 
-This guide is task-based: each section answers one "how do I…", shows the code
-that does it, and then says where the edge is. Every Rust block here is
-compiled by the test suite — the hypervisor ones excepted, since that crate is
-not a dependency of `rusty_box` — so the code and the text cannot drift apart.
+Use the PC when your guest expects firmware, a display, disks or a bus.
+`MachineBuilder` assembles those resources. The guest runs only when you call
+`step` or another execution method. Between calls you can examine the machine
+and deliver input.
 
-For the graphical runner, its configuration file and its disk handling, see
-[getting-started.md](getting-started.md) and
-[rusty_box_gui/README.md](../rusty_box_gui/README.md). For what a guest may
-and may not do on the hypervisor engine, see
-[whp-guest-capabilities.md](whp-guest-capabilities.md).
+| Task | Jump to |
+| --- | --- |
+| Start the machine | [Boot a disk](#1-boot-a-machine-headless) · [Run instructions without firmware](#6-read-and-write-memory-and-registers) |
+| Interact | [Screen](#2-read-the-screen) · [Serial and POST](#3-serial-in-and-out-the-debug-console-and-post-codes) · [Keyboard and mouse](#4-send-keys-text-and-mouse-input) |
+| Control execution | [Budgets and breakpoints](#5-run-step-and-stop) · [Instrumentation](#7-watch-what-the-guest-does) · [Save and restore](#8-save-and-restore-a-machine) |
+| Choose a runner | [Windows hypervisor](#9-what-differs-on-the-hypervisor-engine) · [Graphical runner](#10-drive-the-graphical-runner) |
 
-```toml
-[dependencies]
-rusty_box = { git = "https://github.com/r3bb1t/rusty_box" }
+## Setup
+
+In a Cargo project next to this checkout, add the headless PC library.
+
+```sh
+cargo add --path ../rusty_box/rusty_box --no-default-features --features std
 ```
 
-The API in this guide needs the `std` feature, which is on by default.
-
----
+Expand a listing for Rust code. Programs with `fn main` can replace `src/main.rs`.
+Run a boot workload with `cargo run --release`. Examples that build an empty machine
+show individual API calls. Supply your boot configuration to observe an actual guest.
 
 ## 1. Boot a machine headless
 
-`MachineBuilder` assembles a machine: memory, firmware, disks and a boot
-order. `build()` hands back a machine sitting at its reset vector.
+The example uses a raw disk named `disk.img` with geometry 1024 cylinders, 16 heads
+and 63 sectors per track. Adapt these values to your image. Put a copy of the
+disk and the [two Bochs ROMs](getting-started.md#getting-the-firmware) in the working
+directory. `build()` leaves the CPU at the reset vector. The first `step` prints
+the reason this batch ended. A budget stop alone says nothing about boot completion.
+
+<details>
+<summary>Boot the PC from a raw disk</summary>
 
 ```rust,no_run
 use rusty_box::emulator::{
-    AtaSlot, BootDevice, BootOrder, DiskGeometry, EmulatorConfig, Ips,
-    MachineBuilder, MemorySize, RunBudget, StopReason,
+    AtaSlot, BootDevice, BootOrder, DiskGeometry, EmulatorConfig, Ips, MachineBuilder, MemorySize,
+    RunBudget,
 };
 use rusty_box::gui::NoGui;
 
-let config = EmulatorConfig {
-    memory: MemorySize::bytes(256 * 1024 * 1024),
-    ips: Ips::BOCHS_DEFAULT,
-    ..EmulatorConfig::default()
-};
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let config = EmulatorConfig {
+        memory: MemorySize::bytes(256 * 1024 * 1024),
+        ips: Ips::BOCHS_DEFAULT,
+        ..EmulatorConfig::default()
+    };
 
-let bios = std::fs::read("BIOS-bochs-latest")?;
-let vga_bios = std::fs::read("VGABIOS-lgpl-latest.bin")?;
+    let bios = std::fs::read("BIOS-bochs-latest")?;
+    let vga_bios = std::fs::read("VGABIOS-lgpl-latest.bin")?;
 
-let mut machine = MachineBuilder::new(config)
-    .gui(NoGui::new())
-    .bios(&bios)
-    .vga_bios(&vga_bios)
-    .boot_order(BootOrder::just(BootDevice::Disk))
-    .disk_file(AtaSlot::PRIMARY_MASTER, "disk.img", DiskGeometry::new(1024, 16, 63))
-    .build()?;
+    let mut machine = MachineBuilder::new(config)
+        .gui(NoGui::new())
+        .bios(&bios)
+        .vga_bios(&vga_bios)
+        .boot_order(BootOrder::just(BootDevice::Disk))
+        .disk_file(
+            AtaSlot::PRIMARY_MASTER,
+            "disk.img",
+            DiskGeometry::new(1024, 16, 63),
+        )
+        .build()?;
 
-// Nothing has run yet. Give it a budget and it boots.
-let outcome = machine.step(RunBudget::Instructions(50_000_000))?;
-assert_ne!(outcome.stop, StopReason::EngineFault);
-# Ok::<(), Box<dyn std::error::Error>>(())
+    // Nothing has run yet. Give it a budget and it boots.
+    let outcome = machine.step(RunBudget::Instructions(50_000_000))?;
+    println!("Stopped at {:?}", outcome.stop);
+    Ok(())
+}
 ```
+
+</details>
 
 `NoGui` is the display for a machine nobody is watching: the VGA model still
 renders, so [reading the screen](#2-read-the-screen) works, but no window
@@ -77,58 +93,74 @@ stepped has retired no instructions and its clock reads zero.
 `display()` borrows the adapter. `text()` gives the character grid when the
 guest is in a text mode, and `None` when it is not.
 
-```rust,no_run
-# use rusty_box::emulator::{EmulatorConfig, MachineBuilder};
-# let mut machine = MachineBuilder::new(EmulatorConfig::default()).build()?;
-// One expression: the view borrows the machine, not a binding.
-let at_the_prompt = machine
-    .display()
-    .text()
-    .is_some_and(|screen| screen.contains("login:"));
+<details>
+<summary>Read the text screen</summary>
 
-if let Some(screen) = machine.display().text() {
-    println!("{} rows of {} columns", screen.rows(), screen.cols());
-    if let Some(found) = screen.find("Password:") {
-        println!("prompt at row {}, column {}", found.row, found.col);
+```rust,no_run
+use rusty_box::emulator::{EmulatorConfig, MachineBuilder};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut machine = MachineBuilder::new(EmulatorConfig::default()).build()?;
+    // One expression: the view borrows the machine, not a binding.
+    let at_the_prompt = machine
+        .display()
+        .text()
+        .is_some_and(|screen| screen.contains("login:"));
+
+    if let Some(screen) = machine.display().text() {
+        println!("{} rows of {} columns", screen.rows(), screen.cols());
+        if let Some(found) = screen.find("Password:") {
+            println!("prompt at row {}, column {}", found.row, found.col);
+        }
+        if let Some(cursor) = screen.cursor() {
+            println!("cursor at row {}, column {}", cursor.row, cursor.col);
+        }
+        // The whole screen, rows separated by newlines and trailing blanks off.
+        print!("{}", screen.to_text());
+        // Or one row at a time.
+        let first: String = screen.row_chars(0).collect();
+        println!("{first}");
     }
-    if let Some(cursor) = screen.cursor() {
-        println!("cursor at row {}, column {}", cursor.row, cursor.col);
-    }
-    // The whole screen, rows separated by newlines and trailing blanks off.
-    print!("{}", screen.to_text());
-    // Or one row at a time.
-    let first: String = screen.row_chars(0).collect();
-    println!("{first}");
+    Ok(())
 }
-# Ok::<(), Box<dyn std::error::Error>>(())
 ```
+
+</details>
 
 Waiting for a prompt is a loop of "step a little, look":
 
-```rust,no_run
-# use rusty_box::emulator::{EmulatorConfig, MachineBuilder, RunBudget};
-# let mut machine = MachineBuilder::new(EmulatorConfig::default()).build()?;
-fn wait_for(
-    machine: &mut rusty_box::emulator::Emulator,
-    needle: &str,
-    rounds: usize,
-) -> Result<bool, rusty_box::Error> {
-    for _ in 0..rounds {
-        let outcome = machine.step(RunBudget::Instructions(5_000_000))?;
-        if machine.display().text().is_some_and(|s| s.contains(needle)) {
-            return Ok(true);
-        }
-        if outcome.is_terminal() {
-            return Ok(false);
-        }
-    }
-    Ok(false)
-}
+<details>
+<summary>Wait for a login prompt with a bounded loop</summary>
 
-let booted = wait_for(&mut machine, "login:", 200)?;
-# let _ = booted;
-# Ok::<(), Box<dyn std::error::Error>>(())
+```rust,no_run
+use rusty_box::emulator::{EmulatorConfig, MachineBuilder, RunBudget};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut machine = MachineBuilder::new(EmulatorConfig::default()).build()?;
+    fn wait_for(
+        machine: &mut rusty_box::emulator::Emulator,
+        needle: &str,
+        rounds: usize,
+    ) -> Result<bool, rusty_box::Error> {
+        for _ in 0..rounds {
+            let outcome = machine.step(RunBudget::Instructions(5_000_000))?;
+            if machine.display().text().is_some_and(|s| s.contains(needle)) {
+                return Ok(true);
+            }
+            if outcome.is_terminal() {
+                return Ok(false);
+            }
+        }
+        Ok(false)
+    }
+
+    let booted = wait_for(&mut machine, "login:", 200)?;
+    println!("Login prompt found: {booted}");
+    Ok(())
+}
 ```
+
+</details>
 
 **Limits.** A match never spans a row boundary, because on a real screen it
 does not either. In a graphics mode `text()` is `None` — there are no
@@ -142,22 +174,30 @@ screen rather than a wrong one. `resolution()` answers in both modes.
 
 Three byte streams come out of a machine, and each is drained the same way.
 
-```rust,no_run
-# use rusty_box::emulator::{EmulatorConfig, MachineBuilder};
-# let mut machine = MachineBuilder::new(EmulatorConfig::default()).build()?;
-// COM1. `serial(n)` answers only for a port this machine built.
-if let Some(mut com1) = machine.serial(0) {
-    let bytes: Vec<u8> = com1.take_output().collect();
-    print!("{}", String::from_utf8_lossy(&bytes));
-}
+<details>
+<summary>Read COM1 and BIOS POST codes</summary>
 
-// BIOS POST codes: ports 0x80 and 0x84, in write order.
-let codes: Vec<u8> = machine.post_codes().take_output().collect();
-if let Some(last) = codes.last() {
-    println!("firmware reached POST code {last:#04x}");
+```rust,no_run
+use rusty_box::emulator::{EmulatorConfig, MachineBuilder};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut machine = MachineBuilder::new(EmulatorConfig::default()).build()?;
+    // COM1. `serial(n)` answers only for a port this machine built.
+    if let Some(mut com1) = machine.serial(0) {
+        let bytes: Vec<u8> = com1.take_output().collect();
+        print!("{}", String::from_utf8_lossy(&bytes));
+    }
+
+    // BIOS POST codes: ports 0x80 and 0x84, in write order.
+    let codes: Vec<u8> = machine.post_codes().take_output().collect();
+    if let Some(last) = codes.last() {
+        println!("firmware reached POST code {last:#04x}");
+    }
+    Ok(())
 }
-# Ok::<(), Box<dyn std::error::Error>>(())
 ```
+
+</details>
 
 POST codes are the first thing to look at when a machine stops before any
 console exists: the last code is where the firmware got to.
@@ -166,51 +206,72 @@ Port 0xE9 is Bochs's debug console, which firmware and kernels write to
 directly. Like Bochs's `port_e9_hack`, it is off unless the machine is built
 with it on — and while it is off, `debug_port()` is `None`:
 
+<details>
+<summary>Enable the debug console</summary>
+
 ```rust,no_run
 use rusty_box::emulator::{EmulatorConfig, MachineBuilder};
 use rusty_box::iodev::PortE9Hack;
 
-let config = EmulatorConfig {
-    // `AllRings` also lets unprivileged code write it, as Bochs's `all_rings`.
-    port_e9_hack: PortE9Hack::On,
-    ..EmulatorConfig::default()
-};
-let mut machine = MachineBuilder::new(config).build()?;
-if let Some(mut console) = machine.debug_port() {
-    let bytes: Vec<u8> = console.take_output().collect();
-    print!("{}", String::from_utf8_lossy(&bytes));
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let config = EmulatorConfig {
+        // `AllRings` also lets unprivileged code write it, as Bochs's `all_rings`.
+        port_e9_hack: PortE9Hack::On,
+        ..EmulatorConfig::default()
+    };
+    let mut machine = MachineBuilder::new(config).build()?;
+    if let Some(mut console) = machine.debug_port() {
+        let bytes: Vec<u8> = console.take_output().collect();
+        print!("{}", String::from_utf8_lossy(&bytes));
+    }
+    Ok(())
 }
-# Ok::<(), Box<dyn std::error::Error>>(())
 ```
+
+</details>
 
 With the console on, a guest that reads port 0xE9 gets `0xE9` back, which is
 how guest code detects it; with it off, the port reads all ones like any port
 nothing claims.
 
-A serial port also takes input. `send` hands the machine bytes the way a
-Bochs serial backend would — a pipe or a socket: the UART reads them as its
-receiver has room, after every `step`, so a whole command line goes in at
-once and the guest reads it at its own pace:
+To type a command into a guest serial shell, wait for its prompt first. `send`
+queues as many bytes as fit. Run the guest between attempts and retry only the
+unsent part. An empty PC can demonstrate queuing, but only a guest shell can
+interpret the command.
+
+<details>
+<summary>Send a command over COM1</summary>
 
 ```rust,no_run
-# use rusty_box::emulator::{EmulatorConfig, MachineBuilder, RunBudget};
-# let mut machine = MachineBuilder::new(EmulatorConfig::default()).build()?;
-let command = b"uname -a\n";
-let mut sent = 0;
-while sent < command.len() {
-    let Some(mut com1) = machine.serial(0) else { break };
-    sent += com1.send(&command[sent..]);
-    machine.step(RunBudget::Instructions(1_000_000))?;
+use rusty_box::emulator::{EmulatorConfig, MachineBuilder, RunBudget};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut machine = MachineBuilder::new(EmulatorConfig::default()).build()?;
+    let command = b"uname -a\n";
+    let mut sent = 0;
+    for _ in 0..200 {
+        let Some(mut com1) = machine.serial(0) else {
+            break;
+        };
+        sent += com1.send(&command[sent..]);
+        let outcome = machine.step(RunBudget::Instructions(1_000_000))?;
+        if sent == command.len() || outcome.is_terminal() {
+            break;
+        }
+    }
+    println!("Queued {sent} of {} bytes", command.len());
+    Ok(())
 }
-# Ok::<(), Box<dyn std::error::Error>>(())
 ```
+
+</details>
 
 **Limits.** Every output stream is a bounded ring. A host that never drains
 loses the oldest bytes rather than stalling the guest, so a long-running
 scrape drains on a schedule. Draining is destructive; the second read sees
 only what arrived since the first. Input is bounded too, but never lost:
-`send` returns how many bytes it took, and a short count means the guest has
-stopped reading — send the rest later. A standard machine builds COM1 alone,
+`send` returns how many bytes it took, and a short count means the queue filled.
+Send the rest later. A standard machine builds COM1 alone,
 so `serial(1)` and above are `None`.
 
 ---
@@ -220,40 +281,47 @@ so `serial(1)` and above are `None`.
 `keyboard()` and `mouse()` borrow the input devices. Typing reports what the
 guest actually took.
 
+<details>
+<summary>Send keys and relative mouse input</summary>
+
 ```rust,no_run
-# use rusty_box::emulator::{EmulatorConfig, MachineBuilder, Typed};
-use rusty_box::emulator::KeyAction;
+use rusty_box::emulator::{EmulatorConfig, KeyAction, MachineBuilder, Typed};
 use rusty_box::iodev::scancodes::BxKey;
-# let mut machine = MachineBuilder::new(EmulatorConfig::default()).build()?;
 
-let text = "root\n";
-match machine.keyboard().type_text(text) {
-    Typed::All { .. } => {}
-    // The guest's ring filled. Resume at the character it stopped on.
-    Typed::Refused { delivered } => {
-        let rest: String = text.chars().skip(delivered).collect();
-        println!("retry with {rest:?}");
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut machine = MachineBuilder::new(EmulatorConfig::default()).build()?;
+
+    let text = "root\n";
+    match machine.keyboard().type_text(text) {
+        Typed::All { .. } => {}
+        // The guest's ring filled. Resume at the character it stopped on.
+        Typed::Refused { delivered } => {
+            let rest: String = text.chars().skip(delivered).collect();
+            println!("retry with {rest:?}");
+        }
+        // One character has no scancode on this layout. Resume PAST it.
+        Typed::Unmappable { delivered, .. } => {
+            let rest: String = text.chars().skip(delivered + 1).collect();
+            println!("skipped one, retry with {rest:?}");
+        }
     }
-    // One character has no scancode on this layout. Resume PAST it.
-    Typed::Unmappable { delivered, .. } => {
-        let rest: String = text.chars().skip(delivered + 1).collect();
-        println!("skipped one, retry with {rest:?}");
-    }
+
+    // Individual keys: press and release, or hold.
+    let tapped = machine.keyboard().tap(BxKey::F1);
+    let held = machine.keyboard().key(BxKey::CtrlL, KeyAction::Press);
+
+    // Raw scancode bytes, for a set this layout does not cover. The count is how
+    // many the guest's ring took.
+    let accepted = machine.keyboard().scancodes(&[0x3B, 0xBB]);
+
+    // Relative mouse motion, and the button mask.
+    let moved = machine.mouse().motion(4, -2, 0, 0x01);
+    println!("F1 {tapped}, Ctrl {held}, scancodes {accepted}, mouse {moved}");
+    Ok(())
 }
-
-// Individual keys: press and release, or hold.
-let tapped = machine.keyboard().tap(BxKey::F1);
-let held = machine.keyboard().key(BxKey::CtrlL, KeyAction::Press);
-
-// Raw scancode bytes, for a set this layout does not cover. The count is how
-// many the guest's ring took.
-let accepted = machine.keyboard().scancodes(&[0x3B, 0xBB]);
-
-// Relative mouse motion, and the button mask.
-let moved = machine.mouse().motion(4, -2, 0, 0x01);
-# let _ = (tapped, held, accepted, moved);
-# Ok::<(), Box<dyn std::error::Error>>(())
 ```
+
+</details>
 
 Input is paced: the guest's keyboard ring holds sixteen bytes, and a host that
 types faster than the guest reads gets a short delivery rather than a silent
@@ -274,15 +342,24 @@ hypervisor engine is not a `Machine`: it runs through `FastMachine`
 (section 9), so stepping it through these verbs is a compile error rather
 than a refusal at run time.
 
+<details>
+<summary>Write a keyboard helper shared by both architectures</summary>
+
 ```rust,no_run
 use rusty_box::emulator::{KeyboardInput, Machine, RunBudget, RunOutcome, SerialPort, Typed};
 
 fn log_in<M: Machine>(machine: &mut M) -> Result<bool, M::Error> {
     for _ in 0..200 {
         let outcome = machine.step(RunBudget::Ticks(5_000_000))?;
-        let console: Vec<u8> = machine.serial(0).map(|mut p| p.take_output().collect()).unwrap_or_default();
+        let console: Vec<u8> = machine
+            .serial(0)
+            .map(|mut p| p.take_output().collect())
+            .unwrap_or_default();
         if console.windows(6).any(|w| w == b"login:") {
-            return Ok(matches!(machine.keyboard().type_text("root\n"), Typed::All { .. }));
+            return Ok(matches!(
+                machine.keyboard().type_text("root\n"),
+                Typed::All { .. }
+            ));
         }
         if outcome.is_terminal() {
             break;
@@ -292,92 +369,141 @@ fn log_in<M: Machine>(machine: &mut M) -> Result<bool, M::Error> {
 }
 ```
 
+</details>
+
 ---
 
 ## 5. Run, step and stop
 
-A run is bounded by a budget and ends with a reason.
+Call `step` with a work or time budget. Check `outcome.stop` after **every** call.
+`is_terminal()` tells a driver when to leave its run loop. A halt can end a batch
+while a device timer is still able to wake the guest.
+
+| Budget | How the PC interpreter measures it |
+| --- | --- |
+| `Instructions(n)` | The boot CPU's instruction counter. A single CPU respects the limit unless a hardware reset clears the counter. With several CPUs the boot CPU can exceed it. |
+| `Ticks(n)` | Virtual time, checked between batches. A long string operation or a jump to a timer deadline while halted can take the clock past the target. |
+
+Use the returned progress and `machine.ticks()` when deciding when to send the
+next input. On the Windows hypervisor engine use ticks for every step.
+
+<details>
+<summary>Check the stop reason after a bounded run</summary>
 
 ```rust,no_run
-# use rusty_box::emulator::{EmulatorConfig, MachineBuilder, RunBudget, StopReason};
-# let mut machine = MachineBuilder::new(EmulatorConfig::default()).build()?;
-// Instructions, when the caller is counting work.
-let outcome = machine.step(RunBudget::Instructions(1_000_000))?;
-println!("retired {:?}", outcome.progress.instructions());
+use rusty_box::emulator::{EmulatorConfig, MachineBuilder, RunBudget, StopReason};
 
-// Guest time, which is the unit a device deadline is in.
-let outcome = machine.step(RunBudget::Ticks(1_000))?;
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut machine = MachineBuilder::new(EmulatorConfig::default()).build()?;
+    // Instructions, when the caller is counting work.
+    let outcome = machine.step(RunBudget::Instructions(1_000_000))?;
+    println!("retired {:?}", outcome.progress.instructions());
+    if outcome.is_terminal() {
+        println!("stopped at {:?}", outcome.stop);
+        return Ok(());
+    }
 
-match outcome.stop {
-    StopReason::BudgetExhausted => {}        // keep going
-    StopReason::Halted => {}                 // HLT with nothing pending
-    StopReason::GuestPowerOff => {}          // the guest asked to be switched off
-    StopReason::CpuShutdown => {}            // a triple fault the machine did not reset on
-    StopReason::StopRequested => {}          // a stop handle fired
-    StopReason::EngineFault => {}            // the execution engine refused
-    StopReason::Breakpoint(_) => {}          // a processor reached a code breakpoint
+    // Guest time, which is the unit a device deadline is in.
+    let outcome = machine.step(RunBudget::Ticks(1_000))?;
+
+    match outcome.stop {
+        StopReason::BudgetExhausted => {} // keep going
+        StopReason::Halted => {}          // HLT with nothing pending
+        StopReason::GuestPowerOff => {}   // the guest asked to be switched off
+        StopReason::CpuShutdown => {}     // a triple fault the machine did not reset on
+        StopReason::StopRequested => {}   // a stop handle fired
+        StopReason::EngineFault => {}     // the execution engine refused
+        StopReason::Breakpoint(_) => {}   // a processor reached a code breakpoint
+    }
+    // A caller that only needs "should I keep going" asks this instead.
+    if outcome.is_terminal() {
+        println!("done");
+    }
+    Ok(())
 }
-// A caller that only needs "should I keep going" asks this instead.
-if outcome.is_terminal() {
-    println!("done");
-}
-# Ok::<(), Box<dyn std::error::Error>>(())
 ```
+
+</details>
 
 Code breakpoints stop a processor before the instruction at an address, with
 nothing written into the guest. A stop raises the machine's stop flag;
 lowering it runs on, and the instruction then executes.
 
+<details>
+<summary>Set a code breakpoint</summary>
+
 ```rust,no_run
-# use core::sync::atomic::Ordering;
-# use rusty_box::cpu::CodeBreakpoint;
-# use rusty_box::emulator::{EmulatorConfig, MachineBuilder, RunBudget, StopReason};
-# let mut machine = MachineBuilder::new(EmulatorConfig::default()).build()?;
-machine.set_code_breakpoints(&[CodeBreakpoint::Linear(0xFFFF_FFF0)])?;
-let outcome = machine.step(RunBudget::Instructions(1_000_000))?;
-if let StopReason::Breakpoint(hit) = outcome.stop {
-    println!("CPU {} stopped at {:#x}", hit.cpu, hit.linear);
-    machine.stop_flag().store(false, Ordering::Relaxed);
+use core::sync::atomic::Ordering;
+
+use rusty_box::cpu::CodeBreakpoint;
+use rusty_box::emulator::{EmulatorConfig, MachineBuilder, RunBudget, StopReason};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut machine = MachineBuilder::new(EmulatorConfig::default()).build()?;
+    machine.set_code_breakpoints(&[CodeBreakpoint::Linear(0xFFFF_FFF0)])?;
+    let outcome = machine.step(RunBudget::Instructions(1_000_000))?;
+    if let StopReason::Breakpoint(hit) = outcome.stop {
+        println!("CPU {} stopped at {:#x}", hit.cpu, hit.linear);
+        machine.stop_flag().store(false, Ordering::Relaxed);
+    }
+    Ok(())
 }
-# Ok::<(), Box<dyn std::error::Error>>(())
 ```
+
+</details>
 
 A halted machine says how far it may skip:
 
+<details>
+<summary>Advance to the next timer deadline</summary>
+
 ```rust,no_run
-# use rusty_box::emulator::{EmulatorConfig, MachineBuilder, RunBudget};
-# let mut machine = MachineBuilder::new(EmulatorConfig::default()).build()?;
-if let Some(ticks) = machine.ticks_to_next_timer_deadline() {
-    machine.step(RunBudget::Ticks(ticks))?;
+use rusty_box::emulator::{EmulatorConfig, MachineBuilder, RunBudget};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut machine = MachineBuilder::new(EmulatorConfig::default()).build()?;
+    if let Some(ticks) = machine.ticks_to_next_timer_deadline() {
+        machine.step(RunBudget::Ticks(ticks))?;
+    }
+    println!("clock reads {}", machine.ticks());
+    Ok(())
 }
-println!("clock reads {}", machine.ticks());
-# Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
-Stopping from another thread, and the power buttons:
+</details>
+
+A stop handle lets a UI or a person cancel a run. The instruction at which the
+host request arrives can vary. For replay, supply inputs at recorded guest
+boundaries and keep the same sequence of budgets.
+
+<details>
+<summary>Request a stop and reset the PC</summary>
 
 ```rust,no_run
-# use rusty_box::cpu::ResetReason;
-# use rusty_box::emulator::{EmulatorConfig, MachineBuilder, PowerState, RunBudget};
-# let mut machine = MachineBuilder::new(EmulatorConfig::default()).build()?;
-let handle = machine.stop_handle();
-std::thread::spawn(move || {
-    std::thread::sleep(std::time::Duration::from_secs(5));
-    handle.stop();
-});
-machine.step(RunBudget::Instructions(u64::MAX))?;
+use rusty_box::cpu::ResetReason;
+use rusty_box::emulator::{EmulatorConfig, MachineBuilder, RunBudget};
 
-assert_eq!(machine.power().state(), PowerState::Running);
-machine.power().reset(ResetReason::Hardware)?;
-// The ACPI power button. A guest with no SCI armed ignores it.
-machine.power().press_power_button();
-# Ok::<(), Box<dyn std::error::Error>>(())
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut machine = MachineBuilder::new(EmulatorConfig::default()).build()?;
+    let handle = machine.stop_handle();
+    println!("Press Enter to request a stop.");
+    std::thread::spawn(move || {
+        let mut line = String::new();
+        if let Ok(1..) = std::io::stdin().read_line(&mut line) {
+            handle.stop();
+        }
+    });
+    machine.step(RunBudget::Instructions(100_000_000))?;
+
+    println!("Power state: {:?}", machine.power().state());
+    machine.power().reset(ResetReason::Hardware)?;
+    // The ACPI power button. A guest with no SCI armed ignores it.
+    machine.power().press_power_button();
+    Ok(())
+}
 ```
 
-**Limits.** An instruction budget retires exactly that many instructions —
-including across calls and returns — so it is the unit for stepping. A tick
-budget advances the clock exactly, which is what a guest that halts needs,
-since a halted processor retires nothing while its timers keep running.
+</details>
 
 ---
 
@@ -386,91 +512,131 @@ since a halted processor retires nothing while its timers keep running.
 A machine with no firmware is the shortest path to running your own code: pick
 a CPU mode, write bytes, run.
 
+<details>
+<summary>Execute x86 code without firmware</summary>
+
 ```rust,no_run
 use rusty_box::config::BxPhyAddress;
 use rusty_box::cpu::{CpuSetupMode, X86Reg};
 use rusty_box::emulator::{Emulator, EmulatorConfig};
 
-let mut machine = Emulator::new_with_mode(EmulatorConfig::default(), CpuSetupMode::FlatLong64)?;
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut machine = Emulator::new_with_mode(EmulatorConfig::default(), CpuSetupMode::FlatLong64)?;
 
-// Where the mode setup's own structures end — long mode builds identity page
-// tables, and code written over them never runs.
-let code = CpuSetupMode::FlatLong64.first_free_physical_address();
+    // Where the mode setup's own structures end — long mode builds identity page
+    // tables, and code written over them never runs.
+    let code = CpuSetupMode::FlatLong64.first_free_physical_address();
 
-// The setup maps memory one to one, so the same number is where the code lies
-// and where RIP starts.
-machine.mem_write(BxPhyAddress::new(code), &[0x48, 0xC7, 0xC0, 0x2A, 0x00, 0x00, 0x00, 0xF4])?; // mov rax,42 ; hlt
-machine.reg_write(X86Reg::Rsp, 0x0010_0000);
-machine.emu_start(code, None, None, Some(16))?;
-assert_eq!(machine.reg_read(X86Reg::Rax), 42);
-# Ok::<(), Box<dyn std::error::Error>>(())
+    // The setup maps memory one to one, so the same number is where the code lies
+    // and where RIP starts.
+    machine.mem_write(
+        BxPhyAddress::new(code),
+        &[0x48, 0xC7, 0xC0, 0x2A, 0x00, 0x00, 0x00, 0xF4],
+    )?; // mov rax,42 ; hlt
+    machine.reg_write(X86Reg::Rsp, 0x0010_0000);
+    machine.emu_start(code, None, None, Some(16))?;
+    println!("RAX = {}", machine.reg_read(X86Reg::Rax)); // 42
+    Ok(())
+}
 ```
+
+</details>
 
 Physical and virtual addresses are different verbs, and different types: a
 `BxPhyAddress` is guest-physical, a `BxLinAddress` is linear (virtual), and
 one never stands in for the other:
 
+<details>
+<summary>Read physical and linear memory</summary>
+
 ```rust,no_run
-# use rusty_box::cpu::CpuSetupMode;
-# use rusty_box::emulator::{Emulator, EmulatorConfig};
 use rusty_box::config::{BxLinAddress, BxPhyAddress};
-# let mut machine = Emulator::new_with_mode(EmulatorConfig::default(), CpuSetupMode::FlatLong64)?;
-# let addr = CpuSetupMode::FlatLong64.first_free_physical_address();
-let physical = BxPhyAddress::new(addr);
-let linear = BxLinAddress::new(addr);
-let mut buf = [0u8; 4];
-machine.mem_read(physical, &mut buf)?;       // guest-physical
-machine.virt_read(linear, &mut buf)?;        // through the page tables
-let byte = machine.mem_read_u8(physical)?;   // one byte, physical
-let phys = machine.virt_to_phys(linear)?;    // walk without reading: a BxPhyAddress
-# let _ = (byte, phys);
-# Ok::<(), Box<dyn std::error::Error>>(())
+use rusty_box::cpu::CpuSetupMode;
+use rusty_box::emulator::{Emulator, EmulatorConfig};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut machine = Emulator::new_with_mode(EmulatorConfig::default(), CpuSetupMode::FlatLong64)?;
+    let addr = CpuSetupMode::FlatLong64.first_free_physical_address();
+    let physical = BxPhyAddress::new(addr);
+    let linear = BxLinAddress::new(addr);
+    let mut buf = [0u8; 4];
+    machine.mem_read(physical, &mut buf)?; // guest-physical
+    machine.virt_read(linear, &mut buf)?; // through the page tables
+    let byte = machine.mem_read_u8(physical)?; // one byte, physical
+    let phys = machine.virt_to_phys(linear)?; // walk without reading: a BxPhyAddress
+    println!("First byte {byte:#04x} at {phys:?}");
+    Ok(())
+}
 ```
+
+</details>
 
 Registers are named by one enum, and MSRs by index:
 
+<details>
+<summary>Inspect register aliases</summary>
+
 ```rust,no_run
-# use rusty_box::cpu::{CpuSetupMode, X86Reg};
-# use rusty_box::emulator::{Emulator, EmulatorConfig};
-# let mut machine = Emulator::new_with_mode(EmulatorConfig::default(), CpuSetupMode::FlatLong64)?;
-machine.reg_write(X86Reg::Rcx, 0x1234);
-assert_eq!(machine.reg_read(X86Reg::Rcx), 0x1234);
+use rusty_box::cpu::{CpuSetupMode, X86Reg};
+use rusty_box::emulator::{Emulator, EmulatorConfig};
 
-// Sub-registers address the part they name: Spl, Bpl, Sil and Dil are the low
-// bytes of RSP, RBP, RSI and RDI, not the high bytes of AX..DX.
-machine.reg_write(X86Reg::Sil, 0xAB);
-assert_eq!(machine.reg_read(X86Reg::Rsi) & 0xFF, 0xAB);
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut machine = Emulator::new_with_mode(EmulatorConfig::default(), CpuSetupMode::FlatLong64)?;
+    machine.reg_write(X86Reg::Rcx, 0x1234);
+    println!("RCX = {:#x}", machine.reg_read(X86Reg::Rcx));
 
-// The whole architectural state in one struct, for a snapshot of a moment.
-let state = machine.cpu_snapshot();
-println!("rip={:#x} after {} instructions", state.rip, state.icount);
+    // Sub-registers address the part they name: Spl, Bpl, Sil and Dil are the low
+    // bytes of RSP, RBP, RSI and RDI, not the high bytes of AX..DX.
+    machine.reg_write(X86Reg::Sil, 0xAB);
+    println!(
+        "Low byte of RSI = {:#x}",
+        machine.reg_read(X86Reg::Rsi) & 0xFF
+    );
 
-// MSRs by index. Both directions can refuse.
-let efer = machine.msr_read(0xC000_0080)?;
-machine.msr_write(0xC000_0080, efer)?;
-# Ok::<(), Box<dyn std::error::Error>>(())
+    // The whole architectural state in one struct, for a snapshot of a moment.
+    let state = machine.cpu_snapshot();
+    println!("rip={:#x} after {} instructions", state.rip, state.icount);
+
+    // MSRs by index. Both directions can refuse.
+    let efer = machine.msr_read(0xC000_0080)?;
+    machine.msr_write(0xC000_0080, efer)?;
+    Ok(())
+}
 ```
+
+</details>
 
 A debugger's view of any processor, read the way Bochs's debugger reads:
 page walks that set no accessed bit, and memory as the processor sees it —
 ROM, shadow RAM and device windows included, which `mem_read` (RAM only)
 does not show.
 
+<details>
+<summary>Decode the next instruction</summary>
+
 ```rust,no_run
-# use rusty_box::cpu::Fetched;
-# use rusty_box::emulator::{EmulatorConfig, MachineBuilder};
-# let mut machine = MachineBuilder::new(EmulatorConfig::default()).build()?;
-let mut cpu = machine.debug_cpu(0).expect("processor 0 always exists");
-let view = cpu.view();
-let code = view.segment_bases.cs + view.registers.rip;
-if let Some(physical) = cpu.dbg_xlate_linear2phy(code) {
-    let mut bytes = [0u8; 15];
-    if cpu.dbg_fetch_mem(physical, &mut bytes)? == Fetched::Valid {
-        println!("{:?}", view.code_size.decode(&bytes).map(|i| i.get_ia_opcode()));
+use rusty_box::cpu::Fetched;
+use rusty_box::emulator::{EmulatorConfig, MachineBuilder};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut machine = MachineBuilder::new(EmulatorConfig::default()).build()?;
+    let mut cpu = machine.debug_cpu(0).expect("processor 0 always exists");
+    let view = cpu.view();
+    let code = view.segment_bases.cs + view.registers.rip;
+    if let Some(physical) = cpu.dbg_xlate_linear2phy(code) {
+        let mut bytes = [0u8; 15];
+        if cpu.dbg_fetch_mem(physical, &mut bytes)? == Fetched::Valid {
+            println!(
+                "{:?}",
+                view.code_size.decode(&bytes).map(|i| i.get_ia_opcode())
+            );
+        }
     }
+    Ok(())
 }
-# Ok::<(), Box<dyn std::error::Error>>(())
 ```
+
+</details>
 
 A read of a device window is that device's read, with whatever it changes in
 the device, exactly as in Bochs.
@@ -481,46 +647,67 @@ its current VMCS holds, readable without resuming: its registers from the
 VMCS, and its addresses walked through its own page tables and its EPT, to
 the machine's memory (divergence D22; Bochs's debugger has no such view).
 
+<details>
+<summary>Read the current virtual guest state</summary>
+
 ```rust,no_run
-# use rusty_box::cpu::Fetched;
-# use rusty_box::emulator::{EmulatorConfig, MachineBuilder};
-# let mut machine = MachineBuilder::new(EmulatorConfig::default()).build()?;
-let mut cpu = machine.debug_cpu(0).expect("processor 0 always exists");
-if let Some(guest) = cpu.vmx_guest() {
-    println!("VMCS {:#x}: the guest stopped at {:#x}", guest.vmcs, guest.rip);
-    let code = guest.segment_bases.cs + guest.rip;
-    if let Some(physical) = cpu.dbg_xlate_vmx_guest_linear2phy(&guest, guest.cr3, code) {
-        let mut bytes = [0u8; 15];
-        if cpu.dbg_fetch_mem(physical, &mut bytes)? == Fetched::Valid {
-            println!("{:?}", guest.code_size.decode(&bytes).map(|i| i.get_ia_opcode()));
+use rusty_box::cpu::Fetched;
+use rusty_box::emulator::{EmulatorConfig, MachineBuilder};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut machine = MachineBuilder::new(EmulatorConfig::default()).build()?;
+    let mut cpu = machine.debug_cpu(0).expect("processor 0 always exists");
+    if let Some(guest) = cpu.vmx_guest() {
+        println!(
+            "VMCS {:#x}: the guest stopped at {:#x}",
+            guest.vmcs, guest.rip
+        );
+        let code = guest.segment_bases.cs + guest.rip;
+        if let Some(physical) = cpu.dbg_xlate_vmx_guest_linear2phy(&guest, guest.cr3, code) {
+            let mut bytes = [0u8; 15];
+            if cpu.dbg_fetch_mem(physical, &mut bytes)? == Fetched::Valid {
+                println!(
+                    "{:?}",
+                    guest.code_size.decode(&bytes).map(|i| i.get_ia_opcode())
+                );
+            }
         }
     }
+    Ok(())
 }
-# Ok::<(), Box<dyn std::error::Error>>(())
 ```
+
+</details>
 
 **Limits.** An MSR access the processor would not take is refused with
 `CpuError::MsrRefused`, whose `MsrRefusal` says why, so a host can tell the
 cases apart:
 
+<details>
+<summary>Handle a refused register write</summary>
+
 ```rust,no_run
-use rusty_box::cpu::{CpuError, MsrRefusal};
-# use rusty_box::cpu::CpuSetupMode;
-# use rusty_box::emulator::{Emulator, EmulatorConfig};
-# let mut machine = Emulator::new_with_mode(EmulatorConfig::default(), CpuSetupMode::FlatLong64)?;
-match machine.msr_write(0xC000_0082, 0x8000_0000_0000_0000) {
-    Ok(()) => {}
-    Err(rusty_box::Error::Cpu(CpuError::MsrRefused { msr, reason })) => match reason {
-        MsrRefusal::Absent => println!("{msr:#x}: this CPU model has no such MSR"),
-        MsrRefusal::NotCarried => println!("{msr:#x}: exists, but this API does not write it"),
-        MsrRefusal::ReadOnly => println!("{msr:#x}: read-only"),
-        MsrRefusal::InvalidValue => println!("{msr:#x}: the guest's WRMSR would #GP"),
-        MsrRefusal::WriteIgnored => println!("{msr:#x}: the processor would ignore it"),
-    },
-    Err(other) => return Err(other.into()),
+use rusty_box::cpu::{CpuError, CpuSetupMode, MsrRefusal};
+use rusty_box::emulator::{Emulator, EmulatorConfig};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut machine = Emulator::new_with_mode(EmulatorConfig::default(), CpuSetupMode::FlatLong64)?;
+    match machine.msr_write(0xC000_0082, 0x8000_0000_0000_0000) {
+        Ok(()) => {}
+        Err(rusty_box::Error::Cpu(CpuError::MsrRefused { msr, reason })) => match reason {
+            MsrRefusal::Absent => println!("{msr:#x}: this CPU model has no such MSR"),
+            MsrRefusal::NotCarried => println!("{msr:#x}: exists, but this API does not write it"),
+            MsrRefusal::ReadOnly => println!("{msr:#x}: read-only"),
+            MsrRefusal::InvalidValue => println!("{msr:#x}: the guest's WRMSR would #GP"),
+            MsrRefusal::WriteIgnored => println!("{msr:#x}: the processor would ignore it"),
+        },
+        Err(other) => return Err(other.into()),
+    }
+    Ok(())
 }
-# Ok::<(), Box<dyn std::error::Error>>(())
 ```
+
+</details>
 
 `Absent` is the answer the guest gets too — a fault rather than a zero.
 `InvalidValue` covers a reserved bit and an address that is not canonical.
@@ -530,18 +717,26 @@ because a host cannot see "ignored" any other way.
 
 An exit address ends a run before its budget does:
 
+<details>
+<summary>Stop at an exit address</summary>
+
 ```rust,no_run
-# use rusty_box::config::BxPhyAddress;
-# use rusty_box::cpu::{CpuSetupMode, X86Reg};
-# use rusty_box::emulator::{Emulator, EmulatorConfig};
-# let mut machine = Emulator::new_with_mode(EmulatorConfig::default(), CpuSetupMode::FlatLong64)?;
-# let code = CpuSetupMode::FlatLong64.first_free_physical_address();
-# machine.mem_write(BxPhyAddress::new(code), &[0x90, 0x90, 0x90, 0x90, 0xF4])?;
-machine.set_exits(&[code + 2]);
-machine.emu_start(code, None, None, Some(64))?;
-assert_eq!(machine.reg_read(X86Reg::Rip), code + 2);
-# Ok::<(), Box<dyn std::error::Error>>(())
+use rusty_box::config::BxPhyAddress;
+use rusty_box::cpu::{CpuSetupMode, X86Reg};
+use rusty_box::emulator::{Emulator, EmulatorConfig};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut machine = Emulator::new_with_mode(EmulatorConfig::default(), CpuSetupMode::FlatLong64)?;
+    let code = CpuSetupMode::FlatLong64.first_free_physical_address();
+    machine.mem_write(BxPhyAddress::new(code), &[0x90, 0x90, 0x90, 0x90, 0xF4])?;
+    machine.set_exits(&[code + 2]);
+    machine.emu_start(code, None, None, Some(64))?;
+    println!("Stopped at {:#x}", machine.reg_read(X86Reg::Rip)); // code + 2
+    Ok(())
+}
 ```
+
+</details>
 
 ---
 
@@ -551,6 +746,9 @@ assert_eq!(machine.reg_read(X86Reg::Rip), code + 2);
 
 An observer is a type, not a callback list: it rides along in the machine's own
 type, so a machine that observes nothing pays nothing.
+
+<details>
+<summary>Count executed instructions</summary>
 
 ```rust,no_run
 use rusty_box::cpu::{CpuSetupMode, Instruction, Instrumentation};
@@ -567,17 +765,24 @@ impl Instrumentation for Counter {
     }
 }
 
-let mut machine = Emulator::<Counter>::new_with_mode_and_instrumentation(
-    EmulatorConfig::default(),
-    CpuSetupMode::FlatLong64,
-    Counter::default(),
-)?;
-# let code = CpuSetupMode::FlatLong64.first_free_physical_address();
-# machine.mem_write(rusty_box::config::BxPhyAddress::new(code), &[0x90, 0x90, 0x90, 0xF4])?;
-machine.emu_start(code, None, None, Some(8))?;
-println!("{} instructions", machine.instrumentation().executed);
-# Ok::<(), Box<dyn std::error::Error>>(())
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut machine = Emulator::<Counter>::new_with_mode_and_instrumentation(
+        EmulatorConfig::default(),
+        CpuSetupMode::FlatLong64,
+        Counter::default(),
+    )?;
+    let code = CpuSetupMode::FlatLong64.first_free_physical_address();
+    machine.mem_write(
+        rusty_box::config::BxPhyAddress::new(code),
+        &[0x90, 0x90, 0x90, 0xF4],
+    )?;
+    machine.emu_start(code, None, None, Some(8))?;
+    println!("{} instructions", machine.instrumentation().executed);
+    Ok(())
+}
 ```
+
+</details>
 
 The trait's hooks come in families, and every one has a do-nothing default:
 
@@ -606,20 +811,29 @@ processors: an SMP machine takes a factory that mints one each
 A snapshot is the whole machine — processors, memory and devices — written to
 any `Write` and read back from any `Read`.
 
-```rust,no_run
-# use rusty_box::cpu::X86Reg;
-# use rusty_box::emulator::{EmulatorConfig, MachineBuilder};
-# let bios = vec![0xF4u8; 0x10000];
-# let mut machine = MachineBuilder::new(EmulatorConfig::default()).bios(&bios).build()?;
-let mut saved = Vec::new();
-machine.save_snapshot(&mut saved)?;
-std::fs::write("machine.snap", &saved)?;
+<details>
+<summary>Save and restore an image</summary>
 
-// Later, into a machine built from the same configuration.
-let image = std::fs::read("machine.snap")?;
-machine.restore_snapshot(&mut std::io::Cursor::new(&image))?;
-# Ok::<(), Box<dyn std::error::Error>>(())
+```rust,no_run
+use rusty_box::emulator::{EmulatorConfig, MachineBuilder};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let bios = vec![0xF4u8; 0x10000];
+    let mut machine = MachineBuilder::new(EmulatorConfig::default())
+        .bios(&bios)
+        .build()?;
+    let mut saved = Vec::new();
+    machine.save_snapshot(&mut saved)?;
+    std::fs::write("machine.snap", &saved)?;
+
+    // Later, into a machine built from the same configuration.
+    let image = std::fs::read("machine.snap")?;
+    machine.restore_snapshot(&mut std::io::Cursor::new(&image))?;
+    Ok(())
+}
 ```
+
+</details>
 
 **Limits.** A snapshot needs a machine that went through hardware
 initialisation: a CPU-only machine has no devices to serialise and says so
@@ -635,6 +849,9 @@ Snapshots are the interpreter's.
 
 On Windows, `rusty_box_whp_engine` runs the guest on the host processor.
 `FastMachine` owns the threads: one per processor plus a device thread.
+
+<details>
+<summary>Use the Windows engine</summary>
 
 ```rust,ignore
 use rusty_box::cpu::X86Reg;
@@ -654,6 +871,8 @@ fast.resume()?;
 fast.pause()?;
 let rip = fast.with_machine(|machine| machine.reg_read(X86Reg::Rip))?;
 ```
+
+</details>
 
 `with_machine` refuses rather than lying:
 
@@ -702,9 +921,8 @@ launcher — power the VM on before a guest console exists.
 
 ## Where to look next
 
-- [rusty_box/examples/README.md](../rusty_box/examples/README.md) — runnable
-  programs, including a full Alpine boot.
-- `rusty_box/tests/api_examples.rs` — the public API exercised the way a
-  caller writes it, with assertions.
-- [bochs-parity-divergences.md](bochs-parity-divergences.md) — where this
-  emulator deliberately differs from Bochs, and what a guest can observe.
+[PC boot recipes and flags](../rusty_box/examples/README.md) · [Publish device events](events.md) · [Bochs compatibility](bochs-parity-divergences.md)
+
+To compile the software PC examples in this page, run
+`cargo test --locked -p rusty_box --no-default-features --features std --doc`.
+The Windows hypervisor excerpt requires its own engine crate and is excluded.
