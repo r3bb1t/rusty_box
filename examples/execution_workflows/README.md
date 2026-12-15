@@ -4,7 +4,7 @@ This is a standalone downstream Cargo workspace. Its lockfile pins the example d
 
 ## Lend custom RAM to the x86 interpreter
 
-Run `external_ram --direct` for a downstream provider that owns separate code, data, and stack allocations. The guest uses all three and the caller verifies its stores after the session ends. The provider constructs a `DirectMemory` map by lending the existing slices and one stamp per 4 KiB page. [Direct memory contract](../../rusty_box/examples/README.md#run-code-with-your-own-ram)
+Run `external_ram --direct` for a downstream provider that owns separate code, data, and stack allocations. The guest uses all three and the caller verifies its stores after the session ends. The provider constructs a `DirectMemory` map by lending the existing slices and one stamp per 4 KiB page. [Direct memory contract](../../rusty_box/README.md#run-code-with-your-own-ram)
 
 Run `external_ram` without arguments to see indirect data RAM implemented with two independent byte lanes. A real paged x86 workload writes and reads those bytes through `MemorySession`. The demonstration replaces warm direct backing, checks that a host code write invalidates a cached instruction, reads across two provider pages, and verifies that instruction fetch requires direct backing.
 
@@ -146,7 +146,7 @@ It sends the PID, mappings and initial registers over COM1. The
 [host observer](src/linux/semantic.rs) checks EIP and ESP at a breakpoint
 on the reported user entry and records the live CR3. This assumes one CPU
 and a program that starts at `AT_ENTRY`. A dynamic loader can start elsewhere.
-The [typed event workflow](../../docs/events.md) uses the serial report directly.
+[Handle reports during execution](#handle-reports-during-execution) shows the serial event path. The [extractor guide](../../docs/events.md#extract-data-on-demand) explains when additional information is prepared.
 
 ## Run the LibAFL fixture
 

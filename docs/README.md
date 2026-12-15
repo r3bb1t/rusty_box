@@ -1,69 +1,136 @@
-# Embed Rusty Box
+# Run guest instructions from Rust
 
-## Run two guest programs
+[Home](../README.md) · **1. Run code** → [2. Handle device writes](events.md) → [3. Connect Arm boards](aarch64-composable-machines.md)
 
-Choose one column. Each link opens a complete program with its run command on the first line.
-The interpreter runs both programs on your host. You don't need a cross-compiler, firmware or disk.
+Your Rust program is the **host**. The instructions it gives the emulator are the **guest**.
+Here the host puts `39` in a register, the guest adds `3`, and the host reads `42`.
 
-| Start here | x86 | Arm (AArch64) |
-| --- | --- | --- |
-| 1. Put a result in your own RAM | [borrowed_memory](../rusty_box/examples/borrowed_memory.rs) | [aarch64_borrowed_memory](../rusty_box_aarch64/examples/aarch64_borrowed_memory.rs) |
-| 2. React to writes during execution | [observe_device](../rusty_box/examples/observe_device.rs) | [aarch64_observe_device](../rusty_box_aarch64/examples/aarch64_observe_device.rs) |
+Pick [x86](#x86) or [Arm](#arm). Each section contains a complete program.
+Both run on your usual development machine with stable Rust.
 
-### 1. Start with RAM
+## Create the project
 
-The host lends a byte array to the emulator and puts `39` in a CPU register.
-The guest adds `3` and stores the result. After the loan ends, Rust reads `42` from the original array.
-Change `39` to `10` and run again. Both the register and the array should contain `13`.
-
-| | x86 | AArch64 |
-| --- | --- | --- |
-| Code runs in | `MemorySession` with `FlatMemory` | `Aarch64Machine` with only `Ram` |
-| Guest writes | `EAX` to address `0x2000` | `W0` to the address in `X1`, here `0x100` |
-| Why it returns | The guest executes `hlt` | The two-instruction budget runs out |
-
-### 2. Map an LED register
-
-In the second program, address `0x90000` controls an LED. The CPU still executes ordinary stores and loads.
-The board sends accesses at that address to Rust methods on `Led`. This is **memory-mapped I/O** (MMIO).
-
-1. The guest stores `25`. The device saves the brightness and returns `Some(BrightnessSet(25))`.
-2. The emulator calls `show` immediately. The app counts writes separately from the brightness stored in the device.
-3. The guest stores `80` and then reads the LED. The host prints the register after the run returns.
-
-```text
-Write 1 set brightness to 25
-Write 2 set brightness to 80
-Guest read 80
-```
-
-Try returning `None` after saving the brightness in `Led::write`. The first two lines disappear. The guest still reads `80`.
-
-[How to implement a device and attach handlers](events.md) · [Connect two Arm boards](aarch64-composable-machines.md)
-
-## Use your own project
-
-Create a Cargo binary next to this checkout. Copy one linked file into `src/main.rs`.
-From that new project, run **one** of these commands to add its dependency, then run `cargo run`.
+Start in the directory that contains the `rusty_box` checkout. If you already have this
+branch locally, skip the clone. The new project lives alongside the checkout.
 
 ```sh
-# x86
-cargo add --path ../rusty_box/rusty_box --no-default-features --features std
+git clone --branch refactor/redesign-apis-v2 https://github.com/r3bb1t/rusty_box.git
+cargo new --bin first-guest
+cd first-guest
+```
 
-# Arm
+## x86
+
+Use `CpuEmulator` when you want a processor with its own RAM. The `std` feature
+includes the allocator. Disabling default features leaves the graphical frontend out.
+
+```sh
+cargo add --path ../rusty_box/rusty_box --no-default-features --features std
+```
+
+Replace `src/main.rs` with the following program and run `cargo run`.
+
+```rust
+use rusty_box::config::BxPhyAddress;
+use rusty_box::cpu::CpuEmulator;
+use rusty_box::cpu::registers::EAX;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut cpu = CpuEmulator::builder().ram(0x3000).entry(0x1000).build()?;
+    let code = [
+        0x83, 0xC0, 3, // add eax, 3
+        0xF4,          // hlt
+    ];
+    cpu.memory().write_phys(BxPhyAddress::new(0x1000), &code)?;
+    cpu.regs().write(EAX, 39);
+
+    let run = cpu.run(8);
+    println!("EAX = {}, stop = {:?}", cpu.regs().read(EAX), run.stop);
+    Ok(())
+}
+```
+
+```text
+EAX = 42, stop = Inactive(Halted)
+```
+
+The default entry mode is 32-bit protected mode with a flat address space.
+`entry(0x1000)` tells the CPU where to fetch. `write_phys` puts the bytes at that
+address. The budget of eight limits work. The guest stops early because it executes `hlt`.
+
+**Try it.** Change `run(8)` to `run(1)`. The result is already 42, but the stop is
+`Budget`. A second `run(1)` executes the pending `hlt`. Registers and RAM survive both calls.
+
+[Next, attach a device](events.md) · [Borrow RAM or handle CPU stops](../rusty_box/README.md)
+
+## Arm
+
+Use `Aarch64Machine` with a RAM-only board. The `custom-board` feature provides the
+checked address map. This example uses a Cortex-A57 without virtualization (`NoEl2`).
+
+```sh
 cargo add --path ../rusty_box/rusty_box_aarch64 --features custom-board
 ```
 
+Replace `src/main.rs` with the following program and run `cargo run`.
+
+```rust
+use rusty_box_aarch64::board::address_space::{AddressSpace, Ram};
+use rusty_box_aarch64::{
+    Aarch64Machine, ClockHz, Cpu, CpuConfig, CpuModel, NoEl2, PhysAddr, Reg, RunBudget,
+};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut bytes = [0; 4096];
+    let add = 0x1100_0C00u32; // add w0, w0, #3
+    bytes[..4].copy_from_slice(&add.to_le_bytes());
+    let ram = Ram::new(PhysAddr::new(0), &mut bytes)?;
+    let board = AddressSpace::new(ram, None, ()).map_err(|error| error.reason)?;
+
+    let config = CpuConfig {
+        ips: ClockHz::new(1_000_000).ok_or("invalid clock rate")?,
+        reset_pc: 0,
+    };
+    let cpu = Cpu::<NoEl2>::new(CpuModel::CortexA57, config);
+    let mut machine = Aarch64Machine::new(cpu, board);
+    machine.reg_write(Reg::X0, 39);
+
+    let run = machine.step(RunBudget::Instructions(1))?;
+    println!("X0 = {}, stop = {:?}", machine.reg_read(Reg::X0), run.stop);
+    Ok(())
+}
+```
+
+```text
+X0 = 42, stop = BudgetExhausted
+```
+
+`Ram` borrows the array starting at guest address zero. `None` leaves out ROM and `()`
+leaves out peripherals. `reset_pc` points to the first four bytes. The guest writes
+`W0`, the low 32 bits of `X0`, clearing the upper bits. The budget ends after that instruction.
+
+**Try it.** Copy the same instruction into `bytes[4..8]` before creating `Ram` and
+change the budget to two instructions. The guest adds twice and returns `45`.
+
+[Next, attach a device](events.md) · [Choose an Arm machine](../rusty_box_aarch64/README.md)
+
 ## Choose memory
 
-| Guest | What you have | What to use |
+| What you want to supply | x86 | Arm |
 | --- | --- | --- |
-| AArch64 | Borrowed RAM, optional ROM and devices | [`AddressSpace`](../rusty_box_aarch64/src/board/address_space.rs) with `custom-board` |
-| AArch64 | A Linux kernel or UEFI firmware | [`MachineBuilder` for virt](aarch64-automation.md) |
-| x86 | Let the CPU allocate contiguous RAM | [`CpuEmulator`](../rusty_box/examples/owned_memory.rs) with `alloc` |
-| x86 | One slice, contiguous or scattered | [`FlatMemory`](../rusty_box/src/memory/flat.rs) or [`MappedMemory`](../rusty_box/src/memory/mapped.rs) |
-| x86 | Separate slices for code, data and stack | [`DirectMemory`](../rusty_box/src/memory/direct.rs) |
-| x86 | Data stored behind callbacks | [`IndirectRam`](../rusty_box/src/memory/indirect.rs) on a borrowed map |
-| x86 | A complete PC | [`MachineBuilder` for the PC](automation.md) |
+| One writable slice | `MemorySession` with `FlatMemory` | `AddressSpace` with `Ram` |
+| Separate ranges | `MappedMemory` for one allocation or `DirectMemory` for several | One RAM bank, optional ROM and mapped devices |
+| Custom storage | `IndirectRam` for data callbacks | `PhysBus` for a custom physical bus |
+| A kernel or firmware | [PC builder](automation.md) | [virt builder](aarch64-automation.md) |
 
-[Examples](../examples/README.md) · [x86 memory and resume rules](../rusty_box/examples/README.md) · [Arm board rules](aarch64-composable-machines.md) · [Safety](safety-doctrine.md)
+## Local API reference
+
+From the repository root, build both crates' documentation.
+
+```sh
+cargo doc --locked --no-deps -p rusty_box -p rusty_box_aarch64 --no-default-features \
+  --features rusty_box/std,rusty_box_aarch64/custom-board
+```
+
+Open `target/doc/rusty_box/index.html` or `target/doc/rusty_box_aarch64/index.html`.
+For an executable you can run directly from the checkout, see the [example catalog](../examples/README.md).

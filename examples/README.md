@@ -1,36 +1,84 @@
-# Runnable examples
+# Run the examples
 
-Start from the workspace root. Each file below contains its own guest code, device logic where needed, and run command. [Walk through the first two programs](../docs/README.md).
+Run these commands from the repository root with stable Rust. All the examples
+on this page include their own guest instructions. You can run them in any order.
 
-## Arm (AArch64)
+For a step-by-step explanation start with [your first program](../docs/README.md) or
+[handling device writes](../docs/events.md).
+
+## Arm
+
+**Lend a page of RAM.** Both the guest's register and the host's byte array contain 42.
 
 ```sh
 cargo run --locked -p rusty_box_aarch64 --features custom-board --example aarch64_borrowed_memory
 ```
 
-| Example | What you will see |
-| --- | --- |
-| [aarch64_borrowed_memory](../rusty_box_aarch64/examples/aarch64_borrowed_memory.rs) | The CPU writes 42 into your RAM. |
-| [aarch64_observe_device](../rusty_box_aarch64/examples/aarch64_observe_device.rs) | Two stores call a brightness handler. A load reads 80 back. |
+**Observe an LED.** Two stores update the brightness to 25 and 80. The guest reads back 80.
+
+```sh
+cargo run --locked -p rusty_box_aarch64 --features custom-board --example aarch64_observe_device
+```
+
+**Connect two controllers.** A timed interrupt wakes the first guest. The second
+guest writes 95 to its output after receiving one frame. [How the link works](../docs/aarch64-composable-machines.md)
+
+```sh
+cargo run --locked -p rusty_box_embedded_controller
+```
 
 ## x86
+
+**Lend a slice of RAM.** After `hlt`, read 42 from the original slice at `0x2000`.
 
 ```sh
 cargo run --locked -p rusty_box --no-default-features --features std --example borrowed_memory
 ```
 
-| Example | What you will see |
-| --- | --- |
-| [borrowed_memory](../rusty_box/examples/borrowed_memory.rs) | The CPU writes 42 into your RAM. |
-| [observe_device](../rusty_box/examples/observe_device.rs) | Two stores call a brightness handler. A load reads 80 back. |
-| [owned_memory](../rusty_box/examples/owned_memory.rs) | Step through a guest function and service port output. |
-| [observe_execution](../rusty_box/examples/observe_execution.rs) | A hook reports three branches before the run returns. |
-| [observe_dma](../rusty_box/examples/observe_dma.rs) | A device writes four bytes to guest RAM and signals an interrupt. |
-| [hardware_topology](../rusty_box/examples/hardware_topology.rs) | Set two dials, stop on the second write and resume to read both. |
-| [recover_topology](../rusty_box/examples/recover_topology.rs) | Resolve a conflict between two doorbells sharing an interrupt line. |
+**Observe an LED.** Watch the same writes and final read as on Arm.
 
-## Larger programs
+```sh
+cargo run --locked -p rusty_box --no-default-features --features std --example observe_device
+```
 
-- [Two Arm controllers](../docs/aarch64-composable-machines.md) include their own firmware. Run `cargo run --locked -p rusty_box_embedded_controller`.
-- [Boot Arm virt](../rusty_box_aarch64/README.md#boot-uefi-or-linux) or [boot an x86 PC](../rusty_box/examples/boot.md) with your own guest images.
-- [Linux observation on x86](execution_workflows/README.md#linux-observation) requires a kernel and test programs. [Linux i386 user mode](../rusty_box_linux_user/README.md) runs a limited set of static binaries without a kernel.
+**Step through a function.** Change a register between calls and service a port write of 23.
+
+```sh
+cargo run --locked -p rusty_box --no-default-features --features std --example owned_memory
+```
+
+**Trace control flow.** A branch hook reports two repeats and one exit before the run returns.
+
+```sh
+cargo run --locked -p rusty_box --no-default-features --features std --example observe_execution
+```
+
+**Transfer data into RAM.** A peripheral writes four bytes using DMA. The app observes
+the transfer, a local handler clears the interrupt and the guest reads `0x04030201`.
+
+```sh
+cargo run --locked -p rusty_box --no-default-features --features std --example observe_dma
+```
+
+**Map two dials.** Stop on the second store, resume and read the values 42 and 17.
+
+```sh
+cargo run --locked -p rusty_box --no-default-features --features std --example hardware_topology
+```
+
+**Recover from a wiring conflict.** The host moves the second doorbell from interrupt
+line 5 to 10. Both doorbells still ring.
+
+```sh
+cargo run --locked -p rusty_box --no-default-features --features std --example recover_topology
+```
+
+## Find the source
+
+Each `--example` name is the filename without `.rs` in [the x86 directory](../rusty_box/examples/)
+or [the Arm directory](../rusty_box_aarch64/examples/). [The connected controllers](embedded_controller/)
+form one Cargo package containing the board and its firmware.
+
+## Programs that need guest files
+
+[Boot Arm virt](../rusty_box_aarch64/README.md#boot-uefi-or-linux) · [Boot a PC](../rusty_box/examples/README.md) · [Observe Linux on x86](execution_workflows/README.md#linux-observation) · [Run a static i386 program](../rusty_box_linux_user/README.md)

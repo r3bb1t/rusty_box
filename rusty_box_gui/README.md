@@ -1,20 +1,24 @@
-# rusty_box_gui
+# Rusty Box Workstation reference
 
-`rusty_box_gui` is the Rusty Box launcher for people who want to run a VM rather than program against the library. One crate has two front ends:
+[Start your first VM](../docs/getting-started.md) · [Embed a CPU in Rust](../docs/README.md)
 
-- **Desktop (native).** Typed CLI flags are merged over an optional TOML file and validated. The guest then runs on either the software interpreter or the Windows Hypervisor Platform. The default front end is a VMware-style egui shell, "Rusty Box Workstation". `terminal` and `headless` display backends are also available.
-- **Browser (`wasm32`).** The same egui pages run over `eframe::WebRunner`, behind a menu bar and toolbar of their own, with no host filesystem access.
+Use this page for launcher settings, file locations, controls and platform differences.
 
-The shell borrows VMware's layout for familiarity. It is not VMware, and Rusty Box's own constraints still apply.
-
-[docs/getting-started.md](../docs/getting-started.md) walks through the config file and the panels at more length. Its [Running guests](../docs/getting-started.md#running-guests) section gives the settings for each guest known to run: Windows XP, Alpine Linux, Ubuntu Server, and the Windows 10 and Windows 7 installers.
+| Task | Reference |
+| --- | --- |
+| Create or reopen a machine | [Desktop library](#desktop) · [Arm controls](#arm-vms) · [Several VMs](#several-vms-at-once) |
+| Pick PC settings | [Recorded boots](#recorded-pc-boots) · [Engines](#execution-engines) · [CPU capabilities](#cpu-capabilities) · [Timing](#pc-timing-and-topology) |
+| Attach storage | [Disk images](#disk-images) · [Arm hard disks](#arm-vms) |
+| Run elsewhere | [Android](#android) · [Browser](#browser) · [Headless](#headless-run) |
+| Automate startup | [PC settings](#pc-configuration-keys) · [Arm settings](#arm-configuration-keys) · [Command-line flags](#command-line-flags) · [Validation](#resolution-and-validation) |
+| Embed the launcher | [Cargo features](#cargo-features) · [Public API](#public-api) · [Automation](#automation) |
 
 ## Before you start
 
-- **ROMs.** You need a Bochs BIOS ROM, and optionally a VGA BIOS ROM. Neither is in this repository. The in-tree tools expect a Bochs source checkout at `cpp_orig/` (gitignored), which provides `cpp_orig/bochs/bochs/bios/BIOS-bochs-latest` and `cpp_orig/bochs/bochs/bios/VGABIOS-lgpl/VGABIOS-lgpl-latest.bin`. `.github/workflows/ci.yml` downloads the same two files from the Bochs repository. The desktop build takes any path. The browser build embeds exactly these two files at compile time.
-- **Boot media.** You need an ISO for the CD-ROM or a raw flat disk image. The launcher can also create a blank disk for you (see [Disk images](#disk-images)). For a first VM, the Alpine Linux Virtual ISO, `alpine-virt-3.24.1-x86_64.iso`, is the one the examples below use; download it from [Alpine](https://alpinelinux.org/downloads/).
-- **Settings.** A new VM starts at 32 MiB of guest memory and an IPS target of 4,000,000, and no guest is recorded booting at those values. Alpine uses 256 MiB and 300,000,000; the other guests' settings are in [Running guests](../docs/getting-started.md#running-guests).
-- **Release builds.** A debug build of the emulator is too slow to be usable, so every command below passes `--release`.
+Desktop Workstation supports [x86 PCs](../docs/getting-started.md#start-an-x86-pc)
+and [Arm virt](../docs/getting-started.md#start-an-arm-vm). PC guests require
+a system BIOS. Arm guests can use the built-in UEFI firmware or boot a Linux kernel directly.
+Choose media built for the guest architecture. Use a release build for guest boot.
 
 ## Desktop
 
@@ -22,32 +26,46 @@ The shell borrows VMware's layout for familiarity. It is not VMware, and Rusty B
 cargo run --release -p rusty_box_gui
 ```
 
-The shell opens on its **VM library**: every VM is one TOML file in a per-user folder — `%APPDATA%\rusty_box\vms` on Windows, `~/Library/Application Support/rusty_box/vms` on macOS, `$XDG_DATA_HOME/rusty_box/vms` (by default `~/.local/share/rusty_box/vms`) elsewhere — and every VM file there is listed at every launch, ordered by file name without regard to case. The shell reopens on the VM it showed last. An edit is saved to the VM's file when it ends — when the field it is typed in loses focus or the drag ends — and at once when you switch VMs, add a VM, keep one, power on, or the window goes behind another or closes.
+The sidebar lists the VMs in your library. Each entry is one TOML file.
+Select a VM to reopen it. The launcher remembers the last selection.
 
-Apart from the library and, on a first run, a `rusty_box.toml` beside the executable, nothing is read unless the command line names it. A `rusty_box.toml` in the working directory or its parent is **not** picked up: a file dropped there could decide what the launcher boots and which file a disk creation overwrites.
+| Host | Library location |
+| --- | --- |
+| Windows | `%APPDATA%\rusty_box\vms` |
+| macOS | `~/Library/Application Support/rusty_box/vms` |
+| Linux | `$XDG_DATA_HOME/rusty_box/vms`, usually `~/.local/share/rusty_box/vms` |
 
-- `--config PATH` (or `-f PATH`) loads that file. Together with any other flag that describes a machine (`--bios`, `--cdrom`, `--memory-mib`, …), it becomes a **temporary VM** at the top of the list, marked "(unsaved)" and selected, named after the file's stem, or "Command line" when flags alone described it. Its edits are not saved anywhere until **Keep in library** on its Summary page adds it to the library. The one exception is a `--config` file that is already one of the library's VM files — the same file, however its path is spelled — with nothing else on the command line changing it: no machine flag, and none of `--engine`, `--cpu-capabilities` or `--log-level`. The shell then opens on that library VM itself, selected and remembered for the next launch, with no temporary copy. With an override such as `--memory-mib 64` beside it, the file opens as a temporary VM as above, so the override is never written back to the file.
-- `--no-config` is accepted for existing scripts; nothing is loaded implicitly, so it changes nothing.
-- `--engine`, `--cpu-capabilities` and `--log-level` are each one VM's own setting, so alone, with no machine to apply to, they are refused (see [Command-line flags](#command-line-flags)). `--display egui` alone opens the library.
-- On a first run, with an empty library, a `rusty_box.toml` beside the executable is imported as the first VM, with its paths resolved against the executable's folder. The GUI Artifacts downloads ship one that points at their bundled ROMs. When that file cannot be imported, the shell opens with a warning saying so (`The VM bundled in <folder> was not imported: <error>`); when the library folder cannot be read, it opens with only the command line's VM, or a blank VM, and that error as a notice (`failed to read the VM library <folder>: <error>`).
-- When no folder can be found for the library, the launch is refused with a message naming the environment the folder is found from, each variable counting only when it is an absolute path: `APPDATA` on Windows, `HOME` on macOS, `XDG_DATA_HOME` or else `HOME` elsewhere. On Windows it reads ``found no folder for the VM library: it is kept in `%APPDATA%\rusty_box\vms`, and the `APPDATA` environment variable is unset or not an absolute path``.
-- With nothing to show, the shell opens on a blank temporary **New VM**; set its BIOS path under Hardware › Display. A VM with no BIOS path, or with no hard disk or CD/DVD attached — the blank New VM, the first VM of a phone, a bundled VM that names only its ROMs — can still be renamed, edited, copied with `+` and kept in the library; it is only powering it on that needs both. Power-on then refuses and names what is missing: `Set a BIOS path under Hardware › Display before powering on.`, `Attach a hard disk or CD/DVD before powering on.`, or `Set a BIOS path under Hardware › Display and attach a hard disk or CD/DVD before powering on.` A `terminal` or `headless` run without a BIOS exits with `BIOS path is required; pass --bios PATH, set rom.bios in the VM file, or set the BIOS path under Hardware › Display`.
-- VM file names are the VM's name reduced to lower-case ASCII letters, digits and `-` (`Alpine Linux 3.24` → `alpine-linux-3-24.toml`), at most 64 characters, never a Windows device name, and made unique with `-2`, `-3`, … when the name is taken. Renaming a VM keeps its file.
-- A file in the folder that does not load is listed under **Could not load** in the sidebar, with its error as a tooltip and a Delete button, which asks for confirmation.
+Library edits save when the edit ends, the VM changes, the window loses focus
+or closes, or you start the guest. **Summary** shows the file and save status.
+A temporary VM stays unsaved until you choose **Keep in library**.
 
-Everything can also be given as flags. This is the Alpine Linux recipe:
+| How you start | What opens |
+| --- | --- |
+| No machine options | The library. On first launch the app tries to import `rusty_box.toml` next to the executable. An empty library opens **New VM**. |
+| `--config` with a library file alone | That saved VM. |
+| `--config` with an external file, a machine override or both | A temporary VM. The original file stays unchanged. |
+| Machine flags alone | A temporary VM named **Command line**. |
 
-```powershell
-cargo run --release -p rusty_box_gui -- `
-  --no-config `
-  --display egui `
-  --bios C:/path/BIOS-bochs-latest `
-  --vga-bios C:/path/VGABIOS-lgpl-latest.bin `
-  --cdrom C:/path/alpine-virt-3.24.1-x86_64.iso `
-  --boot cdrom `
-  --memory-mib 256 `
-  --ips 300000000
-```
+The app never searches the current directory or its parents for settings.
+Use `--config PATH` to open a specific file. `--no-config` remains available
+for existing scripts. Specify a machine when using `--engine`,
+`--cpu-capabilities` or `--log-level`.
+
+**Renaming.** A generated file name follows the VM name. Renaming a VM to
+`Alpine Linux 3.24` creates the name `alpine-linux-3-24.toml`, with a suffix
+such as `-2` if needed. Use **Summary → Rename file…** to choose a permanent
+file name independent of the display name. The editor previews the result.
+
+<details>
+<summary>Missing library or invalid files</summary>
+
+Environment paths must be absolute. Set `APPDATA` on Windows, `HOME` on macOS
+or `XDG_DATA_HOME` or `HOME` on Linux. An unreadable folder leaves the app
+with the command-line VM or a blank one and a warning. A file that fails to
+parse appears under **Could not load**. Hover to see the error. Correct the
+file before relaunching, or use **Delete** to remove it after confirmation.
+
+</details>
 
 ### The shell
 
@@ -62,7 +80,7 @@ The egui shell runs `eframe` on the main thread and a launcher thread, which sta
 - **Status strip** along the bottom. It shows the state, the engine, the memory and CPU count, and the measured instruction rate (`--- IPS` when none is published). While the VM runs or starts, the engine is the one its run uses (see [Several VMs at once](#several-vms-at-once)). It adds `Restart queued` while a restart is pending.
 - **Page.** Startup and runtime errors appear as notices at the top of the page.
 
-The pages:
+The page controls depend on the machine. The following hardware settings apply to a PC.
 
 - **Summary** shows the state and engine and the VM's name, which you can edit here. It lists the memory, processors, boot order, CD/DVD and disk. Its tiles are `Power On VM`, `New Hard Disk` (opens the new-disk sheet under Hardware › Hard Disk) and `Hardware Settings`. A library VM has `Delete VM`; the temporary VM has `Keep in library` and `Discard`. `Delete VM` and `Discard` ask first (`Delete <name>?` / `Discard <name>?`) and work only while the VM is stopped and another VM remains; deleting removes the VM's file, and the disk images it uses are kept. A caption says where the VM is kept: `Saved automatically to <path>`, `Saving to <path> when the edit ends`, or `Not saved: the last write to <path> failed. It is tried again at the next change, selection or power-on.`; for the temporary VM it reads `Temporary VM. Not saved until it is kept in the library.`
 - **Console** shows the guest's display, or `This VM is powered off`, or, while a startup disk is being created, a spinner and a notice naming the image. The serial pane below it, headed `Serial Console`, shows what the guest writes to its first serial port (COM1 on a PC, the PL011 UART on an Arm board), has a `serial input` line (`Send`, or Enter, sends the line with a newline added, and works only while the VM runs), a `Copy Log` button and a `Paste` button that is always disabled. It is shown by default.
@@ -77,7 +95,7 @@ The pages:
   | CD/DVD | Enable, ISO path (with a file browser), ATA channel and drive, `Boot CD/DVD first` |
   | Display | BIOS and VGA BIOS paths, log level, a pre-boot `Display resolution` (`Default (VGA / VBE)` or one of five presets from `1024×768 @ 32bpp` to `1920×1080 @ 32bpp`), and `Register VGA on PCI (experimental KMS / bochs-drm)` (it exposes the adapter as PCI 1234:1111 for Linux `bochs-drm`) |
 
-  Choosing a file with a hard disk's or CD/DVD's file browser also enables that device. A few settings have no control in the shell, and are set in the VM file or, for most, by a flag: `cpu_capabilities`, `sync_realtime`, `smp_quantum`, `cpuid_freq`, `port_e9_hack`, `display.backend`, a display mode other than the presets, `disk.create`, and memory above 4096 MB. The shell keeps what the file sets for each, except memory: showing a VM's Memory pane lowers a larger value to 4096. No setting anywhere chooses the CPU model; every VM runs the Skylake-X model [the machine guide](../docs/getting-started.md#the-machine-the-guest-sees) describes.
+  Choosing a file with a hard disk's or CD/DVD's file browser also enables that device. A few settings have no control in the shell, and are set in the VM file or, for most, by a flag: `cpu_capabilities`, `sync_realtime`, `smp_quantum`, `cpuid_freq`, `port_e9_hack`, `display.backend`, a display mode other than the presets, `disk.create`, and memory above 4096 MB. The shell keeps what the file sets for each, except memory: showing a VM's Memory pane lowers a larger value to 4096. The PC interpreter uses the Skylake-X model. See [PC hardware](#pc-hardware).
 
   An edit to a library VM is written to its file when the edit ends — when the field loses focus or the drag ends — and at once when you switch VMs, add a VM, keep one, power on, or the window goes behind another or closes. The Hardware page shows the file's path; for the temporary VM it reads `Not saved. Keep this VM in the library from its Summary page.` A write that fails is shown as an error and marks the VM "(save failed)" in the sidebar; it is tried again at the next change, selection or power-on. The file is rewritten whole each time, so hand-written comments in it are lost. The CPU topology is written as `cpu_sockets` / `cpu_cores` / `cpu_threads` rather than `cpus`; `engine`, `cpu_capabilities`, `sync_realtime`, `smp_quantum`, `max_instructions`, `cpuid_freq`, `port_e9_hack` and `pci_vga` are written only when they differ from their defaults; relative paths are written absolute.
 
@@ -85,9 +103,11 @@ A confirmation dialog is dismissed by `Cancel`, Escape or a click outside it. Th
 
 ### Arm VMs
 
-A VM is a PC or an Arm `virt` board, QEMU's `virt` machine with one processor, a Cortex-A57 or an Armv9.2 one with SME2 (the `rusty_box_aarch64` crate). The **Machine** choice at the top of the Hardware page switches between them while the VM is off; switching back within an edit restores what the other machine held. An Arm VM differs from a PC in the shell as follows:
+Select **Hardware → Machine → Arm virt (AArch64)** while the VM is off.
+The board has one processor. Choose Cortex-A57 or Armv9.2 with SME2.
+[Boot an Arm VM](../docs/getting-started.md#start-an-arm-vm) for the first time.
 
-- **Colour.** The shell's accent is the shown VM's machine's: cyan, with the instruction rate in blue, for a PC; red for an Arm board. It marks the primary verb (`▶ Power on` and the like), the page and Hardware pane the shell is on, a running VM's badge, the instruction rate, and the text cursor and selection. Each running VM's dot in the sidebar is in its own machine's accent, whichever VM is shown. Info, warning, error and `Paused` keep their own colours.
+- **Colour.** The sidebar uses red for Arm and cyan for PC guests.
 
 - **Pages.** It has no Debugger page, which reads a PC's processors and memory. Pause, Resume and Save RAM work from the VM bar as for a PC; the dump is the board's RAM from its base, `0x4000_0000`.
 - **Summary** shows `1 CPU`, what it boots (`Linux kernel` or `UEFI firmware`) where a PC shows its boot order, and its disk.
@@ -126,7 +146,7 @@ With `Remember my choice` ticked, a `Hide` or `Stop VMs and quit` answer is kept
 
 ### Mouse and keyboard
 
-The guest has a PS/2 keyboard and a PS/2 mouse. The mouse is relative only: there is no USB tablet or other absolute pointer. In the desktop shell:
+The PC has a PS/2 keyboard and a PS/2 mouse. For a virtio tablet or keyboard see [Arm VMs](#arm-vms). The mouse is relative only: there is no USB tablet or other absolute pointer. In the desktop shell:
 
 - **Capture.** While the VM runs, a click on the guest's display, or `Capture mouse`, captures the mouse; that click is not passed to the guest. Only `Release mouse` releases it: no key does, and powering off does not.
 - **While captured,** the pointer's motion and its left, right and middle buttons go to the guest whenever the host pointer is over the display, and the host cursor is hidden there. Capture is not a pointer lock: the host pointer can leave the display, and outside it the cursor shows and nothing is forwarded.
@@ -134,33 +154,134 @@ The guest has a PS/2 keyboard and a PS/2 mouse. The mouse is relative only: ther
 - **Keys** go to the guest while the VM runs and the Console page is shown, unless a shell text field such as the serial input line or `Search VMs` has the keyboard; while the mouse is captured they go to the guest regardless.
 - **Keys are sent as physical key positions,** not characters, so the guest's own keyboard layout decides what a key types. Ctrl+C, Ctrl+X and Ctrl+V reach the guest as chords, and the right-hand Shift, Ctrl and Alt arrive as the left-hand ones. A chord the host OS intercepts, as it usually does Ctrl+Alt+Del, has the `Ctrl+Alt+Del` button instead.
 
-The browser shell and the Android APK differ; see [Browser](#browser) and [Android](#android), and [Mouse and keyboard](../docs/getting-started.md#mouse-and-keyboard) in the getting-started guide.
+See [Browser](#browser) and [Android](#android) for platform-specific input controls.
+
+## Recorded PC boots
+
+These are historical results from specific builds. Reaching setup alone
+does not establish that a guest installs or reboots.
+
+| Guest | Furthest recorded result | Engine |
+| --- | --- | --- |
+| [Alpine Linux 3.24.1](../docs/getting-started.md#start-an-x86-pc) | Root shell on the live ISO | Interpreter and WHP |
+| Ubuntu Server 26.04 | Installer | Interpreter and WHP |
+| Windows XP | Finished installation and booted on Android. Settings were not recorded. | Interpreter |
+| Windows 7 SP1 | Edition picker with 2 GiB and `ips = 300000000` | Interpreter |
+| Windows 10 22H2 | Setup reached “Please wait” and stalled on Android. The desktop setup screen used 2 GiB and `ips = 120000000`. | Interpreter |
+| [DLX Linux](../rusty_box/examples/README.md) | Login prompt | Interpreter only |
+
+<details>
+<summary>Ubuntu Server installer configuration</summary>
+
+Save as `ubuntu.toml` next to the ISO in the checkout. Use the same
+[Bochs ROMs](../docs/getting-started.md#getting-the-firmware) as for Alpine.
+This file only starts the installer. To install, attach a writable disk too.
+
+```toml
+[emulator]
+memory_mib = 2048
+host_memory_mib = 2048
+cpu_sockets = 1
+cpu_cores = 1
+cpu_threads = 1
+ips = 120000000
+pci = true
+sync_slowdown = false
+smp_quantum = 32
+
+[display]
+width = 1280
+height = 720
+bpp = 32
+
+[rom]
+bios = "cpp_orig/bochs/bochs/bios/BIOS-bochs-latest"
+vga_bios = "cpp_orig/bochs/bochs/bios/VGABIOS-lgpl/VGABIOS-lgpl-latest.bin"
+
+[boot]
+order = ["cdrom"]
+
+[cdrom]
+path = "ubuntu-26.04-live-server-amd64.iso"
+```
+
+```sh
+cargo run --release -p rusty_box_gui -- --config ubuntu.toml
+```
+
+</details>
+
+<details>
+<summary>Historical boot timings</summary>
+
+On an Intel Core i5-12450H, `alpine_probe` at `4f46a11` measured a median of
+65.0 seconds on the interpreter and 27.1 seconds on WHP from power-on to
+`login:` across three interleaved runs per engine. Both used `host-shared`.
+The launcher's default interpreter configuration uses `preset`. Boot time
+includes guest waits and device timing, so these numbers measure the whole boot.
+
+The maintainer observed Ubuntu Server reaching its installer in under five
+minutes on WHP and 20–30 minutes on the interpreter. Those were manual timings.
+
+</details>
+
+## PC hardware
+
+The PC interpreter defaults to the Intel Core i7 Skylake-X model. It includes
+x87, SSE4.2, AVX2, AVX-512 (F, DQ, CD, BW, VL), AES-NI, SHA, BMI1/BMI2, VMX
+and System Management Mode.
+
+| Hardware | Devices |
+| --- | --- |
+| Chipset | i440FX PCI host bridge, PIIX3 PCI-to-ISA bridge, PIIX4 ACPI with S3 and S5, SMBus, A20 and fast reset, QEMU `fw_cfg` |
+| Interrupts and timers | 8259 PIC pair, I/O APIC, local APIC per processor, x2APIC, 8254 PIT, CMOS clock, HPET |
+| Storage | 8237 DMA, PIIX3 IDE with bus-master DMA, ATAPI CD-ROM |
+| Input and display | 8042 with PS/2 keyboard and mouse, VGA with Bochs VBE extensions and PCI registration enabled by default |
+| Serial | 16550A on COM1 at `0x3F8`–`0x3FF` |
+
+There is no network adapter, sound card, USB controller or floppy controller.
 
 ## Execution engines
 
-`--engine interpreter|whp` selects what runs the guest's instructions. In the shell, the same choice is Hardware › Processors › Engine.
+Choose the PC engine in **Hardware → Processors → Engine**. On the command
+line `--engine` overrides `emulator.engine`.
 
-- **`interpreter`** (the default) is this port's own CPU. It runs everywhere.
-- **`whp`** runs the guest on the Windows Hypervisor Platform. It needs a Windows build with the `hv-whp` feature, which is on by default, and a host with the platform enabled. If the platform is absent, the run is refused with ``this host has no Windows Hypervisor Platform, so the `whp` engine (chosen by `--engine`, a VM file's `emulator.engine`, or the shell's Hardware › Processors › Engine) cannot run. Enable it with: dism /Online /Enable-Feature /FeatureName:HypervisorPlatform``. The shell lists the "Windows Hypervisor" engine only in the builds that carry it: Windows, with `hv-whp`, without `guest-trace`.
+| | Interpreter | Windows Hypervisor Platform (WHP) |
+| --- | --- | --- |
+| Hosts | All supported hosts, including the browser and Android | Windows with WHP enabled and `hv-whp` built without `guest-trace` |
+| Guest CPUs | All configured logical processors | Processor 0 only. Use one socket, core and thread. |
+| Instruction count | Available, including `max_instructions` | Unavailable. Remove any instruction limit. |
+| Device timers | Guest ticks by default | Host time |
+| Guest CPU capabilities | `preset` by default | Always `host-shared` |
 
-Alpine Linux 3.24.1 reaches `login:` in 27.1 s on WHP against 65.0 s on the interpreter (2.40×; Intel Core i5-12450H, 2026-09-12, the `alpine_probe` harness). The maintainer reports Ubuntu Server reaching its installer in under 5 minutes on WHP against 20–30 minutes on the interpreter, which no harness has timed. DLX Linux does not reach `login:` on WHP today, and no Windows guest is claimed on it. See [Execution engines](../docs/getting-started.md#execution-engines) for guest compatibility.
+Use the interpreter for instruction-level observation. To compare guest behavior,
+see [WHP capability limits](../docs/whp-guest-capabilities.md) and
+[guest-visible differences](../docs/bochs-parity-divergences.md). Only one
+running VM in a process can use WHP. See [several VMs](#several-vms-at-once).
 
-A machine on the hypervisor differs from an interpreter machine in these ways:
+## PC timing and topology
 
-- One processor runs. The partition has one virtual processor, which runs the machine's processor 0. A machine with more processors is accepted, not refused, and its other processors are built but never run, so use one socket, one core and one thread.
-- Nothing counts the guest's instructions. So any `--max-instructions` / `max_instructions` limit is refused, not approximated: ``max_instructions = <N> cannot be honoured by the `whp` engine (chosen by `--engine`, a VM file's `emulator.engine`, or the shell's Hardware › Processors › Engine): a processor on the hypervisor retires instructions the host does not count, so the limit would end the run at a guess. Remove the limit or choose `interpreter` there``. The status strip shows no instruction rate, and a headless run ends with `rusty_box_gui: the guest ran on the hypervisor, which does not count instructions`.
-- CPU capabilities are always `host-shared`, whatever `--cpu-capabilities` says (see the next section).
-- Device timers run on host time instead of the instruction count.
+For the interpreter, `ips` sets the number of instructions per virtual second.
+A small value makes timers expire sooner. For an interactive guest, watch the
+IPS readout during boot. If services time out, try an `ips` value a little above
+the observed peak, such as `120000000` for a peak near 106 million.
 
-The WHP path is compiled only on Windows, with `hv-whp`, and without `guest-trace`. In any other build, the `whp` engine is refused before any file is read or created, with ``this build has no hypervisor engine, so the `whp` engine (chosen by `--engine`, a VM file's `emulator.engine`, or the shell's Hardware › Processors › Engine) cannot run. The engine is built only for Windows, with the `hv-whp` feature and without `guest-trace`. Choose `interpreter` there, or run a build that carries the engine``.
+| Setting | Effect |
+| --- | --- |
+| `sync_slowdown` | Lets the host sleep when the guest runs ahead of real time. |
+| `sync_realtime` | Drives the PIT, ACPI timer and VGA retrace from host time. Leave it off when timing must follow guest work. |
+| `max_instructions` | Stops an interpreter run at a work limit. Omit it for normal use. Zero in the UI means unlimited. Zero in TOML or on the command line requests no work. |
 
-In TOML the engine is `emulator.engine`; `--engine` on the command line overrides it, and with neither the interpreter runs.
+The guest sees sockets × cores × threads through CPUID and firmware tables.
+The interpreter interleaves them on one host thread in turns of
+`smp_quantum` instructions. Start with one logical CPU unless the guest needs
+to exercise its scheduler.
 
 ## CPU capabilities
 
 `--cpu-capabilities preset|host-shared` selects the processor the guest is offered:
 
-- **`preset`** (the default) is this port's own processor model, whole. It is the same on every host, so a run is reproducible.
+- **`preset`** (the default) is this port's own processor model, whole. The CPU model is the same on every host.
 - **`host-shared`** narrows that model to what the host can also carry. It drops AVX-512 unless the host's `CPUID.(EAX=0DH,ECX=0)` reports the opmask and both ZMM state components. It drops AVX unless the host reports YMM state. It always drops `MONITOR`/`MWAIT`, which a hypervisor partition does not offer.
 
 In TOML this is `emulator.cpu_capabilities`; `--cpu-capabilities` overrides it, and with neither the guest gets `preset`. The WHP engine forces `host-shared`.
@@ -332,7 +453,9 @@ cargo run --release -p rusty_box_gui -- --config rusty_box.toml --memory-mib 64
 
 Unknown keys are rejected. Relative paths in the TOML file resolve against the file's own directory, while paths given on the command line resolve against the current directory.
 
-Every key, with its default and matching flag:
+### PC configuration keys
+
+Use `[boot]` with `order = ["disk", "cdrom"]` to try the disk first. An empty disk lets the BIOS continue to the installer on CD. After installation the same order boots the disk.
 
 | Key | Meaning | Default | CLI flag |
 | --- | --- | --- | --- |
@@ -373,7 +496,14 @@ Every key, with its default and matching flag:
 | `cdrom.channel`, `cdrom.drive` | ATA slot of the CD-ROM | `1`, `0` | none |
 | `logging.level` | `trace`, `debug`, `info`, `warn` or `error` | `warn` | `--log-level` |
 
-An Arm `virt` VM's file sets `[vm] machine = "arm-virt"` and describes the board in a `[virt]` table; every PC table and key above, other than `vm.name`, `display.backend`, `display.stretch`, `display.pointer_speed_percent` and `logging.level`, is refused in it, as `[virt]` is in a PC's. An example, the Alpine recipe the board boots to a graphical console:
+### Arm configuration keys
+
+Set `machine = "arm-virt"` in `[vm]`. Put the board settings in `[virt]`.
+The shared keys are `vm.name`, `display.backend`, `display.stretch`,
+`display.pointer_speed_percent` and `logging.level`. The loader rejects
+PC-only options in an Arm file and `[virt]` in a PC file.
+
+This example boots a Linux kernel with a graphical console.
 
 ```toml
 [vm]
@@ -440,7 +570,7 @@ disk = "C:/path/alpine-root.img"
 
 Release builds compile out `debug` and `trace` output: the workspace builds `tracing` with `release_max_level_info`.
 
-[docs/getting-started.md](../docs/getting-started.md) explains the pacing settings (IPS, sync slowdown, max instructions).
+See [PC timing and topology](#pc-timing-and-topology) for the pacing settings.
 
 ## Command-line flags
 

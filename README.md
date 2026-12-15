@@ -1,45 +1,56 @@
 # Rusty Box
 
-Rusty Box emulates **x86** and **Arm (AArch64)** in Rust. Run instructions against your own memory, add devices, or boot a complete machine. Both interpreters run in your application and support `no_std`.
+Run **x86** or **64-bit Arm (AArch64)** code inside a Rust program. You can give the CPU a
+slice of RAM, attach your own peripherals, or boot an operating system. Both software
+interpreters support `no_std` and caller-owned storage.
 
-[**Rust API guide**](docs/README.md) · [Runnable examples](examples/README.md) · [Desktop app](docs/getting-started.md) · [Contributing](CONTRIBUTING.md)
+**[Write your first program](docs/README.md)** · [Run the examples](examples/README.md) · [Open Workstation](docs/getting-started.md)
 
-## Quick start
+## Watch a guest control an LED
 
-Pick either command from the repository root. Both guests add 3 to 39 and write **42** into a Rust byte array. The instructions are in the example file. You only need Rust and Cargo.
+Run one command from this checkout with stable Rust. The guest instructions and the
+LED are part of the example. No disk, firmware or cross-compiler is needed.
+
+**x86**
 
 ```sh
-# x86
-cargo run --locked -p rusty_box --no-default-features --features std --example borrowed_memory
-
-# Arm
-cargo run --locked -p rusty_box_aarch64 --features custom-board --example aarch64_borrowed_memory
+cargo run --locked -p rusty_box --no-default-features --features std --example observe_device
 ```
 
-| What to try | x86 · `rusty_box` | Arm · `rusty_box_aarch64` |
+**Arm**
+
+```sh
+cargo run --locked -p rusty_box_aarch64 --features custom-board --example aarch64_observe_device
+```
+
+Both print the same three lines.
+
+```text
+Write 1 set brightness to 25
+Write 2 set brightness to 80
+Guest read 80
+```
+
+The first two lines come from a Rust event handler **while the guest runs**.
+The last comes from the CPU register that the guest loaded from the LED.
+[Build the device and handler](docs/events.md) to see how those values travel.
+
+## Choose a guide
+
+| Your goal | x86 · `rusty_box` | Arm · `rusty_box_aarch64` |
 | --- | --- | --- |
-| Read the program above | [32-bit x86](rusty_box/examples/borrowed_memory.rs) | [AArch64](rusty_box_aarch64/examples/aarch64_borrowed_memory.rs) |
-| Handle guest writes while the CPU runs | [LED on a PC](rusty_box/examples/observe_device.rs) | [LED on a custom board](rusty_box_aarch64/examples/aarch64_observe_device.rs) |
-| Add more hardware | [Map adjacent devices](rusty_box/examples/hardware_topology.rs) | [Connect two controllers](docs/aarch64-composable-machines.md) |
-| Boot an operating system | [PC automation](docs/automation.md) | [Arm virt automation](docs/aarch64-automation.md) |
+| Run a few instructions | [Start with EAX](docs/README.md#x86) | [Start with X0](docs/README.md#arm) |
+| Use your own memory and devices | [CPU sessions and PC hardware](rusty_box/README.md) | [Custom boards and links](docs/aarch64-composable-machines.md) |
+| Boot a guest from Rust | [PC](docs/automation.md) | [Arm virt](docs/aarch64-automation.md) |
+| Run a guest in Workstation | [PC setup](docs/getting-started.md#start-an-x86-pc) | [Arm setup](docs/getting-started.md#start-an-arm-vm) |
 
-## Where the APIs live
-
-- [`rusty_box`](rusty_box/src/lib.rs) has the x86 CPU, memory and PC. The interpreter is a Rust port of [Bochs](https://bochs.sourceforge.io/). The PC can also use [Windows Hypervisor Platform](docs/whp-guest-capabilities.md).
-- [`rusty_box_aarch64`](rusty_box_aarch64/README.md) has the AArch64 CPU, a QEMU `virt` compatible board and the `custom-board` feature for building your own.
-- [`rusty_box_core`](rusty_box_core/src/lib.rs) supplies virtual time, execution budgets and [typed events](docs/events.md). [`rusty_box_devices`](rusty_box_devices/src/composition.rs) defines device interfaces. Each architecture exposes the pieces you need for its examples.
-
-## Run a full machine
-
-| Machine | How to start |
-| --- | --- |
-| x86 Workstation | [Get the firmware](docs/getting-started.md#getting-the-firmware), then run `cargo run --release -p rusty_box_gui`. The [launcher guide](rusty_box_gui/README.md) covers desktop, Android and browser builds. |
-| x86 PC without a window | [Boot DLX or Alpine Linux](rusty_box/examples/boot.md) or [configure a guest](docs/getting-started.md#running-guests). |
-| AArch64 virt | [Boot UEFI or a Linux kernel](rusty_box_aarch64/README.md#boot-uefi-or-linux) with the serial console. |
+Both crates expose [typed events](docs/events.md#register-handlers) from `rusty_box_core`.
+They share device interfaces from `rusty_box_devices`. Start with one architecture
+crate. It exposes everything the first two tutorials use.
 
 ## Development
 
-A plain `cargo test` selects the x86 crate. To check both interpreters on the host, run the following from the workspace root.
+A plain `cargo test` selects the x86 crate. Check both interpreters on the host with
 
 ```sh
 cargo check --locked -p rusty_box -p rusty_box_aarch64 --no-default-features
@@ -47,16 +58,7 @@ cargo test --locked -p rusty_box --no-default-features --features std --test har
 cargo test --locked -p rusty_box_embedded_controller
 ```
 
-Build the Rust API reference for both crates with one command.
-
-```sh
-cargo doc --locked --no-deps -p rusty_box -p rusty_box_aarch64 --no-default-features \
-  --features rusty_box/std,rusty_box_aarch64/custom-board
-```
-
-Open `target/doc/rusty_box/index.html` or `target/doc/rusty_box_aarch64/index.html`.
-
-See [build prerequisites](CONTRIBUTING.md), the [full CI gate](xtask/README.md), [safety rules](docs/safety-doctrine.md), [performance checks](docs/performance.md) and [Bochs compatibility notes](docs/bochs-parity-divergences.md).
+[API reference](docs/README.md#local-api-reference) · [Contributing](CONTRIBUTING.md) · [Safety](docs/safety-doctrine.md) · [Performance](docs/performance.md) · [CI](xtask/README.md)
 
 ## License
 
