@@ -12,11 +12,12 @@ use super::{
 use crate::Emulator;
 use crate::cpu::Instrumentation;
 
-/// An owned subtree of a PC memory aperture. Each child's offsets start at zero.
+/// A range of guest physical addresses served by a device on the software PC.
 ///
-/// Compose adjacent child windows with [`Self::then`]. Children and handlers
-/// are concrete Rust values. Mounting the root uses one registry entry, with
-/// an optional box or caller-supplied stable storage.
+/// Guest loads and stores in this range call the device's read and write
+/// functions. Each device sees byte offsets from its own base, starting at zero.
+/// A window starts at one 4 KiB page. Join adjacent windows with [`Self::then`]
+/// and install the group at a page-aligned address. The group uses one bus slot.
 pub struct MmioWindow<D> {
     size: u64,
     lines: u16,
@@ -132,6 +133,15 @@ impl<D: MmioModel + Send> MmioWindow<IrqWindow<EventEndpoint<D>>> {
     pub fn with_model(line: IsaIrq, model: D) -> Self {
         MmioWindow::with_irq(NonZeroU16::MIN, line, EventEndpoint::new(model))
     }
+
+    /// Give a fresh IRQ device a typed app or a subscription list.
+    /// Attach the sink before adding any local handlers.
+    pub fn with_events<S>(self, sink: S) -> MmioWindow<IrqWindow<EventEndpoint<D, S>>>
+    where
+        S: for<'a> Emit<MmioEvent<D>, PcInterrupt<'a>, Error = SubscriberError> + Send,
+    {
+        self.map_endpoint(|endpoint| endpoint.with_events(sink))
+    }
 }
 
 impl<D: PcMmioDevice> MmioWindow<IrqWindow<D>> {
@@ -224,10 +234,32 @@ where
     W: FnMut(&mut D, MmioWrite) -> E + Send,
     E: IntoIterator,
 {
-    /// Put ordinary model functions on one page. Handlers can be added with
-    /// `on` or `try_on` when the model publishes events.
+    /// Map a model using ordinary read and write functions. No device trait is needed.
+    ///
+    /// The read function receives the byte offset and width. A write returns
+    /// notifications, e.g. `Option<Event>`. Delivery starts after the write
+    /// returns. Use `.with_events(app)` to route them to an application.
     pub fn registers(model: D, read: R, write: W) -> Self {
-        register_window(NonZeroU16::MIN, model, read, write, Subscriptions::new())
+        MmioWindow {
+            size: 4096,
+            lines: 0,
+            device: RegisterWindow {
+                model,
+                read,
+                write,
+                subscribers: Subscriptions::new(),
+            },
+        }
+    }
+
+    /// Give a fresh register device a typed app or a subscription list.
+    /// Use `App::fallible()` so the PC can propagate subscriber errors.
+    /// Add any local handlers afterwards to preserve their delivery order.
+    pub fn with_events<S>(self, sink: S) -> MmioWindow<RegisterWindow<D, R, W, S>>
+    where
+        S: Emit<E::Item, Error = SubscriberError> + Send,
+    {
+        self.map_subscribers(|_| sink)
     }
 }
 
@@ -276,35 +308,7 @@ where
     }
 }
 
-/// Make a register-only window from ordinary methods and a local subscriber
-/// route. Both functions see only device state and the local register access.
-pub fn register_window<D, R, W, E, S>(
-    pages: NonZeroU16,
-    model: D,
-    read: R,
-    write: W,
-    subscribers: S,
-) -> MmioWindow<RegisterWindow<D, R, W, S>>
-where
-    D: Send,
-    R: FnMut(&mut D, WindowOffset, usize) -> u64 + Send,
-    W: FnMut(&mut D, MmioWrite) -> E + Send,
-    E: IntoIterator,
-    S: Emit<E::Item, Error = SubscriberError> + Send,
-{
-    MmioWindow {
-        size: u64::from(pages.get()) * 4096,
-        lines: 0,
-        device: RegisterWindow {
-            model,
-            read,
-            write,
-            subscribers,
-        },
-    }
-}
-
-/// Storage for a register-only leaf returned by [`register_window`].
+/// Storage for a device built with [`MmioWindow::registers`].
 pub struct RegisterWindow<D, R, W, S> {
     model: D,
     read: R,

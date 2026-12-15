@@ -12,6 +12,13 @@ pub struct EventEndpoint<D: MmioModel, S = Subscriptions<MmioEvent<D>, Subscribe
 }
 
 impl<D: MmioModel + Send> EventEndpoint<D> {
+    pub(super) fn with_events<S>(self, sink: S) -> EventEndpoint<D, S>
+    where
+        S: for<'a> Emit<MmioEvent<D>, PcInterrupt<'a>, Error = SubscriberError> + Send,
+    {
+        EventEndpoint::with_subscriptions(self.model, sink)
+    }
+
     pub(super) fn new(model: D) -> Self {
         Self::with_subscriptions(model, Subscriptions::new())
     }

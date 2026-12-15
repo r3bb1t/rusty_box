@@ -12,12 +12,12 @@ use rusty_box::emulator::MachineBuilder;
 use rusty_box::emulator::hardware::{
     ExecutionRequest, InterruptOutput, IrqMmioModel, IsaIrq, MmioBusAttachRefusal,
     MmioSubscriberError, MmioTopologyError, MmioWindow, MmioWrite, PcDeviceAttachRefusal,
-    PcMmioDevice, SubscriberError, Subscriptions, WindowOffset, register_window,
+    PcMmioDevice, SubscriberError, WindowOffset,
 };
 use rusty_box::memory::mmio::MmioAttachRefusal;
 use rusty_box::{Emulator, EmulatorConfig, Error};
-use rusty_box_example_devices::gpu::Gpu;
-use rusty_box_example_devices::register_bank::{RegisterBank, RegisterChanged};
+use rusty_box_test_devices::gpu::{Gpu, GpuEvent};
+use rusty_box_test_devices::register_bank::{RegisterBank, RegisterChanged};
 
 const BASE: u32 = 0x90000;
 const FIRST: u32 = BASE + 0x2000;
@@ -66,16 +66,15 @@ fn handlers_finish_before_the_next_guest_read_in_one_run() {
             writes.store(values.len(), Ordering::Relaxed);
         })
         .with_state(Vec::new());
-    register_window(
-        NonZeroU16::MIN,
+    MmioWindow::registers(
         RegisterBank::new(0),
         move |bank: &mut RegisterBank, offset, len| {
             assert_eq!(calls.load(Ordering::Relaxed), 2);
             bank.read(offset, len)
         },
         RegisterBank::write,
-        app,
     )
+    .with_events(app)
     .install(&mut pc, phy(BASE))
     .unwrap();
     let mut code = Vec::new();
@@ -336,6 +335,39 @@ fn gpu_window(
 }
 
 #[test]
+fn an_irq_device_delivers_to_the_app_before_the_local_irq_handler() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let observed = calls.clone();
+    let app = rusty_box::events::App::fallible()
+        .route(move |event: &GpuEvent| {
+            assert_eq!(event.written().unwrap().pixels, [1, 2, 3, 4]);
+            observed.fetch_add(1, Ordering::Relaxed);
+            Ok(ExecutionRequest::Stop)
+        })
+        .with_state(());
+    let mut pc = board();
+    let acknowledged = calls.clone();
+    MmioWindow::with_model(IsaIrq::new(5).unwrap(), Gpu::default())
+        .with_events(app)
+        .on_with_irq(move |_, line| {
+            assert_eq!(acknowledged.fetch_add(1, Ordering::Relaxed), 1);
+            line.set_level(false);
+            Ok(ExecutionRequest::None)
+        })
+        .install(&mut pc, phy(BASE))
+        .unwrap();
+
+    let mut code = Vec::new();
+    store(&mut code, BASE, DMA_DATA);
+    store(&mut code, BASE + 4, 0x0403_0201);
+    code.push(0x90);
+    assert_eq!(start(&mut pc, &code, 3), EmuStopReason::Stopped);
+    assert_eq!(read(&mut pc, DMA_DATA), 0x0403_0201);
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
+    assert_eq!(irr(&mut pc, 0x20) & (1 << 5), 0);
+}
+
+#[test]
 fn a_nested_bus_routes_dma_irqs_stops_and_keeps_instance_state() {
     let observed = Arc::new(AtomicUsize::new(0));
     let count = Arc::clone(&observed);
@@ -417,12 +449,10 @@ fn a_nested_bus_routes_dma_irqs_stops_and_keeps_instance_state() {
 }
 
 fn plain(initial: u32) -> MmioWindow<impl PcMmioDevice> {
-    register_window(
-        NonZeroU16::MIN,
+    MmioWindow::registers(
         RegisterBank::new(initial),
         RegisterBank::read,
         RegisterBank::write,
-        Subscriptions::<RegisterChanged, SubscriberError>::new(),
     )
 }
 
@@ -432,21 +462,20 @@ fn cross_window_guest_accesses_route_both_bytes_in_order() {
     let deliveries = Arc::new(AtomicUsize::new(0));
     let bank = |left| {
         let deliveries = Arc::clone(&deliveries);
-        register_window(
-            NonZeroU16::MIN,
+        MmioWindow::registers(
             RegisterBank::new(0),
             RegisterBank::read,
             RegisterBank::write,
-            Subscriptions::<RegisterChanged, SubscriberError>::new().try_on(move |event| {
-                let previous = deliveries.fetch_add(1, Ordering::Relaxed);
-                if left {
-                    assert_eq!((previous, event.offset.get(), event.value), (0, 4095, 0x34));
-                    return Ok(ExecutionRequest::Stop);
-                }
-                assert_eq!((previous, event.offset.get(), event.value), (1, 0, 0x12));
-                Ok(ExecutionRequest::None)
-            }),
         )
+        .try_on(move |event| {
+            let previous = deliveries.fetch_add(1, Ordering::Relaxed);
+            if left {
+                assert_eq!((previous, event.offset.get(), event.value), (0, 4095, 0x34));
+                return Ok(ExecutionRequest::Stop);
+            }
+            assert_eq!((previous, event.offset.get(), event.value), (1, 0, 0x12));
+            Ok(ExecutionRequest::None)
+        })
     };
     bank(true)
         .then(bank(false))

@@ -122,7 +122,7 @@ required-features = ["std"]
 libc = { version = "0.2", default-features = false }
 
 [dev-dependencies]
-rusty_box_example_devices.workspace = true
+rusty_box_test_devices.workspace = true
 tracing-subscriber.workspace = true
 # boot_probe's `--screenshot`: the frame as a PNG.
 png = "0.18"

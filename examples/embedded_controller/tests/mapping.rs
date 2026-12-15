@@ -3,15 +3,14 @@ use rusty_box_aarch64::board::address_space::{
     Rom,
 };
 use rusty_box_aarch64::bus::{DescriptorSwap, FetchSource};
+use rusty_box_aarch64::events::{App, ExecutionRequest};
 use rusty_box_aarch64::machine::custom::{
     BoardInputs, InvalidDeadline, MachineBoard, ProcessorOutputs,
 };
 use rusty_box_aarch64::{
     Aarch64Machine, AccessWidth, BusFault, ClockHz, Cpu, CpuConfig, CpuModel, NoEl2, PhysAddr,
-    PhysBus, Reg, RunBudget, StopReason,
+    PhysBus, Reg, RunBudget, StopReason, VmClock, VmInstant,
 };
-use rusty_box_core::events::{App, ExecutionRequest};
-use rusty_box_core::{VmClock, VmInstant};
 use rusty_box_embedded_controller::{Gpio, OutputChanged};
 
 #[test]

@@ -1,4 +1,8 @@
-//! Optional hardware on the software PC's scalar MMIO route.
+//! Memory-mapped I/O (MMIO) on the software PC.
+//!
+//! A guest accesses a peripheral by reading or writing a physical address.
+//! Build a window, attach an optional event handler or app, then install
+//! it at the address the guest program uses.
 //!
 //! The board erases the placed endpoint once. Device code behind it can use
 //! ordinary functions, generic capabilities and statically composed handlers.
@@ -24,7 +28,7 @@ pub use event_endpoint::EventEndpoint;
 mod topology;
 pub use topology::{
     DetachedMmioBus, IrqWindow, MmioBusAttachRefusal, MmioBusRefused, MmioJoinError,
-    MmioTopologyError, MmioWindow, RegisterWindow, WindowPair, register_window,
+    MmioTopologyError, MmioWindow, RegisterWindow, WindowPair,
 };
 
 /// An allocation-free diagnostic chosen by the subscriber at the PC boundary.

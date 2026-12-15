@@ -105,7 +105,7 @@ fn an_independent_register_bank_can_extend_the_native_board_bus() {
     use rusty_box_devices::composition::{
         Emit, ExecutionRequest, MmioWrite, Subscriptions, publish_events,
     };
-    use rusty_box_example_devices::register_bank::{RegisterBank, RegisterChanged};
+    use rusty_box_test_devices::register_bank::{RegisterBank, RegisterChanged};
 
     use crate::board::VirtBoard;
     use crate::cpu::Step;

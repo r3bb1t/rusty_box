@@ -14,8 +14,8 @@ use rusty_box::events::App;
 use rusty_box::memory::mmio::{MmioAttachRefusal, MmioDevice};
 use rusty_box::{Emulator, EmulatorConfig, Error};
 use rusty_box_devices::composition::{Subscriptions, publish_events, write_and_publish};
-use rusty_box_example_devices::gpu::{Gpu, GpuEvent, TileRejected, TileWritten};
-use rusty_box_example_devices::mailbox::{
+use rusty_box_test_devices::gpu::{Gpu, GpuEvent, TileRejected, TileWritten};
+use rusty_box_test_devices::mailbox::{
     DoorbellRequested, Mailbox, MailboxEvent, MessagePosted, MessageTaken,
 };
 

@@ -1,65 +1,82 @@
-//! Observe a GPU transfer and acknowledge its interrupt during execution.
+//! cargo run -p rusty_box --no-default-features --features std --example observe_dma
 use rusty_box::config::BxPhyAddress;
 use rusty_box::cpu::CpuSetupMode;
-use rusty_box::cpu::registers::EBX;
+use rusty_box::cpu::registers::{EAX, EDI, ESI};
 use rusty_box::emulator::hardware::{
-    EventEndpoint, ExecutionRequest, InterruptOutput, IsaIrq, PcAttachment, PcInterrupt,
-    SubscriberError,
+    DmaWrite, ExecutionRequest, InterruptOutput, IsaIrq, MmioModel, MmioWindow, MmioWrite,
+    SubscriberError, WindowOffset,
 };
-use rusty_box::events::{App, Subscriptions};
+use rusty_box::events::App;
 use rusty_box::{Emulator, EmulatorConfig};
-use rusty_box_example_devices::gpu::{Gpu, GpuEvent};
 
-#[derive(Default)]
-struct TileLog {
-    completed: usize,
+struct PixelPort {
+    destination: BxPhyAddress,
 }
 
-fn record_tile(event: &GpuEvent, state: &mut TileLog) {
-    if let Some(tile) = event.written() {
-        state.completed += 1;
-        println!(
-            "Tile {} committed at {:#x}",
-            state.completed, tile.destination
-        );
+enum Transfer {
+    Written([u8; 4]),
+    Refused,
+}
+
+impl MmioModel for PixelPort {
+    type Events = Option<Transfer>;
+
+    fn read(&mut self, _: WindowOffset, _: usize) -> u64 {
+        0 // This port only accepts writes.
     }
-    if let Some(tile) = event.rejected() {
-        eprintln!("Unwritable DMA destination {:#x}", tile.destination);
+
+    fn write(
+        &mut self,
+        access: MmioWrite,
+        dma: &mut impl DmaWrite,
+        irq: &mut impl InterruptOutput,
+    ) -> Self::Events {
+        if access.offset.get() != 0 || access.len != 4 {
+            return None;
+        }
+        let pixels = (access.value as u32).to_le_bytes();
+        if dma.write(self.destination, &pixels).is_err() {
+            return Some(Transfer::Refused);
+        }
+        irq.set_level(true);
+        Some(Transfer::Written(pixels))
     }
 }
 
-fn acknowledge_tile(
-    event: &GpuEvent,
-    irq: &mut PcInterrupt<'_>,
-) -> Result<ExecutionRequest, SubscriberError> {
-    if event.written().is_some() {
-        irq.set_level(false);
+fn report(event: &Transfer) -> Result<ExecutionRequest, SubscriberError> {
+    match event {
+        Transfer::Written(pixels) => println!("DMA wrote {pixels:?}"),
+        Transfer::Refused => return Err(SubscriberError("DMA destination unavailable")),
     }
     Ok(ExecutionRequest::None)
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let app = App::fallible()
-        .route(record_tile)
-        .with_state(TileLog::default());
-    let subscribers = Subscriptions::new().forward(app).on_with(acknowledge_tile);
-    let gpu = PcAttachment::new(
-        BxPhyAddress::new(0x90000),
-        IsaIrq::new(5).ok_or("invalid GPU IRQ")?,
-        EventEndpoint::with_subscriptions(Gpu::default(), subscribers),
-    );
-
     let mut pc = Emulator::new_with_mode(EmulatorConfig::default(), CpuSetupMode::FlatProtected32)?;
-    gpu.install(&mut pc)?;
+    let port = 0x90000u32;
+    let buffer = 0x18000u32;
+    let device = PixelPort {
+        destination: BxPhyAddress::new(buffer.into()),
+    };
+    let irq = IsaIrq::new(5).ok_or("invalid IRQ")?;
+    let app = App::fallible().route(report).with_state(());
 
+    MmioWindow::with_model(irq, device)
+        .with_events(app)
+        .on_with_irq(|_, line| {
+            line.set_level(false); // Acknowledge after the app sees the transfer.
+            Ok(ExecutionRequest::None)
+        })
+        .install(&mut pc, BxPhyAddress::new(port.into()))?;
+
+    pc.regs().write(EDI, port);
+    pc.regs().write(ESI, buffer);
     let code = [
-        0xBF, 0, 0, 9, 0, // mov edi, 0x90000
-        0xC7, 7, 0, 0x80, 1, 0, // set DMA destination to 0x18000
-        0xC7, 0x47, 4, 1, 2, 3, 4, // submit four pixels
-        0x8B, 0x1D, 0, 0x80, 1, 0, // load the transferred data into EBX
+        0xC7, 0x07, 1, 2, 3, 4, // mov dword [edi], 0x04030201
+        0x8B, 0x06, // mov eax, [esi]
     ];
     pc.mem_write(BxPhyAddress::new(0x10000), &code)?;
-    pc.emu_start(0x10000, None, None, Some(4))?;
-    println!("Guest loaded tile data {:#x}", pc.regs().read(EBX));
+    pc.emu_start(0x10000, None, None, Some(2))?;
+    println!("Guest read {:#010x} from RAM", pc.regs().read(EAX));
     Ok(())
 }

@@ -19,7 +19,7 @@ rusty_box_core = { workspace = true }
 rusty_box_devices = { workspace = true }
 
 [dev-dependencies]
-rusty_box_example_devices.workspace = true
+rusty_box_test_devices.workspace = true
 # Tests save snapshots into a `Vec<u8>`, which is a snapshot sink with `alloc`.
 rusty_box_core = { workspace = true, features = ["alloc"] }
 # An independent A64 decoder, generated from binutils' opcode table: what
@@ -59,8 +59,12 @@ required-features = ["std"]
 test = true
 
 [[example]]
-name = "register_device"
-test = true
+name = "aarch64_borrowed_memory"
+required-features = ["custom-board"]
+
+[[example]]
+name = "aarch64_observe_device"
+required-features = ["custom-board"]
 
 # Named apart from rusty_box's own `perfbench`, which builds to the same
 # path under target/.

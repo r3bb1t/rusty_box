@@ -1,7 +1,7 @@
-use rusty_box_aarch64::ClockHz;
+//! cargo run -p rusty_box_embedded_controller
+use rusty_box_aarch64::events::App;
 use rusty_box_aarch64::machine::link::{ConnectedPair, PairStop};
-use rusty_box_core::VmDuration;
-use rusty_box_core::events::App;
+use rusty_box_aarch64::{ClockHz, VmDuration};
 use rusty_box_embedded_controller::{
     OutputChanged, RAM_LEN, controller, controller_with_events, digital_link, firmware, set_inputs,
 };

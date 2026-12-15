@@ -1,16 +1,14 @@
 use std::time::Instant;
 
 use rusty_box_aarch64::board::address_space::{
-    AddressRange, AddressSpace, DeviceMap, DevicePair, MappedDevice, Ram,
+    AddressRange, AddressSpace, DeviceMap, DevicePair, InterruptOutput, IrqMmioModel, MappedDevice,
+    MmioWrite, Ram, WindowOffset,
 };
 use rusty_box_aarch64::machine::link::{ConnectedPair, Link, PairStop, Port, Receive, Transmit};
 use rusty_box_aarch64::{
     Aarch64Machine, AccessWidth, ClockHz, Cpu, CpuConfig, CpuModel, NoEl2, PhysAddr, Reg,
-    RunBudget, StopReason,
+    RunBudget, StopReason, VmClock, VmDuration,
 };
-use rusty_box_core::{VmClock, VmDuration};
-use rusty_box_devices::api::WindowOffset;
-use rusty_box_devices::composition::{InterruptOutput, IrqMmioModel, MmioWrite};
 use rusty_box_embedded_controller::{
     Digital, Gpio, RAM_LEN, controller, firmware, output, set_inputs,
 };

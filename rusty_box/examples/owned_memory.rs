@@ -1,3 +1,5 @@
+//! cargo run -p rusty_box --no-default-features --features std --example owned_memory
+//!
 //! Run a guest function with owned x86 RAM and service its port output.
 use rusty_box::config::BxPhyAddress;
 use rusty_box::cpu::instrumentation::HookMask;

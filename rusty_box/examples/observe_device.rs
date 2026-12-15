@@ -1,39 +1,61 @@
-//! Both writes reach the app before the same run reads back the result.
-use std::num::NonZeroU16;
-
+//! cargo run -p rusty_box --no-default-features --features std --example observe_device
 use rusty_box::config::BxPhyAddress;
 use rusty_box::cpu::CpuSetupMode;
-use rusty_box::cpu::registers::EAX;
-use rusty_box::emulator::hardware::register_window;
+use rusty_box::cpu::instrumentation::EmuStopReason;
+use rusty_box::cpu::registers::{EAX, EDI};
+use rusty_box::emulator::hardware::{MmioWindow, MmioWrite, WindowOffset};
 use rusty_box::events::App;
 use rusty_box::{Emulator, EmulatorConfig};
-use rusty_box_example_devices::register_bank::{RegisterBank, RegisterChanged};
 
-fn log_write(&RegisterChanged { value, .. }: &RegisterChanged, count: &mut u32) {
-    *count += 1;
-    println!("Write {count} = {value}");
+const LED: u32 = 0x90000;
+
+// The device keeps the last brightness. The app counts writes separately.
+struct Led(u8);
+struct BrightnessSet(u8);
+
+fn show(&BrightnessSet(level): &BrightnessSet, writes: &mut u32) {
+    *writes += 1;
+    println!("Write {writes} set brightness to {level}");
+}
+
+impl Led {
+    // The PC maps a whole page. Only the first byte belongs to our LED.
+    fn read(&mut self, offset: WindowOffset, len: usize) -> u64 {
+        match (offset.get(), len) {
+            (0, 1) => u64::from(self.0),
+            _ => 0,
+        }
+    }
+
+    fn write(&mut self, access: MmioWrite) -> Option<BrightnessSet> {
+        if access.offset.get() != 0 || access.len != 1 {
+            return None;
+        }
+        self.0 = access.value as u8;
+        Some(BrightnessSet(self.0))
+    }
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let app = App::fallible().route(log_write).with_state(0);
     let mut pc = Emulator::new_with_mode(EmulatorConfig::default(), CpuSetupMode::FlatProtected32)?;
-    register_window(
-        NonZeroU16::MIN,
-        RegisterBank::new(0),
-        RegisterBank::read,
-        RegisterBank::write,
-        app,
-    )
-    .install(&mut pc, BxPhyAddress::new(0x90000))?;
+    let app = App::fallible().route(show).with_state(0);
+
+    // Loads and stores at LED now call our device's read and write methods.
+    MmioWindow::registers(Led(0), Led::read, Led::write)
+        .with_events(app)
+        .install(&mut pc, BxPhyAddress::new(LED.into()))?;
 
     let code = [
-        0xBF, 0, 0, 9, 0, // mov edi, 0x90000
-        0xC6, 0x07, 7, // mov byte [edi], 7
-        0xC6, 0x07, 12, // mov byte [edi], 12
-        0x8B, 0x07, // mov eax, [edi]
+        0xC6, 0x07, 25, // mov byte [edi], 25
+        0xC6, 0x07, 80, // mov byte [edi], 80
+        0x0F, 0xB6, 0x07, // movzx eax, byte [edi]
     ];
+    pc.regs().write(EDI, LED);
     pc.mem_write(BxPhyAddress::new(0x10000), &code)?;
-    pc.emu_start(0x10000, None, None, Some(4))?;
+    let stop = pc.emu_start(0x10000, None, None, Some(3))?;
+    if stop != EmuStopReason::CountExhausted {
+        return Err(format!("Unexpected stop: {stop:?}").into());
+    }
     println!("Guest read {}", pc.regs().read(EAX));
     Ok(())
 }

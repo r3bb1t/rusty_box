@@ -1,3 +1,5 @@
+//! cargo run -p rusty_box --no-default-features --features std --example observe_execution
+//!
 //! Count loop branches inside a single interpreter run.
 use std::convert::Infallible;
 

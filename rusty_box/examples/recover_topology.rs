@@ -1,55 +1,57 @@
-//! Recover two existing devices and their handlers after an IRQ conflict.
+//! cargo run -p rusty_box --no-default-features --features std --example recover_topology
 use rusty_box::config::BxPhyAddress;
 use rusty_box::cpu::CpuSetupMode;
-use rusty_box::cpu::registers::{EAX, EBX};
-use rusty_box::emulator::hardware::{ExecutionRequest, InterruptOutput, IsaIrq, MmioWindow};
+use rusty_box::cpu::registers::{EDI, ESI};
+use rusty_box::emulator::hardware::{
+    InterruptOutput, IrqMmioModel, IsaIrq, MmioTopologyError, MmioWindow, MmioWrite, WindowOffset,
+};
 use rusty_box::{Emulator, EmulatorConfig};
-use rusty_box_example_devices::mailbox::{Mailbox, MailboxEvent};
+
+struct Doorbell;
+
+impl IrqMmioModel for Doorbell {
+    type Events = Option<()>;
+
+    fn read(&mut self, _: WindowOffset, _: usize) -> u64 {
+        0
+    }
+
+    fn write(&mut self, access: MmioWrite, irq: &mut impl InterruptOutput) -> Self::Events {
+        if access.offset.get() != 0 || access.len != 1 {
+            return None;
+        }
+        let pressed = access.value != 0;
+        irq.set_level(pressed);
+        pressed.then_some(())
+    }
+}
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let shared = IsaIrq::new(5).unwrap();
-    let left = MmioWindow::with_model(shared, Mailbox::default()).on(|event| {
-        if let Some(message) = event.posted() {
-            println!("left mailbox received {}", message.0);
+    let line = IsaIrq::new(5).ok_or("invalid IRQ")?;
+    let left = MmioWindow::with_model(line, Doorbell).on(|_| println!("Left bell rang"));
+    let right = MmioWindow::with_model(line, Doorbell).on(|_| println!("Right bell rang"));
+
+    // A failed join gives both devices back, including their handlers.
+    let bells = match left.then(right) {
+        Ok(bells) => bells,
+        Err(failed) if failed.reason == MmioTopologyError::DuplicateIrq => {
+            println!("IRQ 5 is taken. Moving the right bell to IRQ 10.");
+            let spare = IsaIrq::new(10).ok_or("invalid IRQ")?;
+            failed.left.then(failed.right.with_irq_line(spare))?
         }
-    });
-    let right = MmioWindow::with_model(shared, Mailbox::default())
-        .on(|event| {
-            if let Some(message) = event.posted() {
-                println!("right mailbox received {}", message.0);
-            }
-        })
-        .on_with_irq(|event, irq| {
-            if matches!(event, MailboxEvent::Doorbell(_)) {
-                irq.set_level(false);
-            }
-            Ok(ExecutionRequest::None)
-        });
-    let failed = match left.then(right) {
-        Err(failed) => failed,
-        Ok(_) => panic!("the two outputs initially use the same line"),
+        Err(failed) => return Err(failed.into()),
     };
-    println!("correcting duplicate wiring ({})", failed.reason);
-    let root = failed
-        .left
-        .then(failed.right.with_irq_line(IsaIrq::new(10).unwrap()))?;
 
     let mut pc = Emulator::new_with_mode(EmulatorConfig::default(), CpuSetupMode::FlatProtected32)?;
-    root.install(&mut pc, BxPhyAddress::new(0x90000))?;
-    let entry = 0x10000;
+    let base = 0x90000u32;
+    bells.install(&mut pc, BxPhyAddress::new(base.into()))?;
+    pc.regs().write(EDI, base);
+    pc.regs().write(ESI, base + 4096);
     let code = [
-        0xC7, 0x05, 0, 0, 9, 0, 42, 0, 0, 0, // mov dword [0x90000],42
-        0xC7, 0x05, 0, 0x10, 9, 0, 17, 0, 0, 0, // mov dword [0x91000],17
-        0xA1, 0, 0, 9, 0, // mov eax,[0x90000]
-        0x8B, 0x1D, 0, 0x10, 9, 0, // mov ebx,[0x91000]
+        0xC6, 0x07, 1, // mov byte [edi], 1
+        0xC6, 0x06, 1, // mov byte [esi], 1
     ];
-    pc.mem_write(BxPhyAddress::new(entry), &code)?;
-    pc.emu_start(entry, None, None, Some(4))?;
-    let regs = pc.regs();
-    println!(
-        "Mailbox values are {} and {}",
-        regs.read(EAX),
-        regs.read(EBX)
-    );
+    pc.mem_write(BxPhyAddress::new(0x10000), &code)?;
+    pc.emu_start(0x10000, None, None, Some(2))?;
     Ok(())
 }

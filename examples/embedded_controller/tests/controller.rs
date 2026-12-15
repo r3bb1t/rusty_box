@@ -1,6 +1,5 @@
 use rusty_box_aarch64::machine::link::{ConnectedPair, PairError, PairStop};
-use rusty_box_aarch64::{ClockHz, Reg, RunBudget, StopReason};
-use rusty_box_core::VmDuration;
+use rusty_box_aarch64::{ClockHz, Reg, RunBudget, StopReason, VmDuration};
 use rusty_box_embedded_controller::{
     RAM_LEN, controller, digital_link, firmware, output, set_inputs,
 };
@@ -44,7 +43,7 @@ fn a_timed_sensor_irq_wakes_the_guest_and_drives_gpio() {
 
 #[test]
 fn receiver_publishes_only_when_its_guest_writes_gpio() {
-    use rusty_box_core::events::App;
+    use rusty_box_aarch64::events::App;
     use rusty_box_embedded_controller::{OutputChanged, controller_with_events};
 
     let rom = firmware();

@@ -4,15 +4,15 @@ use core::convert::Infallible;
 use core::iter::Empty;
 
 use rusty_box_aarch64::board::address_space::{
-    AddressRange, AddressSpace, ClockedDevice, DevicePair, First, MapError, MappedDevice, Mounted,
-    Ram, Rom, Second,
+    AddressRange, AddressSpace, ClockedDevice, DevicePair, First, InterruptOutput, IrqMmioModel,
+    MapError, MappedDevice, MmioWrite, Mounted, Ram, Rom, Second, WindowOffset,
 };
+use rusty_box_aarch64::events::{Emit, Subscriptions};
 use rusty_box_aarch64::machine::link::{Link, Port, Protocol, Receive, Transmit};
-use rusty_box_aarch64::{Aarch64Machine, AccessWidth, Cpu, CpuConfig, CpuModel, NoEl2, PhysAddr};
-use rusty_box_core::events::{Emit, Subscriptions};
-use rusty_box_core::{ClockHz, VmClock, VmDuration, VmInstant};
-use rusty_box_devices::api::WindowOffset;
-use rusty_box_devices::composition::{InterruptOutput, IrqMmioModel, MmioWrite};
+use rusty_box_aarch64::{
+    Aarch64Machine, AccessWidth, ClockHz, Cpu, CpuConfig, CpuModel, NoEl2, PhysAddr, VmClock,
+    VmDuration, VmInstant,
+};
 
 const ENTRY: u64 = 0x1000;
 const VECTOR: usize = 0x1280;

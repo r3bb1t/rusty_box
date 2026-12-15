@@ -4029,7 +4029,7 @@ dependencies = [
  "rusty_box_core",
  "rusty_box_decoder",
  "rusty_box_devices",
- "rusty_box_example_devices",
+ "rusty_box_test_devices",
  "tempfile",
  "thiserror 2.0.18",
  "tracing",
@@ -4048,7 +4048,7 @@ dependencies = [
  "disarm64_defn",
  "rusty_box_core",
  "rusty_box_devices",
- "rusty_box_example_devices",
+ "rusty_box_test_devices",
  "serde_json",
  "syn 2.0.117",
 ]
@@ -4089,15 +4089,6 @@ name = "rusty_box_embedded_controller"
 version = "0.0.3"
 dependencies = [
  "rusty_box_aarch64",
- "rusty_box_core",
- "rusty_box_devices",
-]
-
-[[package]]
-name = "rusty_box_example_devices"
-version = "0.0.3"
-dependencies = [
- "rusty_box_devices",
 ]
 
 [[package]]
@@ -4172,6 +4163,13 @@ dependencies = [
  "object",
  "zerocopy 0.8.48",
  "zstd",
+]
+
+[[package]]
+name = "rusty_box_test_devices"
+version = "0.0.3"
+dependencies = [
+ "rusty_box_devices",
 ]
 
 [[package]]

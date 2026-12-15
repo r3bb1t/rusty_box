@@ -1,5 +1,5 @@
 [package]
-name = "rusty_box_example_devices"
+name = "rusty_box_test_devices"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

@@ -4,11 +4,11 @@ use rusty_box_aarch64::board::address_space::{
     AddressRange, AddressSpace, ClockedDevice, DevicePair, First, MappedDevice, Mounted, Ram, Rom,
     Second,
 };
+use rusty_box_aarch64::events::App;
 use rusty_box_aarch64::{
     Aarch64Machine, AccessWidth, ClockHz, Cpu, CpuConfig, CpuModel, NoEl2, PhysAddr, Reg,
     RunBudget, StopReason,
 };
-use rusty_box_core::events::App;
 use rusty_box_embedded_controller::{
     DigitalIo, Gpio, OutputChanged, RAM_LEN, Temperature, firmware,
 };

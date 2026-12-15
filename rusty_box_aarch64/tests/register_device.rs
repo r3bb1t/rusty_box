@@ -15,7 +15,7 @@ use rusty_box_devices::api::WindowOffset;
 use rusty_box_devices::composition::{
     Emit, ExecutionRequest, InterruptOutput, MmioWrite, Subscriptions, publish_events,
 };
-use rusty_box_example_devices::register_bank::{RegisterBank, RegisterChanged};
+use rusty_box_test_devices::register_bank::{RegisterBank, RegisterChanged};
 
 const FIRST: u64 = 0x1000_0000;
 const SECOND: u64 = FIRST + 4096;
@@ -124,7 +124,8 @@ where
     }
 }
 
-fn main() {
+#[test]
+fn register_banks_signal_the_native_gic_and_resume_after_a_committed_write() {
     use core::cell::Cell;
 
     let order = Cell::new(0);
@@ -195,10 +196,4 @@ fn main() {
     assert_ne!(cpu.xreg(6) & (1 << GUEST_SPI.number()), 0);
     assert_eq!(order.get(), 2);
     assert_eq!(second_value.get(), 9);
-    println!("AArch64 read both register banks and observed the native GIC pending bit.");
-}
-
-#[test]
-fn reused_device_runs_against_aarch64() {
-    main();
 }

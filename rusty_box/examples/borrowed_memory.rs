@@ -1,3 +1,5 @@
+//! cargo run -p rusty_box --no-default-features --features std --example borrowed_memory
+//!
 //! Lend a caller-owned RAM slice, run x86 code, then recover the guest's bytes.
 use rusty_box::config::BxPhyAddress;
 use rusty_box::cpu::builder::BxCpuBuilder;
@@ -11,6 +13,7 @@ const RESULT: usize = 0x2000;
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut cpu = BxCpuBuilder::new().build()?;
     let mut bytes = [0; 0x3000];
+    // The CPU tracks changes to executable pages with one counter per page.
     let mut stamps = [0; FlatMemory::required_stamps(0x3000)];
     {
         let mut memory = FlatMemory::new(&mut bytes, &mut stamps)?;
