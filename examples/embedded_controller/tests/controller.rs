@@ -43,6 +43,30 @@ fn a_timed_sensor_irq_wakes_the_guest_and_drives_gpio() {
 }
 
 #[test]
+fn receiver_publishes_only_when_its_guest_writes_gpio() {
+    use rusty_box_core::events::App;
+    use rusty_box_embedded_controller::{OutputChanged, controller_with_events};
+
+    let rom = firmware();
+    let mut a_ram = [0; RAM_LEN];
+    let mut b_ram = [0; RAM_LEN];
+    let rate = ClockHz::new(1_000_000).unwrap();
+    let mut writes = Vec::new();
+    let events = App::new()
+        .route(|&OutputChanged(value): &OutputChanged| writes.push(value))
+        .with_state(());
+    let a = controller(&mut a_ram, &rom, rate).unwrap();
+    let b = controller_with_events(&mut b_ram, &rom, rate, events).unwrap();
+    let mut pair = ConnectedPair::new(a, b, digital_link()).unwrap();
+    assert_eq!(pair.run(1, QUANTUM).unwrap().frames, 0);
+    set_inputs(pair.first_mut(), 90, 5);
+    let result = pair.run(2, QUANTUM).unwrap();
+    assert_eq!(result.frames, 1);
+    assert_eq!(result.stop, PairStop::Completed);
+    assert_eq!(writes, [95]);
+}
+
+#[test]
 fn equal_time_frames_wait_for_the_barrier_and_batching_preserves_results() {
     let mut observed = None;
     for combined in [false, true] {

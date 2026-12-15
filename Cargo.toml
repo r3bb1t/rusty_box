@@ -59,6 +59,10 @@ eframe = { version = "0.36", default-features = false, features = ["x11", "wayla
 [workspace.lints.rust]
 unsafe_code = "deny"
 
+# Avoid large debug stack temporaries when assembling two inline boards.
+[profile.dev.package.rusty_box_embedded_controller]
+opt-level = 1
+
 [profile.release]
 panic = "abort"
 

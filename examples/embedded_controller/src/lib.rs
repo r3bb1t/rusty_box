@@ -1,5 +1,6 @@
 #![no_std]
 
+use core::convert::Infallible;
 use core::iter::Empty;
 
 use rusty_box_aarch64::board::address_space::{
@@ -8,6 +9,7 @@ use rusty_box_aarch64::board::address_space::{
 };
 use rusty_box_aarch64::machine::link::{Link, Port, Protocol, Receive, Transmit};
 use rusty_box_aarch64::{Aarch64Machine, AccessWidth, Cpu, CpuConfig, CpuModel, NoEl2, PhysAddr};
+use rusty_box_core::events::{Emit, Subscriptions};
 use rusty_box_core::{ClockHz, VmClock, VmDuration, VmInstant};
 use rusty_box_devices::api::WindowOffset;
 use rusty_box_devices::composition::{InterruptOutput, IrqMmioModel, MmioWrite};
@@ -225,10 +227,13 @@ impl ClockedDevice for DigitalIo {
     }
 }
 
-pub type Peripherals =
-    DevicePair<MappedDevice<Temperature>, DevicePair<MappedDevice<Gpio>, MappedDevice<DigitalIo>>>;
-pub type Board<'mem> = AddressSpace<'mem, Peripherals>;
-pub type Controller<'mem> = Aarch64Machine<Board<'mem>, NoEl2>;
+type Quiet = Subscriptions<OutputChanged>;
+pub type Peripherals<S = Quiet> = DevicePair<
+    MappedDevice<Temperature>,
+    DevicePair<MappedDevice<Gpio, S>, MappedDevice<DigitalIo>>,
+>;
+pub type Board<'mem, S = Quiet> = AddressSpace<'mem, Peripherals<S>>;
+pub type Controller<'mem, S = Quiet> = Aarch64Machine<Board<'mem, S>, NoEl2>;
 pub type TemperatureSlot = First<Mounted>;
 pub type GpioSlot = Second<First<Mounted>>;
 pub type WireSlot = Second<Second<Mounted>>;
@@ -238,6 +243,18 @@ pub fn controller<'mem>(
     rom: &'mem [u8; ROM_LEN],
     rate: ClockHz,
 ) -> Result<Controller<'mem>, MapError> {
+    controller_with_events(ram, rom, rate, Subscriptions::new())
+}
+
+pub fn controller_with_events<'mem, S>(
+    ram: &'mem mut [u8; RAM_LEN],
+    rom: &'mem [u8; ROM_LEN],
+    rate: ClockHz,
+    events: S,
+) -> Result<Controller<'mem, S>, MapError>
+where
+    S: Emit<OutputChanged, Error = Infallible>,
+{
     let sensor = MappedDevice::new(
         AddressRange::new(PhysAddr::new(SENSOR), 12)?,
         AccessWidth::Word,
@@ -250,6 +267,7 @@ pub fn controller<'mem>(
         Gpio::default(),
     )
     .map_err(|refused| refused.reason)?;
+    let gpio = gpio.with_events(events);
     let wire = MappedDevice::new(
         AddressRange::new(PhysAddr::new(WIRE), 16)?,
         AccessWidth::Word,
@@ -286,7 +304,11 @@ pub fn output(machine: &Controller<'_>) -> u32 {
     machine.board().devices().second().first().device().output()
 }
 
-pub fn digital_link() -> Link<Peripherals, Peripherals, Digital> {
+pub fn digital_link<A, B>() -> Link<Peripherals<A>, Peripherals<B>, Digital>
+where
+    A: Emit<OutputChanged, Error = Infallible>,
+    B: Emit<OutputChanged, Error = Infallible>,
+{
     Link::new(
         Port::new(|devices| &mut devices.select::<WireSlot>().tx),
         Port::new(|devices| &mut devices.select::<WireSlot>().rx),

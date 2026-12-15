@@ -8,7 +8,7 @@ cargo test --locked --release -p rusty_box_embedded_controller
 cargo test --locked --release -p rusty_box_aarch64 --features custom-board --doc
 ```
 
-The demo prints `Controller A GPIO 95, controller B GPIO 95`. Start with the executable for assembly, host control and the connection. The controller and its digital protocol are purpose-built examples. The guest tests follow the documented register map and AArch64 instruction semantics. [Executable](../examples/embedded_controller/src/main.rs) · [Board and firmware](../examples/embedded_controller/src/lib.rs)
+B’s GPIO handler prints `B wrote GPIO 95` before the pair returns and the host prints `Delivered 1 frame`. Start with the executable for assembly, host control and the connection. The controller and its digital protocol are purpose-built examples. The guest tests follow the documented register map and AArch64 instruction semantics. [Executable](../examples/embedded_controller/src/main.rs) · [Board and firmware](../examples/embedded_controller/src/lib.rs)
 
 ## Assemble a board
 
