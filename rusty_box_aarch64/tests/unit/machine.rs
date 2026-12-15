@@ -22,9 +22,6 @@ use crate::{
     SysReg, VirtConfig,
 };
 
-#[path = "../../../rusty_box/examples/hardware_topology/register_bank.rs"]
-mod register_bank;
-
 const RAM_LEN: usize = 1 << 20;
 
 /// Far longer than any run here takes, debug build included.
@@ -103,12 +100,12 @@ fn machine<'m>(ram: &'m mut [u8], code: &[u32]) -> Machine<'m> {
 fn an_independent_register_bank_can_extend_the_native_board_bus() {
     use core::convert::Infallible;
 
-    use register_bank::{RegisterBank, RegisterChanged};
     use rusty_box_core::VmClock;
     use rusty_box_devices::api::WindowOffset;
     use rusty_box_devices::composition::{
         Emit, ExecutionRequest, MmioWrite, Subscriptions, publish_events,
     };
+    use rusty_box_example_devices::register_bank::{RegisterBank, RegisterChanged};
 
     use crate::board::VirtBoard;
     use crate::cpu::Step;

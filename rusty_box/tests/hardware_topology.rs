@@ -1,16 +1,9 @@
 #![cfg(feature = "std")]
 
-#[path = "../examples/composed_hardware/gpu.rs"]
-mod gpu;
-#[path = "../examples/hardware_topology/register_bank.rs"]
-mod register_bank;
-
 use std::num::NonZeroU16;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use gpu::Gpu;
-use register_bank::{RegisterBank, RegisterChanged};
 use rusty_box::config::BxPhyAddress;
 use rusty_box::cpu::instrumentation::{EmuStopReason, MemPerms};
 use rusty_box::cpu::registers::{EAX, ECX, EDI, RAX, RIP};
@@ -23,6 +16,8 @@ use rusty_box::emulator::hardware::{
 };
 use rusty_box::memory::mmio::MmioAttachRefusal;
 use rusty_box::{Emulator, EmulatorConfig, Error};
+use rusty_box_example_devices::gpu::Gpu;
+use rusty_box_example_devices::register_bank::{RegisterBank, RegisterChanged};
 
 const BASE: u32 = 0x90000;
 const FIRST: u32 = BASE + 0x2000;

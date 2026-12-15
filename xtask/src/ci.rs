@@ -63,7 +63,7 @@ pub struct CiCommand {
 pub struct PerfBaselineCommand {}
 
 /// The stdout marker the DLX headless boot prints when the guest reaches the
-/// login prompt (see `rusty_box/examples/dlxlinux/dlxlinux.rs`).
+/// login prompt (see `rusty_box/examples/dlxlinux.rs`).
 const DLX_LOGIN_MARKER: &str = "*** LOGIN DETECTED ***";
 /// Instruction budget that reliably reaches the DLX login prompt headlessly
 /// (LILO Enter injected ~130M, `dlx login:` appears ~364M, margin on top).

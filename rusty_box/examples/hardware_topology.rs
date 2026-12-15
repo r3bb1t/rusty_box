@@ -1,18 +1,14 @@
 //! Mount one fixed aperture with a two-page register bank and a downstream bus.
-#[path = "../composed_hardware/gpu.rs"]
-mod gpu;
-mod register_bank;
-
 use std::num::NonZeroU16;
 
-use gpu::Gpu;
-use register_bank::RegisterBank;
 use rusty_box::config::BxPhyAddress;
 use rusty_box::cpu::CpuSetupMode;
 use rusty_box::cpu::instrumentation::EmuStopReason;
 use rusty_box::cpu::registers::RIP;
 use rusty_box::emulator::hardware::{ExecutionRequest, IsaIrq, MmioWindow};
 use rusty_box::{Emulator, EmulatorConfig};
+use rusty_box_example_devices::gpu::Gpu;
+use rusty_box_example_devices::register_bank::RegisterBank;
 
 fn store(code: &mut Vec<u8>, address: u32, value: u32) {
     code.extend_from_slice(&[0xC7, 0x05]);
@@ -59,15 +55,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     code.push(0x90);
     let entry = 0x10000;
     pc.mem_write(BxPhyAddress::new(entry), &code)?;
-    assert!(matches!(
-        pc.emu_start(entry, None, None, Some(6))?,
-        EmuStopReason::Stopped
-    ));
-    assert_eq!(pc.regs().read(RIP), entry + 50);
+    let stop = pc.emu_start(entry, None, None, Some(6))?;
+    if !matches!(stop, EmuStopReason::Stopped) {
+        return Err("expected the second GPU to request a stop".into());
+    }
 
     let mut pixels = [0; 8];
     pc.mem_read(BxPhyAddress::new(0x18000), &mut pixels)?;
-    assert_eq!(pixels, [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88]);
-    pc.emu_start(entry + 50, None, None, Some(1))?;
+    println!("Pixels written by both GPUs: {pixels:02x?}");
+    let resume = pc.regs().read(RIP);
+    pc.emu_start(resume, None, None, Some(1))?;
     Ok(())
 }

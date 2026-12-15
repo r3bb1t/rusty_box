@@ -112,7 +112,7 @@ Use `App::fallible()` for an application with errors.
 Use [`Subscriptions`](../rusty_box_core/src/events.rs) for a single source with
 short-lived payloads or a capability such as an IRQ line. Its `on_with` handler
 borrows that capability from the publisher. Use `.forward(app)` to include
-application handlers in the same delivery order. [Working device example](../rusty_box/examples/composed_hardware/main.rs)
+application handlers in the same delivery order. [Working device example](../rusty_box/examples/composed_hardware.rs)
 
 `App` matches exact event types through `Any`. Event types must be `'static`,
 but each value is borrowed only during delivery. Registration stores concrete

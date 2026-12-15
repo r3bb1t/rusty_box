@@ -1,13 +1,10 @@
 //! Recover two existing devices and their handlers after an IRQ conflict.
-#[path = "../composed_hardware/mailbox.rs"]
-mod mailbox;
-
-use mailbox::{Mailbox, MailboxEvent};
 use rusty_box::config::BxPhyAddress;
 use rusty_box::cpu::CpuSetupMode;
 use rusty_box::cpu::registers::{EAX, EBX};
 use rusty_box::emulator::hardware::{ExecutionRequest, InterruptOutput, IsaIrq, MmioWindow};
 use rusty_box::{Emulator, EmulatorConfig};
+use rusty_box_example_devices::mailbox::{Mailbox, MailboxEvent};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let shared = IsaIrq::new(5).unwrap();
@@ -48,6 +45,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     ];
     pc.mem_write(BxPhyAddress::new(entry), &code)?;
     pc.emu_start(entry, None, None, Some(4))?;
-    assert_eq!((pc.regs().read(EAX), pc.regs().read(EBX)), (42, 17));
+    let regs = pc.regs();
+    println!(
+        "Mailbox values are {} and {}",
+        regs.read(EAX),
+        regs.read(EBX)
+    );
     Ok(())
 }

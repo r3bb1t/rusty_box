@@ -1,8 +1,7 @@
 //! Lend a caller-owned RAM slice, run x86 code, then recover the guest's bytes.
 use rusty_box::config::BxPhyAddress;
-use rusty_box::cpu::ProcessorActivity;
 use rusty_box::cpu::builder::BxCpuBuilder;
-use rusty_box::cpu::memory_session::{EntryMode, MemorySession, SessionStop};
+use rusty_box::cpu::memory_session::{EntryMode, MemorySession};
 use rusty_box::cpu::registers::EAX;
 use rusty_box::memory::flat::FlatMemory;
 
@@ -27,15 +26,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         )?;
         session.regs().write(EAX, 39);
         let run = session.run_controlled(8);
-        assert!(matches!(
-            run.stop,
-            SessionStop::Inactive(ProcessorActivity::Halted)
-        ));
-        assert_eq!(session.regs().read(EAX), 42);
+        println!("Stop: {:?}, EAX = {}", run.stop, session.regs().read(EAX));
     }
 
     // Ending the loan gives the caller access to the same backing bytes.
-    assert_eq!(bytes[RESULT..RESULT + 4], 42u32.to_le_bytes());
-    println!("guest wrote 42 to caller-owned RAM at {RESULT:#x}");
+    let value = u32::from_le_bytes(bytes[RESULT..RESULT + 4].try_into()?);
+    println!("guest wrote {value} to caller-owned RAM at {RESULT:#x}");
     Ok(())
 }

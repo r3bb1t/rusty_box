@@ -1,9 +1,4 @@
 //! Mount two independent device models and subscribe to their notifications.
-mod gpu;
-mod mailbox;
-
-use gpu::{Gpu, GpuEvent};
-use mailbox::{Mailbox, MailboxEvent};
 use rusty_box::config::BxPhyAddress;
 use rusty_box::cpu::CpuSetupMode;
 use rusty_box::cpu::instrumentation::EmuStopReason;
@@ -16,6 +11,8 @@ use rusty_box::events::App;
 use rusty_box::{Emulator, EmulatorConfig};
 use rusty_box_devices::api::WindowOffset;
 use rusty_box_devices::composition::{IrqMmioModel, MmioWrite, Subscriptions, publish_events};
+use rusty_box_example_devices::gpu::{Gpu, GpuEvent};
+use rusty_box_example_devices::mailbox::{Mailbox, MailboxEvent};
 
 #[derive(Default)]
 struct TileLog {

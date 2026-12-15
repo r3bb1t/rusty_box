@@ -10,7 +10,6 @@ homepage.workspace = true
 description = "A Rust port of the Bochs x86 emulator — boots DLX and Alpine Linux"
 keywords = ["x86", "emulator", "bochs", "cpu", "virtualization"]
 categories = ["emulators", "simulation"]
-autoexamples = false
 
 [lib]
 name = "rusty_box"
@@ -45,76 +44,58 @@ criterion = { version = "0.5", features = ["html_reports"], optional = true }
 
 [[example]]
 name = "cpu_only"
-path = "examples/cpu_only/main.rs"
 required-features = ["alloc"]
 
 [[example]]
 name = "cpu_facade"
-path = "examples/cpu_facade/main.rs"
 required-features = ["alloc"]
 
 [[example]]
-name = "typed_events"
-path = "examples/typed_events.rs"
-
-[[example]]
 name = "typed_event_workflow"
-path = "examples/typed_event_workflow.rs"
 required-features = ["std"]
 
 [[example]]
 name = "composed_hardware"
-path = "examples/composed_hardware/main.rs"
 required-features = ["std"]
 
 [[example]]
 name = "hardware_topology"
-path = "examples/hardware_topology/main.rs"
 required-features = ["std"]
 
 [[example]]
 name = "register_window"
-path = "examples/hardware_topology/register_window.rs"
 required-features = ["std"]
 
 [[example]]
 name = "recover_topology"
-path = "examples/hardware_topology/recover_topology.rs"
 required-features = ["std"]
 
 [[example]]
 name = "alpine"
-path = "examples/alpine/alpine.rs"
 required-features = ["std"]
 
 [[example]]
 name = "alpine_direct"
-path = "examples/alpine/alpine_direct.rs"
 required-features = ["std"]
 
 [[example]]
 name = "alpine_strace"
-path = "examples/alpine/alpine_strace.rs"
 required-features = ["std", "gui-egui"]
 
 [[example]]
 name = "boot_probe"
-path = "examples/boot_probe.rs"
 required-features = ["std"]
 
 [[example]]
 name = "dlxlinux"
-path = "examples/dlxlinux/dlxlinux.rs"
 required-features = ["std"]
 
 [[example]]
 name = "dlxlinux_egui"
-path = "examples/dlxlinux/dlxlinux_egui.rs"
 required-features = ["std", "gui-egui"]
 
 [[example]]
 name = "rusty_box_egui"
-path = "examples/gui/rusty_box_egui.rs"
 required-features = ["std", "gui-egui"]
 
 [[example]]
@@ -124,12 +105,10 @@ required-features = ["std"]
 
 [[example]]
 name = "perfbench"
-path = "examples/perfbench/perfbench.rs"
 required-features = ["std"]
 
 [[example]]
 name = "snapshot_resume"
-path = "examples/snapshot_resume/snapshot_resume.rs"
 required-features = ["std"]
 
 
@@ -139,6 +118,7 @@ required-features = ["std"]
 libc = { version = "0.2", default-features = false }
 
 [dev-dependencies]
+rusty_box_example_devices.workspace = true
 tracing-subscriber.workspace = true
 # boot_probe's `--screenshot`: the frame as a PNG.
 png = "0.18"

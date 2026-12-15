@@ -1,12 +1,5 @@
 #![cfg(feature = "std")]
 
-#[path = "../examples/composed_hardware/gpu.rs"]
-mod gpu;
-#[path = "../examples/composed_hardware/mailbox.rs"]
-mod mailbox;
-
-use gpu::{Gpu, GpuEvent, TileRejected, TileWritten};
-use mailbox::{DoorbellRequested, Mailbox, MailboxEvent, MessagePosted, MessageTaken};
 use rusty_box::config::BxPhyAddress;
 use rusty_box::cpu::instrumentation::EmuStopReason;
 use rusty_box::cpu::registers::{EAX, EBX, ECX, RIP};
@@ -21,6 +14,10 @@ use rusty_box::events::App;
 use rusty_box::memory::mmio::{MmioAttachRefusal, MmioDevice};
 use rusty_box::{Emulator, EmulatorConfig, Error};
 use rusty_box_devices::composition::{Subscriptions, publish_events, write_and_publish};
+use rusty_box_example_devices::gpu::{Gpu, GpuEvent, TileRejected, TileWritten};
+use rusty_box_example_devices::mailbox::{
+    DoorbellRequested, Mailbox, MailboxEvent, MessagePosted, MessageTaken,
+};
 
 const DEVICE: BxPhyAddress = BxPhyAddress::new(0x90000);
 const CODE: u64 = 0x10000;

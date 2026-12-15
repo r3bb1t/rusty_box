@@ -152,7 +152,7 @@ The two benchmarks:
 
 | Package | Example | Source | What it runs |
 |---|---|---|---|
-| `rusty_box` | `perfbench` | `rusty_box/examples/perfbench/perfbench.rs` | A synthetic x86 guest workload; needs no ROMs or disk images. The `PERFBENCH_MODE`, `PERFBENCH_INSN`, `PERFBENCH_CPUS` and `PERFBENCH_QUANTUM` environment variables select what it runs (see the environment-variable table in [`rusty_box/examples/README.md`](../rusty_box/examples/README.md)). |
+| `rusty_box` | `perfbench` | `rusty_box/examples/perfbench.rs` | A synthetic x86 guest workload; needs no ROMs or disk images. The `PERFBENCH_MODE`, `PERFBENCH_INSN`, `PERFBENCH_CPUS` and `PERFBENCH_QUANTUM` environment variables select what it runs (see the environment-variable table in [`rusty_box/examples/README.md`](../rusty_box/examples/README.md)). |
 | `rusty_box_aarch64` | `aarch64_perfbench` | `rusty_box_aarch64/examples/perfbench.rs` | The AArch64 interpreter's embedded loops (ALU, an `ldp`/`stp` copy, an FNV-1a hash, an FP chain), plain and with hooks, and two boots, EDK2 to `Shell>` and Linux to `login:`, from the images its `PERFBENCH_*` environment variables name; the table at the top of the source lists them. |
 
 The AArch64 example is named apart from `perfbench` because both would build to `target/release/examples/perfbench`.

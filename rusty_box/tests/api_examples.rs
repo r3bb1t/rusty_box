@@ -28,6 +28,37 @@ use rusty_box::iodev::PortE9Hack;
 use rusty_box::iodev::scancodes::BxKey;
 use rusty_box::{GpaPerms, GpaPlan, HostOffset, MemoryPlanError};
 
+#[test]
+fn borrowed_ram_keeps_the_guest_result_after_the_session() -> Result<(), Box<dyn std::error::Error>>
+{
+    use rusty_box::cpu::ProcessorActivity;
+    use rusty_box::cpu::builder::BxCpuBuilder;
+    use rusty_box::cpu::memory_session::{EntryMode, MemorySession, SessionStop};
+    use rusty_box::cpu::registers::EAX;
+    use rusty_box::memory::flat::FlatMemory;
+
+    let mut cpu = BxCpuBuilder::new().build()?;
+    let mut bytes = [0; 0x3000];
+    let mut stamps = [0; FlatMemory::required_stamps(0x3000)];
+    {
+        let mut memory = FlatMemory::new(&mut bytes, &mut stamps)?;
+        let mut session = MemorySession::new(&mut cpu, memory.loan());
+        session.reset_at(EntryMode::Protected32, 0x1000, 0x2FFC)?;
+        session.regs().write(EAX, 39);
+        session.memory().write_phys(
+            BxPhyAddress::new(0x1000),
+            &[0x83, 0xC0, 3, 0xA3, 0, 0x20, 0, 0, 0xF4],
+        )?;
+        assert!(matches!(
+            session.run_controlled(8).stop,
+            SessionStop::Inactive(ProcessorActivity::Halted)
+        ));
+        assert_eq!(session.regs().read(EAX), 42);
+    }
+    assert_eq!(bytes[0x2000..0x2004], 42u32.to_le_bytes());
+    Ok(())
+}
+
 /// A machine the tests can build without any file on disk: a small guest, and
 /// a BIOS image that is nothing but `HLT`, so whatever the reset vector
 /// resolves to inside it parks the processor on the first instruction.

@@ -1,11 +1,7 @@
-//! Reuse the x86 example's register model on an application-owned AArch64 bus.
-
-#[path = "../../rusty_box/examples/hardware_topology/register_bank.rs"]
-mod register_bank;
+//! Use the shared register model on an application-owned AArch64 bus.
 
 use core::convert::Infallible;
 
-use register_bank::{RegisterBank, RegisterChanged};
 use rusty_box_aarch64::board::RAM_BASE;
 use rusty_box_aarch64::cpu::Step;
 use rusty_box_aarch64::devices::gicv2::GicV2;
@@ -19,6 +15,7 @@ use rusty_box_devices::api::WindowOffset;
 use rusty_box_devices::composition::{
     Emit, ExecutionRequest, InterruptOutput, MmioWrite, Subscriptions, publish_events,
 };
+use rusty_box_example_devices::register_bank::{RegisterBank, RegisterChanged};
 
 const FIRST: u64 = 0x1000_0000;
 const SECOND: u64 = FIRST + 4096;

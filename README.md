@@ -2,7 +2,7 @@
 
 Rusty Box is a Rust port of the [Bochs](https://bochs.sourceforge.io/) x86 emulator: a whole 32/64-bit x86 PC. It runs guests on its own software interpreter on every host, or on the Windows Hypervisor Platform (WHP) on Windows. Its front end, Rusty Box Workstation, is a VMware-style VM shell that runs on the desktop, on Android and in the browser, and runs several VMs at once.
 
-**[Rust API guide](docs/README.md)** · [Run x86 code](docs/README.md#run-x86-code) · [Handle events](docs/events.md) · [Build an AArch64 board](docs/aarch64-composable-machines.md)
+**[Rust API guide](docs/README.md)** · **[Examples](examples/README.md)** · [Run x86 code](docs/README.md#run-x86-code) · [Handle events](docs/events.md) · [Build an AArch64 board](docs/aarch64-composable-machines.md)
 
 ## What runs today
 

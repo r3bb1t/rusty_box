@@ -1,0 +1,12 @@
+[package]
+name = "rusty_box_example_devices"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+rusty_box_devices.workspace = true
+
+[lints]
+workspace = true

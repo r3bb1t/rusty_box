@@ -19,6 +19,7 @@ rusty_box_core = { workspace = true }
 rusty_box_devices = { workspace = true }
 
 [dev-dependencies]
+rusty_box_example_devices.workspace = true
 # Tests save snapshots into a `Vec<u8>`, which is a snapshot sink with `alloc`.
 rusty_box_core = { workspace = true, features = ["alloc"] }
 # An independent A64 decoder, generated from binutils' opcode table: what

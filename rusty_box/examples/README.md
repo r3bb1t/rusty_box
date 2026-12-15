@@ -1,17 +1,12 @@
-# rusty_box examples
+# x86 examples
 
-These are developer harnesses for the `rusty_box` library: boot tests, tracing
-demos and benchmarks. To drive a guest from your own program instead — boot it
-headless, read the screen, type at it — see
-[docs/automation.md](../../docs/automation.md). The launcher meant for users is
-`rusty_box_gui`.
-`cargo run --release -p rusty_box_gui` opens its VMware-style egui shell, which
-takes typed CLI flags, an optional TOML file named with `--config`, and a choice
-of engine: `--engine interpreter` (the default) or `--engine whp`. See
-[rusty_box_gui/README.md](../../rusty_box_gui/README.md).
+**[Browse examples by task](../../examples/README.md)** for CPU execution,
+memory, events, hardware and connected boards.
 
-Run every command below from the workspace root; the examples look for their
-files relative to the current directory.
+Run commands from the workspace root. The [guest file list](#required-files)
+and [boot commands](#running) below cover full PC demos. See the
+[automation guide](../../docs/automation.md) for headless control or
+[Workstation](../../rusty_box_gui/README.md) for the desktop application.
 
 ## Typed events
 
@@ -80,8 +75,7 @@ Where the examples look:
 
 ## Examples
 
-Each is a `[[example]]` in `rusty_box/Cargo.toml`; the features column is its
-`required-features`. `rusty_box`'s default features are `std` and `gui-egui`,
+Cargo discovers the examples here. The features column lists the features required by each target. `rusty_box`'s default features are `std` and `gui-egui`,
 so passing `--features` only restates what is already on.
 
 | Example | Features | What it does |
