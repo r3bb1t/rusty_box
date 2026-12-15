@@ -37,9 +37,47 @@ cargo run --locked --release --manifest-path examples/execution_workflows/Cargo.
 
 `cpu_perf` reports the ordinary ALU loop with the same tracer's execution mask disabled or enabled. It also compares short warm runs with checked code writes followed by refetch. `RB_CPU_COUNTS` and `RB_CACHE_BATCHES` set the per-sample budgets. [Performance review procedure](../../docs/performance.md#x86)
 
+## Linux observation
+
+| Example | When handlers run | Where the information comes from |
+| --- | --- | --- |
+| [linux_serial](../../rusty_box/examples/linux_serial/main.rs) | During a COM1 write | A guest helper holds each child at exec and reports its PID and entry. |
+| [linux_host_observe](src/bin/linux_host_observe.rs) | At a kernel breakpoint | Host reads the active task and optionally walks executable mappings. |
+| [linux_observe](src/bin/linux_observe.rs) | At a user entry breakpoint | Host checks the helper's report against registers and optional resident ELF headers. |
+
+All three run two known programs. None enumerates every Linux process.
+
+### Guest files
+
+The verified installer kernel reports `6.1.0-50-686`. Its SHA-256 is `c77cd9c37609b8b1b1cdfbb91b644a44d606d3d75da8656a0c79635be0b89c21`. The BusyBox package SHA-256 is `725ef9e6fbac4ab79b353165b05005e8c140d6e42177ebbc202ff1e13ded8b7c`.
+
+Run from the workspace root with GCC supporting `-m32`, GNU binutils, Python 3 and `dpkg-deb`. Set `RB_WORK` to an absolute scratch directory.
+
+```sh
+mkdir -p "$RB_WORK"
+curl -fL 'https://deb.debian.org/debian/dists/bookworm/main/installer-i386/20230607+deb12u15/images/netboot/debian-installer/i386/linux' -o "$RB_WORK/linux"
+curl -fL 'https://deb.debian.org/debian/pool/main/b/busybox/busybox-static_1.35.0-4+deb12u1+b1_i386.deb' -o "$RB_WORK/busybox.deb"
+printf '%s  %s\n' 'c77cd9c37609b8b1b1cdfbb91b644a44d606d3d75da8656a0c79635be0b89c21' "$RB_WORK/linux" | sha256sum -c -
+printf '%s  %s\n' '725ef9e6fbac4ab79b353165b05005e8c140d6e42177ebbc202ff1e13ded8b7c' "$RB_WORK/busybox.deb" | sha256sum -c -
+dpkg-deb -x "$RB_WORK/busybox.deb" "$RB_WORK/busybox"
+```
+
+### Handle reports during execution
+
+```sh
+sh examples/execution_workflows/guest/build_observation.sh \
+  "$RB_WORK/busybox/bin/busybox" "$RB_WORK/observation"
+cargo run --locked --release -p rusty_box --no-default-features --features std \
+  --example linux_serial -- "$RB_WORK/linux" "$RB_WORK/observation/observation.cpio.gz"
+```
+
+Add `--events-only` to print paths without parsing the PID and entry. The
+[serial hook](../../rusty_box/examples/linux_serial/guest.rs) calls the app inside
+the run loop. It signals the machine stop handle on a stop request or error.
+
 ## Sample Linux tasks from the emulator host
 
-Download the pinned Debian installer image and unpack the BusyBox package as described below. Use `--host-only` to build a guest with an ordinary shell and two executables. COM1 launches each command and checks its output and exit code. At a kernel breakpoint the host reads the active task and page-directory root from emulator-visible registers and RAM.
+Use `--host-only` to build a guest with an ordinary shell and two executables. COM1 launches each command and checks its output and exit code. At a kernel breakpoint the host reads the active task and page-directory root from emulator-visible registers and RAM.
 
 This example samples a pending return to user mode on the i386 `iret` path.
 It can miss other return paths and does not establish a successful exec.
@@ -79,7 +117,7 @@ cargo test --locked --release --manifest-path examples/execution_workflows/Cargo
 
 ## Observe two Linux programs at user entry
 
-Use the Debian i386 kernel and unpacked BusyBox described in the next section. Build a separate initramfs with the supervisor, a fixed-address static executable, and a static PIE. The build uses GCC with i386 code generation, GNU binutils with `elf_i386` support, and Python 3. The three fixtures link without a host or guest C library.
+Build a separate initramfs with the supervisor, a fixed-address static executable, and a static PIE. The build uses GCC with i386 code generation, GNU binutils with `elf_i386` support, and Python 3. The three fixtures link without a host or guest C library.
 
 ```sh
 sh examples/execution_workflows/guest/build_observation.sh \
@@ -110,30 +148,6 @@ on the reported user entry and records the live CR3. This assumes one CPU
 and a program that starts at `AT_ENTRY`. A dynamic loader can start elsewhere.
 The [typed event workflow](../../docs/events.md) uses the serial report directly.
 
-## Boot Linux and replace `/bin/cat`
-
-The example uses a Debian 12 i386 kernel and a static i386 BusyBox. The initramfs starts a shell on COM1 and contains the original BusyBox `cat`. The replacement travels over COM1 after the guest reports readiness. The host invokes the guest's own `printf`, `chmod`, `mv`, `exec`, and `wait` through that shell.
-
-The verified installer kernel reports `6.1.0-50-686`. Its SHA-256 is `c77cd9c37609b8b1b1cdfbb91b644a44d606d3d75da8656a0c79635be0b89c21`. The BusyBox package SHA-256 is `725ef9e6fbac4ab79b353165b05005e8c140d6e42177ebbc202ff1e13ded8b7c`.
-
-Run from the rusty_box repository root with GNU `as` and `ld`, Python 3, and `dpkg-deb` available. Set `RB_WORK` to an absolute scratch directory.
-
-```sh
-mkdir -p "$RB_WORK"
-curl -fL 'https://deb.debian.org/debian/dists/bookworm/main/installer-i386/20230607+deb12u15/images/netboot/debian-installer/i386/linux' -o "$RB_WORK/linux"
-curl -fL 'https://deb.debian.org/debian/pool/main/b/busybox/busybox-static_1.35.0-4+deb12u1+b1_i386.deb' -o "$RB_WORK/busybox.deb"
-dpkg-deb -x "$RB_WORK/busybox.deb" "$RB_WORK/busybox"
-python3 examples/execution_workflows/guest/mkinitramfs.py "$RB_WORK/busybox/bin/busybox" "$RB_WORK/initramfs.cpio.gz"
-as --32 examples/execution_workflows/guest/replacement.S -o "$RB_WORK/replacement.o"
-ld -m elf_i386 -s -T examples/execution_workflows/guest/replacement.ld "$RB_WORK/replacement.o" -o "$RB_WORK/replacement.elf"
-cargo run --locked --release --manifest-path examples/execution_workflows/Cargo.toml \
-  --bin linux_cat -- "$RB_WORK/linux" "$RB_WORK/initramfs.cpio.gz" "$RB_WORK/replacement.elf"
-```
-
-The sample expects the ELF32/i386 fixture with a `getpid` instruction sequence at entry. Its linker script places the ELF metadata and executable bytes in one file-backed executable segment. The shell reports a real child PID while a FIFO holds the child before `exec`. A hardware-neutral debugger breakpoint catches it after Linux returns from the fixture's `getpid` call. The host checks that PID against both the shell's launch and its eventual wait status.
-
-`ImageObservers::on` receives the event. `on_binary` also receives `Resolved<'_, AnalyzedBinary>`. One stopped-machine preparation reads the mapped ELF for all binary handlers. The example compares a digest of mapped code and headers with the supplied file's corresponding bytes. It then verifies the marker, restores the original `cat`, and checks that the original reads back a verification file.
-
 ## Run the LibAFL fixture
 
 ```sh
@@ -152,13 +166,11 @@ A replay starts with a complete copy of 16 KiB of initial RAM and a protected-mo
 ```sh
 cargo test --locked --release --manifest-path examples/execution_workflows/Cargo.toml
 cargo test --locked --release --manifest-path examples/execution_workflows/Cargo.toml --features libafl
-cargo test --locked --release --manifest-path examples/execution_workflows/Cargo.toml \
-  --lib measure_resolution_and_delivery -- --ignored --nocapture
 ```
 
 ## Verify the kernel layout
 
-Use the versioned installer kernel from the [downstream instructions](#boot-linux-and-replace-bincat). Boot image SHA-256 is `c77cd9c37609b8b1b1cdfbb91b644a44d606d3d75da8656a0c79635be0b89c21`. The matching GNU build ID is `e53bebc4fd9b0992c212d7b0f7f84237a970890d`. The checked-in profile is generated from this boot ELF's note and load addresses and the matching Debian debug ELF's symbols and DWARF member offsets. The generator checks x86 ELF class, endianness, type, note identity and address, unique symbol values and field sizes before accepting the layout. [Layout generator](guest/extract_i386_layout.py) · [Generated profile](src/linux/host/layout.rs)
+Use the versioned installer kernel from the [downstream instructions](#guest-files). Boot image SHA-256 is `c77cd9c37609b8b1b1cdfbb91b644a44d606d3d75da8656a0c79635be0b89c21`. The matching GNU build ID is `e53bebc4fd9b0992c212d7b0f7f84237a970890d`. The checked-in profile is generated from this boot ELF's note and load addresses and the matching Debian debug ELF's symbols and DWARF member offsets. The generator checks x86 ELF class, endianness, type, note identity and address, unique symbol values and field sizes before accepting the layout. [Layout generator](guest/extract_i386_layout.py) · [Generated profile](src/linux/host/layout.rs)
 
 ```sh
 curl -fL 'https://deb.debian.org/debian/pool/main/l/linux/linux-image-6.1.0-50-686-dbg_6.1.176-1_i386.deb' -o "$RB_WORK/kernel-dbg.deb"
