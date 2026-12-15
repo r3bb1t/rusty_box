@@ -54,6 +54,39 @@ fn start(pc: &mut Emulator, code: &[u8], count: u64) -> EmuStopReason {
         .unwrap()
 }
 
+#[test]
+fn handlers_finish_before_the_next_guest_read_in_one_run() {
+    let mut pc = pc();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let writes = calls.clone();
+    let app = rusty_box::events::App::fallible()
+        .route(move |event: &RegisterChanged, values: &mut Vec<u32>| {
+            values.push(event.value);
+            assert_eq!(values.as_slice(), &[7, 12][..values.len()]);
+            writes.store(values.len(), Ordering::Relaxed);
+        })
+        .with_state(Vec::new());
+    register_window(
+        NonZeroU16::MIN,
+        RegisterBank::new(0),
+        move |bank: &mut RegisterBank, offset, len| {
+            assert_eq!(calls.load(Ordering::Relaxed), 2);
+            bank.read(offset, len)
+        },
+        RegisterBank::write,
+        app,
+    )
+    .install(&mut pc, phy(BASE))
+    .unwrap();
+    let mut code = Vec::new();
+    store(&mut code, BASE, 7);
+    store(&mut code, BASE, 12);
+    code.push(0xA1);
+    code.extend_from_slice(&BASE.to_le_bytes());
+    start(&mut pc, &code, 3);
+    assert_eq!(pc.regs().read(EAX), 12);
+}
+
 fn read(pc: &mut Emulator, address: u32) -> u32 {
     let mut code = [0xA1; 5]; // mov eax,[address]
     code[1..].copy_from_slice(&address.to_le_bytes());

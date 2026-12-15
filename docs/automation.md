@@ -547,6 +547,8 @@ assert_eq!(machine.reg_read(X86Reg::Rip), code + 2);
 
 ## 7. Watch what the guest does
 
+[Forward branch events to a typed app during execution](../rusty_box/examples/observe_execution.rs).
+
 An observer is a type, not a callback list: it rides along in the machine's own
 type, so a machine that observes nothing pays nothing.
 

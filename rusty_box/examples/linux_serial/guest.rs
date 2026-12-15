@@ -1,6 +1,3 @@
-//! Boot Debian Linux and handle process reports while the guest writes COM1.
-//! Start with `main` and the two handlers. `SerialReports` connects COM1 to the app.
-
 use std::cell::OnceCell;
 use std::fs;
 use std::path::Path;
@@ -8,53 +5,21 @@ use std::path::Path;
 use rusty_box::cpu::Instrumentation;
 use rusty_box::cpu::instrumentation::{HookMask, IoHookEvent};
 use rusty_box::emulator::{EmulatorConfig, Ips, MachineBuilder, MemorySize, RunBudget, StopReason};
-use rusty_box::events::{App, Emit, ExecutionRequest, FromEvent};
+use rusty_box::events::{Emit, ExecutionRequest, FromEvent};
 use rusty_box::gui::NoGui;
 
-fn main() -> Result<(), DemoError> {
-    let args: Vec<_> = std::env::args_os().skip(1).collect();
-    let app = App::fallible().route(print_exec);
-    match args.as_slice() {
-        [kernel, initramfs] => {
-            let app = app.route(print_process).with_state(ProcessCount::default());
-            run_linux(Path::new(kernel), Path::new(initramfs), app)
-        }
-        [kernel, initramfs, flag] if flag == "--events-only" => run_linux(
-            Path::new(kernel),
-            Path::new(initramfs),
-            app.with_state(ProcessCount::default()),
-        ),
-        _ => Err(DemoError::Usage),
-    }
-}
-
-fn print_exec(report: &ExecReported) {
-    println!("Guest reported exec of {}", report.path);
-}
-
-#[derive(Default)]
-struct ProcessCount {
-    observed: usize,
-}
-
-fn print_process(_: &ExecReported, process: &LoadedProcess, state: &mut ProcessCount) {
-    state.observed += 1;
-    println!("  Process {} has Linux PID {}", state.observed, process.pid);
-    println!("  entry {:#x}", process.entry);
-}
-
-struct ExecReported {
+pub(super) struct ExecReported {
     header: String,
-    path: String,
-    process: OnceCell<Result<LoadedProcess, ReportError>>,
+    pub(super) path: String,
+    process: OnceCell<Result<ExecHeader, ReportError>>,
 }
 
-struct LoadedProcess {
-    pid: u32,
-    entry: u32,
+pub(super) struct ExecHeader {
+    pub(super) pid: u32,
+    pub(super) entry: u32,
 }
 
-impl FromEvent<ExecReported> for LoadedProcess {
+impl FromEvent<ExecReported> for ExecHeader {
     type Error = ReportError;
 
     fn from_event<'a>(report: &'a ExecReported, _: &'a mut ()) -> Result<&'a Self, ReportError> {
@@ -66,7 +31,7 @@ impl FromEvent<ExecReported> for LoadedProcess {
     }
 }
 
-impl LoadedProcess {
+impl ExecHeader {
     fn from_header(header: &str) -> Result<Self, ReportError> {
         let mut words = header.split_ascii_whitespace();
         let pid = read_hex_word(words.next())?;
@@ -85,14 +50,9 @@ fn read_hex_word(word: Option<&str>) -> Result<u32, ReportError> {
     u32::from_str_radix(word, 16).map_err(|_| ReportError::InvalidExec)
 }
 
-fn run_linux<Sink>(kernel: &Path, initramfs: &Path, app: Sink) -> Result<(), DemoError>
+pub(super) fn run_linux<Sink>(kernel: &Path, initramfs: &Path, app: Sink) -> Result<(), DemoError>
 where
-    Sink: 'static
-        + Emit<
-            ExecReported,
-            // The run loop propagates report errors after each guest step.
-            Error = ReportError,
-        >,
+    Sink: Emit<ExecReported, Error = ReportError> + 'static,
 {
     let config = EmulatorConfig {
         memory: MemorySize::bytes(128 * 1024 * 1024),
@@ -109,10 +69,15 @@ where
         KERNEL_COMMAND_LINE,
     )?;
 
+    let stop = guest.stop_handle();
+    guest.instrumentation_mut().stop = Some(stop);
     let mut command = WORKLOAD;
     let mut console = Vec::new();
     for _ in 0..6_000 {
         let outcome = guest.step(RunBudget::Ticks(2_000_000))?;
+        if guest.instrumentation().delivery? == ExecutionRequest::Stop {
+            return Ok(());
+        }
         match outcome.stop {
             StopReason::BudgetExhausted | StopReason::Halted => {}
             stop => return Err(DemoError::UnexpectedStop(stop)),
@@ -134,9 +99,6 @@ where
             }
         }
         let reports = guest.instrumentation();
-        if reports.delivery? == ExecutionRequest::Stop {
-            return Ok(());
-        }
         if reports.finished {
             if reports.execs != 2 || reports.exits != 2 {
                 return Err(ReportError::IncompleteRun.into());
@@ -168,6 +130,7 @@ const MAX_LINE: usize = 512;
 
 struct SerialReports<Sink> {
     app: Option<Sink>,
+    stop: Option<rusty_box::StopHandle>,
     line: Vec<u8>,
     header: Option<String>,
     delivery: Result<ExecutionRequest, ReportError>,
@@ -191,6 +154,7 @@ impl<Sink> Default for SerialReports<Sink> {
     fn default() -> Self {
         Self {
             app: None,
+            stop: None,
             line: Vec::new(),
             header: None,
             delivery: Ok(ExecutionRequest::None),
@@ -205,12 +169,7 @@ impl<Sink> Default for SerialReports<Sink> {
 
 impl<Sink> Instrumentation for SerialReports<Sink>
 where
-    Sink: 'static
-        + Emit<
-            ExecReported,
-            // The I/O hook records delivery errors for the run loop.
-            Error = ReportError,
-        >,
+    Sink: Emit<ExecReported, Error = ReportError> + 'static,
 {
     fn active_hooks(&self) -> HookMask {
         if self.ready {
@@ -234,6 +193,11 @@ where
         if line.len() < MAX_LINE {
             if let Ok(line) = std::str::from_utf8(&line) {
                 self.read_line(line.trim_end());
+                if self.delivery != Ok(ExecutionRequest::None) {
+                    if let Some(stop) = &self.stop {
+                        stop.stop();
+                    }
+                }
             }
         }
         line.clear();
@@ -243,11 +207,7 @@ where
 
 impl<Sink> SerialReports<Sink>
 where
-    Sink: Emit<
-            ExecReported,
-            // Malformed reports and delivery errors use the same error type.
-            Error = ReportError,
-        >,
+    Sink: Emit<ExecReported, Error = ReportError>,
 {
     fn read_line(&mut self, line: &str) {
         match line.split_once(' ') {
@@ -288,7 +248,7 @@ where
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
-enum ReportError {
+pub(super) enum ReportError {
     #[error("invalid guest exec report")]
     InvalidExec,
     #[error("guest supervisor or executable failed")]
@@ -298,8 +258,8 @@ enum ReportError {
 }
 
 #[derive(Debug, thiserror::Error)]
-enum DemoError {
-    #[error("usage: typed_event_workflow BZIMAGE INITRAMFS [--events-only]")]
+pub(super) enum DemoError {
+    #[error("usage: linux_serial BZIMAGE INITRAMFS [--events-only]")]
     Usage,
     #[error(transparent)]
     Io(#[from] std::io::Error),
@@ -316,5 +276,5 @@ enum DemoError {
 }
 
 #[cfg(test)]
-#[path = "../tests/examples/typed_event_workflow.rs"]
+#[path = "../../tests/examples/linux_serial.rs"]
 mod tests;

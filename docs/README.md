@@ -6,10 +6,10 @@ Choose what your guest needs. Run the commands below from the workspace root.
 
 | I want to… | Start here | Working example |
 | --- | --- | --- |
-| Execute x86 instructions without booting a PC | [`CpuEmulator`](#run-x86-code) | [Call a guest function](../rusty_box/examples/cpu_facade.rs) |
-| Use my own RAM | [`MemorySession`](#choose-memory) | [Borrow a slice](../rusty_box/examples/cpu_only.rs) |
-| React to events and keep application state | [`App` and extractors](events.md) | [One handler](../rusty_box/examples/typed_events.rs) |
-| Add a peripheral to a PC | [`MmioWindow`](#attach-a-pc-device) | [One register](../rusty_box/examples/register_window.rs) |
+| Execute x86 instructions without booting a PC | [`CpuEmulator`](#run-x86-code) | [Call a guest function](../rusty_box/examples/owned_memory.rs) |
+| Use my own RAM | [`MemorySession`](#choose-memory) | [Borrow a slice](../rusty_box/examples/borrowed_memory.rs) |
+| React to events and keep application state | [`App` and extractors](events.md) | [One handler](../rusty_box/examples/observe_device.rs) |
+| Add a peripheral to a PC | [`MmioWindow`](#attach-a-pc-device) | [One register](../rusty_box/examples/observe_device.rs) |
 | Build a board or connect two controllers | [`Aarch64Machine`](aarch64-composable-machines.md) | [Two controllers](../examples/embedded_controller/src/main.rs) |
 | Boot an existing machine | [x86 PC](automation.md) or [AArch64 virt](aarch64-automation.md) | [Linux guest workflows](../examples/execution_workflows/README.md#sample-linux-tasks-from-the-emulator-host) |
 | Run a static Linux/i386 ELF without a kernel | [Supported ABI](../rusty_box_linux_user/README.md) | [Build the guest programs](../rusty_box_linux_user/README.md#build-and-run-the-two-guest-executables) |
@@ -51,7 +51,7 @@ add the local crate with `cargo add --path /path/to/rusty_box/rusty_box --no-def
 For a complete example with a tracer, a return address and port output, run
 
 ```sh
-cargo run --locked -p rusty_box --no-default-features --features alloc --example cpu_facade
+cargo run --locked -p rusty_box --no-default-features --features alloc --example owned_memory
 ```
 
 ### Decide when to resume
@@ -97,14 +97,9 @@ the original slices or replace the map. This path works without an allocator.
 
 ## Attach a PC device
 
-Start with [a register bank](../examples/device_models/src/register_bank.rs).
-Pass its read and write functions to `MmioWindow::registers`. Call `install`
-with the PC and a physical base address. The model receives offsets within its
-window. The example guest reads 7, adds 5, writes the register and reads back 12.
-
-```sh
-cargo run --locked -p rusty_box --no-default-features --features std --example register_window
-```
+The [register bank](../examples/device_models/src/register_bank.rs) exposes read and write functions.
+Use `MmioWindow::registers` for a simple device or `register_window` to supply
+a typed app. [Watch two guest writes in one run](events.md).
 
 Join windows with `then` before installation. If a join fails, the error owns
 both windows so you can correct placement. [Compose several windows](../rusty_box/examples/hardware_topology.rs)
@@ -112,7 +107,7 @@ both windows so you can correct placement. [Compose several windows](../rusty_bo
 Choose one [device trait](../rusty_box_devices/src/composition.rs) for more complex devices.
 Implement `IrqMmioModel` if writes need an interrupt line. Implement `MmioModel`
 if they also need DMA. Both work with `MmioWindow::with_model` and require
-`Send` for this PC attachment. The [GPU example](../rusty_box/examples/composed_hardware.rs)
+`Send` for this PC attachment. The [GPU example](../rusty_box/examples/observe_dma.rs)
 shows how to publish a completed DMA write and acknowledge its interrupt.
 
 ## Reference

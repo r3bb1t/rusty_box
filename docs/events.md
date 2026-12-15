@@ -1,120 +1,58 @@
-# Handle typed events
+# Observe a running guest
 
-[API guide](README.md) · [Runnable example](../rusty_box/examples/typed_events.rs) · [Public API](../rusty_box_core/src/events/app.rs)
+[Run the example](../examples/README.md) · [Read the source](../rusty_box/examples/observe_device.rs)
 
-An event is a Rust value. A handler is a function. To store the last process ID
-your application saw, define the event, register the function and supply state.
+A guest store changes a device register. The device returns a `RegisterChanged`
+event. The emulator calls the handler before continuing to the next instruction.
+Both writes and the final read happen inside one `emu_start` call.
 
-```rust
-use rusty_box::events::App;
-
-struct SelectProcess(u32);
-
-fn select(&SelectProcess(pid): &SelectProcess, selected: &mut Option<u32>) {
-    *selected = Some(pid);
-}
-
-fn main() {
-    let mut app = App::new().route(select).with_state(None);
-    let delivery = app.dispatch(&SelectProcess(12));
-    println!("Delivery: {delivery:?}");
-    println!("Selected process {:?}", app.state());
-}
+```text
+Write 1 = 7
+Write 2 = 12
+Guest read 12
 ```
 
-```sh
-cargo run --locked -p rusty_box --no-default-features --example typed_events
-```
+1. Register a function with `App::fallible().route(log_write)`. Its first argument selects the event type. The PC window accepts fallible delivery.
+2. Call `.with_state(0)`. Each invocation gets exclusive access to that counter.
+3. Pass the app to `register_window` and install the window. Guest writes now drive delivery.
 
-The example prints `Delivery: Ok(None)` and `Selected process Some(12)`.
-`None` in the first line means the handler made no request to stop execution.
+Handlers run synchronously in registration order. A handler takes time on the
+emulator thread. Ordinary delivery needs no breakpoint or host resume.
 
-- **Register** with `.route(handler)`. The first argument selects the event type. Chain more calls for the same or different types. Ordinary handlers require no trait implementation.
-- **Supply state** with `.with_state(value)`. The resulting `ReadyApp` owns that value. Use `()` for stateless handlers. Inspect it with `state()` between deliveries or consume the app with `into_state()`.
-- **Deliver** with `dispatch(&event)` when your code produces the event. If a device or hook accepts an [`Emit` sink](../rusty_box_core/src/events.rs), pass the ready app to it. The producer decides when an event exists.
+## Choose a source
 
-## Extract a value on demand
-
-In the [Linux example](../rusty_box/examples/typed_event_workflow.rs), one handler
-prints a path straight from the event. Another needs the PID and entry address
-encoded in its header. Only the second handler requests an extractor.
-
-```rust,ignore
-fn print_exec(report: &ExecReported) {
-    println!("{}", report.path);
-}
-
-fn print_process(_: &ExecReported, process: &LoadedProcess, state: &mut ProcessCount) {
-    state.observed += 1;
-    println!("PID {} entered at {:#x}", process.pid, process.entry);
-}
-
-let app = App::<ProcessCount, ReportError>::fallible()
-    .route(print_exec)
-    .route(print_process)
-    .with_state(ProcessCount::default());
-```
-
-Implement `FromEvent` on the **value the handler requests**. The report owns
-a `OnceCell<Result<LoadedProcess, ReportError>>`. Each interested handler calls
-the extractor, but only the first call parses the header. Each new report starts
-with an empty cell. The application supplies this cache explicitly.
-
-```rust,ignore
-impl FromEvent<ExecReported> for LoadedProcess {
-    type Error = ReportError;
-
-    fn from_event<'a>(
-        report: &'a ExecReported,
-        _: &'a mut (),
-    ) -> Result<&'a Self, ReportError> {
-        report.process
-            .get_or_init(|| Self::from_header(&report.header))
-            .as_ref()
-            .map_err(|error| *error)
-    }
-}
-```
-
-| Handler arguments | What to implement |
+| Source | Connect the app |
 | --- | --- |
-| `&Event` or `&Event, &mut State` | Just the handler |
-| `&Event, &Value` | `FromEvent<Event, State>` for `Value`. It can borrow the event or state. |
-| `&Event, &Value, &mut State` | `FromEvent<Event>` for `Value`. The extractor receives unit so the handler can borrow state exclusively. |
+| [CPU branches](../rusty_box/examples/observe_execution.rs) | Implement `Instrumentation`, enable `HookMask::BRANCH` and forward the event with `emit`. |
+| [Device with an IRQ](../rusty_box/examples/observe_dma.rs) | Use `Subscriptions::forward` for the app and `on_with` for the subscriber that borrows the IRQ line. |
+| [AArch64 GPIO](../examples/embedded_controller/src/main.rs) | Attach the app with `MappedDevice::with_events` when assembling the board. |
 
-A value borrowed from state would alias a simultaneous mutable borrow of that
-state. Use a second handler for the mutation. Each handler supports one extractor.
-For related fields, return one view containing those fields.
+Use `App::new()` for infallible handlers. Use `.with_state(())` when no state is needed.
+If you retain ownership, `state()` borrows the state between calls and `into_state()` recovers it.
 
-### Where do the Linux events come from?
+## Extract data only when requested
 
-[Run the Linux workflow](../rusty_box/examples/README.md#extract-process-metadata-while-linux-runs)
-twice, adding `--events-only` on the second run. Both runs print paths. Only
-the first parses process metadata.
+The [serial example](../rusty_box/examples/linux_serial/main.rs) prints paths as
+a Linux helper reports them. Only the second handler requests an `ExecHeader`.
+[Its extractor](../rusty_box/examples/linux_serial/guest.rs) parses the reported
+PID and entry once per report. Run with `--events-only` to skip parsing.
 
-A helper inside the guest watches two programs it launches and sends reports
-over the COM1 serial port. A host I/O hook publishes each complete report
-while the CPU runs. Removing filters cannot reveal other processes here.
-The [host-side sampler](../examples/execution_workflows/README.md#sample-linux-tasks-from-the-emulator-host)
-instead reads guest memory at a known kernel boundary. It can miss processes
-between samples.
+| Handler arguments | Requirement |
+| --- | --- |
+| `&Event` or `&Event, &mut State` | An ordinary function or closure |
+| `&Event, &Value` | Implement `FromEvent<Event, State>` for `Value`. It can borrow either input. |
+| `&Event, &Value, &mut State` | Implement `FromEvent<Event>` for `Value`. The extractor borrows the event and receives unit in place of state. |
 
-## Delivery rules
+Each handler can request one extractor. A reference into state cannot coexist
+with an exclusive loan of that state. Use separate handlers. The
+[Linux debugger example](../examples/execution_workflows/src/bin/linux_host_observe.rs)
+shares one mapping walk across two handlers while the machine is paused.
 
-Handlers run synchronously in registration order. Each gets a fresh borrow.
-A handler can return `()`, `ExecutionRequest` or `Result<ExecutionRequest, E>`.
-Use `App::fallible()` for an application with errors.
+## Stops and errors
 
-- A stop request lets later handlers finish. The publisher decides when to stop.
-- The first error skips remaining handlers and takes precedence over a stop. Earlier changes remain committed. There is no automatic retry.
-- A delivery with no matching handlers succeeds with `ExecutionRequest::None`.
+A stop request lets later handlers finish. The publisher controls when execution
+returns. The branch and serial hooks signal the next machine batch boundary.
+The first error skips remaining handlers and overrides a pending stop.
+Earlier effects remain committed. There is no replay.
 
-Use [`Subscriptions`](../rusty_box_core/src/events.rs) for a single source with
-short-lived payloads or a capability such as an IRQ line. Its `on_with` handler
-borrows that capability from the publisher. Use `.forward(app)` to include
-application handlers in the same delivery order. [Working device example](../rusty_box/examples/composed_hardware.rs)
-
-`App` matches exact event types through `Any`. Event types must be `'static`,
-but each value is borrowed only during delivery. Registration stores concrete
-handlers without allocating. Delivery can check every registration. Keep
-high-frequency instruction tracing on the CPU's instrumentation hooks.
+[Event API](../rusty_box_core/src/events/app.rs) · [Linux setup and observation limits](../examples/execution_workflows/README.md#linux-observation)

@@ -43,19 +43,19 @@ vt100 = { version = "0.16", optional = true }
 criterion = { version = "0.5", features = ["html_reports"], optional = true }
 
 [[example]]
-name = "cpu_only"
+name = "borrowed_memory"
 required-features = ["alloc"]
 
 [[example]]
-name = "cpu_facade"
+name = "owned_memory"
 required-features = ["alloc"]
 
 [[example]]
-name = "typed_event_workflow"
+name = "linux_serial"
 required-features = ["std"]
 
 [[example]]
-name = "composed_hardware"
+name = "observe_dma"
 required-features = ["std"]
 
 [[example]]
@@ -63,7 +63,11 @@ name = "hardware_topology"
 required-features = ["std"]
 
 [[example]]
-name = "register_window"
+name = "observe_execution"
+required-features = ["std"]
+
+[[example]]
+name = "observe_device"
 required-features = ["std"]
 
 [[example]]
