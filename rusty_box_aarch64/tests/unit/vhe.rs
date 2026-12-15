@@ -583,7 +583,10 @@ fn the_virtual_count_has_no_offset_in_the_host() {
     write_el2(&mut m, HCR_EL2, HCR_E2H);
     write_el2(&mut m, CNTKCTL_EL1, 0b11 << 10);
     let count = m.cpu.counter().get();
-    assert_eq!(read_at(&mut m, El::El1, CNTVCT_EL0), count - OFFSET);
+    assert_eq!(
+        read_at(&mut m, El::El1, CNTVCT_EL0),
+        count.wrapping_sub(OFFSET)
+    );
 }
 
 /// A write of `HCR_EL2.E2H` leaves the registers it redefines in the new

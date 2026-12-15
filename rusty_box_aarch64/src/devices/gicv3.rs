@@ -899,7 +899,8 @@ impl GicV3 {
     /// `half_offset` from `GICD_IROUTER0`, if its SPI exists.
     fn route_index(&self, half_offset: u64) -> Option<usize> {
         let intid = (half_offset / 8) as usize;
-        (intid >= 32 && self.shape.implemented(intid)).then_some(intid - 32)
+        let index = intid.checked_sub(32)?;
+        self.shape.implemented(intid).then_some(index)
     }
 
     /// Byte `off` of the distributor's `GICD_IPRIORITYR<n>`: an SPI's
