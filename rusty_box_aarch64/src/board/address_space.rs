@@ -1,14 +1,19 @@
 //! Checked, static physical mappings for small AArch64 boards.
+//!
+//! A [`MappedDevice`] serves guest loads and stores in one [`AddressRange`].
+//! Implement [`IrqMmioModel`] for register access and [`ClockedDevice`] for
+//! reset and optional deadlines. The map checks alignment and access width
+//! before calling the model. Use [`MappedDevice::with_events`] to deliver
+//! write notifications to a [`crate::events::App`] finalized with state.
 
 use core::convert::Infallible;
 use core::fmt;
 use core::marker::PhantomData;
 
 use rusty_box_core::{VmClock, VmInstant};
-use rusty_box_devices::api::WindowOffset;
-use rusty_box_devices::composition::{
-    Emit, ExecutionRequest, InterruptOutput, IrqMmioModel, MmioWrite, Subscriptions, publish_events,
-};
+pub use rusty_box_devices::api::WindowOffset;
+use rusty_box_devices::composition::{Emit, ExecutionRequest, Subscriptions, publish_events};
+pub use rusty_box_devices::composition::{InterruptOutput, IrqMmioModel, MmioWrite};
 
 use crate::bus::{
     AccessWidth, BusFault, CodeEpoch, FetchSource, PhysAddr, PhysBus, load_le, store_le,

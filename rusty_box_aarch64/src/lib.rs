@@ -112,7 +112,7 @@ pub use rusty_box_core::input::pointer::{PointerButton, PointerInput, PointerPos
 pub use rusty_box_core::input::{Key, KeyAction, KeyboardInput, Typed};
 /// The verbs every rusty_box machine shares, whatever it emulates.
 pub use rusty_box_core::machine::{Machine, RunOutcome, SerialPort};
-pub use rusty_box_core::{ClockHz, Progress, RunBudget};
+pub use rusty_box_core::{ClockHz, Progress, RunBudget, VmClock, VmDuration, VmInstant, events};
 pub use rusty_box_devices::display::Resolution;
 /// What the display shows through: the size of a picture and the sink a
 /// host implements to receive its frames, with every type its methods take,
