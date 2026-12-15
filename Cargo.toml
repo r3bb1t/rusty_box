@@ -16,8 +16,8 @@ members = [
     "xtask",
     "examples/rusty_box_web",
     "examples/rusty_box_uefi",
-    "examples/no_alloc_smoke",
     "examples/embedded_controller",
+    "tests/no_alloc_smoke",
     "tests/device_models",
 ]
 default-members = ["rusty_box"]

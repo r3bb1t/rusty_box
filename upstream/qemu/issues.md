@@ -78,7 +78,7 @@ uses the TxSZ of the half `selbit` names, and the extension field is
 following `InsertPAC()`, and the bottom bit and extension from `selbit`'s
 half. `AuthPAC()` needs no change: it uses `ptr<55>`, which `InsertPAC()`
 has set to `selbit`. Tested: probe case C prints Arm's value, and
-`rusty_box_aarch64/tests/vectors/gen_qemu_pauth.py` run without its
+`rusty_box_aarch64/tests/vectors/generators/gen_qemu_pauth.py` run without its
 `qemu_selects_differently` filter (2,400 cases of PAC*, AUT*, XPAC*, the
 hints, PACGA, the authenticating branches, ERETAA/ERETAB and LDRAA/LDRAB
 under random keys and TCR_EL1 TBI, TBID and TxSZ fields) agrees with
@@ -663,7 +663,7 @@ and the rest RES0; its accessor traps an EL1 access to EL2 when
 `MDCR_EL2.TDE` or `MDCR_EL2.TDOSA` is set and otherwise reads or writes
 the register, at EL1 and EL2.
 
-**Reproduce**: `rusty_box_aarch64/tests/vectors/gen_qemu_el2.py` with
+**Reproduce**: `rusty_box_aarch64/tests/vectors/generators/gen_qemu_el2.py` with
 DBGPRCR_EL1 in `EL1_REGISTERS`, under `qemu-system-aarch64 -M
 virt,virtualization=on -cpu cortex-a57`: an `MRS X0, DBGPRCR_EL1`
 (`0xd5301480`) at EL1.
@@ -2093,7 +2093,7 @@ the five auxiliary controls from Non-secure EL1 needs its ACTLR_EL2 bit
 and DL1DATAn (`S3_0_C15_C0_n`, `S3_0_C15_C1_n`) are read/write at EL1 and
 above, and RAMINDEX (`SYS #0, C15, C4, #0`) fills them (4.3.62 to 4.3.64).
 
-**Reproduce**: `rusty_box_aarch64/tests/vectors/gen_qemu_el2.py`, family
+**Reproduce**: `rusty_box_aarch64/tests/vectors/generators/gen_qemu_el2.py`, family
 `sysreg_el1`, under `qemu-system-aarch64 -M virt,virtualization=on -cpu
 cortex-a57`: an `MRS X0, S3_0_C15_C0_0` (`0xd538f000`) at EL1 with
 `HCR_EL2.TIDCP` clear.

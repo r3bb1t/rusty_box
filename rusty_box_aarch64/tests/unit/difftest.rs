@@ -1,10 +1,10 @@
 //! Differential check against QEMU's TCG: replays `tests/vectors/unicorn.txt`,
-//! produced by `tests/vectors/gen_unicorn.py` with Unicorn, on the
+//! produced by `tests/vectors/generators/gen_unicorn.py` with Unicorn, on the
 //! Cortex-A57, and `tests/vectors/qemu_max.txt`, the encodings of later
-//! features, produced by `tests/vectors/gen_qemu.py` with QEMU's user-mode
+//! features, produced by `tests/vectors/generators/gen_qemu.py` with QEMU's user-mode
 //! `max` processor, on a processor with every feature this core
 //! implements. The two files share one format and one initial state.
-//! `tests/vectors/qemu_sve.txt`, from `tests/vectors/gen_qemu_sve.py`, holds
+//! `tests/vectors/qemu_sve.txt`, from `tests/vectors/generators/gen_qemu_sve.py`, holds
 //! the SVE instructions FEAT_SME makes legal and its ZA instructions, run
 //! in Streaming SVE mode at a 512-bit vector length with ZA enabled: the
 //! same initial state with Z0-Z31 and P0-P15 in place of the SIMD&FP

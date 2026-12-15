@@ -1,6 +1,6 @@
 //! EVEX opcode maps — generated, do not edit by hand.
 //!
-//! Regenerate with `python scripts/gen_opmap_evex.py`.
+//! Regenerate with `python scripts/decoder/gen_opmap_evex.py`.
 //!
 //! Transcribed from Bochs `cpu/decoder/fetchdecode_opmap_evex.cc`,
 //! which is itself the table: one group per (map, opcode byte), each

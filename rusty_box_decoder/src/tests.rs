@@ -1275,7 +1275,7 @@ fn vex_map_7_rejects_what_bochs_rejects() {
 
 /// `X86Feature` lists Bochs's ISA features, every one and in Bochs's order,
 /// so the generated ISA table's numbers mean what Bochs's do. The reference
-/// is the list `scripts/gen_opcode_isa.py` copied out of Bochs
+/// is the list `scripts/decoder/gen_opcode_isa.py` copied out of Bochs
 /// `cpu/decoder/features.h` (which itself refuses to generate on a
 /// mismatch); this catches `features.rs` edited afterwards. Names compare
 /// with the underscores dropped and case folded, as the script matches them.
@@ -1303,7 +1303,7 @@ fn x86_feature_lists_the_bochs_features_in_order() {
 /// `bx_cpuid_support_isa_extension` index as `[feature / 32]`. Bochs
 /// `cpu/decoder/decoder.h` refuses to build when `BX_ISA_EXTENSION_LAST >=
 /// BX_ISA_EXTENSIONS_ARRAY_SIZE*32`; this is that check, over the feature list
-/// `scripts/gen_opcode_isa.py` copied out of `features.h`. The order test above
+/// `scripts/decoder/gen_opcode_isa.py` copied out of `features.h`. The order test above
 /// reads `features.rs` as text, so the compiled enum is tied to the list here:
 /// its last discriminant is the list's last index.
 #[test]
@@ -1334,7 +1334,7 @@ fn opcode_isa_table_is_in_sync_with_the_opcode_enum() {
     };
 
     // The table is indexed by `Opcode as usize`, so a variant added without
-    // rerunning `scripts/gen_opcode_isa.py` would index out of bounds or, worse,
+    // rerunning `scripts/decoder/gen_opcode_isa.py` would index out of bounds or, worse,
     // read a neighbour's feature. `from_u16_const` returns IaError past the end
     // of the enum, which pins the variant count exactly.
     assert_eq!(OPCODE_ISA.len(), OPCODE_VARIANT_COUNT);
@@ -1342,13 +1342,13 @@ fn opcode_isa_table_is_in_sync_with_the_opcode_enum() {
         Opcode::from_u16_const((OPCODE_VARIANT_COUNT - 1) as u16),
         Opcode::IaError,
         "last table slot must correspond to a real Opcode variant — regenerate \
-         with scripts/gen_opcode_isa.py"
+         with scripts/decoder/gen_opcode_isa.py"
     );
     assert_eq!(
         Opcode::from_u16_const(OPCODE_VARIANT_COUNT as u16),
         Opcode::IaError,
         "Opcode gained variants past the table — regenerate with \
-         scripts/gen_opcode_isa.py"
+         scripts/decoder/gen_opcode_isa.py"
     );
 
     assert_eq!(
@@ -1455,13 +1455,13 @@ fn opcode_prepare_table_is_in_sync_with_the_opcode_enum() {
                 opcode_state(opcode),
                 CpuState::Base,
                 "{name} is a vector encoding but requires no CPU state — add it \
-                 to STATE_OVERRIDES in scripts/gen_opcode_isa.py and regenerate"
+                 to STATE_OVERRIDES in scripts/decoder/gen_opcode_isa.py and regenerate"
             );
         }
     }
 }
 
-/// The opcode counts `scripts/gen_opcode_isa.py` writes into opcode_isa.rs
+/// The opcode counts `scripts/decoder/gen_opcode_isa.py` writes into opcode_isa.rs
 /// (`GATED_OPCODE_COUNT`, `EVEX_FLAGGED_OPCODE_COUNT` and the
 /// `STATE_*_OPCODE_COUNT`s), pinned to what Bochs's ia_opcodes.def,
 /// ia_opcodes_evex.def and fetchdecode.h give against this enum. A
@@ -1483,44 +1483,44 @@ fn opcode_isa_counts_are_pinned_to_the_reference_build() {
     assert_eq!(
         GATED_OPCODE_COUNT, 2964,
         "the reference build's ia_opcodes*.def gates 2964 of this enum's opcodes \
-         on a BX_ISA_* feature; regenerate with scripts/gen_opcode_isa.py if \
+         on a BX_ISA_* feature; regenerate with scripts/decoder/gen_opcode_isa.py if \
          upstream changed"
     );
     assert_eq!(
         EVEX_FLAGGED_OPCODE_COUNT, 1437,
         "the reference build's ia_opcodes*.def gives 1437 of this enum's opcodes \
          a BX_PREPARE_EVEX* bit (BX_PREPARE_OPMASK included); regenerate with \
-         scripts/gen_opcode_isa.py if upstream changed"
+         scripts/decoder/gen_opcode_isa.py if upstream changed"
     );
     assert_eq!(
         STATE_FPU_OPCODE_COUNT, 136,
         "the reference build's ia_opcodes*.def marks 136 of this enum's opcodes \
-         BX_PREPARE_FPU; regenerate with scripts/gen_opcode_isa.py if upstream \
+         BX_PREPARE_FPU; regenerate with scripts/decoder/gen_opcode_isa.py if upstream \
          changed"
     );
     assert_eq!(
         STATE_MMX_OPCODE_COUNT, 116,
         "the reference build's ia_opcodes*.def marks 116 of this enum's opcodes \
-         BX_PREPARE_MMX; regenerate with scripts/gen_opcode_isa.py if upstream \
+         BX_PREPARE_MMX; regenerate with scripts/decoder/gen_opcode_isa.py if upstream \
          changed"
     );
     assert_eq!(
         STATE_SSE_OPCODE_COUNT, 305,
         "the reference build's ia_opcodes*.def marks 305 of this enum's opcodes \
-         BX_PREPARE_SSE; regenerate with scripts/gen_opcode_isa.py if upstream \
+         BX_PREPARE_SSE; regenerate with scripts/decoder/gen_opcode_isa.py if upstream \
          changed"
     );
     assert_eq!(
         STATE_AVX_OPCODE_COUNT, 676,
         "the reference build's ia_opcodes*.def marks 676 of this enum's opcodes \
-         BX_PREPARE_AVX; regenerate with scripts/gen_opcode_isa.py if upstream \
+         BX_PREPARE_AVX; regenerate with scripts/decoder/gen_opcode_isa.py if upstream \
          changed"
     );
     assert_eq!(
         STATE_EVEX_OPCODE_COUNT, 1406,
         "the reference build's ia_opcodes*.def marks 1406 of this enum's opcodes \
          BX_PREPARE_EVEX* without BX_PREPARE_AMX; regenerate with \
-         scripts/gen_opcode_isa.py if upstream changed"
+         scripts/decoder/gen_opcode_isa.py if upstream changed"
     );
 }
 
@@ -2229,7 +2229,7 @@ fn evex_vpbroadcastb_from_gpr_decodes() {
 // EVEX opcode-map coverage.
 //
 // The maps are generated from Bochs's own tables by
-// scripts/gen_opmap_evex.py. These tests pin the result so a regeneration
+// scripts/decoder/gen_opmap_evex.py. These tests pin the result so a regeneration
 // that silently drops entries fails loudly — the previous hand-written
 // maps covered 268 of 1333 opcodes and nothing caught it until a guest
 // kernel panicked.
@@ -2242,7 +2242,7 @@ fn evex_master_table_has_every_slot_bochs_defines() {
     assert_eq!(
         defined, 396,
         "BxOpcodeTableEVEX defines 396 non-ERR slots in the reference build \
-         (BX_SUPPORT_AMX 0); regenerate with scripts/gen_opmap_evex.py if \
+         (BX_SUPPORT_AMX 0); regenerate with scripts/decoder/gen_opmap_evex.py if \
          upstream changed"
     );
     assert_eq!(EVEX_TABLE.len(), 256 * 5, "Bochs BxOpcodeTableEVEX[256*5]");

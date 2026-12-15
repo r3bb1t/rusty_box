@@ -113,6 +113,9 @@ examples/rusty_box_uefi/alpine.iso
 /upstream/qemu/probes/qemu-aarch64-probe
 /upstream/qemu/probes/qemu-aarch64-probe-user
 
+# Logs from local vector generation
+/rusty_box_aarch64/tests/vectors/**/*.log
+
 # Python bytecode from the scripts/ generators
 __pycache__/
 *.py[cod]

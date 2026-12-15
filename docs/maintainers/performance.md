@@ -16,7 +16,7 @@ cargo build --locked --release -p rusty_box --no-default-features --features std
 Use the `external_memory` artifact's `executable` field and the `release/examples/perfbench` executable from each target directory. The review script runs an unrecorded process for each revision and workload, rotates measurement order, pins the benchmark process to one allowed logical CPU, and verifies each budget. Use `--json` to retain the raw samples. The borrowed-memory workload additionally warms the guest loop inside each sample. The full-system loop spends essentially the whole large sample running the same guest loop after its initial fetch.
 
 ```sh
-python3 scripts/x86_perf_review.py --cpu 2 --rounds 7 --counts 100000000 \
+python3 scripts/perf/x86_perf_review.py --cpu 2 --rounds 7 --counts 100000000 \
   --revision before "$BASE_MEMORY_TEST" "$BASE_PERFBENCH" \
   --revision after "$NEW_MEMORY_TEST" "$NEW_PERFBENCH"
 ```

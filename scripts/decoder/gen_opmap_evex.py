@@ -19,7 +19,7 @@ dropping underscores: rusty renders `BX_IA_EVEX_VPADDD_VdqHdqWdq` as
 A name the enum lacks becomes `Opcode::IaError` and is reported by the run,
 so a gap is visible rather than silent.
 
-Usage:  python scripts/gen_opmap_evex.py
+Usage:  python scripts/decoder/gen_opmap_evex.py
 """
 
 import io
@@ -28,7 +28,7 @@ import re
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-ROOT = os.path.dirname(HERE)
+ROOT = os.path.dirname(os.path.dirname(HERE))
 SRC = os.path.join(
     ROOT, "cpp_orig", "bochs", "bochs", "cpu", "decoder",
     "fetchdecode_opmap_evex.cc",
@@ -74,7 +74,7 @@ def resolve_conditionals(text, reference_build=REFERENCE_BUILD, table="EVEX"):
 
     Its BX_SUPPORT_AMX is 0, and rusty_box implements no AMX state, so an AMX
     group is not emitted and its master-table slot is the #else arm's
-    `BxOpcodeGroup_ERR` — a guest #UD, as upstream. scripts/gen_vex_slots.py
+    `BxOpcodeGroup_ERR` — a guest #UD, as upstream. scripts/decoder/gen_vex_slots.py
     resolves the VEX groups through this function with its own
     `reference_build`. A condition missing from `reference_build` stops the
     run rather than guess a branch, and so does an `#elif`, whose arm a single
@@ -186,7 +186,7 @@ def main():
     out = []
     out.append("//! EVEX opcode maps — generated, do not edit by hand.")
     out.append("//!")
-    out.append("//! Regenerate with `python scripts/gen_opmap_evex.py`.")
+    out.append("//! Regenerate with `python scripts/decoder/gen_opmap_evex.py`.")
     out.append("//!")
     out.append("//! Transcribed from Bochs `cpu/decoder/fetchdecode_opmap_evex.cc`,")
     out.append("//! which is itself the table: one group per (map, opcode byte), each")

@@ -278,7 +278,7 @@ gap this project hit on its own side: an opcode can have a correct,
 dispatched handler and still be unreachable because no decoder table slot
 produces it.
 
-Reproduced deliberately in rusty for parity: `scripts/gen_opmap_evex.py`
+Reproduced deliberately in rusty for parity: `scripts/decoder/gen_opmap_evex.py`
 transcribes the master table as it stands, so those slots are empty in
 `rusty_box_decoder/src/decoder/opmap_evex.rs` too, although the decoder names
 all 14 opcodes. If upstream wires them up, regenerating picks them up

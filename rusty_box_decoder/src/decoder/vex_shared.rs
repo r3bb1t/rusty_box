@@ -105,8 +105,8 @@ pub(super) const fn vex_modrm_dst(b1: u32, is_vex_or_evex: bool) -> Option<VexMo
 /// here, and one that is missing decodes as #UD:
 ///
 /// ```text
-/// python scripts/gen_vex_slots.py --verify   # reports drift, exit 1
-/// python scripts/gen_vex_slots.py            # emit the replacement table
+/// python scripts/decoder/gen_vex_slots.py --verify   # reports drift, exit 1
+/// python scripts/decoder/gen_vex_slots.py            # emit the replacement table
 /// ```
 ///
 /// Upstream's table also carries maps 4-7. Maps 4 and 6 are empty and map 5

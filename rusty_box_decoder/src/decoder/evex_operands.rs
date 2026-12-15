@@ -1,6 +1,6 @@
 //! EVEX per-opcode operand tables — generated, do not edit.
 //!
-//! Regenerate with `python scripts/gen_evex_operands.py`.
+//! Regenerate with `python scripts/decoder/gen_evex_operands.py`.
 //!
 //! The destination and disp8 tables come from the operand lists in Bochs's
 //! `cpu/decoder/ia_opcodes_evex.def`, where each `OP_*` is

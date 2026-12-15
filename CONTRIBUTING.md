@@ -11,6 +11,13 @@ The binding project rules are in [CLAUDE.md](CLAUDE.md), the [Safety Doctrine](d
 | Compare an implementation with its reference | [Bochs parity decisions](docs/maintainers/bochs-parity.md) · [Arm and QEMU](rusty_box_aarch64/REFERENCE.md#where-the-references-differ) · [WHP](docs/maintainers/whp/guest-capabilities.md) |
 | Find reports, standalone probes and patch files | [Upstream projects](upstream/README.md) |
 
+### Where to put a new file
+
+- Put programs a user can run in a crate's `examples/` or in a standalone package under [examples/](examples/README.md).
+- Put shared test utilities in [tests/](tests/). Keep architecture-specific data beside its tests. For example, [Arm vectors](rusty_box_aarch64/tests/vectors/) are separate from their [generators](rusty_box_aarch64/tests/vectors/generators/).
+- Keep [decoder generators](scripts/decoder/) and [benchmark scripts](scripts/perf/) with the tools that use the same inputs. Run `bash scripts/boot_gate.sh` from the repository root with a guest name.
+- Keep upstream reports and their reproductions together under [upstream/](upstream/README.md). Put implementation decisions and measurements in [docs/maintainers/](docs/maintainers/).
+
 ## Setup
 
 - A stable Rust toolchain. Work in release builds only (`--release`).
@@ -80,7 +87,12 @@ Put the ISO in the repository root. `alpine_direct` defaults to `alpine-virt-3.2
 
 | Crate | Role |
 |-------|------|
-| `rusty_box` | The emulator library: CPU, memory, machine, machine-wired I/O devices, examples |
+| `rusty_box` | [x86 CPU sessions and the PC](rusty_box/README.md) |
+| `rusty_box_aarch64` | [Arm CPU, custom machines and the virt board](rusty_box_aarch64/README.md) |
+| `rusty_box_embedded_controller` | [Two Arm boards with a typed link](docs/aarch64-composable-machines.md) |
+| `rusty_box_linux_user` | [Optional i386 user-mode adapter](rusty_box_linux_user/README.md) |
+| `rusty_box_test_devices` | Shared models for hardware tests (`tests/device_models/`) |
+| `rusty_box_symbols_fixtures` | Test data builders shared by symbol and debugger tests |
 | `rusty_box_core` | no_std, `forbid(unsafe_code)` foundations shared by devices and engines |
 | `rusty_box_devices` | no_std, `forbid(unsafe_code)` device models with no CPU or bus access (VGA, PCI) and the device API traits |
 | `rusty_box_decoder` | x86 instruction decoder |
@@ -93,13 +105,21 @@ Put the ISO in the repository root. `alpine_direct` defaults to `alpine-virt-3.2
 | `xtask` | The `cargo xtask ci` gate, `perf-baseline`, and Android packaging |
 | `rusty_box_web` | Standalone WASM web demo (`examples/rusty_box_web/`) |
 | `rusty_box_uefi` | UEFI application with no allocator (`examples/rusty_box_uefi/`) |
-| `rusty_box_no_alloc_smoke` | no_alloc link smoke test for `x86_64-unknown-none` (`examples/no_alloc_smoke/`) |
+| `rusty_box_no_alloc_smoke` | no_alloc link smoke test for `x86_64-unknown-none` (`tests/no_alloc_smoke/`) |
 
-### Execution model
+### Arm execution
+
+The [custom board tutorial](docs/aarch64-composable-machines.md) shows how
+`Aarch64Machine` coordinates the CPU, memory map and devices. For instruction
+and board details use the [implementation reference](rusty_box_aarch64/REFERENCE.md).
+The [verification section](rusty_box_aarch64/REFERENCE.md#verification)
+identifies the test vectors, their sources and tool versions.
+
+### x86 execution
 
 The dispatcher and the instruction handlers run on an `ExecCtx` (`rusty_box/src/cpu/exec_ctx.rs`), not on a bare CPU. An `ExecCtx` holds disjoint `&mut` borrows of one CPU, memory, devices and the PC system for one scheduler slice, and `Deref`s to `BxCpuC`, so CPU-state code reads `self.…` directly. Two hazards follow. A `BxCpuC` method named after a universal trait method (`into`, `from`, `clone`, …) or after an `ExecCtx` field (`memory`, `devices`, `pc_system`, `pins`) is silently shadowed at `ExecCtx` call sites. And a nested `self.field[i].set(self.field[i].get())` is two borrows through `Deref`, so bind the inner value first.
 
-### Code organization
+### x86 code organization
 
 CPU instructions are organized by category, mirroring the Bochs `cpu/` directory:
 
@@ -130,16 +150,19 @@ Construction without alloc places each large structure in caller-provided memory
 - `BxMemoryStubC::create_from_raw(ptr, len, ...)` -- memory from a raw buffer (`unsafe`)
 - `MachineBuilder::new(config).bios(..).vga_bios(..)...build_at(storage, cpus, mem_stub)` -- the machine in caller-provided `MaybeUninit<Emulator<T>>` storage (no-alloc builds only)
 
-## Adding new instructions
+## Adding x86 instructions
 
-1. Add the `Opcode` variant in `rusty_box_decoder/src/opcode.rs`. Legacy and VEX entries go by hand into the maps under `rusty_box_decoder/src/decoder/` (`opmap.rs`, `opmap_0f38.rs`, `opmap_0f3a.rs`, and `x87.rs` for x87 and 3DNow!). EVEX entries are never hand-edited: regenerate `opmap_evex.rs` and `evex_operands.rs` with `python scripts/gen_opmap_evex.py` and `python scripts/gen_evex_operands.py`.
-2. Regenerate the per-opcode ISA gate with `python scripts/gen_opcode_isa.py`. It rewrites `rusty_box_decoder/src/opcode_isa.rs`, which must never be edited by hand. The other `scripts/gen_*.py` generators transcribe decoder tables from the Bochs source the same way.
+1. Add the `Opcode` variant in `rusty_box_decoder/src/opcode.rs`. Legacy and VEX entries go by hand into the maps under `rusty_box_decoder/src/decoder/` (`opmap.rs`, `opmap_0f38.rs`, `opmap_0f3a.rs`, and `x87.rs` for x87 and 3DNow!). EVEX entries are never hand-edited: regenerate `opmap_evex.rs` and `evex_operands.rs` with `python scripts/decoder/gen_opmap_evex.py` and `python scripts/decoder/gen_evex_operands.py`.
+2. Regenerate the per-opcode ISA gate with `python scripts/decoder/gen_opcode_isa.py`. It rewrites `rusty_box_decoder/src/opcode_isa.rs`, which must never be edited by hand. The other `scripts/decoder/gen_*.py` generators transcribe decoder tables from the Bochs source the same way.
 3. Implement the handler in the matching `rusty_box/src/cpu/<category>.rs` file, mirroring the Bochs handler it ports.
 4. Add its arm to the `Opcode` match in `rusty_box/src/cpu/dispatcher.rs`.
 5. Add a unit test that executes the instruction through `TestMachine::ctx()` / `exec_with` (`rusty_box/src/cpu/exec_ctx.rs`) and asserts guest-visible state (R9).
 6. Run `cargo xtask ci`.
 
-## Adding new I/O devices
+## Adding a device
+
+For a standalone peripheral start with the [x86 and Arm MMIO examples](docs/events.md).
+The following steps cover a built-in port device on the x86 PC.
 
 1. A model that needs no CPU, scheduler or bus belongs in `rusty_box_devices` (no_std, `forbid(unsafe_code)`). `PioDevice`, the trait a device implements, and `TimerService`, which it arms its timers through (`DeviceCtx::timers`), are defined in `rusty_box_devices/src/api.rs`. Devices wired directly into the machine live in `rusty_box/src/iodev/`.
 2. Give the device fixed-size fields (no `Vec`/`String`; use arrays and `&'static str`).

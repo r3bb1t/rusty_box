@@ -1,6 +1,6 @@
 //! Per-opcode CPUID/ISA feature gate — GENERATED, DO NOT EDIT BY HAND.
 //!
-//! Regenerate with `python scripts/gen_opcode_isa.py` after syncing
+//! Regenerate with `python scripts/decoder/gen_opcode_isa.py` after syncing
 //! `cpp_orig/bochs/` or adding `Opcode` / `X86Feature` variants.
 //!
 //! Mirrors the ISA field of Bochs `cpu/decoder/ia_opcodes.def`, which

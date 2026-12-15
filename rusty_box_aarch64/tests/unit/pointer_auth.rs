@@ -2,7 +2,7 @@
 //! a guest sees them.
 //!
 //! [`every_qemu_pauth_vector_matches_after_one_step`] replays
-//! `tests/vectors/qemu_pauth.txt`, which `tests/vectors/gen_qemu_pauth.py`
+//! `tests/vectors/qemu_pauth.txt`, which `tests/vectors/generators/gen_qemu_pauth.py`
 //! made with QEMU's system emulator under keys, key enables and TCR_EL1
 //! fields of its own choosing, on a processor with every feature this core
 //! implements: the codes QARMA5 computes, where they go in a pointer, what

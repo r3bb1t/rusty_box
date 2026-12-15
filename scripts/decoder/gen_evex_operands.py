@@ -31,7 +31,7 @@ lists, how many immediates, and which ModRM forms it executes in (the entry's
 Bochs never executes has `NULL` or `BxError` there). All are emitted under
 `#[cfg(test)]`.
 
-Usage:  python scripts/gen_evex_operands.py
+Usage:  python scripts/decoder/gen_evex_operands.py
 """
 
 import io
@@ -41,7 +41,7 @@ import sys
 from collections import Counter
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-ROOT = os.path.dirname(HERE)
+ROOT = os.path.dirname(os.path.dirname(HERE))
 DEC = os.path.join(ROOT, "cpp_orig", "bochs", "bochs", "cpu", "decoder")
 HDR = os.path.join(DEC, "fetchdecode.h")
 DEF = os.path.join(DEC, "ia_opcodes_evex.def")
@@ -270,7 +270,7 @@ def main():
     a = out.append
     a("//! EVEX per-opcode operand tables — generated, do not edit.")
     a("//!")
-    a("//! Regenerate with `python scripts/gen_evex_operands.py`.")
+    a("//! Regenerate with `python scripts/decoder/gen_evex_operands.py`.")
     a("//!")
     a("//! The destination and disp8 tables come from the operand lists in Bochs's")
     a("//! `cpu/decoder/ia_opcodes_evex.def`, where each `OP_*` is")

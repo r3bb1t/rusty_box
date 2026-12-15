@@ -1,5 +1,5 @@
 //! Replay of the EL2 vectors QEMU produced (`tests/vectors/qemu_el2.txt`,
-//! made by `tests/vectors/gen_qemu_el2.py`): each case's controls written at
+//! made by `tests/vectors/generators/gen_qemu_el2.py`): each case's controls written at
 //! EL2 as the runner writes them, its word run at EL0, EL1 or EL2 with the
 //! runner's sentinel after it, and the outcome compared with QEMU's: a word
 //! that completed and X0 after it, or the exception it took, with its

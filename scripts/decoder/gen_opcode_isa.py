@@ -13,7 +13,7 @@ same instruction when `name.replace('_','').lower()` agrees. Likewise
 
 Run from the repo root:
 
-    python scripts/gen_opcode_isa.py
+    python scripts/decoder/gen_opcode_isa.py
 
 It rewrites the generated file in place and prints a summary. Re-run it after
 syncing `cpp_orig/bochs/` or after adding `Opcode` / `X86Feature` variants. In
@@ -28,7 +28,7 @@ import re
 import sys
 from pathlib import Path
 
-REPO = Path(__file__).resolve().parent.parent
+REPO = Path(__file__).resolve().parents[2]
 OUT = REPO / "rusty_box_decoder/src/opcode_isa.rs"
 ALWAYS = 0xFFFF
 
@@ -326,7 +326,7 @@ def main():
     lines = [
         "//! Per-opcode CPUID/ISA feature gate — GENERATED, DO NOT EDIT BY HAND.",
         "//!",
-        "//! Regenerate with `python scripts/gen_opcode_isa.py` after syncing",
+        "//! Regenerate with `python scripts/decoder/gen_opcode_isa.py` after syncing",
         "//! `cpp_orig/bochs/` or adding `Opcode` / `X86Feature` variants.",
         "//!",
         "//! Mirrors the ISA field of Bochs `cpu/decoder/ia_opcodes.def`, which",

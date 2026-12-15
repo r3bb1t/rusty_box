@@ -159,7 +159,7 @@ MachineBuilder::new(config).bios(rom).build_at(storage, cpus, mem_stub)  // mach
 - **xtask/** -- `cargo xtask ci`, the gate suite, and the Android build/run tasks
 - **examples/rusty_box_web/** -- WASM web frontend
 - **examples/rusty_box_uefi/** -- UEFI bootable emulator application (no allocator)
-- **examples/no_alloc_smoke/** -- The smallest no_std + no_alloc consumer, so that build stays honest
+- **tests/no_alloc_smoke/** -- The smallest no_std + no_alloc consumer, so that build stays honest
 - **cpp_orig/bochs/** -- Original C++ Bochs source for reference
 
 ## Key Files for Common Tasks

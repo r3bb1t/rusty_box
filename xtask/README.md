@@ -138,7 +138,7 @@ It passes only if the run exits successfully and its stdout contains `*** LOGIN 
 
 - It compiles the `rusty_box_gui` tests but runs only the guest-trace tracer's. Run the rest with `cargo test --release -p rusty_box_gui`.
 - No step runs the tests of `rusty_box_bximage`. It is compiled as a dependency of the GUI steps.
-- No step builds `examples/rusty_box_web`, `examples/no_alloc_smoke` or the Android APK. The GUI steps compile the APK's library, the `rusty_box_gui_android` example, only for the host, where it is empty.
+- No step builds `examples/rusty_box_web`, `tests/no_alloc_smoke` or the Android APK. The GUI steps compile the APK's library, the `rusty_box_gui_android` example, only for the host, where it is empty.
 
 ## `cargo xtask perf-baseline`
 

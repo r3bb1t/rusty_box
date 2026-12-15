@@ -17,4 +17,5 @@ before comparing a patch with an upstream checkout.
 For the behavior rusty_box implements, see the [Bochs parity registry](../docs/maintainers/bochs-parity.md)
 and [Arm implementation reference](../rusty_box_aarch64/REFERENCE.md#where-the-references-differ).
 The [Arm replay vectors](../rusty_box_aarch64/tests/vectors/) are test inputs
-you can run without installing QEMU.
+you can run without installing QEMU. The [vector generators](../rusty_box_aarch64/tests/vectors/generators/)
+contain the reference programs used to produce them.

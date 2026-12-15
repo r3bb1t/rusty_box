@@ -13,9 +13,9 @@ the Bochs source so it can be regenerated when the upstream snapshot rebases,
 rather than hand-transcribed.
 
 Usage:
-    python scripts/gen_vex_slots.py --verify    # exit 1 if vex_shared.rs drifted
-    python scripts/gen_vex_slots.py             # print the Rust table
-    python scripts/gen_vex_slots.py --emit-groups PATH
+    python scripts/decoder/gen_vex_slots.py --verify    # exit 1 if vex_shared.rs drifted
+    python scripts/decoder/gen_vex_slots.py             # print the Rust table
+    python scripts/decoder/gen_vex_slots.py --emit-groups PATH
         # write Bochs's VEX groups and master table as a Rust module at PATH
 
 ``--emit-groups`` transcribes every ``BxOpcodeGroup_VEX_*`` row the master
@@ -57,7 +57,7 @@ from pathlib import Path
 import gen_evex_operands
 import gen_opmap_evex
 
-REPO = Path(__file__).resolve().parent.parent
+REPO = Path(__file__).resolve().parents[2]
 BOCHS_DECODER = REPO / "cpp_orig/bochs/bochs/cpu/decoder"
 BOCHS_TABLE = BOCHS_DECODER / "fetchdecode_opmap_avx.cc"
 BOCHS_DEFS = [BOCHS_DECODER / "ia_opcodes.def", BOCHS_DECODER / "ia_opcodes_evex.def"]
@@ -281,7 +281,7 @@ def render_groups(entries: list[str]) -> str:
     out = [
         "//! Bochs `BxOpcodeTableVEX` — generated, do not edit by hand.",
         "//!",
-        "//! Regenerate with `python scripts/gen_vex_slots.py --emit-groups <path>`.",
+        "//! Regenerate with `python scripts/decoder/gen_vex_slots.py --emit-groups <path>`.",
         "//!",
         "//! Transcribed from Bochs `cpu/decoder/fetchdecode_opmap_avx.cc` with",
         "//! `BX_SUPPORT_AMX` 0: one group per (map, opcode byte), each entry a",
@@ -462,7 +462,7 @@ def main() -> int:
                     print(f"  opcode {opcode_byte:02X} {verb} vex_shared.rs")
 
     if drifted:
-        print("\nRegenerate with: python scripts/gen_vex_slots.py")
+        print("\nRegenerate with: python scripts/decoder/gen_vex_slots.py")
         return 1
 
     total = sum(bin(w).count("1") for row in expected for w in row)
