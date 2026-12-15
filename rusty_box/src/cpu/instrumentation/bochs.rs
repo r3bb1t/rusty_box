@@ -21,31 +21,31 @@
 //! `clflush(laddr, paddr)`, `wrmsr(msr, value)`, …).
 //!
 //! **3+ arg hooks** take `&Event` structs with named fields:
-//! [`OpcodeEvent`](super::types::OpcodeEvent),
-//! [`MwaitEvent`](super::types::MwaitEvent),
-//! [`HwInterruptEvent`](super::types::HwInterruptEvent),
-//! [`LinAccess`](super::types::LinAccess),
-//! [`PhyAccess`](super::types::PhyAccess),
-//! [`IoHookEvent`](super::types::IoHookEvent),
-//! [`PrefetchEvent`](super::types::PrefetchEvent),
-//! [`MemUnmapped`](super::types::MemUnmapped),
-//! [`MemPermViolation`](super::types::MemPermViolation),
-//! [`BranchEvent`](super::types::BranchEvent). Adding a field is not a breaking
+//! [`OpcodeEvent`],
+//! [`MwaitEvent`],
+//! [`HwInterruptEvent`],
+//! [`LinAccess`],
+//! [`PhyAccess`],
+//! [`IoHookEvent`],
+//! [`PrefetchEvent`],
+//! [`MemUnmapped`],
+//! [`MemPermViolation`],
+//! [`BranchEvent`]. Adding a field is not a breaking
 //! change, and call sites are self-documenting.
 //!
 //! **Consolidated branch hook.** BOCHS has four branch callbacks
 //! (`cnear_taken`, `cnear_not_taken`, `ucnear`, `far`). They collapse into one
-//! `fn branch(&mut self, ev: &BranchEvent)`; the [`BranchEvent`](super::types::BranchEvent)
+//! `fn branch(&mut self, ev: &BranchEvent)`; the [`BranchEvent`]
 //! variant carries the distinction.
 //!
-//! **Memory hooks carry `&[u8]`.** [`LinAccess`](super::types::LinAccess) and
-//! [`PhyAccess`](super::types::PhyAccess) expose `data: &[u8]` — length is
+//! **Memory hooks carry `&[u8]`.** [`LinAccess`] and
+//! [`PhyAccess`] expose `data: &[u8]` — length is
 //! implicit in the slice, and the actual bytes are available without a second
 //! memory read.
 //!
 //! **Syscall hook is OS-agnostic.** [`pre_syscall`](Instrumentation::pre_syscall)
 //! receives [`&mut HookCtx`](super::ctx::HookCtx) and returns
-//! [`InstrAction`](super::types::InstrAction). The hook reads whichever
+//! [`InstrAction`]. The hook reads whichever
 //! registers its target OS convention uses — the library itself assumes
 //! nothing about syscall ABIs. `HookCtx` also provides memory r/w and stop.
 //!

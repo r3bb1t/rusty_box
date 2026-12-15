@@ -305,7 +305,7 @@ impl<L: Levels> Cpu<L> {
     }
 
     /// Choose what the board's firmware tells the guest of the
-    /// speculative-execution workarounds; [`SpectreReport::DEFAULT`] until
+    /// speculative-execution workarounds; [`super::SpectreReport::DEFAULT`] until
     /// chosen.
     pub fn set_spectre_report(&mut self, report: super::SpectreReport) {
         self.spectre = report;

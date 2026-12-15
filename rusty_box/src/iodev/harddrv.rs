@@ -2479,9 +2479,9 @@ impl BxHardDriveC {
     /// | 0x00   | 0x1F0 | Data (16/32-bit reads from sector buffer)         |
     /// | 0x01   | 0x1F1 | Error Register (last error code)                  |
     /// | 0x02   | 0x1F2 | Sector Count (remaining sectors to transfer)      |
-    /// | 0x03   | 0x1F3 | Sector Number / LBA[7:0]                          |
-    /// | 0x04   | 0x1F4 | Cylinder Low / LBA[15:8]                          |
-    /// | 0x05   | 0x1F5 | Cylinder High / LBA[23:16]                        |
+    /// | 0x03   | 0x1F3 | Sector Number / `LBA[7:0]`                        |
+    /// | 0x04   | 0x1F4 | Cylinder Low / `LBA[15:8]`                        |
+    /// | 0x05   | 0x1F5 | Cylinder High / `LBA[23:16]`                      |
     /// | 0x06   | 0x1F6 | Drive/Head: `1 LBA 1 DRV HD3 HD2 HD1 HD0`        |
     /// | 0x07   | 0x1F7 | Status (clears pending IRQ on read)               |
     /// | 0x16   | 0x3F6 | Alternate Status (does NOT clear pending IRQ)     |
@@ -3069,9 +3069,9 @@ impl BxHardDriveC {
     /// | 0x00   | 0x1F0 | Data (16/32-bit writes to sector buffer)              |
     /// | 0x01   | 0x1F1 | Features / Write Precompensation                      |
     /// | 0x02   | 0x1F2 | Sector Count                                          |
-    /// | 0x03   | 0x1F3 | Sector Number / LBA[7:0]                              |
-    /// | 0x04   | 0x1F4 | Cylinder Low / LBA[15:8]                              |
-    /// | 0x05   | 0x1F5 | Cylinder High / LBA[23:16]                            |
+    /// | 0x03   | 0x1F3 | Sector Number / `LBA[7:0]`                            |
+    /// | 0x04   | 0x1F4 | Cylinder Low / `LBA[15:8]`                            |
+    /// | 0x05   | 0x1F5 | Cylinder High / `LBA[23:16]`                          |
     /// | 0x06   | 0x1F6 | Drive/Head (selects master/slave + LBA mode)          |
     /// | 0x07   | 0x1F7 | Command (clears pending IRQ, dispatches ATA command)  |
     /// | 0x16   | 0x3F6 | Device Control (nIEN, SRST)                           |

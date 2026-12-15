@@ -899,7 +899,7 @@ impl<'a, T: Instrumentation, E: SliceEngine<T>> Emulator<T, E> {
 
     /// Lend one processor, the parts it executes against, and the engine.
     ///
-    /// The same destructuring [`Self::run_slice`] performs, reachable by a
+    /// The same destructuring `Self::run_slice` performs, reachable by a
     /// caller — an engine driving its own exits needs exactly these three live
     /// at once, and cannot assemble them itself (R3: the parts come from a
     /// machine destructuring its own `&mut self`, and from nowhere else).

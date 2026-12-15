@@ -49,7 +49,7 @@ pub struct InstrumentationRegistry<T: Instrumentation = ()> {
     ///
     /// This is the inbound half: the CPU loop consumes it, so a request never
     /// outlives the slice that honours it and cannot starve a processor that
-    /// keeps re-entering. What the machine above learns is [`Self::stop_honored`].
+    /// keeps re-entering. What the machine above learns is `Self::stop_honored`.
     pub stop_request: bool,
 
     /// The outbound half of [`Self::stop_request`]: set by the CPU loop at the

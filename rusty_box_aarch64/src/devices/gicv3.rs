@@ -22,7 +22,7 @@
 //!   `GICC_*` frame.
 //! - LPIs (`GICD_TYPER.LPIS` 1, `GICR_TYPER.PLPIS` 1) with fourteen bits of
 //!   INTID (`GICD_TYPER.IDbits` 13, `num_LPIs` 0), the Redistributor's side
-//!   in [`super::gicv3_lpi`], and one ITS ([`super::gicv3_its`]) through
+//!   in `super::gicv3_lpi`, and one ITS (`super::gicv3_its`) through
 //!   which every MSI comes, as BSA DEN0094C RB_GIC_03 asks of a GICv3 system
 //!   with PCI Express; no direct LPIs (`GICR_TYPER.DirectLPI` 0) and no
 //!   message-based SPIs (`GICD_TYPER.MBIS` 0, `GICD_SETSPI_NSR` and the
@@ -94,7 +94,7 @@
 //! group's binary point, above the running priority's.
 //!
 //! For a processor with EL2 the CPU interface has its virtualization
-//! support too ([`super::gicv3_virt`]): the virtual interface control
+//! support too (`super::gicv3_virt`): the virtual interface control
 //! registers, the virtual CPU interface and `ICC_SRE_EL2`. Its maintenance
 //! interrupt drives PPI 25 as a level-sensitive line of this
 //! Redistributor's, and a hardware List register's deactivation

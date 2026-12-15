@@ -13,7 +13,7 @@
 //!
 //! Three timers drive the RTC:
 //!
-//! 1. **Periodic timer**: Fires at a programmable rate derived from REG_STAT_A[3:0].
+//! 1. **Periodic timer**: Fires at a programmable rate derived from `REG_STAT_A[3:0]`.
 //!    When REG_STAT_B bit 6 (PIE) is set, each fire sets REG_STAT_C bits 7+6
 //!    and raises IRQ8.
 //!

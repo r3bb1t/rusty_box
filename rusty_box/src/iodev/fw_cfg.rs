@@ -240,7 +240,7 @@ impl BxFwCfg {
     ///
     /// This sets up the signature, ID, RAM size, CPU count, E820 map, HPET config,
     /// and all Linux kernel boot entries (zeroed). ACPI tables are added separately
-    /// via [`add_acpi_tables`].
+    /// via [`Self::add_acpi_tables`].
     pub fn init(&mut self, ram_size: u64, num_cpus: u32) {
         // Signature: "QEMU"
         self.add_bytes(FW_CFG_SIGNATURE, b"QEMU");

@@ -257,7 +257,7 @@ pub enum GicVersion {
     /// through its `ICC_*` System registers, with LPIs and an ITS for MSIs
     /// in place of a GICv2m frame ([`crate::devices::gicv3`]), and on a
     /// board whose processor has EL2 the virtual interface its `ICH_*_EL2`
-    /// registers program ([`crate::devices::gicv3_virt`]).
+    /// registers program (`crate::devices::gicv3_virt`).
     V3,
 }
 

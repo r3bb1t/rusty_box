@@ -636,7 +636,7 @@ impl BxMemC {
     /// One window of the allocation above, as bytes, or `None` if it does not
     /// lie inside.
     ///
-    /// The same span [`Self::allocation_span`] reports, handed out safely. An
+    /// The same span `Self::allocation_span` reports, handed out safely. An
     /// execution engine that installs this machine's memory somewhere — a
     /// hypervisor partition — needs the bytes a plan window names, and needs
     /// them without reconstructing a slice from a pointer at the call site.

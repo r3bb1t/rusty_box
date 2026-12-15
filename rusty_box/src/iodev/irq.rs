@@ -13,7 +13,7 @@
 //!
 //! What the fabric deliberately does NOT own is the Local APICs: those live on
 //! the CPUs. An I/O APIC message therefore queues here and the machine routes
-//! it at the next boundary — see [`BxIoApic::take_pending_deliveries`].
+//! it at the next boundary — see `BxIoApic::take_pending_deliveries`.
 
 use rusty_box_devices::api::{IrqLine, IrqSink};
 

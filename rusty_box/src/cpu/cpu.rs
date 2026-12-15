@@ -1085,7 +1085,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> BxCpuC<T> {
 
     /// Read 8-bit register with extend8bitL support (matches BX_READ_8BIT_REGx)
     ///
-    /// Bochs macro: ext ? gen_reg[index].rl : (index<4 ? gen_reg[index].rl : gen_reg[index-4].rh)
+    /// Bochs computes `ext ? gen_reg[index].rl : (index<4 ? gen_reg[index].rl : gen_reg[index-4].rh)`.
     /// When REX present (extend8bit_l != 0): indices 4-7 = SPL/BPL/SIL/DIL (low byte of RSP-RDI)
     /// Without REX: indices 4-7 = AH/CH/DH/BH (high byte of RAX-RBX)
     pub fn read_8bit_regx(&self, reg_idx: usize, extend8bit_l: u8) -> u8 {

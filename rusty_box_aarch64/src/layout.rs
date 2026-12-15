@@ -74,7 +74,7 @@ pub struct GicWindows {
     pub hyp: PhysAddr,
     /// The virtual CPU interface, with EL2.
     pub vcpu: PhysAddr,
-    /// The GIC's base address as the Cortex-A57's PERIPHBASE[43:18] input
+    /// The GIC's base address as the Cortex-A57's `PERIPHBASE[43:18]` input
     /// carries it, which reset samples into `CBAR_EL1` "to permit software
     /// to read the location of the GIC if it exists in the system external
     /// to the Cortex-A57 processor" (DDI 0488H, 8.2.4, GICCDISABLE bypass
@@ -182,7 +182,7 @@ impl GicV3Windows {
 
 /// How far apart the virtio-mmio transports are, which is the window each
 /// decodes: a power of two that holds a transport's registers and the
-/// largest device configuration after them ([`REGISTERS_AND_CONFIG`]), so
+/// largest device configuration after them (`REGISTERS_AND_CONFIG`), so
 /// that an address's transport and offset are its offset's high and low
 /// bits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -192,7 +192,7 @@ pub struct TransportStride {
 
 impl TransportStride {
     /// The stride of `bytes`, if it is a power of two of at least
-    /// [`REGISTERS_AND_CONFIG`].
+    /// `REGISTERS_AND_CONFIG`.
     pub const fn new(bytes: u64) -> Option<Self> {
         if bytes.is_power_of_two() && bytes >= REGISTERS_AND_CONFIG {
             Some(Self {
@@ -217,7 +217,7 @@ const fn stride(bytes: u64) -> TransportStride {
 }
 
 /// How many virtio-mmio transports a layout has: at least one for each
-/// device the board can plug in ([`MAX_DEVICES`]), so every device finds
+/// device the board can plug in (`MAX_DEVICES`), so every device finds
 /// one, and at most [`TransportCount::MAX`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct TransportCount(u8);

@@ -7,7 +7,7 @@
 //! r1p5 UART will be compliant"), which needs transmit and receive FIFOs of
 //! the same depth and at least 32 entries: DDI 0183G §1.2 lists r1p5's two
 //! differences from r1p4, FIFOs 32 entries deep (§2.2.4, §2.2.5) and the
-//! `UARTPeriphID2` revision field (bits [7:4]) 3 (Table 3-21), so the
+//! `UARTPeriphID2` revision field (bits `[7:4]`) 3 (Table 3-21), so the
 //! identification registers read Arm's r1p5 values, where QEMU's
 //! `pl011_id_arm` reads revision 1. Every other behaviour is the same in
 //! both issues, and is cited by DDI 0183F's sections.
@@ -16,8 +16,8 @@
 //!
 //! - Register widths and reset values (Table 3-1). A reserved bit reads as
 //!   zero (Tables 3-4, 3-10, 3-12, 3-13, 3-14, 3-18). `UARTILPR` is 8 bits
-//!   wide (Table 3-1); Table 3-5 defines its bits [7:0] and says nothing of
-//!   the rest, which read as zero here. `UARTRSR` bits [7:4],
+//!   wide (Table 3-1); Table 3-5 defines its bits `[7:0]` and says nothing of
+//!   the rest, which read as zero here. `UARTRSR` bits `[7:4]`,
 //!   unpredictable, read as zero too.
 //! - Reception needs `UARTCR.UARTEN` and `UARTCR.RXE` (§3.3.8, Note). The
 //!   host line is flow-controlled, as a QEMU character backend is: while
@@ -142,7 +142,7 @@
 //! transmits whatever `UARTEN` and `TXE` say, and raises `TXRIS` after
 //! every write (`pl011_write_txdata`); README's "Where the references
 //! differ" has this model's differences, and the direct-boot set-up
-//! ([`Pl011::set_up_console`]) that goes with it.
+//! (`Pl011::set_up_console`) that goes with it.
 //!
 //! The region takes 4-byte accesses (`pl011_ops`' `impl.min_access_size` and
 //! `impl.max_access_size`): QEMU's `access_with_adjusted_size` hands a

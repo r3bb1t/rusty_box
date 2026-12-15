@@ -96,7 +96,7 @@ impl<T: Instrumentation, E: SliceEngine<T>> Power<'_, T, E> {
     ///
     /// Takes `&mut self` because reading why the machine stopped is what
     /// retires a cause whose raise no longer stands — see
-    /// [`Emulator::stop_in_force`]. A faulted machine reads `Running`: it is
+    /// `Emulator::stop_in_force`. A faulted machine reads `Running`: it is
     /// powered on and stopped, which is not the same as switched off.
     pub fn state(&mut self) -> PowerState {
         if self.machine.cpu_ref(0).is_in_shutdown() {

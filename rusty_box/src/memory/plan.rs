@@ -1,7 +1,7 @@
 //! The guest-physical map stated as a whole, rather than decided one access at
 //! a time.
 //!
-//! [`super::misc_mem::BxMemC::host_mem_range`] answers "where does THIS address
+//! `BxMemC::host_mem_range` answers "where does THIS address
 //! live", which is what an interpreter needs. An execution engine that runs the
 //! guest on real hardware needs the other form: the complete set of windows it
 //! may serve from host memory, installed once and re-installed when the chipset

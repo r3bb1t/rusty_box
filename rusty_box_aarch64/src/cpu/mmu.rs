@@ -2777,8 +2777,8 @@ const _: () = assert!(core::mem::size_of::<TlbEntry>() == 24);
 ///
 /// A translation larger than 4 KiB is held whole: beside the entry of the
 /// page a walk translated, the entry of the translation's first page, which
-/// a miss elsewhere in the translation finds ([`Cpu::block_fragment`],
-/// [`Cpu::ipa_block_fragment`]). `spans` and `ipa_spans` say which sizes
+/// a miss elsewhere in the translation finds (`Cpu::block_fragment`,
+/// `Cpu::ipa_block_fragment`). `spans` and `ipa_spans` say which sizes
 /// such translations have been made in since the TLB was last emptied, a
 /// bit for each size's address bits, so that a miss looks for the first
 /// pages of those sizes alone.

@@ -1,7 +1,7 @@
 //! GICv2 distributor and CPU interface for one processor, without the
 //! Security Extensions (QEMU's `virt` without EL3), plus the GICv2m MSI
 //! frame, and on a board with EL2 the Virtualization Extensions
-//! ([`super::gicv2_virt`]).
+//! (`super::gicv2_virt`).
 //!
 //! Provenance (R7): the ARM Generic Interrupt Controller Architecture
 //! Specification, GIC architecture version 2.0 (IHI 0048B.b), first, with
@@ -166,7 +166,7 @@ impl Default for SpiCount {
 /// DEFINED in the range 4-8"). They decide the minimum binary points and
 /// how many preemption levels the active priority registers hold (Table
 /// 4-47). The physical GIC's are this choice; the virtual interface's five
-/// ([`super::gicv2_virt`]) are the architecture's own (§5.5.2, §5.5.3).
+/// (`super::gicv2_virt`) are the architecture's own (§5.5.2, §5.5.3).
 ///
 /// Closed (R5): the five counts Table 3-1 allows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

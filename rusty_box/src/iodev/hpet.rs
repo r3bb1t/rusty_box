@@ -9,7 +9,7 @@
 //! Structural difference from Bochs (documented, behavior-preserving):
 //! Bochs mutates `bx_pc_system` and the PIC synchronously from inside the
 //! MMIO handlers. rusty_box memory handlers run inside a CPU batch where
-//! neither is borrowable, so every side effect is queued in [`HpetPending`]
+//! neither is borrowable, so every side effect is queued in `HpetPending`
 //! with deadlines pre-anchored to the access instant (`now_ticks`), and the
 //! emulator drains the queue at the scheduler boundary the access requests.
 //! Fired timers are serviced in emulator context and drain immediately, so
@@ -848,7 +848,7 @@ impl crate::snapshot::SnapshotSection for BxHpetC {
 ///
 /// One window, so the id is not consulted. The register decode masks with
 /// `& 0x3ff` and the window is the 1 KiB block at the fixed, 1 KiB-aligned
-/// [`HPET_BASE`]: the physical address the handlers take, as Bochs's do, is
+/// `HPET_BASE`: the physical address the handlers take, as Bochs's do, is
 /// that base plus the offset.
 impl rusty_box_devices::api::MmioDevice for BxHpetC {
     #[inline]

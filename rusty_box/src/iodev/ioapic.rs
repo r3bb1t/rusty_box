@@ -157,8 +157,8 @@ impl IoApicDeliveryMode {
 /// Each entry is 64 bits wide, stored as two 32-bit registers (lo and hi).
 ///
 /// ## Low 32 bits (lo) layout:
-/// - Bits [7:0]   — Interrupt vector
-/// - Bits [10:8]  — Delivery mode (see [`IoApicDeliveryMode`])
+/// - Bits `[7:0]`   — Interrupt vector
+/// - Bits `[10:8]`  — Delivery mode (see [`IoApicDeliveryMode`])
 /// - Bit  11      — Destination mode (0 = physical, 1 = logical)
 /// - Bit  12      — Delivery status (read-only: 0 = idle, 1 = send pending)
 /// - Bit  13      — Pin polarity (0 = active high, 1 = active low)
@@ -167,7 +167,7 @@ impl IoApicDeliveryMode {
 /// - Bit  16      — Mask (1 = masked/disabled)
 ///
 /// ## High 32 bits (hi) layout:
-/// - Bits [31:24] — Destination APIC ID (or logical destination)
+/// - Bits `[31:24]` — Destination APIC ID (or logical destination)
 ///
 /// Bochs: `class bx_io_redirect_entry_t` (ioapic.h)
 #[derive(Debug, Clone, Copy)]
@@ -190,7 +190,7 @@ impl Default for IoRedirectEntry {
 impl IoRedirectEntry {
     // -- Accessors matching Bochs ioapic.h --
 
-    /// Destination APIC ID (bits [31:24] of hi word).
+    /// Destination APIC ID (bits `[31:24]` of hi word).
     /// Bochs: `Bit8u destination() const { return (Bit8u)(hi >> 24); }` (ioapic.h)
     pub fn destination(&self) -> u8 {
         (self.hi >> 24) as u8
@@ -233,13 +233,13 @@ impl IoRedirectEntry {
         ((self.lo >> 11) & 1) as u8
     }
 
-    /// Delivery mode (bits [10:8]).
+    /// Delivery mode (bits `[10:8]`).
     /// Bochs: `Bit8u delivery_mode() const { return (Bit8u)((lo >> 8) & 7); }` (ioapic.h)
     pub fn delivery_mode(&self) -> u8 {
         ((self.lo >> 8) & 7) as u8
     }
 
-    /// Interrupt vector (bits [7:0]).
+    /// Interrupt vector (bits `[7:0]`).
     /// Bochs: `Bit8u vector() const { return (Bit8u)(lo & 0xff); }` (ioapic.h)
     pub fn vector(&self) -> u8 {
         (self.lo & 0xFF) as u8

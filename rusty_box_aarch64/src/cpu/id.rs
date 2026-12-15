@@ -500,7 +500,7 @@ pub const DC_ZVA_BYTES: u64 = 4 << DCZID_BLOCK_LOG2_WORDS;
 /// ([`Caches::ARMV9P2`]); on it bits 32:30 are ICB, 0b000 for an inner
 /// cache boundary not disclosed (Arm ARM, DDI 0487M.d, D24.2.32), and it
 /// has no FEAT_MTE2 to add the Ttype fields. A processor with FEAT_S2FWB
-/// reads [`clidr_el1`]'s value instead.
+/// reads `clidr_el1`'s value instead.
 pub const CLIDR_EL1: u64 = 0x0A20_0023;
 
 /// `CLIDR_EL1.LoUU` (bits 29:27) and `LoUIS` (bits 23:21).

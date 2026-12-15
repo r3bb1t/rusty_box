@@ -521,11 +521,11 @@ impl BxCpuIdTrait for Corei7SkylakeX {
     /// Uses bitflags for feature registers for readability and correctness.
     ///
     /// Dynamic bits (patched in cpuid() handler at soft_int.rs):
-    ///   - Leaf 1 ECX[27] OSXSAVE: set only when CR4.OSXSAVE=1
-    ///   - Leaf 1 EDX[9] APIC: cleared when APIC globally disabled
+    ///   - Leaf 1 `ECX[27]` OSXSAVE: set only when CR4.OSXSAVE=1
+    ///   - Leaf 1 `EDX[9]` APIC: cleared when APIC globally disabled
     ///   - Leaf 0xD subleaf 0 EAX/EBX/ECX: from xcr0_suppmask / current XCR0
     ///   - Leaf 0xD subleaf 1 EBX: from XCR0 | IA32_XSS
-    ///   - Leaf 0x80000001 EDX[11] SYSCALL: only in long mode
+    ///   - Leaf 0x80000001 `EDX[11]` SYSCALL: only in long mode
     fn get_cpuid_leaf(&self, eax: u32, ecx: u32) -> (u32, u32, u32, u32) {
         match eax {
             // ── Basic CPUID Information ─────────────────────────────────

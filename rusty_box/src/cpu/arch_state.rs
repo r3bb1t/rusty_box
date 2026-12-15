@@ -651,7 +651,7 @@ impl<T: Instrumentation> BxCpuC<T> {
     /// vector — regardless of whether it may be taken now. IF-blind on
     /// purpose: an engine that injects has to arm an interrupt window for a
     /// vector the guest is masking, and a probe that consulted IF would never
-    /// arm one. Only [`DeliverableInterrupt::MASK`]'s bits count; an SMI, an
+    /// arm one. Only `DeliverableInterrupt::MASK`'s bits count; an SMI, an
     /// NMI or an INIT is not an external interrupt and never reaches an
     /// injection path.
     #[must_use]

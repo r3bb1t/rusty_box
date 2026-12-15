@@ -53,7 +53,7 @@ const TX_OUTPUT_CAPACITY: usize = 4096;
 /// A named type rather than `impl Iterator` (doctrine R0): the machine's
 /// serial role handle forwards this return, and an anonymous type cannot be
 /// forwarded, stored, or documented. Wrapping also keeps
-/// [`TX_OUTPUT_CAPACITY`] out of the public signature, so the buffer can be
+/// `TX_OUTPUT_CAPACITY` out of the public signature, so the buffer can be
 /// resized without a breaking change.
 pub struct SerialTxDrain<'a>(crate::ring_buffer::Drain<'a, u8, TX_OUTPUT_CAPACITY>);
 
@@ -1342,7 +1342,7 @@ impl BxSerialC {
     /// A refusal is back-pressure, not an error: the receiver is full and the
     /// byte must be offered again once the guest has read from it. Bochs
     /// serial.cc `rx_timer` reads a host byte per character time, gated as
-    /// [`Self::rx_has_room`] describes; there is no host serial descriptor to
+    /// `Self::rx_has_room` describes; there is no host serial descriptor to
     /// poll here, so the front end's queue is the source, the machine's input
     /// pump is the timer, and the gate is applied at the point of offer.
     /// Because a byte that finds the FIFO full is held rather than dropped
@@ -2154,7 +2154,7 @@ impl PioDevice for BxSerialC {
 
 impl TimedDevice for BxSerialC {
     /// `local` encodes the port and which of its two timers fired; see
-    /// [`BxSerialC::fifo_timer_local`] and [`BxSerialC::tx_timer_local`].
+    /// `BxSerialC::fifo_timer_local` and `BxSerialC::tx_timer_local`.
     ///
     /// Both are one-shots, so a coalesced multi-period expiry is serviced once
     /// — Bochs re-arms from inside the callback rather than accumulating.

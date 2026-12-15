@@ -80,7 +80,7 @@ pub struct Piix3WriteEffects {
     /// the I/O APIC enable state and MMIO base must be re-synced. Bochs applies
     /// this synchronously via `DEV_ioapic_set_enabled` inside `pci_write_handler`
     /// (pci2isa.cc cases 0x4f/0x80); the IOAPIC + memory live outside the bridge
-    /// here, so the drain calls [`BxPiix3::apply_ioapic_enable`] at the boundary.
+    /// here, so the drain uses [`BxPiix3::ioapic_enable_effect`] at the boundary.
     pub ioapic_enable_changed: bool,
     /// The 0x4F "1-meg extended BIOS enable" bit (bit 1) changed. Carries the
     /// new enable value; Bochs `DEV_mem_set_bios_rom_access(BIOS_ROM_1MEG, ...)`
@@ -111,8 +111,7 @@ pub struct BxPiix3 {
     /// APM status register (Bochs: s.apms, pci2isa.h)
     pub apms: u8,
 
-    /// PCI IRQ level tracking: [pirq_line][irq_number]
-    /// Bochs: s.irq_level[4][16] (pci2isa.h)
+    /// Index by `[pirq_line][irq_number]`, as in Bochs `s.irq_level[4][16]` (pci2isa.h).
     /// Each entry is a bitmask of which devices are asserting that IRQ through that PIRQ
     pub irq_level: [[u32; 16]; 4],
 

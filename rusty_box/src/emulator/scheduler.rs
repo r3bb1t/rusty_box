@@ -1449,7 +1449,7 @@ impl<'a, T: Instrumentation, E: SliceEngine<T>> Emulator<T, E> {
     /// A boundary failure has nowhere to go from a host callback that expects
     /// none, so it is logged — and it is not lost, because the boundary that
     /// raised it also raised the machine's stop flag
-    /// ([`Self::stop_on_engine_refusal`]). The next batch ends on it and reports
+    /// (`Self::stop_on_engine_refusal`). The next batch ends on it and reports
     /// the reason.
     pub fn sync_event_flags(&mut self) {
         if let Err(error) = self.service_scheduler_boundary(0) {

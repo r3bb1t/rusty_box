@@ -831,7 +831,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> BxCpuC<T> {
     /// it has not yet taken.
     ///
     /// The question an engine that runs the guest somewhere else must ask.
-    /// [`Self::deliver_smi`] sets a bit in this processor's event word, which
+    /// `Self::deliver_smi` sets a bit in this processor's event word, which
     /// the interpreter consults in `handle_async_event` — Bochs
     /// `cpu/event.cc handleAsyncEvent`, where an SMI is a "Priority 3: External
     /// Hardware Interventions" tested ahead of `INTR`. A guest executing inside

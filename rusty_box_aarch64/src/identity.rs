@@ -331,10 +331,10 @@ impl InputVersion {
 }
 
 /// A GIC identification register laid out as `MSI_IIDR` and `GICC_IIDR`
-/// are: the product in bits [31:20], the architecture version
-/// `ARCHITECTURE` in [19:16], the revision in [15:12] and the implementer's
-/// JEP106 code in [11:0], the continuation code in [11:8] and the identity
-/// code in [6:0]; bit 7 is always 0.
+/// are: the product in bits `[31:20]`, the architecture version
+/// `ARCHITECTURE` in `[19:16]`, the revision in `[15:12]` and the implementer's
+/// JEP106 code in `[11:0]`, the continuation code in `[11:8]` and the identity
+/// code in `[6:0]`; bit 7 is always 0.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Iidr<const ARCHITECTURE: u8>(u32);
 
@@ -352,7 +352,7 @@ pub type GicCpuIidr = Iidr<2>;
 /// The fields of a GIC identification register, [`MsiFrameIidr`] or
 /// [`GicCpuIidr`], as a host gives them, each within the bits the register
 /// holds it in. Both registers lay them out alike, around an architecture
-/// version in bits [19:16] that the register's architecture sets.
+/// version in bits `[19:16]` that the register's architecture sets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct IidrFields {
     /// The product, 12 bits.
@@ -467,9 +467,9 @@ impl<const ARCHITECTURE: u8> Iidr<ARCHITECTURE> {
 }
 
 /// What the GIC distributor's `GICD_IIDR` reads (IHI 0048B §4.3.3, Table
-/// 4-7): the product in bits [31:24], a variant in [19:16], a revision in
-/// [15:12] and the implementer's JEP106 code in [11:0], the continuation
-/// code in [11:8] and the identity code in [6:0]; bits [23:20] and 7 are
+/// 4-7): the product in bits `[31:24]`, a variant in `[19:16]`, a revision in
+/// `[15:12]` and the implementer's JEP106 code in `[11:0]`, the continuation
+/// code in `[11:8]` and the identity code in `[6:0]`; bits `[23:20]` and 7 are
 /// 0.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GicDistIidr(u32);
@@ -569,7 +569,7 @@ impl GicIdentity {
 /// The manufacturer code a CFI flash device of the Intel/Sharp command set
 /// (0001, JEDEC JEP137) gives at offset 0 of its Read Identifier space: a
 /// JEDEC JEP106 manufacturer code of bank 1, the manufacturer's number in
-/// bits [6:0] and odd parity in bit 7, or none. The space has one byte for
+/// bits `[6:0]` and odd parity in bit 7, or none. The space has one byte for
 /// it, so a manufacturer of a later bank, whose code needs continuation
 /// codes ahead of it, has no code the space can give.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
