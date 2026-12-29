@@ -77,7 +77,7 @@ Every step is `--release` except the debug-assertions check, which exists to com
 | 8 | devices tests (std) | `cargo test --release -p rusty_box_devices --features std` |
 | 9 | devices bare-metal target check | `cargo check --release -p rusty_box_devices --features alloc --target x86_64-unknown-none` |
 | 10 | aarch64 tests (no_std + no_alloc) | `cargo test --release -p rusty_box_aarch64` |
-| 11 | aarch64 tests (std) | `cargo test --release -p rusty_box_aarch64 --features std` |
+| 11 | aarch64 tests (std, custom-board) | `cargo test --release -p rusty_box_aarch64 --features std,custom-board` |
 | 12 | aarch64 bare-metal target check | `cargo check --release -p rusty_box_aarch64 --features alloc --target x86_64-unknown-none` |
 | 13 | aarch64 hot-loop host instructions | `cargo build --release -p rusty_box_aarch64 --features std --example aarch64_perfbench`, then callgrind over its ten loop cells (`xtask/src/hot_loop.rs`) |
 | 14 | WHP sys tests | `cargo test --release -p rusty_box_whp_sys` |
@@ -94,7 +94,7 @@ Every step is `--release` except the debug-assertions check, which exists to com
 | 25 | bare-metal target check | `cargo check --release -p rusty_box --no-default-features --target x86_64-unknown-none` |
 | 26 | UEFI example build | `cargo build --release -p rusty_box_uefi --target x86_64-unknown-uefi` |
 | 27 | wasm target check (lib, alloc) | `cargo check --release -p rusty_box --no-default-features --features alloc --target wasm32-unknown-unknown` |
-| 28 | public API examples | `cargo test --release -p rusty_box --features std --test api_examples` |
+| 28 | public API examples | `cargo test --release -p rusty_box -p rusty_box_portable_printer --features rusty_box/std --test api_examples --test hardware_topology --test output` |
 | 29 | doc examples | `cargo test --release -p rusty_box --doc` |
 | 30 | doctrine compile-fail fixtures | `cargo test --release -p rusty_box --features std --test compile_fail` |
 | 31 | GUI wasm target check | `cargo check --release -p rusty_box_gui --target wasm32-unknown-unknown` |

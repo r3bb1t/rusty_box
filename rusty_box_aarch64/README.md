@@ -88,6 +88,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 Read `run.stop` after each call to `step`. `BudgetExhausted` means the guest reached
 the limit. A further step continues from the current program counter.
 
+## Attach a peripheral
+
+Use `MappedDevice::registers` for a device with read, write and reset methods.
+The [printer](../examples/portable_printer/src/main.rs) shares its register methods
+with the x86 PC. Arm checks the register width before each call. For a board with
+just that printer, the host can clear its counter between runs with
+`machine.with_devices_mut(|devices| devices.device().model_mut().reset())`.
+
+For interrupts or timers, implement `IrqMmioModel` and `ClockedDevice` and use
+`MappedDevice::new`. The [controller guide](../docs/aarch64-composable-machines.md)
+shows how the CPU wakes at a device deadline.
+
 ## Boot UEFI or Linux
 
 Run these commands from the workspace root with guest files for **AArch64**.

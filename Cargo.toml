@@ -17,6 +17,7 @@ members = [
     "examples/rusty_box_web",
     "examples/rusty_box_uefi",
     "examples/embedded_controller",
+    "examples/portable_printer",
     "tests/no_alloc_smoke",
     "tests/device_models",
 ]

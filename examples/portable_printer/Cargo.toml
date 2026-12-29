@@ -1,0 +1,15 @@
+[package]
+name = "rusty_box_portable_printer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+rusty_box = { path = "../../rusty_box", default-features = false, features = ["std"] }
+rusty_box_aarch64 = { path = "../../rusty_box_aarch64", features = ["custom-board"] }
+rusty_box_core.workspace = true
+rusty_box_devices.workspace = true
+
+[lints]
+workspace = true

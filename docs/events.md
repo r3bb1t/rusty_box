@@ -48,8 +48,9 @@ ordinary methods. `install` maps one 4 KiB page. The address `0x90000` arrives a
 offset zero, and `0x90001` would arrive as offset one. This model accepts only a
 single byte at offset zero. No device trait is needed.
 
-`App::fallible()` lets the PC propagate a `SubscriberError`. The installed model
-and handlers must be `Send + 'static` because the PC owns them.
+Use `App::new()` for handlers like `show`. If a handler can fail, use
+`App::fallible()` and return a `Result<ExecutionRequest, SubscriberError>`.
+The installed model and handlers must be `Send + 'static` because the PC owns them.
 
 <details>
 <summary>Complete x86 program</summary>
@@ -94,7 +95,7 @@ impl Led {
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut pc = Emulator::new_with_mode(EmulatorConfig::default(), CpuSetupMode::FlatProtected32)?;
-    let app = App::fallible().route(show).with_state(0);
+    let app = App::new().route(show).with_state(0);
 
     // Loads and stores at LED now call our device's read and write methods.
     MmioWindow::registers(Led(0), Led::read, Led::write)
@@ -121,10 +122,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ### Arm custom board
 
-`MappedDevice::new` reserves exactly one byte and checks the access width.
-Implement `IrqMmioModel` for the register methods. The interrupt output is available
-to `write`, but this LED never raises it. Implement `ClockedDevice::reset` to turn
-the LED off at reset. The default timer behavior schedules no work.
+`MappedDevice::registers` takes the address range, access width, device and three
+ordinary methods. The board checks that each access touches exactly one byte at
+the LED address. The reset method turns the LED off when the host resets the
+machine. The app keeps its count across resets.
 
 This board takes an infallible app, so start with `App::new()`. Pass the mapped
 device as the third argument of `AddressSpace::new` where the first lesson used `()`.
@@ -134,13 +135,12 @@ device as the third argument of `AddressSpace::new` where the first lesson used 
 
 ```rust
 use rusty_box_aarch64::board::address_space::{
-    AddressRange, AddressSpace, ClockedDevice, InterruptOutput, IrqMmioModel, MappedDevice,
-    MmioWrite, Ram, WindowOffset,
+    AddressRange, AddressSpace, MappedDevice, MmioWrite, Ram, WindowOffset,
 };
 use rusty_box_aarch64::events::App;
 use rusty_box_aarch64::{
     Aarch64Machine, AccessWidth, ClockHz, Cpu, CpuConfig, CpuModel, NoEl2, PhysAddr, Reg,
-    RunBudget, StopReason, VmClock,
+    RunBudget, StopReason,
 };
 
 const LED: u64 = 0x90000;
@@ -154,22 +154,18 @@ fn show(&BrightnessSet(level): &BrightnessSet, writes: &mut u32) {
     println!("Write {writes} set brightness to {level}");
 }
 
-// The board accepts exactly one byte at LED. This device never raises an IRQ.
-impl IrqMmioModel for Led {
-    type Events = Option<BrightnessSet>;
-
+// The board accepts exactly one byte at LED.
+impl Led {
     fn read(&mut self, _: WindowOffset, _: usize) -> u64 {
         u64::from(self.0)
     }
 
-    fn write(&mut self, access: MmioWrite, _: &mut impl InterruptOutput) -> Self::Events {
+    fn write(&mut self, access: MmioWrite) -> Option<BrightnessSet> {
         self.0 = access.value as u8;
         Some(BrightnessSet(self.0))
     }
-}
 
-impl ClockedDevice for Led {
-    fn reset(&mut self, _: VmClock) {
+    fn reset(&mut self) {
         self.0 = 0;
     }
 }
@@ -177,7 +173,15 @@ impl ClockedDevice for Led {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let app = App::new().route(show).with_state(0);
     let address = AddressRange::new(PhysAddr::new(LED), 1)?;
-    let led = MappedDevice::new(address, AccessWidth::Byte, Led(0))?.with_events(app);
+    let led = MappedDevice::registers(
+        address,
+        AccessWidth::Byte,
+        Led(0),
+        Led::read,
+        Led::write,
+        Led::reset,
+    )?
+    .with_events(app);
 
     let code = [
         0x5280_0320u32, // mov w0, #25
@@ -319,5 +323,31 @@ over a pending stop. Completed device writes and state changes remain committed.
 Use `App` for events with a `'static` type. The event value itself lives only as long
 as the publisher needs it. Use `Subscriptions` for events carrying short-lived borrows
 or a handler that needs a capability such as a device's interrupt line.
+
+## Reuse a device on both architectures
+
+The [printer](../examples/portable_printer/src/main.rs) uses the same read and write
+methods and the same handler on both machines. Each guest copies `Hello\n` from RAM
+to offset 0. The handler prints the line as soon as the newline arrives. The guest
+then reads the count at offset 1 into `EAX` on x86 or `X2` on Arm.
+
+```sh
+cargo run --locked -p rusty_box_portable_printer
+```
+
+```text
+Printed Hello
+x86 guest counted 6 bytes
+Printed Hello
+Arm guest counted 6 bytes
+```
+
+The PC maps a page, so the printer checks offsets and widths itself. Arm also
+checks each access against its two-byte range. Each machine owns a fresh printer
+and line buffer. The two guests run independently.
+
+**Try it.** Change `MESSAGE` to `b"Hi!\n"`. Both counts become four. Remove the
+newline and each guest counts three bytes, but the handler keeps the unfinished
+line in its buffer.
 
 [Examples with DMA and CPU hooks](../examples/README.md#x86) · [Handle Linux serial reports](../examples/execution_workflows/README.md#handle-reports-during-execution)

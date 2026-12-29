@@ -6,6 +6,16 @@ examples below include their guest instructions. You can run them in any order.
 For a step-by-step explanation start with [your first program](../docs/README.md) or
 [handling device writes](../docs/events.md).
 
+## One device on x86 and Arm
+
+The [printer](portable_printer/src/main.rs) has two registers. Each guest copies
+`Hello\n` from its RAM to the printer, then reads the count back. The same Rust
+handler prints each line during execution. Both guests should report six bytes.
+
+```sh
+cargo run --locked -p rusty_box_portable_printer
+```
+
 ## Arm
 
 **Lend a page of RAM.** Both the guest's register and the host's byte array contain 42.

@@ -128,6 +128,15 @@ direct memory access (DMA), choose the narrowest interface the device needs.
 | Registers and an interrupt | `IrqMmioModel` | `MmioWindow::with_model` and an `IsaIrq` |
 | Interrupts and writes to guest RAM | `MmioModel` | `MmioWindow::with_model` and an `IsaIrq` |
 
+Both constructors accept `.with_events(app)`. The [printer](../examples/portable_printer/src/main.rs)
+uses the same register methods and event handler on the PC and Arm.
+
+Use `App::new()` for handlers that always succeed. Use `App::fallible()` when
+a handler returns an error that converts to `SubscriberError`. If an existing
+call to `App::fallible()` has no handler that determines the error type, switch
+to `App::new()` or specify `App::<_, SubscriberError>::fallible()`. For a local
+subscription list you can specify `Subscriptions::<Event, SubscriberError>::new()`.
+
 A window starts at one page. Use `with_pages` to resize it and `then` to place a
 second window immediately after it. Each device sees its own offset zero. A failed
 join returns both devices and their handlers so you can correct the wiring.

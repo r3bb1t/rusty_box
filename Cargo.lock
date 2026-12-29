@@ -4142,6 +4142,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "rusty_box_portable_printer"
+version = "0.0.3"
+dependencies = [
+ "rusty_box",
+ "rusty_box_aarch64",
+ "rusty_box_core",
+ "rusty_box_devices",
+]
+
+[[package]]
 name = "rusty_box_symbols"
 version = "0.0.3"
 dependencies = [
