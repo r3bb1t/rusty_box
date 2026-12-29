@@ -1,12 +1,11 @@
 //! cargo run -p rusty_box_aarch64 --features custom-board --example aarch64_observe_device
 use rusty_box_aarch64::board::address_space::{
-    AddressRange, AddressSpace, ClockedDevice, InterruptOutput, IrqMmioModel, MappedDevice,
-    MmioWrite, Ram, WindowOffset,
+    AddressRange, AddressSpace, MappedDevice, MmioWrite, Ram, WindowOffset,
 };
 use rusty_box_aarch64::events::App;
 use rusty_box_aarch64::{
     Aarch64Machine, AccessWidth, ClockHz, Cpu, CpuConfig, CpuModel, NoEl2, PhysAddr, Reg,
-    RunBudget, StopReason, VmClock,
+    RunBudget, StopReason,
 };
 
 const LED: u64 = 0x90000;
@@ -20,22 +19,18 @@ fn show(&BrightnessSet(level): &BrightnessSet, writes: &mut u32) {
     println!("Write {writes} set brightness to {level}");
 }
 
-// The board accepts exactly one byte at LED. This device never raises an IRQ.
-impl IrqMmioModel for Led {
-    type Events = Option<BrightnessSet>;
-
+// The board accepts exactly one byte at LED.
+impl Led {
     fn read(&mut self, _: WindowOffset, _: usize) -> u64 {
         u64::from(self.0)
     }
 
-    fn write(&mut self, access: MmioWrite, _: &mut impl InterruptOutput) -> Self::Events {
+    fn write(&mut self, access: MmioWrite) -> Option<BrightnessSet> {
         self.0 = access.value as u8;
         Some(BrightnessSet(self.0))
     }
-}
 
-impl ClockedDevice for Led {
-    fn reset(&mut self, _: VmClock) {
+    fn reset(&mut self) {
         self.0 = 0;
     }
 }
@@ -43,7 +38,15 @@ impl ClockedDevice for Led {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let app = App::new().route(show).with_state(0);
     let address = AddressRange::new(PhysAddr::new(LED), 1)?;
-    let led = MappedDevice::new(address, AccessWidth::Byte, Led(0))?.with_events(app);
+    let led = MappedDevice::registers(
+        address,
+        AccessWidth::Byte,
+        Led(0),
+        Led::read,
+        Led::write,
+        Led::reset,
+    )?
+    .with_events(app);
 
     let code = [
         0x5280_0320u32, // mov w0, #25

@@ -24,6 +24,99 @@ const GUEST_SPI: Spi = match Spi::new(3) {
     None => panic!("invalid register device SPI"),
 };
 
+#[cfg(feature = "custom-board")]
+#[test]
+fn ordinary_register_methods_preserve_stop_resume_and_reset() {
+    use core::cell::Cell;
+
+    use rusty_box_aarch64::board::address_space::{AddressRange, AddressSpace, MappedDevice, Ram};
+    use rusty_box_aarch64::events::App;
+    use rusty_box_aarch64::{Aarch64Machine, Reg, RunBudget, StopReason};
+
+    let writes = Cell::new(0);
+    let app = App::new()
+        .route(|event: &RegisterChanged| {
+            assert_eq!(event.value, 42);
+            writes.set(writes.get() + 1);
+            ExecutionRequest::Stop
+        })
+        .with_state(());
+    let base = PhysAddr::new(FIRST);
+    let bank = MappedDevice::registers(
+        AddressRange::new(base, 4).unwrap(),
+        AccessWidth::Word,
+        RegisterBank::new(7),
+        RegisterBank::read,
+        RegisterBank::write,
+        |bank| *bank = RegisterBank::new(9),
+    )
+    .unwrap()
+    .with_events(app);
+
+    let mut ram = [0; 4096];
+    // ldr w2,[x1]; str w0,[x1]; ldr w3,[x1]
+    for (slot, word) in ram
+        .chunks_exact_mut(4)
+        .zip([0xB940_0022u32, 0xB900_0020, 0xB940_0023])
+    {
+        slot.copy_from_slice(&word.to_le_bytes());
+    }
+    let ram = Ram::new(PhysAddr::new(0), &mut ram).unwrap();
+    let mut board = AddressSpace::new(ram, None, bank).unwrap();
+    let cpu = Cpu::<NoEl2>::new(
+        CpuModel::CortexA57,
+        CpuConfig {
+            ips: ClockHz::BOCHS_DEFAULT,
+            reset_pc: 0,
+        },
+    );
+    // A byte write would be accepted by the bank. The board refuses it first.
+    assert_eq!(
+        board.write(base, AccessWidth::Byte, 42, cpu.clock()),
+        Err(BusFault::Unmapped)
+    );
+    assert_eq!(writes.get(), 0);
+    let mut machine = Aarch64Machine::new(cpu, board);
+    for (iteration, initial) in [(1, 7), (2, 9)] {
+        machine.reg_write(Reg::X0, 42);
+        machine.reg_write(Reg::X1, FIRST);
+        let run = machine.step(RunBudget::Instructions(3)).unwrap();
+        assert_eq!(run.stop, StopReason::StopRequested);
+        assert_eq!(machine.reg_read(Reg::X2), initial);
+        assert_eq!(machine.reg_read(Reg::Pc), 8);
+        let run = machine.step(RunBudget::Instructions(1)).unwrap();
+        assert_eq!(run.stop, StopReason::BudgetExhausted);
+        assert_eq!(machine.reg_read(Reg::X3), 42);
+        assert_eq!(writes.get(), iteration);
+        machine.reset();
+    }
+    machine.with_devices_mut(|devices| *devices.device().model_mut() = RegisterBank::new(21));
+    machine.reg_write(Reg::X1, FIRST);
+    let run = machine.step(RunBudget::Instructions(1)).unwrap();
+    assert_eq!(run.stop, StopReason::BudgetExhausted);
+    assert_eq!(machine.reg_read(Reg::X2), 21);
+}
+
+#[cfg(feature = "custom-board")]
+#[test]
+fn a_refused_register_mapping_returns_the_live_model() {
+    use rusty_box_aarch64::board::address_space::{AddressRange, MapError, MappedDevice};
+
+    let Err(refusal) = MappedDevice::registers(
+        AddressRange::new(PhysAddr::new(FIRST + 1), 4).unwrap(),
+        AccessWidth::Word,
+        RegisterBank::new(23),
+        RegisterBank::read,
+        RegisterBank::write,
+        |_| {},
+    ) else {
+        panic!("misaligned register was accepted");
+    };
+    assert_eq!(refusal.reason, MapError::InvalidRange);
+    let mut bank = refusal.resources.device.into_model();
+    assert_eq!(bank.read(WindowOffset(0), 4), 23);
+}
+
 struct RegisterWindow<S> {
     model: RegisterBank,
     subscribers: S,

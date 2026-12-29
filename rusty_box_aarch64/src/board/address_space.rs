@@ -1,8 +1,9 @@
 //! Checked, static physical mappings for small AArch64 boards.
 //!
 //! A [`MappedDevice`] serves guest loads and stores in one [`AddressRange`].
-//! Implement [`IrqMmioModel`] for register access and [`ClockedDevice`] for
-//! reset and optional deadlines. The map checks alignment and access width
+//! Use [`MappedDevice::registers`] for ordinary read, write and reset methods.
+//! For interrupts or deadlines, implement [`IrqMmioModel`] and [`ClockedDevice`]
+//! and use [`MappedDevice::new`]. The map checks alignment and access width
 //! before calling the model. Use [`MappedDevice::with_events`] to deliver
 //! write notifications to a [`crate::events::App`] finalized with state.
 
@@ -190,6 +191,116 @@ impl<D: ClockedDevice> MappedDevice<D> {
             sink: Subscriptions::new(),
             stop: ExecutionRequest::None,
         })
+    }
+}
+
+/// A passive peripheral attached with [`MappedDevice::registers`].
+/// Its callbacks receive only the model and the register access.
+pub struct RegisterDevice<D, R, W, F> {
+    model: D,
+    read: R,
+    write: W,
+    reset: F,
+}
+
+impl<D, R, W, F> RegisterDevice<D, R, W, F> {
+    pub fn model(&self) -> &D {
+        &self.model
+    }
+
+    pub fn model_mut(&mut self) -> &mut D {
+        &mut self.model
+    }
+
+    /// Recover the model after a refused mapping, dropping the callbacks.
+    pub fn into_model(self) -> D {
+        self.model
+    }
+}
+
+impl<D, R, W, F, E> IrqMmioModel for RegisterDevice<D, R, W, F>
+where
+    R: FnMut(&mut D, WindowOffset, usize) -> u64,
+    W: FnMut(&mut D, MmioWrite) -> E,
+    E: IntoIterator,
+{
+    type Events = E;
+
+    fn read(&mut self, offset: WindowOffset, len: usize) -> u64 {
+        (self.read)(&mut self.model, offset, len)
+    }
+
+    fn write(&mut self, access: MmioWrite, _: &mut impl InterruptOutput) -> E {
+        (self.write)(&mut self.model, access)
+    }
+}
+
+impl<D, R, W, F> ClockedDevice for RegisterDevice<D, R, W, F>
+where
+    Self: IrqMmioModel,
+    F: FnMut(&mut D),
+{
+    fn reset(&mut self, _: VmClock) {
+        (self.reset)(&mut self.model);
+    }
+}
+
+impl<D, R, W, F, E> MappedDevice<RegisterDevice<D, R, W, F>>
+where
+    R: FnMut(&mut D, WindowOffset, usize) -> u64,
+    W: FnMut(&mut D, MmioWrite) -> E,
+    F: FnMut(&mut D),
+    E: IntoIterator,
+{
+    /// Mount ordinary register methods without granting an interrupt or DMA.
+    ///
+    /// The board checks width and alignment before calling the same read and
+    /// write methods accepted by the PC's `MmioWindow::registers`. A write
+    /// returns notifications such as `Option<Event>`. The board calls `reset`
+    /// on machine reset, leaving the attached event sink intact.
+    ///
+    /// A model may borrow storage for the lifetime of the mapping. The host
+    /// can edit it through [`RegisterDevice::model_mut`] between runs.
+    ///
+    /// ```compile_fail,E0506
+    /// use rusty_box_aarch64::board::address_space::{AddressRange, MappedDevice};
+    /// use rusty_box_aarch64::{AccessWidth, PhysAddr};
+    ///
+    /// let mut byte = 0u8;
+    /// let range = AddressRange::new(PhysAddr::new(0x1000), 1).unwrap();
+    /// let mounted = MappedDevice::registers(
+    ///     range,
+    ///     AccessWidth::Byte,
+    ///     &mut byte,
+    ///     |value, _, _| u64::from(**value),
+    ///     |value, write| {
+    ///         **value = write.value as u8;
+    ///         Some(**value)
+    ///     },
+    ///     |value| **value = 0,
+    /// )
+    /// .unwrap();
+    /// byte = 1; // The mounted model holds the exclusive loan.
+    /// assert_eq!(**mounted.device().model(), 0);
+    /// ```
+    pub fn registers(
+        range: AddressRange,
+        width: AccessWidth,
+        model: D,
+        read: R,
+        write: W,
+        reset: F,
+    ) -> Result<Self, MappingRefused<MountParts<RegisterDevice<D, R, W, F>>>> {
+        Self::new(
+            range,
+            width,
+            RegisterDevice {
+                model,
+                read,
+                write,
+                reset,
+            },
+        )
     }
 }
 

@@ -238,6 +238,16 @@ pub enum BusFault {
     Unmapped,
 }
 
+impl core::fmt::Display for BusFault {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Unmapped => f.write_str("no physical mapping accepts this access"),
+        }
+    }
+}
+
+impl core::error::Error for BusFault {}
+
 /// Guest-physical bytes `start..end`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct PhysSpan {
