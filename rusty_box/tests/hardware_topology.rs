@@ -59,7 +59,7 @@ fn handlers_finish_before_the_next_guest_read_in_one_run() {
     let mut pc = pc();
     let calls = Arc::new(AtomicUsize::new(0));
     let writes = calls.clone();
-    let app = rusty_box::events::App::fallible()
+    let app = rusty_box::events::App::new()
         .route(move |event: &RegisterChanged, values: &mut Vec<u32>| {
             values.push(event.value);
             assert_eq!(values.as_slice(), &[7, 12][..values.len()]);
@@ -338,11 +338,11 @@ fn gpu_window(
 fn an_irq_device_delivers_to_the_app_before_the_local_irq_handler() {
     let calls = Arc::new(AtomicUsize::new(0));
     let observed = calls.clone();
-    let app = rusty_box::events::App::fallible()
+    let app = rusty_box::events::App::new()
         .route(move |event: &GpuEvent| {
             assert_eq!(event.written().unwrap().pixels, [1, 2, 3, 4]);
             observed.fetch_add(1, Ordering::Relaxed);
-            Ok(ExecutionRequest::Stop)
+            ExecutionRequest::Stop
         })
         .with_state(());
     let mut pc = board();
@@ -536,6 +536,45 @@ fn topology_preflights_the_whole_aperture_and_irq_set_before_mounting() {
     tree.install(&mut pc, phy(BASE)).unwrap();
     assert!(pc.detach_composed_mmio(phy(BASE)).is_none());
     assert_eq!(read(&mut pc, BASE), 1);
+}
+
+#[test]
+fn a_forwarded_app_error_overrides_stop_and_keeps_the_guest_store() {
+    struct Offline;
+
+    impl From<Offline> for SubscriberError {
+        fn from(_: Offline) -> Self {
+            SubscriberError("offline")
+        }
+    }
+
+    let app = rusty_box::events::App::fallible()
+        .route(|_: &RegisterChanged| ExecutionRequest::Stop)
+        .route(|_: &RegisterChanged| Err(Offline))
+        .with_state(());
+    let mut pc = pc();
+    MmioWindow::registers(
+        RegisterBank::new(0),
+        RegisterBank::read,
+        RegisterBank::write,
+    )
+    .with_events(app)
+    .on(|_| panic!("delivery continued after the app failed"))
+    .install(&mut pc, phy(BASE))
+    .unwrap();
+
+    let mut code = Vec::new();
+    store(&mut code, BASE, 42);
+    code.push(0x90);
+    pc.mem_write(phy(CODE), &code).unwrap();
+    assert!(matches!(
+        pc.emu_start(CODE.into(), None, None, Some(2)),
+        Err(Error::Cpu(CpuError::MmioSubscriber(error))) if error == MmioSubscriberError {
+            address: phy(BASE), source: SubscriberError("offline"),
+        }
+    ));
+    assert_eq!(pc.regs().read(RIP), u64::from(CODE) + 10);
+    assert_eq!(read(&mut pc, BASE), 42);
 }
 
 #[test]

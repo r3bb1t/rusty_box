@@ -93,6 +93,7 @@ impl<E, X, H> Subscriptions<E, X, H> {
     }
 
     /// Deliver to an existing typed route in this registration order.
+    /// The route's error must convert into the subscription list's error.
     pub fn forward<S>(self, sink: S) -> Subscriptions<E, X, Then<H, Forward<S>>> {
         Subscriptions {
             handlers: Then(self.handlers, Forward(sink)),
@@ -160,10 +161,13 @@ impl<E, C: ?Sized, X, F: FnMut(&E)> Deliver<E, C, X> for Observe<F> {
     }
 }
 
-impl<E, C: ?Sized, X, S: Emit<E, C, Error = X>> Deliver<E, C, X> for Forward<S> {
+impl<E, C: ?Sized, X, S> Deliver<E, C, X> for Forward<S>
+where
+    S: Emit<E, C, Error: Into<X>>,
+{
     #[inline]
     fn deliver(&mut self, event: &E, capability: &mut C) -> Result<ExecutionRequest, X> {
-        self.0.emit(event, capability)
+        self.0.emit(event, capability).map_err(Into::into)
     }
 }
 

@@ -14,7 +14,7 @@ pub struct EventEndpoint<D: MmioModel, S = Subscriptions<MmioEvent<D>, Subscribe
 impl<D: MmioModel + Send> EventEndpoint<D> {
     pub(super) fn with_events<S>(self, sink: S) -> EventEndpoint<D, S>
     where
-        S: for<'a> Emit<MmioEvent<D>, PcInterrupt<'a>, Error = SubscriberError> + Send,
+        S: for<'a> Emit<MmioEvent<D>, PcInterrupt<'a>, Error: Into<SubscriberError>> + Send,
     {
         EventEndpoint::with_subscriptions(self.model, sink)
     }
@@ -26,7 +26,7 @@ impl<D: MmioModel + Send> EventEndpoint<D> {
 
 impl<D: MmioModel + Send, S> EventEndpoint<D, S>
 where
-    S: for<'a> Emit<MmioEvent<D>, PcInterrupt<'a>, Error = SubscriberError> + Send,
+    S: for<'a> Emit<MmioEvent<D>, PcInterrupt<'a>, Error: Into<SubscriberError>> + Send,
 {
     /// Pair a model with one instance's subscribers, before board placement.
     pub fn with_subscriptions(model: D, subscribers: S) -> Self {
@@ -96,7 +96,7 @@ impl<D: MmioModel + Send> PcAttachment<EventEndpoint<D>> {
 impl<D, S> PcAttachment<EventEndpoint<D, S>>
 where
     D: MmioModel + Send,
-    S: for<'a> Emit<MmioEvent<D>, PcInterrupt<'a>, Error = SubscriberError> + Send,
+    S: for<'a> Emit<MmioEvent<D>, PcInterrupt<'a>, Error: Into<SubscriberError>> + Send,
 {
     /// Observe each notification produced by this model.
     pub fn on<F: FnMut(&MmioEvent<D>) + Send>(
@@ -174,7 +174,7 @@ where
 impl<D, S> PcMmioDevice for EventEndpoint<D, S>
 where
     D: MmioModel + Send,
-    S: for<'a> Emit<MmioEvent<D>, PcInterrupt<'a>, Error = SubscriberError> + Send,
+    S: for<'a> Emit<MmioEvent<D>, PcInterrupt<'a>, Error: Into<SubscriberError>> + Send,
 {
     fn read(&mut self, offset: WindowOffset, len: usize) -> u64 {
         self.model.read(offset, len)
@@ -187,5 +187,6 @@ where
         irq: &mut PcInterrupt<'_>,
     ) -> Result<ExecutionRequest, SubscriberError> {
         write_and_publish(&mut self.model, access, dma, irq, &mut self.subscribers)
+            .map_err(Into::into)
     }
 }

@@ -36,6 +36,12 @@ pub use topology::{
 #[error("{0}")]
 pub struct SubscriberError(pub &'static str);
 
+impl From<core::convert::Infallible> for SubscriberError {
+    fn from(never: core::convert::Infallible) -> Self {
+        match never {}
+    }
+}
+
 /// A subscriber failed during a guest MMIO write. The host receives this
 /// after the interpreter returns and the scheduler services committed effects.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]

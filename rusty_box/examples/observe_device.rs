@@ -38,7 +38,7 @@ impl Led {
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut pc = Emulator::new_with_mode(EmulatorConfig::default(), CpuSetupMode::FlatProtected32)?;
-    let app = App::fallible().route(show).with_state(0);
+    let app = App::new().route(show).with_state(0);
 
     // Loads and stores at LED now call our device's read and write methods.
     MmioWindow::registers(Led(0), Led::read, Led::write)

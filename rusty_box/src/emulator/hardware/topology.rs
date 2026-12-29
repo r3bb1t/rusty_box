@@ -135,10 +135,12 @@ impl<D: MmioModel + Send> MmioWindow<IrqWindow<EventEndpoint<D>>> {
     }
 
     /// Give a fresh IRQ device a typed app or a subscription list.
+    /// Use `App::new()` for infallible handlers or `App::fallible()` for
+    /// handlers returning a [`SubscriberError`].
     /// Attach the sink before adding any local handlers.
     pub fn with_events<S>(self, sink: S) -> MmioWindow<IrqWindow<EventEndpoint<D, S>>>
     where
-        S: for<'a> Emit<MmioEvent<D>, PcInterrupt<'a>, Error = SubscriberError> + Send,
+        S: for<'a> Emit<MmioEvent<D>, PcInterrupt<'a>, Error: Into<SubscriberError>> + Send,
     {
         self.map_endpoint(|endpoint| endpoint.with_events(sink))
     }
@@ -162,7 +164,7 @@ impl<D: PcMmioDevice> MmioWindow<IrqWindow<D>> {
 impl<D, S> MmioWindow<IrqWindow<EventEndpoint<D, S>>>
 where
     D: MmioModel + Send,
-    S: for<'a> Emit<MmioEvent<D>, PcInterrupt<'a>, Error = SubscriberError> + Send,
+    S: for<'a> Emit<MmioEvent<D>, PcInterrupt<'a>, Error: Into<SubscriberError>> + Send,
 {
     /// Observe notifications from this instance.
     pub fn on<F: FnMut(&MmioEvent<D>) + Send>(
@@ -253,11 +255,12 @@ where
     }
 
     /// Give a fresh register device a typed app or a subscription list.
-    /// Use `App::fallible()` so the PC can propagate subscriber errors.
+    /// Use `App::new()` for infallible handlers or `App::fallible()` for
+    /// handlers returning a [`SubscriberError`].
     /// Add any local handlers afterwards to preserve their delivery order.
     pub fn with_events<S>(self, sink: S) -> MmioWindow<RegisterWindow<D, R, W, S>>
     where
-        S: Emit<E::Item, Error = SubscriberError> + Send,
+        S: Emit<E::Item, Error: Into<SubscriberError>> + Send,
     {
         self.map_subscribers(|_| sink)
     }
@@ -269,7 +272,7 @@ where
     R: FnMut(&mut D, WindowOffset, usize) -> u64 + Send,
     W: FnMut(&mut D, MmioWrite) -> E + Send,
     E: IntoIterator,
-    S: Emit<E::Item, Error = SubscriberError> + Send,
+    S: Emit<E::Item, Error: Into<SubscriberError>> + Send,
 {
     /// Set the page count for this leaf before composing it into a bus.
     pub fn with_pages(mut self, pages: NonZeroU16) -> Self {
@@ -322,7 +325,7 @@ where
     R: FnMut(&mut D, WindowOffset, usize) -> u64 + Send,
     W: FnMut(&mut D, MmioWrite) -> E + Send,
     E: IntoIterator,
-    S: Emit<E::Item, Error = SubscriberError> + Send,
+    S: Emit<E::Item, Error: Into<SubscriberError>> + Send,
 {
     fn read(&mut self, offset: WindowOffset, len: usize) -> u64 {
         (self.read)(&mut self.model, offset, len)
@@ -339,6 +342,7 @@ where
             &mut self.subscribers,
             &mut (),
         )
+        .map_err(Into::into)
     }
 }
 
