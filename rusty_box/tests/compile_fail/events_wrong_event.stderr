@@ -11,5 +11,7 @@ error[E0308]: mismatched types
 note: method defined here
  --> $WORKSPACE/rusty_box_core/src/events.rs
   |
+  | pub trait Emit<E, C: ?Sized = ()> {
+...
   |     fn emit(&mut self, event: &E, capability: &mut C) -> Result<ExecutionRequest, Self::Error>;
   |        ^^^^
