@@ -297,6 +297,75 @@ fn a_guest_receives_nothing_until_it_switches_the_receiver_on() {
 }
 
 #[test]
+fn replay_preserves_uart_order_and_partial_acceptance_at_real_boundaries() {
+    use rusty_box_aarch64::replay::{Action, Effect, ReplayError, replay};
+
+    let buffer = RAM_BASE + 0x1000;
+    let boot = |ram| {
+        let mut m = bare(ram, rusty_box_aarch64::NoInstrumentation);
+        load(&mut m, RAM_BASE, &ECHO);
+        m.reg_write(Reg::X0, UART0_BASE);
+        m.reg_write(Reg::X3, buffer);
+        m
+    };
+    let mut first_ram = vec![0; RAM_LEN];
+    let mut second_ram = vec![0; RAM_LEN];
+    let mut first = boot(&mut first_ram);
+    let filler = [b'x'; rusty_box_aarch64::board::SERIAL_INPUT_CAPACITY + 8];
+    let log = [
+        Action::Serial {
+            port: 0,
+            bytes: b"A",
+        }
+        .record(&mut first)
+        .unwrap(),
+        Action::Text("B").record(&mut first).unwrap(),
+        Action::Tap(Key::C).record(&mut first).unwrap(),
+        Action::Step(RunBudget::Instructions(500))
+            .record(&mut first)
+            .unwrap(),
+        Action::Serial {
+            port: 0,
+            bytes: &filler,
+        }
+        .record(&mut first)
+        .unwrap(),
+        Action::Text("!").record(&mut first).unwrap(),
+    ];
+    assert_eq!(log[0].before, log[2].before);
+    assert!(matches!(log[4].effect, Effect::Serial(Some(n)) if n > 0 && n < filler.len()));
+    assert_eq!(log[5].effect, Effect::Text(Typed::Refused { delivered: 0 }));
+
+    let mut second = boot(&mut second_ram);
+    replay(&mut second, &log).unwrap();
+    for machine in [&mut first, &mut second] {
+        let mut bytes = [0; 4];
+        machine.mem_read(buffer, &mut bytes).unwrap();
+        assert_eq!(&bytes, b"ABc\0");
+    }
+
+    // An incorrect start is refused before input or execution. A different
+    // accepted count aborts the remaining actions without retrying a byte.
+    assert!(matches!(
+        replay(&mut second, &log),
+        Err(ReplayError::WrongStart { index: 0, .. })
+    ));
+    let mut other_ram = vec![0; RAM_LEN];
+    let mut other = boot(&mut other_ram);
+    let mut wrong = log;
+    wrong[0].effect = Effect::Serial(Some(0));
+    assert!(matches!(
+        replay(&mut other, &wrong),
+        Err(ReplayError::Diverged { index: 0, .. })
+    ));
+    assert_eq!(other.ticks(), 0);
+    assert_eq!(
+        other.serial(0).unwrap().input_room(),
+        rusty_box_aarch64::board::SERIAL_INPUT_CAPACITY - 1
+    );
+}
+
+#[test]
 fn the_terminal_keyboard_types_what_an_xterm_sends() {
     let mut ram = vec![0u8; RAM_LEN];
     let mut m = bare(&mut ram, rusty_box_aarch64::NoInstrumentation);

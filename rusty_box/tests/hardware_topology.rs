@@ -90,6 +90,54 @@ fn guest_reads_the_supplied_cmos_epoch() {
 }
 
 #[test]
+fn replay_reproduces_guest_timestamp_random_value_and_calendar() {
+    use rusty_box::emulator::RunBudget;
+    use rusty_box::replay::{Action, replay};
+
+    fn boot() -> Box<Emulator> {
+        let mut machine = board();
+        let program = [
+            0x0F, 0x31, // rdtsc
+            0x89, 0xC1, // mov ecx, eax
+            0x0F, 0xC7, 0xF0, // rdrand eax
+            0x89, 0xC7, // mov edi, eax
+            0xB0, 0x09, // select CMOS year
+            0xE6, 0x70, // out 70h, al
+            0xE4, 0x71, // in al, 71h
+        ];
+        machine.mem_write(phy(CODE), &program).unwrap();
+        machine.regs().write(RIP, CODE.into());
+        machine
+    }
+
+    let mut first = boot();
+    let log = [
+        Action::Step(RunBudget::Instructions(2))
+            .record(&mut *first)
+            .unwrap(),
+        Action::Serial {
+            port: 0,
+            bytes: b"abc",
+        }
+        .record(&mut *first)
+        .unwrap(),
+        Action::Step(RunBudget::Instructions(5))
+            .record(&mut *first)
+            .unwrap(),
+    ];
+    let mut next = boot();
+    replay(&mut *next, &log).unwrap();
+    for machine in [&mut first, &mut next] {
+        assert_eq!(machine.regs().read(RIP), u64::from(CODE) + 15);
+        assert_eq!(machine.regs().read(EAX) & 255, 0x26);
+        assert_ne!(machine.regs().read(EDI), 0);
+    }
+    for register in [ECX, EDI, EAX] {
+        assert_eq!(first.regs().read(register), next.regs().read(register));
+    }
+}
+
+#[test]
 fn portable_blocks_reset_together_and_ignore_padding() {
     use rusty_box::cpu::ResetReason;
     use rusty_box::emulator::hardware::{RegisterBlock, RegisterWidth};

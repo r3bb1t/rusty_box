@@ -33,6 +33,7 @@ pub mod events;
 pub mod float;
 pub mod input;
 pub mod machine;
+pub mod replay;
 pub mod reset;
 pub mod ring_buffer;
 pub mod run;

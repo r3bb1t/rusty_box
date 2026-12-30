@@ -114,6 +114,7 @@ pub use rusty_box_core::input::{Key, KeyAction, KeyboardInput, Typed};
 pub use rusty_box_core::machine::{Machine, RunOutcome, SerialPort};
 pub use rusty_box_core::{
     ClockHz, Progress, RtcEpoch, RtcEpochError, RunBudget, VmClock, VmDuration, VmInstant, events,
+    replay,
 };
 pub use rusty_box_devices::display::Resolution;
 /// What the display shows through: the size of a picture and the sink a
