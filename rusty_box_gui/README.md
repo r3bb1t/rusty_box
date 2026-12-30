@@ -95,9 +95,9 @@ The page controls depend on the machine. The following hardware settings apply t
   | CD/DVD | Enable, ISO path (with a file browser), ATA channel and drive, `Boot CD/DVD first` |
   | Display | BIOS and VGA BIOS paths, log level, a pre-boot `Display resolution` (`Default (VGA / VBE)` or one of five presets from `1024×768 @ 32bpp` to `1920×1080 @ 32bpp`), and `Register VGA on PCI (experimental KMS / bochs-drm)` (it exposes the adapter as PCI 1234:1111 for Linux `bochs-drm`) |
 
-  Choosing a file with a hard disk's or CD/DVD's file browser also enables that device. A few settings have no control in the shell, and are set in the VM file or, for most, by a flag: `cpu_capabilities`, `sync_realtime`, `smp_quantum`, `cpuid_freq`, `port_e9_hack`, `display.backend`, a display mode other than the presets, `disk.create`, and memory above 4096 MB. The shell keeps what the file sets for each, except memory: showing a VM's Memory pane lowers a larger value to 4096. The PC interpreter uses the Skylake-X model. See [PC hardware](#pc-hardware).
+  Choosing a file with a hard disk's or CD/DVD's file browser also enables that device. A few settings have no control in the shell, and are set in the VM file or, for most, by a flag: `cpu_capabilities`, `rtc_from_host`, `smp_quantum`, `cpuid_freq`, `port_e9_hack`, `display.backend`, a display mode other than the presets, `disk.create`, and memory above 4096 MB. The shell keeps what the file sets for each, except memory: showing a VM's Memory pane lowers a larger value to 4096. The PC interpreter uses the Skylake-X model. See [PC hardware](#pc-hardware).
 
-  An edit to a library VM is written to its file when the edit ends — when the field loses focus or the drag ends — and at once when you switch VMs, add a VM, keep one, power on, or the window goes behind another or closes. The Hardware page shows the file's path; for the temporary VM it reads `Not saved. Keep this VM in the library from its Summary page.` A write that fails is shown as an error and marks the VM "(save failed)" in the sidebar; it is tried again at the next change, selection or power-on. The file is rewritten whole each time, so hand-written comments in it are lost. The CPU topology is written as `cpu_sockets` / `cpu_cores` / `cpu_threads` rather than `cpus`; `engine`, `cpu_capabilities`, `sync_realtime`, `smp_quantum`, `max_instructions`, `cpuid_freq`, `port_e9_hack` and `pci_vga` are written only when they differ from their defaults; relative paths are written absolute.
+  An edit to a library VM is written to its file when the edit ends — when the field loses focus or the drag ends — and at once when you switch VMs, add a VM, keep one, power on, or the window goes behind another or closes. The Hardware page shows the file's path; for the temporary VM it reads `Not saved. Keep this VM in the library from its Summary page.` A write that fails is shown as an error and marks the VM "(save failed)" in the sidebar; it is tried again at the next change, selection or power-on. The file is rewritten whole each time, so hand-written comments in it are lost. The CPU topology is written as `cpu_sockets` / `cpu_cores` / `cpu_threads` rather than `cpus`; `engine`, `cpu_capabilities`, `rtc_from_host`, `smp_quantum`, `max_instructions`, `cpuid_freq`, `port_e9_hack` and `pci_vga` are written only when they differ from their defaults; relative paths are written absolute.
 
 A confirmation dialog is dismissed by `Cancel`, Escape or a click outside it. The `Search VMs` field matches a VM's name, boot order, and disk and CD/DVD paths, ignoring case.
 
@@ -269,7 +269,7 @@ the observed peak, such as `120000000` for a peak near 106 million.
 | Setting | Effect |
 | --- | --- |
 | `sync_slowdown` | Lets the host sleep when the guest runs ahead of real time. |
-| `sync_realtime` | Samples host UTC once for the PC calendar before boot. The interpreter now drives PIT, ACPI and VGA from guest ticks in both modes. |
+| `rtc_from_host` | Samples host UTC once for the PC calendar before boot. The interpreter now drives PIT, ACPI and VGA from guest ticks in both modes. |
 | `max_instructions` | Stops an interpreter run at a work limit. Omit it for normal use. Zero in the UI means unlimited. Zero in TOML or on the command line requests no work. |
 
 The guest sees sockets × cores × threads through CPUID and firmware tables.
@@ -470,7 +470,7 @@ Use `[boot]` with `order = ["disk", "cdrom"]` to try the disk first. An empty di
 | `emulator.ips` | Instructions-per-second target | `4000000` | `--ips` |
 | `emulator.pci` | PCI bus | `true` | `--pci` / `--no-pci` |
 | `emulator.sync_slowdown` | Sync-slowdown pacing | `false` | `--sync-slowdown` / `--no-sync-slowdown` |
-| `emulator.sync_realtime` | Seed the PC calendar from host UTC once before launch | `false` | `--sync-realtime` |
+| `emulator.rtc_from_host` | Seed the PC calendar from host UTC once before launch | `false` | `--rtc-from-host` |
 | `emulator.smp_quantum` | SMP scheduling quantum, 1-32 (Bochs `cpu: quantum=`) | `16` | `--smp-quantum` |
 | `emulator.max_instructions` | Stop after this many instructions | unlimited | `--max-instructions` |
 | `emulator.cpuid_freq` | How CPUID leaves 0x15/0x16 report frequency: `"hardware"`, `"none"` or `"ips"` (Bochs `cpu: cpuid_freq=`) | `"none"` | `--cpuid-freq` |
@@ -588,7 +588,7 @@ All other flags mirror a TOML key in the table above. Some rules for combining t
 - `--cpu-sockets`, `--cpu-cores` and `--cpu-threads` conflict with `--cpus`.
 - `--create-disk`, `--create-disk-size` and `--overwrite-created-disk` conflict with `--disk` and `--disk-chs`.
 - `--pci` conflicts with `--no-pci`, and `--sync-slowdown` with `--no-sync-slowdown`.
-- `--sync-realtime` opts into one host clock sample. Leave it off for a repeatable calendar.
+- `--rtc-from-host` opts into one host clock sample. Restarts within a power-on reuse the same value. Leave it off for a repeatable calendar. Older VM files with `sync_realtime` and command lines using `--sync-realtime` still load.
 - `--display egui` exists only in builds with the `gui-egui` feature.
 
 `--engine`, `--cpu-capabilities` and `--log-level` are each one VM's own setting, so they need a machine to apply to. On a command line that names none — no `--config` and no flag that describes a machine — they are refused rather than dropped, with the flags it set named: `` `--engine`, `--log-level` without a machine: this command line sets how a machine runs but names none. Pass --config FILE or --bios/--cdrom/--disk…, or set it per VM (in the shell: Hardware › Processors › Engine, Hardware › Display › Log level; in the VM file: `emulator.engine`, `emulator.cpu_capabilities`, `logging.level`) ``. `--display egui` alone, like an empty command line, opens the library.

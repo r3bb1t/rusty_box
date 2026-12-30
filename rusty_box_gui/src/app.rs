@@ -8487,7 +8487,7 @@ mod tests {
                 ips: 300_000_000,
                 pci: true,
                 sync_slowdown: false,
-                sync_realtime: false,
+                rtc_from_host: false,
                 smp_quantum: 16,
                 cpuid_freq: rusty_box::CpuidFreq::None,
                 port_e9_hack: rusty_box::iodev::PortE9Hack::Off,
@@ -10267,7 +10267,7 @@ mod tests {
         {
             let pc = original.pc_mut().expect("a PC");
             pc.cpu_capabilities = crate::config::CpuCapabilities::HostShared;
-            pc.sync_realtime = true;
+            pc.rtc_from_host = true;
             pc.smp_quantum = 8;
             pc.cpuid_freq = rusty_box::CpuidFreq::Hardware;
             pc.port_e9_hack = rusty_box::iodev::PortE9Hack::AllRings;

@@ -113,8 +113,8 @@ pub struct Args {
     pub port_e9_hack: Option<String>,
     /// Seed the PC calendar from host UTC once before boot. Device clocks
     /// follow virtual time. The default is 2026-01-01 UTC.
-    #[arg(long = "sync-realtime", action = ArgAction::SetTrue)]
-    pub sync_realtime: bool,
+    #[arg(long = "rtc-from-host", alias = "sync-realtime", action = ArgAction::SetTrue)]
+    pub rtc_from_host: bool,
     #[arg(long = "cpus", value_name = "N")]
     pub cpus: Option<u32>,
 
@@ -179,7 +179,7 @@ impl Args {
             smp_quantum,
             cpuid_freq,
             port_e9_hack,
-            sync_realtime,
+            rtc_from_host,
             cpus,
             cpu_sockets,
             cpu_cores,
@@ -210,7 +210,7 @@ impl Args {
             || smp_quantum.is_some()
             || cpuid_freq.is_some()
             || port_e9_hack.is_some()
-            || *sync_realtime
+            || *rtc_from_host
             || cpus.is_some()
             || cpu_sockets.is_some()
             || cpu_cores.is_some()
@@ -255,7 +255,7 @@ impl Args {
             smp_quantum: _,
             cpuid_freq: _,
             port_e9_hack: _,
-            sync_realtime: _,
+            rtc_from_host: _,
             cpus: _,
             cpu_sockets: _,
             cpu_cores: _,
@@ -310,7 +310,7 @@ impl Args {
             smp_quantum,
             cpuid_freq,
             port_e9_hack,
-            sync_realtime,
+            rtc_from_host,
             cpus,
             cpu_sockets,
             cpu_cores,
@@ -340,7 +340,7 @@ impl Args {
             ("--smp-quantum", smp_quantum.is_some()),
             ("--cpuid-freq", cpuid_freq.is_some()),
             ("--port-e9-hack", port_e9_hack.is_some()),
-            ("--sync-realtime", *sync_realtime),
+            ("--rtc-from-host", *rtc_from_host),
             ("--cpus", cpus.is_some()),
             ("--cpu-sockets", cpu_sockets.is_some()),
             ("--cpu-cores", cpu_cores.is_some()),

@@ -20,7 +20,7 @@ const DEFAULT_MEMORY_BLOCK_KIB: u32 = 128;
 const DEFAULT_IPS: u32 = 4_000_000;
 const DEFAULT_PCI: bool = true;
 const DEFAULT_SYNC_SLOWDOWN: bool = false;
-const DEFAULT_SYNC_REALTIME: bool = false;
+const DEFAULT_RTC_FROM_HOST: bool = false;
 const DEFAULT_SMP_QUANTUM: u32 = 16;
 const DEFAULT_CPUID_FREQ: CpuidFreq = CpuidFreq::None;
 const DEFAULT_MAX_INSTRUCTIONS: u64 = u64::MAX;
@@ -515,7 +515,8 @@ pub struct EmulatorToml {
     pub sync_slowdown: Option<bool>,
     /// Sample host UTC once before launch for the PC calendar. Device
     /// clocks keep using virtual time. Defaults to a fixed epoch.
-    pub sync_realtime: Option<bool>,
+    #[serde(alias = "sync_realtime")]
+    pub rtc_from_host: Option<bool>,
     pub smp_quantum: Option<u32>,
     pub max_instructions: Option<u64>,
     /// How CPUID frequency leaves 0x15/0x16 are reported — Bochs
@@ -840,7 +841,7 @@ pub struct PcConfig {
     pub ips: u32,
     pub pci: bool,
     pub sync_slowdown: bool,
-    pub sync_realtime: bool,
+    pub rtc_from_host: bool,
     pub smp_quantum: u32,
     pub cpuid_freq: CpuidFreq,
     pub port_e9_hack: PortE9Hack,
@@ -1052,7 +1053,7 @@ impl PcConfig {
             ips: DEFAULT_IPS,
             pci: DEFAULT_PCI,
             sync_slowdown: DEFAULT_SYNC_SLOWDOWN,
-            sync_realtime: DEFAULT_SYNC_REALTIME,
+            rtc_from_host: DEFAULT_RTC_FROM_HOST,
             smp_quantum: DEFAULT_SMP_QUANTUM,
             cpuid_freq: DEFAULT_CPUID_FREQ,
             port_e9_hack: PortE9Hack::Off,
@@ -1394,7 +1395,7 @@ impl EmulatorToml {
             ips,
             pci,
             sync_slowdown,
-            sync_realtime,
+            rtc_from_host,
             smp_quantum,
             max_instructions,
             cpuid_freq,
@@ -1412,7 +1413,7 @@ impl EmulatorToml {
             || ips.is_some()
             || pci.is_some()
             || sync_slowdown.is_some()
-            || sync_realtime.is_some()
+            || rtc_from_host.is_some()
             || smp_quantum.is_some()
             || max_instructions.is_some()
             || cpuid_freq.is_some()
@@ -1473,10 +1474,10 @@ fn resolve_pc(
         .or(file.emulator.max_instructions)
         .unwrap_or(DEFAULT_MAX_INSTRUCTIONS);
     // Resolve the host calendar opt-in before building the machine.
-    let sync_realtime = if args.sync_realtime {
+    let rtc_from_host = if args.rtc_from_host {
         true
     } else {
-        file.emulator.sync_realtime.unwrap_or(DEFAULT_SYNC_REALTIME)
+        file.emulator.rtc_from_host.unwrap_or(DEFAULT_RTC_FROM_HOST)
     };
     // Bochs `cpu: quantum=N` (config.cc BXPN_SMP_QUANTUM): range 1-32
     // (config.h BX_SMP_QUANTUM_MIN/MAX), default 16.
@@ -1564,7 +1565,7 @@ fn resolve_pc(
         ips,
         pci,
         sync_slowdown,
-        sync_realtime,
+        rtc_from_host,
         smp_quantum,
         cpuid_freq,
         port_e9_hack,
@@ -1726,8 +1727,8 @@ impl PcConfig {
             pci: Some(self.pci),
             sync_slowdown: Some(self.sync_slowdown),
             // Only persist a non-default value so existing configs stay stable.
-            sync_realtime: (self.sync_realtime != DEFAULT_SYNC_REALTIME)
-                .then_some(self.sync_realtime),
+            rtc_from_host: (self.rtc_from_host != DEFAULT_RTC_FROM_HOST)
+                .then_some(self.rtc_from_host),
             // Only persist a non-default quantum so existing configs stay stable.
             smp_quantum: (self.smp_quantum != DEFAULT_SMP_QUANTUM).then_some(self.smp_quantum),
             max_instructions: (self.max_instructions != DEFAULT_MAX_INSTRUCTIONS)
@@ -2315,6 +2316,20 @@ mod tests {
 
     fn config(toml: &str) -> FileConfig {
         toml::from_str(toml).unwrap()
+    }
+
+    #[test]
+    fn rtc_seed_has_one_name_and_reads_legacy_launch_settings() {
+        for flag in ["--rtc-from-host", "--sync-realtime"] {
+            assert!(args(["rusty_box_gui", flag]).rtc_from_host);
+        }
+        for key in ["rtc_from_host", "sync_realtime"] {
+            let file = config(&format!("[emulator]\n{key} = true"));
+            assert_eq!(file.emulator.rtc_from_host, Some(true));
+            let serialized = toml::to_string(&file).unwrap();
+            assert!(serialized.contains("rtc_from_host = true"));
+            assert!(!serialized.contains("sync_realtime"));
+        }
     }
 
     fn unique_temp_dir(name: &str) -> PathBuf {
@@ -3537,7 +3552,7 @@ chs = { cylinders = 306, heads = 4, sectors_per_track = 17 }
                 ips: 100_000_000,
                 pci: !DEFAULT_PCI,
                 sync_slowdown: !DEFAULT_SYNC_SLOWDOWN,
-                sync_realtime: !DEFAULT_SYNC_REALTIME,
+                rtc_from_host: !DEFAULT_RTC_FROM_HOST,
                 smp_quantum: 8,
                 cpuid_freq: CpuidFreq::Hardware,
                 port_e9_hack: PortE9Hack::AllRings,

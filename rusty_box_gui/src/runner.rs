@@ -231,10 +231,19 @@ fn run_with_gui<G>(
 where
     G: BxGui + 'static,
 {
-    let prepared = prepare_run(config, create_startup_disks)?;
+    let epoch = power_on_epoch(&config)?;
+    let prepared = prepare_run(config, create_startup_disks, epoch)?;
     // One run is the whole power-on here, so its volatile disk, and the
     // guest's writes with it, end with it.
     run_prepared(prepared, gui, control, None).map(|end| end.summary)
+}
+
+fn power_on_epoch(config: &PcConfig) -> Result<rusty_box::RtcEpoch, RunError> {
+    if config.rtc_from_host {
+        Ok(rusty_box::RtcEpoch::from_host()?)
+    } else {
+        Ok(rusty_box::RtcEpoch::DEFAULT)
+    }
 }
 
 /// A run's inputs, read and checked, with its startup disk provisioned.
@@ -242,6 +251,7 @@ where
 /// refused before one of these exists.
 struct PreparedRun {
     config: PcConfig,
+    epoch: rusty_box::RtcEpoch,
     bios_data: Vec<u8>,
     vga_data: Option<Vec<u8>>,
     slots: MediaSlots,
@@ -251,7 +261,11 @@ struct PreparedRun {
 /// provisions its startup disk — last, so a configuration refused here for
 /// an engine this build lacks, a blank or unreadable BIOS or a media slot
 /// that does not resolve has erased nothing.
-fn prepare_run(config: PcConfig, create_startup_disks: bool) -> Result<PreparedRun, RunError> {
+fn prepare_run(
+    config: PcConfig,
+    create_startup_disks: bool,
+    epoch: rusty_box::RtcEpoch,
+) -> Result<PreparedRun, RunError> {
     // A build without the hypervisor path cannot honour the `whp` engine,
     // wherever it was chosen — `--engine`, a VM file's `emulator.engine`, or
     // the shell's Engine setting. It refuses before reading or creating
@@ -279,6 +293,7 @@ fn prepare_run(config: PcConfig, create_startup_disks: bool) -> Result<PreparedR
 
     Ok(PreparedRun {
         config,
+        epoch,
         bios_data,
         vga_data,
         slots,
@@ -300,16 +315,12 @@ where
 {
     let PreparedRun {
         config,
+        epoch,
         bios_data,
         vga_data,
         slots,
     } = prepared;
 
-    let epoch = if config.sync_realtime {
-        rusty_box::RtcEpoch::from_host()?
-    } else {
-        rusty_box::RtcEpoch::DEFAULT
-    };
     let emulator_config = EmulatorConfig {
         // The GUI exposes both sizes, so a configuration that asks for a
         // guest larger than its host backing gets the overflow file it asked
@@ -1293,6 +1304,17 @@ fn run_one_vm(start: crate::app::StartRun, provisioned: &Mutex<HashSet<PathBuf>>
     init_tracing(config.log_level);
     let mut retired = Some(0u64);
     let mut how = RunStart::PowerOn;
+    // Restarts rebuild the PC, but belong to this same power-on.
+    let epoch = match &config.machine {
+        MachineConfig::Pc(pc) => match power_on_epoch(pc) {
+            Ok(epoch) => epoch,
+            Err(error) => {
+                record_egui_error(&display, &error);
+                return retired;
+            }
+        },
+        MachineConfig::ArmVirt(_) => rusty_box::RtcEpoch::DEFAULT,
+    };
     // The volatile disk each run hands on to the machine the next restart
     // builds, so the guest's writes last until power-off (Bochs hdimage.cc
     // `volatile_image_t::close` runs only when Bochs exits, not at a reset).
@@ -1305,7 +1327,7 @@ fn run_one_vm(start: crate::app::StartRun, provisioned: &Mutex<HashSet<PathBuf>>
         prepare_egui_run(&display, pointer_device_of(&config));
         let run = match &config.machine {
             MachineConfig::Pc(pc) => {
-                run_pc_in_shell(pc, &display, &control, provisioned, carried.take())
+                run_pc_in_shell(pc, epoch, &display, &control, provisioned, carried.take())
             }
             // An Arm board's disk has no volatile mode, so its run hands no
             // disk on to the next.
@@ -1365,6 +1387,7 @@ fn run_one_vm(start: crate::app::StartRun, provisioned: &Mutex<HashSet<PathBuf>>
 #[cfg(feature = "gui-egui")]
 fn run_pc_in_shell(
     config: &PcConfig,
+    epoch: rusty_box::RtcEpoch,
     display: &Arc<Mutex<SharedDisplay>>,
     control: &Arc<RunControl>,
     provisioned: &Mutex<HashSet<PathBuf>>,
@@ -1390,7 +1413,7 @@ fn run_pc_in_shell(
         }
     }
     let bridge = BridgeGui::new(Arc::clone(display));
-    let prepared = prepare_run(config.clone(), create_startup_disks)?;
+    let prepared = prepare_run(config.clone(), create_startup_disks, epoch)?;
     // The disk is provisioned once `prepare_run` returns, and the run after
     // it can still fail, so an overwrite path is recorded here and not after
     // the run: a later power-on must not erase the file a second time.
@@ -1721,7 +1744,7 @@ mod tests {
             ips: 4_000_000,
             pci: true,
             sync_slowdown: false,
-            sync_realtime: false,
+            rtc_from_host: false,
             smp_quantum: 16,
             cpuid_freq: rusty_box::CpuidFreq::None,
             port_e9_hack: rusty_box::iodev::PortE9Hack::Off,
@@ -1779,7 +1802,7 @@ mod tests {
             ips: 4_000_000,
             pci: true,
             sync_slowdown: false,
-            sync_realtime: false,
+            rtc_from_host: false,
             smp_quantum: 16,
             cpuid_freq: rusty_box::CpuidFreq::None,
             port_e9_hack: rusty_box::iodev::PortE9Hack::Off,
@@ -2572,7 +2595,7 @@ mod tests {
                     ips: 4_000_000,
                     pci: true,
                     sync_slowdown: false,
-                    sync_realtime: false,
+                    rtc_from_host: false,
                     smp_quantum: 16,
                     cpuid_freq: rusty_box::CpuidFreq::None,
                     port_e9_hack: rusty_box::iodev::PortE9Hack::Off,
@@ -2871,7 +2894,7 @@ mod tests {
             ips: 4_000_000,
             pci: true,
             sync_slowdown: false,
-            sync_realtime: false,
+            rtc_from_host: false,
             smp_quantum: 16,
             cpuid_freq: rusty_box::CpuidFreq::None,
             port_e9_hack: rusty_box::iodev::PortE9Hack::Off,
@@ -2896,7 +2919,8 @@ mod tests {
             .name("rusty_box_gui_test_run_to_its_end".to_owned())
             .stack_size(16 * 1024 * 1024)
             .spawn(move || {
-                let prepared = prepare_run(config, false).expect("prepared");
+                let prepared =
+                    prepare_run(config, false, rusty_box::RtcEpoch::DEFAULT).expect("prepared");
                 run_prepared(prepared, NoGui::new(), None, carried).expect("ran")
             })
             .expect("spawn the run")
