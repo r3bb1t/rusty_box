@@ -1751,6 +1751,7 @@ impl AtaDrive {
 /// ATA Channel (primary or secondary)
 #[derive(Debug)]
 pub struct AtaChannel {
+    pub(crate) trace: crate::vec_diag::Counts<2>,
     /// Base I/O address
     pub(crate) ioaddr1: IoPort,
     /// Control I/O address
@@ -1767,6 +1768,7 @@ impl AtaChannel {
     /// Create a new ATA channel
     pub fn new(ioaddr1: IoPort, ioaddr2: IoPort, irq: u8) -> Self {
         Self {
+            trace: Default::default(),
             ioaddr1,
             ioaddr2,
             irq,
@@ -2030,16 +2032,14 @@ impl BxHardDriveC {
         irq: &mut super::irq::IrqFabric,
         pci_ide: &mut super::pci_ide::BxPciIde,
     ) {
-        let drive = self.channels[channel_num].selected_drive_mut();
-
-        // BENCHMARK-ONLY (temporary): tally raise attempts per channel
-        crate::vec_diag::count(508 + channel_num);
+        let channel = &mut self.channels[channel_num];
+        channel.trace.count(0);
+        let drive = channel.selected_drive_mut();
 
         // Bochs harddrv.cc: `if (!controller.control.disable_irq)`
         if (drive.controller.control & 0x02) == 0 {
             drive.controller.interrupt_pending = true;
-            // BENCHMARK-ONLY (temporary): tally nIEN-passed raises per channel
-            crate::vec_diag::count(510 + channel_num);
+            channel.trace.count(1);
             let line = match channel_num {
                 0 => 14u8,
                 _ => 15u8,

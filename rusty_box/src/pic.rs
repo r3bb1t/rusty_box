@@ -381,6 +381,7 @@ impl Pic8259State {
 /// Dual 8259 PIC Controller — Master + Slave (Bochs `bx_pic_c`)
 #[derive(Debug)]
 pub struct BxPicC {
+    pub(crate) trace: crate::vec_diag::Counts<256>,
     /// Master PIC state (ports 0x20-0x21)
     pub(crate) master: Pic8259State,
     /// Slave PIC state (ports 0xA0-0xA1)
@@ -417,6 +418,7 @@ impl BxPicC {
         };
 
         Self {
+            trace: Default::default(),
             master,
             slave,
             irq_pending: false,
@@ -1072,8 +1074,7 @@ impl BxPicC {
         // Re-service master after acknowledge (Bochs pic.cc)
         self.service_pic_dispatch(true);
 
-        // BENCHMARK-ONLY (temporary): delivered-vector histogram (PIC bank)
-        crate::vec_diag::count(256 + usize::from(vector));
+        self.trace.count(usize::from(vector));
 
         tracing::debug!(target: "irq", "INTA: took vector {vector:#04x}");
         vector

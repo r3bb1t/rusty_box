@@ -307,6 +307,7 @@ pub(crate) struct CmosSnapshotRestoreState {
 /// CMOS/RTC Controller (matching Bochs cmos.cc structure)
 #[derive(Debug)]
 pub struct BxCmosC {
+    pub(crate) trace: crate::vec_diag::Counts<3>,
     /// CMOS RAM contents
     pub(crate) ram: [u8; CMOS_SIZE],
     /// Current address register (set by port 0x70 write)
@@ -451,6 +452,7 @@ impl BxCmosC {
     /// Create a new CMOS/RTC controller
     pub fn new() -> Self {
         let mut cmos = Self {
+            trace: Default::default(),
             ram: [0; CMOS_SIZE],
             address: 0,
             nmi_mask: false,
@@ -859,18 +861,15 @@ impl BxCmosC {
                 let addr = (self.address & 0x7F) as usize;
                 let value = match addr as u8 {
                     REG_STAT_A => {
-                        // BENCHMARK-ONLY (temporary): count REG_A polls and
-                        // how often the guest observes UIP set.
-                        crate::vec_diag::count(504);
+                        self.trace.count(0);
                         if self.ram[addr] & 0x80 != 0 {
-                            crate::vec_diag::count(505);
+                            self.trace.count(1);
                         }
                         // UIP bit is dynamically maintained by timers
                         self.ram[addr]
                     }
                     0x00 => {
-                        // BENCHMARK-ONLY (temporary): count seconds-register polls
-                        crate::vec_diag::count(506);
+                        self.trace.count(2);
                         self.ram[addr]
                     }
                     REG_STAT_C => {

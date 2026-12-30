@@ -7722,6 +7722,32 @@ fn a_built_machine_hands_its_guest_a_counting_pit() {
         .unwrap();
 }
 
+#[cfg(feature = "std")]
+#[test]
+fn interactive_trace_is_local_to_one_machine_and_one_recording() {
+    std::thread::Builder::new()
+        .stack_size(TEST_STACK_SIZE)
+        .spawn(|| {
+            // Select CMOS seconds, then repeatedly read them.
+            let program = [0xB0, 0, 0xE6, 0x70, 0xE4, 0x71, 0xEB, 0xFC];
+            let mut first = machine_running(&program, clock_test_config());
+            let mut second = machine_running(&program, clock_test_config());
+            first.start_trace_counts();
+            second.start_trace_counts();
+            run_guest_for(&mut first, 20);
+            let counts = first.trace_counts();
+            assert!(counts[514] > 0);
+            assert_eq!(second.trace_counts(), [0; 519]);
+            run_guest_for(&mut second, 40);
+            assert_eq!(first.trace_counts(), counts);
+            first.start_trace_counts();
+            assert_eq!(first.trace_counts(), [0; 519]);
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
 /// Only explicit input moves an externally driven timer. Even a wildly
 /// different presentation clock must leave the guest reading unchanged.
 #[test]

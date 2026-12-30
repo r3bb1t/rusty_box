@@ -1,5 +1,3 @@
-#[cfg(feature = "std")]
-use alloc::format;
 #[cfg(feature = "alloc")]
 use alloc::{string::String, vec::Vec};
 #[cfg(feature = "alloc")]
@@ -63,8 +61,10 @@ impl<'a, T: Instrumentation, E: SliceEngine<T>> Emulator<T, E> {
     }
 
     /// Record boot samples every `interval` retired instructions. The time
-    /// column uses the caller's presentation clock. Vector totals are
-    /// process-wide diagnostic counts, never guest inputs.
+    /// column uses the caller's presentation clock. Each trace starts
+    /// with empty machine-local counters. V records cover LAPIC vectors
+    /// (0..256), PIC vectors (256..512), CMOS polls (512..515), then ATA
+    /// raise attempts and deliveries by channel (515..519).
     #[cfg(feature = "std")]
     pub fn set_interactive_trace(
         &mut self,
@@ -73,8 +73,40 @@ impl<'a, T: Instrumentation, E: SliceEngine<T>> Emulator<T, E> {
     ) -> std::io::Result<()> {
         use std::io::Write;
         writeln!(file, "icount,elapsed_usec,ticks,rip")?;
+        self.start_trace_counts();
         self.output.trace = Some((file, interval));
         Ok(())
+    }
+
+    #[cfg(feature = "std")]
+    pub(super) fn start_trace_counts(&mut self) {
+        for index in 0..self.cpu_count() {
+            self.cpu_mut_at(index).lapic.trace.start();
+        }
+        let devices = &mut self.device_manager;
+        devices.irq.pic_mut().trace.start();
+        devices.cmos.trace.start();
+        for channel in &mut devices.ide.drives.channels {
+            channel.trace.start();
+        }
+    }
+
+    #[cfg(feature = "std")]
+    pub(super) fn trace_counts(&self) -> [u64; 519] {
+        let mut totals = [0; 519];
+        for index in 0..self.cpu_count() {
+            self.cpu_ref(index)
+                .lapic
+                .trace
+                .collect_into(&mut totals[..256]);
+        }
+        let devices = &self.device_manager;
+        devices.irq.pic().trace.collect_into(&mut totals[256..512]);
+        devices.cmos.trace.collect_into(&mut totals[512..515]);
+        for (index, channel) in devices.ide.drives.channels.iter().enumerate() {
+            channel.trace.collect_into(&mut totals[515 + 2 * index..]);
+        }
+        totals
     }
 
     /// Drain the debug and serial ports into the installed sinks. Called
@@ -306,34 +338,13 @@ impl<'a, T: Instrumentation, E: SliceEngine<T>> Emulator<T, E> {
                         }
                     }
 
-                    // If CPU triple-faulted into shutdown, stop emulation loop
-                    // Write reset diagnostics to file in debug builds; warn-log in release
-                    #[cfg(feature = "std")]
-                    fn log_reset(msg: &str) {
-                        #[cfg(debug_assertions)]
-                        {
-                            use std::io::Write;
-                            if let Ok(mut f) = std::fs::OpenOptions::new()
-                                .create(true)
-                                .append(true)
-                                .open("reset_log.txt")
-                            {
-                                if let Err(error) = writeln!(f, "{}", msg) {
-                                    tracing::warn!("reset_log.txt write failed: {error}");
-                                }
-                            }
-                        }
-                        tracing::warn!("{}", msg);
-                    }
-
                     if self.cpu_ref(0).is_in_shutdown() {
-                        #[cfg(feature = "std")]
-                        log_reset(&format!(
+                        tracing::warn!(
                             "TRIPLE-FAULT SHUTDOWN at RIP={:#x} CS={:#06x} icount={}",
                             self.cpu_ref(0).rip(),
                             self.cpu_ref(0).get_cs_selector(),
                             self.cpu_ref(0).icount
-                        ));
+                        );
                         break;
                     }
 
@@ -719,21 +730,16 @@ impl<'a, T: Instrumentation, E: SliceEngine<T>> Emulator<T, E> {
                 if retired >= bench_next {
                     let ticks = self.pc_system.time_ticks();
                     let rip = self.cpu_ref(0).rip();
+                    let counts = self.trace_counts();
                     if let Some((sink, interval)) = self.output.trace.as_mut() {
                         use std::io::Write;
                         bench_next = retired.saturating_add(interval.get());
                         writeln!(sink, "{retired},{},{ticks},{rip:x}", elapsed.as_micros())
                             .map_err(Error::Io)?;
-                        let mut vec_error = None;
-                        crate::vec_diag::snapshot(|index, count| {
-                            if vec_error.is_none() {
-                                if let Err(error) = writeln!(sink, "V,{retired},{index},{count}") {
-                                    vec_error = Some(error);
-                                }
+                        for (index, count) in counts.into_iter().enumerate() {
+                            if count != 0 {
+                                writeln!(sink, "V,{retired},{index},{count}").map_err(Error::Io)?;
                             }
-                        });
-                        if let Some(error) = vec_error {
-                            return Err(Error::Io(error));
                         }
                         sink.flush().map_err(Error::Io)?;
                     }

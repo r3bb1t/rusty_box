@@ -410,6 +410,7 @@ struct LocalApicSnapshotState {
 /// timer, priority management, and interrupt acknowledge.
 #[derive(Debug)]
 pub struct BxLocalApic {
+    pub(crate) trace: crate::vec_diag::Counts<256>,
     /// Base physical address of the APIC (default 0xFEE00000)
     base_addr: BxPhyAddress,
     /// Current APIC operating mode (Bochs: mode)
@@ -582,6 +583,7 @@ pub enum LocalApicCpuEvent {
 impl Default for BxLocalApic {
     fn default() -> Self {
         Self {
+            trace: Default::default(),
             base_addr: BX_LAPIC_BASE_ADDR,
             mode: ApicMode::GloballyDisabled,
             xapic: SIMULATE_XAPIC,
@@ -1767,8 +1769,7 @@ impl BxLocalApic {
         self.clear_pending_lapic_event();
         self.service_local_apic(); // may set intr=true again
 
-        // BENCHMARK-ONLY (temporary): delivered-vector histogram
-        crate::vec_diag::count(vec_u32 as usize);
+        self.trace.count(vec_u32 as usize);
 
         vector as u8
     }
