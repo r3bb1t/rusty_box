@@ -66,8 +66,8 @@ use rusty_box_whp::{
 
 use crate::engine::{
     ExitCounts, InjectState, PlatformCounters, RFLAGS_TF, Trapped, WhpEngine, describe_the_fault,
-    history_mark, platform_failed, ports_on_the_shadow, report_the_state_the_platform_refused,
-    reports_each_fault, run_the_shadow_out_of_smm, withhold_virtualisation_from,
+    history_mark, platform_failed, report_the_state_the_platform_refused,
+    run_the_shadow_out_of_smm, withhold_virtualisation_from,
 };
 use crate::exchange::{Exchange, ExitClass};
 use crate::state::VpRegisters;
@@ -1515,7 +1515,7 @@ impl Servicer<'_> {
             ExitReason::IoPortAccess(access) => {
                 if access.string_op
                     || access.rep_prefix
-                    || ports_on_the_shadow()
+                    || processor.engine().diagnostics.ports_on_the_shadow
                     || exit.vp.rflags & RFLAGS_TF != 0
                 {
                     // A string or repeated port access moves memory as well as
@@ -1599,7 +1599,7 @@ impl Servicer<'_> {
                 // the shadow takes the whole delivery over.
                 let finish = self.take_back_the_interrupted_delivery(exit)?;
                 self.import(processor.cpu_mut(), ExitClass::Exception, NO_BYTES)?;
-                if reports_each_fault() {
+                if processor.engine().diagnostics.reports_each_fault {
                     let ProcessorParts {
                         cpu,
                         mut io,

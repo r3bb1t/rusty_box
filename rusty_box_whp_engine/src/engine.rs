@@ -192,58 +192,38 @@ pub(crate) const fn history_mark(reason: ExitReason) -> u8 {
     }
 }
 
-/// Which processor exceptions this engine takes away from the guest, as a
-/// bitmap of vectors — DIAGNOSTIC, and empty unless asked for.
-///
-/// `WHP_TRAP_EXCEPTIONS` names them in hexadecimal, so `2000` is `#GP` (vector
-/// 13) alone and `6000` is `#GP` and `#PF` together.
-///
-/// A guest takes exceptions in the course of working: a page fault is how
-/// demand paging happens, and Linux uses `#GP` deliberately in places. Trapping
-/// one means its own handler never runs, so a boot under this will diverge —
-/// which is the point. It answers the question the guest's own crash report
-/// cannot: what the processor was doing at the instant of the fault, rather
-/// than what the handler could still print once the damage was done.
-/// The exceptions the platform hands back instead of delivering to the guest.
-///
-/// `#GP` always, because the platform answers a handful of model-specific
-/// registers itself and refuses writes this port's own processor completes.
-/// `IA32_FEATURE_CONTROL` is the one every boot reaches: the firmware sees VMX
-/// in `CPUID`, writes the register to lock it, and the platform refuses —
-/// in code that has no interrupt descriptor table yet, which is a triple fault
-/// before the boot loader has run. Trapped, the write is finished on the
-/// shadow instead, and the guest sees what the interpreter would have shown
-/// it.
-///
-/// `WHP_TRAP_EXCEPTIONS` names a different set as a hex vector bitmask — bit
-/// 13 is `#GP`, bit 14 is `#PF` — and asks for a full report at each one.
-fn trapped_exceptions() -> u64 {
-    /// Vector 13, the fault the platform's refusals arrive as.
-    const GENERAL_PROTECTION: u64 = 1 << 13;
+/// Captured once per engine during construction, before the partition
+/// or its worker threads exist. The exit handlers never query the process.
+pub(crate) struct Diagnostics {
+    trapped_exceptions: u64,
+    pub(crate) reports_each_fault: bool,
+    pub(crate) ports_on_the_shadow: bool,
+}
 
-    match std::env::var("WHP_TRAP_EXCEPTIONS") {
-        Ok(vectors) => {
-            u64::from_str_radix(vectors.trim_start_matches("0x"), 16).unwrap_or(GENERAL_PROTECTION)
+impl Diagnostics {
+    fn new(vectors: Option<&std::ffi::OsStr>, ports_on_the_shadow: bool) -> Self {
+        // A #GP from a platform-refused MSR (e.g. IA32_FEATURE_CONTROL)
+        // must be completed on the shadow even with diagnostics disabled.
+        const GENERAL_PROTECTION: u64 = 1 << 13;
+        let trapped_exceptions = vectors
+            .and_then(std::ffi::OsStr::to_str)
+            .and_then(|text| u64::from_str_radix(text.trim_start_matches("0x"), 16).ok())
+            .unwrap_or(GENERAL_PROTECTION);
+        Self {
+            trapped_exceptions,
+            reports_each_fault: vectors.is_some(),
+            ports_on_the_shadow,
         }
-        Err(_) => GENERAL_PROTECTION,
     }
 }
 
-/// Whether each trapped fault is described in full as it is serviced.
-///
-/// Off unless asked for: servicing one is ordinary work, and a guest takes
-/// exceptions as part of running correctly.
-pub(crate) fn reports_each_fault() -> bool {
-    static SETTING: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *SETTING.get_or_init(|| std::env::var_os("WHP_TRAP_EXCEPTIONS").is_some())
-}
-
-/// Whether every port access is finished on the shadow rather than from the
-/// exit. Read once, and asked once per port exit — the most frequent exit a
-/// booting guest takes.
-pub(crate) fn ports_on_the_shadow() -> bool {
-    static SETTING: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *SETTING.get_or_init(|| std::env::var_os("WHP_PORTS_ON_SHADOW").is_some())
+impl Default for Diagnostics {
+    fn default() -> Self {
+        Self::new(
+            std::env::var_os("WHP_TRAP_EXCEPTIONS").as_deref(),
+            std::env::var_os("WHP_PORTS_ON_SHADOW").is_some(),
+        )
+    }
 }
 
 /// Report a processor state the platform would not take, and say what was in
@@ -791,7 +771,11 @@ impl Default for InjectCensus {
 
 /// Runs guest code on the Windows Hypervisor Platform.
 ///
-/// Starts unconfigured because a machine constructs its engine before it has
+/// Construction samples `WHP_TRAP_EXCEPTIONS` (hexadecimal vector mask)
+/// and `WHP_PORTS_ON_SHADOW` (presence) for this engine. Hardware execution
+/// depends on the host processor and scheduler and cannot replay a software log.
+///
+/// Starts without a partition because a machine constructs its engine before it has
 /// memory to map — the partition is built on the first slice, which is the
 /// first moment the engine is handed [`PcIo`] and can see the machine's own
 /// guest-physical map.
@@ -814,6 +798,7 @@ pub struct WhpEngine {
     /// the same banner for the same relationship.
     controls: std::vec::Vec<VcpuControl>,
     started: Option<Started>,
+    pub(crate) diagnostics: Diagnostics,
     exits: ExitCounts,
     inject_census: InjectCensus,
     /// Diagnostic; see [`ExitHistory`]. Lives here rather than in a slice
@@ -1066,7 +1051,11 @@ fn choose_the_local_apic(
 /// Takes the slot rather than the engine so a caller can hold the engine's
 /// other fields at the same time: a running slice counts its exits while the
 /// partition is borrowed.
-fn start<'a>(started: &'a mut Option<Started>, io: &mut PcIo<'_>) -> Result<&'a mut Started> {
+fn start<'a>(
+    started: &'a mut Option<Started>,
+    io: &mut PcIo<'_>,
+    trapped_exceptions: u64,
+) -> Result<&'a mut Started> {
     {
         if started.is_none() {
             // The guest is offered exactly the processor features the host
@@ -1103,7 +1092,7 @@ fn start<'a>(started: &'a mut Option<Started>, io: &mut PcIo<'_>) -> Result<&'a 
                     // the faulting address and the processor's state at the
                     // instant, instead of whatever the guest managed to print
                     // afterwards from a state the fault had already disturbed.
-                    exception: trapped_exceptions() != 0,
+                    exception: trapped_exceptions != 0,
                     // A guest whose local APIC is the partition's programs
                     // LINT0 where this engine cannot see it, and a host-placed
                     // ExtINT is delivered whether or not that entry is masked
@@ -1122,7 +1111,7 @@ fn start<'a>(started: &'a mut Option<Started>, io: &mut PcIo<'_>) -> Result<&'a 
                 .map_err(platform_failed)?
                 .msr_exits(TRAPPED_MSRS)
                 .map_err(platform_failed)?
-                .exception_exits(trapped_exceptions())
+                .exception_exits(trapped_exceptions)
                 .map_err(platform_failed)?;
             let mut partition = config.setup().map_err(platform_failed)?;
 
@@ -1174,7 +1163,11 @@ fn start<'a>(started: &'a mut Option<Started>, io: &mut PcIo<'_>) -> Result<&'a 
 pub(crate) fn bring_up<T: Instrumentation>(machine: &mut Emulator<T, WhpEngine>) -> Result<Vcpu> {
     let mut processor = machine.processor(BOOT_VP as usize);
     let ProcessorParts { mut io, engine, .. } = processor.parts();
-    let started = start(&mut engine.started, &mut io)?;
+    let started = start(
+        &mut engine.started,
+        &mut io,
+        engine.diagnostics.trapped_exceptions,
+    )?;
     started
         .vcpu
         .take()
@@ -1767,6 +1760,16 @@ mod tests {
     use rusty_box_whp::SegmentRegister;
 
     use super::*;
+
+    #[test]
+    fn diagnostic_choices_belong_to_one_engine() {
+        let custom = Diagnostics::new(Some(std::ffi::OsStr::new("0x6000")), true);
+        let ordinary = Diagnostics::new(None, false);
+        assert_eq!(ordinary.trapped_exceptions, 0x2000);
+        assert!(!ordinary.reports_each_fault && !ordinary.ports_on_the_shadow);
+        assert_eq!(custom.trapped_exceptions, 0x6000);
+        assert!(custom.reports_each_fault && custom.ports_on_the_shadow);
+    }
 
     /// The cache decodes an exit header and nothing else: `InterruptionPending`
     /// is `ExecutionState` bit 6, `InterruptShadow` is bit 12, `IF` is `RFLAGS`
