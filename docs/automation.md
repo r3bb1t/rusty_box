@@ -20,21 +20,36 @@ Use the default virtual clocks for ordinary execution. The optional duration in
 `emu_start` now limits **guest time**, rounded up to a tick and checked between
 batches. A host timeout belongs in the driver.
 
-For a test that drives the PIT, ACPI PM timer and VGA retrace separately, set
-`EmulatorConfig::sync_realtime` and call `advance_realtime(delta)` between runs
-with `std`. These three clocks wait for supplied deltas. One call accepts up to
-`u32::MAX` whole microseconds. The calendar and CPU keep their own virtual time.
-The presentation hook in `run_interactive_with_clock` can pace a window without
-changing guest clocks.
+The [calendar seed](README.md#set-guest-time-before-boot) and device clocks
+are independent. Both PC and Arm accept `rtc_epoch: RtcEpoch`. For a PC set
+to local time, call `rusty_box::host_local_epoch()?` once before construction
+and save its value. This replaces `RtcInitTime` and `rtc_time0`.
 
-When migrating from `RtcInitTime::Local`, capture `RtcInitTime::from_host_local()?`
-before construction. For signed PC dates use `RtcInitTime::from_unix_seconds` in
-`rtc_time0`. Use the shared `RtcEpoch` for UTC.
+The PC defaults to `TimerSource::Virtual`. To drive the PIT, ACPI PM timer
+and VGA retrace together from a script, set
+`config.timer_source = rusty_box::TimerSource::External` before building.
+Call `machine.advance_external_timers(delta)?` between runs with a
+`core::time::Duration`. This replaces the Rust `sync_realtime` switch.
+The API works without `std` or allocation. Virtual mode, fractional microseconds
+and deltas above `u32::MAX` microseconds are rejected before any clock moves.
+The calendar and CPU keep their own virtual time. Preserve the exact sequence
+of deltas when [replaying](README.md#repeat-a-run).
+
+The presentation hook in `run_interactive_with_clock` can pace a window
+without changing guest clocks. The desktop `--rtc-from-host` option only
+chooses the calendar seed.
+
+The x86 interpreter derives `RDRAND` and `RDSEED` from its instruction
+counter. They are predictable and unsuitable as a source of entropy.
 
 Interactive output is opt-in. Call `set_console_writer` or `mirror_console_to_stdout`
 before running. Configure boot traces with `set_interactive_trace`, fault reports
 with `set_null_write_report` and CPU features with `BxParams::excluding`.
 The interpreter no longer reads environment variables to select these behaviors.
+Trace counts start at zero per recording on one machine. In the CSV, slots
+0–255 count LAPIC vectors and 256–511 count PIC vectors. CMOS polls moved to
+512–514 and ATA attempts and deliveries to 515–518 to avoid overlapping PIC
+vectors. Presentation timestamps depend on the clock supplied by the caller.
 
 ## Setup
 

@@ -132,8 +132,9 @@ Both crates export the same `RtcEpoch` type.
 | Starting value | Rust expression |
 | --- | --- |
 | Current UTC, sampled once with `std` | `RtcEpoch::from_host()?` |
+| An existing `SystemTime` with `std` | `RtcEpoch::from_system_time(time)?` |
 | Time since 1970-01-01 UTC | `RtcEpoch::from_duration(duration)?` |
-| Saved Unix seconds | `RtcEpoch::from_unix_seconds(seconds)` |
+| Signed Unix seconds | `RtcEpoch::from_unix_seconds(seconds)` |
 
 ```rust
 let epoch = rusty_box::RtcEpoch::from_host()?;
@@ -141,14 +142,39 @@ let pc = rusty_box::EmulatorConfig::default().with_rtc_epoch(epoch);
 let arm = rusty_box_aarch64::VirtConfig::default().with_rtc_epoch(epoch);
 ```
 
-Pass the chosen config to its `MachineBuilder::new`. Save `epoch.unix_seconds()`
-to repeat a boot. Both calendars use whole seconds. A duration drops its fractional
-part and returns an error above `u32::MAX` seconds, the Arm PL031 limit.
+Pass the config to `MachineBuilder::new`. Save `epoch.unix_seconds()` to repeat
+a boot. Fractions round down to the containing second. The shared value holds
+an `i64`. PC CMOS wraps within its calendar range. Arm PL031 takes the low
+32 bits and waits for the guest to start the counter.
+
+## Repeat a run
 
 The interpreters advance time in guest ticks. Pausing the host adds no ticks.
-For replay, supply the same images, configuration, budgets and external inputs
-at the same guest boundaries. Live input, hooks and mutable disk contents are
-the caller's responsibility. The Windows hypervisor has its own timing model.
+Use the same interpreter build, configuration, saved epoch, firmware, RAM
+and disk contents. Record actions on the first machine, then replay on the second.
+
+```rust
+use rusty_box::emulator::RunBudget;
+use rusty_box::replay::{Action, replay};
+
+let log = [
+    Action::Step(RunBudget::Ticks(50_000)).record(&mut first)?,
+    Action::Serial { port: 0, bytes: b"hello\n" }.record(&mut first)?,
+    Action::Step(RunBudget::Ticks(50_000)).record(&mut first)?,
+];
+replay(&mut second, &log)?;
+```
+
+Arm virt exports the same `replay` module. Records borrow the input and fit in
+a fixed array. They check actual start and end ticks, stops, progress and input
+acceptance. Equal-time actions run in array order. A mismatch stops replay
+without retrying. Compare guest output or registers separately.
+
+For reproducible runs, use one driver. Supply any device changes, external
+timer deltas and hook results at the same boundaries between recorded batches.
+Live GUI input, asynchronous stops, mutable disks and custom hardware remain
+the driver's responsibility. Windows hypervisor execution uses hardware time
+and does not implement this replay interface.
 
 ## Local API reference
 
