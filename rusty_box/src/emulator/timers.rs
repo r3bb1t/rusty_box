@@ -7,6 +7,27 @@ use crate::cpu::instrumentation::Instrumentation;
 use crate::iodev::{DeviceTimerOwner, TimerRequest};
 use crate::pc_system::{Activation, Repeat, TimerOwner};
 
+/// Time input for the PC PIT, PM timer and VGA retrace.
+#[derive(Debug, Default, PartialEq, Eq, Clone, Copy)]
+pub enum TimerSource {
+    /// Follow the machine's virtual tick counter.
+    #[default]
+    Virtual,
+    /// Wait for explicit [`Emulator::advance_external_timers`] calls.
+    External,
+}
+
+/// Invalid timer inputs are refused before any device changes.
+#[derive(Debug, PartialEq, Eq, Clone, Copy, thiserror::Error)]
+pub enum TimerInputError {
+    #[error("the PC uses virtual timers")]
+    VirtualTimers,
+    #[error("timer delta must be a whole number of microseconds")]
+    FractionalMicrosecond,
+    #[error("timer delta exceeds u32::MAX microseconds")]
+    TooLarge,
+}
+
 /// What one advance of device time did (R0).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct DeviceTime {
@@ -26,14 +47,20 @@ pub struct DeviceTime {
 
 impl<'a, T: Instrumentation, E: SliceEngine<T>> Emulator<T, E> {
     /// Supply elapsed time to the PIT, PM timer and VGA between runs.
-    /// Only a PC configured with `sync_realtime` consumes these inputs. The
-    /// caller owns the sampling policy and can replay the same deltas.
-    /// The resolution is one microsecond. A delta above u32::MAX microseconds
-    /// is refused before any device changes.
-    #[cfg(feature = "std")]
-    pub fn advance_realtime(&mut self, elapsed: core::time::Duration) -> Result<()> {
-        let micros = u32::try_from(elapsed.as_micros())?;
-        if self.config.sync_realtime && micros != 0 {
+    /// Use [`TimerSource::External`] and supply the same sequence of whole
+    /// microseconds at the same guest boundaries to replay a run.
+    pub fn advance_external_timers(
+        &mut self,
+        elapsed: core::time::Duration,
+    ) -> core::result::Result<(), TimerInputError> {
+        if self.config.timer_source != TimerSource::External {
+            return Err(TimerInputError::VirtualTimers);
+        }
+        if !elapsed.subsec_nanos().is_multiple_of(1000) {
+            return Err(TimerInputError::FractionalMicrosecond);
+        }
+        let micros = u32::try_from(elapsed.as_micros()).map_err(|_| TimerInputError::TooLarge)?;
+        if micros != 0 {
             self.device_manager.advance_realtime(micros);
             let ticks = self.pc_system.time_ticks();
             self.fire_pit_timer(ticks);
@@ -385,8 +412,8 @@ impl<'a, T: Instrumentation, E: SliceEngine<T>> Emulator<T, E> {
                 TimerOwner::VgaVertical => {
                     // The wheel entry is the wake-up, not the retrace: the
                     // deadline it wakes for is kept in the clock the card
-                    // itself runs on, which under `clock: sync=realtime` is
-                    // host time and not this wheel's. Every fire is serviced by
+                    // itself runs on, which may be externally supplied.
+                    // Every fire is serviced by
                     // `sync_vga_vertical_timer` at the boundary that follows,
                     // against that clock.
                 }
@@ -503,13 +530,13 @@ impl<'a, T: Instrumentation, E: SliceEngine<T>> Emulator<T, E> {
     /// Bochs arms `vga_vtimer_id` on `bx_virt_timer`, which owns two clocks and
     /// picks the one `clock: sync=` gave the card at registration. This wheel
     /// runs on emulated time alone, so the deadline is held in the card's own
-    /// clock — host microseconds under `sync=realtime` — and the wheel entry
+    /// clock — supplied microseconds in external mode — and the wheel entry
     /// only wakes the machine to look at it. Polled at every scheduler
     /// boundary, which is also every path that can reprogram the CRTC timing.
     pub(super) fn sync_vga_vertical_timer(&mut self) {
         /// Phases replayed in one boundary before the waveform is re-anchored
         /// at the present instead. A machine that stood still longer than a
-        /// frame — a host pause under `sync=realtime`, a restore — has no
+        /// frame — a large external delta, a restore — has no
         /// missed retraces worth replaying, only a phase to pick up again;
         /// Bochs's realtime timer service clamps its own catch-up the same way.
         const MAX_PHASES_PER_BOUNDARY: u32 = 2;

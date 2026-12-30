@@ -140,7 +140,6 @@ pub struct SmBusState {
 /// PCI configuration space size
 const PCI_CONF_SIZE: usize = 256;
 
-#[cfg(feature = "std")]
 use super::realtime::RealtimeClock;
 
 // ─── ACPI Controller ─────────────────────────────────────────────────────────
@@ -182,7 +181,6 @@ pub struct BxAcpiCtrl {
 
     /// Elapsed time supplied by the caller when external timing is enabled.
     /// A hardware reset leaves the reading alone.
-    #[cfg(feature = "std")]
     realtime: Option<RealtimeClock>,
 
     /// IRQ 9 level (SCI) — the emulator loop syncs this to the PIC.
@@ -596,7 +594,6 @@ impl BxAcpiCtrl {
             pmreg: [0; 0x38],
             smbus: SmBusState::default(),
             pci_conf: [0; PCI_CONF_SIZE],
-            #[cfg(feature = "std")]
             realtime: None,
             irq9_level: false,
             smi_request_pending: false,
@@ -763,13 +760,11 @@ impl BxAcpiCtrl {
     }
 
     /// Start an external clock at zero, preserving any previous reading.
-    #[cfg(feature = "std")]
     pub fn enable_realtime_sync(&mut self) {
         self.realtime
             .get_or_insert_with(|| RealtimeClock::reading(0));
     }
 
-    #[cfg(feature = "std")]
     pub(crate) fn advance_realtime(&mut self, usec: u32) {
         if let Some(clock) = &mut self.realtime {
             clock.advance(usec);
@@ -779,8 +774,7 @@ impl BxAcpiCtrl {
     // ─── PM Timer ────────────────────────────────────────────────────────
 
     /// The realtime PM clock's reading, in microseconds, when there is one.
-    #[cfg(feature = "std")]
-    fn realtime_usec(&self) -> Option<u64> {
+    pub(crate) fn realtime_usec(&self) -> Option<u64> {
         self.realtime.map(|clock| clock.usec())
     }
 
@@ -788,7 +782,6 @@ impl BxAcpiCtrl {
     /// `bx_virt_timer.time_usec(is_realtime)`: supplied time under `sync=realtime`, otherwise the machine clock `clock` reads.
     #[inline]
     fn live_time_usec(&self, clock: VmClock) -> u64 {
-        #[cfg(feature = "std")]
         if let Some(usec) = self.realtime_usec() {
             return usec;
         }
@@ -892,7 +885,6 @@ impl BxAcpiCtrl {
     /// early relative to the supplied clock, leave PM overflow
     /// state unchanged and return the newly predicted remaining delay.
     pub(crate) fn overflow_timer(&mut self, clock: VmClock) -> Option<u64> {
-        #[cfg(feature = "std")]
         if self.realtime.is_some() && self.overflow_armed() {
             let current_usec = self.live_time_usec(clock);
             if Self::pm_timer_ticks_at_usec(current_usec) < self.tmr_overflow_time {

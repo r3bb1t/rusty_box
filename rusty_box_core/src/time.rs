@@ -38,17 +38,17 @@ pub struct TimeOverflow;
 
 /// Power-on UTC for a guest real-time clock. A value is an input to a run,
 /// independent of the tick rate. Copy it to replay a boot on either board.
-/// The portable range is the PL031's unsigned 32-bit Unix seconds.
+/// Signed Unix seconds. Only the device converts to its hardware width.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RtcEpoch(u32);
+pub struct RtcEpoch(i64);
 
-/// The requested time cannot be represented by both boards without wrapping.
+/// The supplied time does not fit in signed Unix seconds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RtcEpochError;
 
 impl core::fmt::Display for RtcEpochError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.write_str("RTC start must be between 0 and 4294967295 Unix seconds")
+        f.write_str("RTC start is outside the signed 64-bit Unix seconds range")
     }
 }
 
@@ -58,7 +58,7 @@ impl RtcEpoch {
     /// 2026-01-01 00:00:00 UTC, the same on every host.
     pub const DEFAULT: Self = Self(1_767_225_600);
 
-    pub const fn from_unix_seconds(seconds: u32) -> Self {
+    pub const fn from_unix_seconds(seconds: i64) -> Self {
         Self(seconds)
     }
 
@@ -67,22 +67,34 @@ impl RtcEpoch {
         since_unix_epoch: core::time::Duration,
     ) -> Result<Self, RtcEpochError> {
         let seconds = since_unix_epoch.as_secs();
-        if seconds > u32::MAX as u64 {
+        if seconds > i64::MAX as u64 {
             return Err(RtcEpochError);
         }
-        Ok(Self(seconds as u32))
+        Ok(Self(seconds as i64))
+    }
+
+    /// Convert a captured instant, rounding down to the containing second
+    /// even before 1970. Does not read the host clock.
+    #[cfg(feature = "std")]
+    pub fn from_system_time(time: std::time::SystemTime) -> Result<Self, RtcEpochError> {
+        match time.duration_since(std::time::UNIX_EPOCH) {
+            Ok(duration) => Self::from_duration(duration),
+            Err(error) => {
+                let before = error.duration();
+                let seconds =
+                    -i128::from(before.as_secs()) - i128::from(before.subsec_nanos() != 0);
+                i64::try_from(seconds).map(Self).map_err(|_| RtcEpochError)
+            }
+        }
     }
 
     /// Sample host UTC once. Save the result to reproduce this external input.
     #[cfg(feature = "std")]
     pub fn from_host() -> Result<Self, RtcEpochError> {
-        let elapsed = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_err(|_| RtcEpochError)?;
-        Self::from_duration(elapsed)
+        Self::from_system_time(std::time::SystemTime::now())
     }
 
-    pub const fn unix_seconds(self) -> u32 {
+    pub const fn unix_seconds(self) -> i64 {
         self.0
     }
 }
@@ -504,15 +516,29 @@ mod tests {
             RtcEpoch::from_duration(Duration::new(0, 999_999_999)),
             Ok(RtcEpoch::from_unix_seconds(0))
         );
-        let last = u64::from(u32::MAX);
+        let last = i64::MAX as u64;
         assert_eq!(
             RtcEpoch::from_duration(Duration::from_secs(last)),
-            Ok(RtcEpoch::from_unix_seconds(u32::MAX))
+            Ok(RtcEpoch::from_unix_seconds(i64::MAX))
         );
         assert_eq!(
             RtcEpoch::from_duration(Duration::from_secs(last + 1)),
             Err(RtcEpochError)
         );
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn captured_calendar_floors_across_the_unix_epoch() {
+        use std::time::{Duration, UNIX_EPOCH};
+
+        for (elapsed, expected) in [(1, -1), (1000, -1), (1001, -2)] {
+            let sample = UNIX_EPOCH - Duration::from_millis(elapsed);
+            assert_eq!(
+                RtcEpoch::from_system_time(sample).unwrap().unix_seconds(),
+                expected
+            );
+        }
     }
 
     /// The rates a machine actually runs at, plus the awkward ones: a rate that

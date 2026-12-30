@@ -7757,7 +7757,7 @@ fn guest_pm_timer_ignores_presentation_time() {
         .spawn(|| {
             const HOST_PAUSE: std::time::Duration = std::time::Duration::from_millis(30);
             let config = EmulatorConfig {
-                sync_realtime: true,
+                timer_source: TimerSource::External,
                 ..clock_test_config()
             };
             let mut machine = machine_running(&watch_the_pm_timer(), config);
@@ -7770,8 +7770,15 @@ fn guest_pm_timer_ignores_presentation_time() {
                 .run_interactive_with_clock(2_000, |_, _| std::time::Duration::from_secs(99_000))
                 .unwrap();
             assert_eq!(guest_reading(&mut machine, 0), before);
-            assert!(machine.advance_realtime(std::time::Duration::MAX).is_err());
-            machine.advance_realtime(HOST_PAUSE).unwrap();
+            assert_eq!(
+                machine.advance_external_timers(std::time::Duration::from_nanos(1)),
+                Err(TimerInputError::FractionalMicrosecond)
+            );
+            assert_eq!(
+                machine.advance_external_timers(std::time::Duration::from_secs(5000)),
+                Err(TimerInputError::TooLarge)
+            );
+            machine.advance_external_timers(HOST_PAUSE).unwrap();
             run_guest_for(&mut machine, 2_000);
             let after = guest_reading(&mut machine, 0);
 
@@ -7976,19 +7983,25 @@ fn guest_retrace_uses_the_selected_clock() {
             // ended by the boundary that follows.
             const HOST_PAUSE: std::time::Duration = std::time::Duration::from_millis(30);
 
-            for (sync_realtime, expected) in [(true, 'B'), (false, 'A')] {
+            for (timer_source, expected) in
+                [(TimerSource::External, 'B'), (TimerSource::Virtual, 'A')]
+            {
                 let mut machine = machine_moving_its_text_page(EmulatorConfig {
-                    sync_realtime,
+                    timer_source,
                     ..clock_test_config()
                 });
 
-                machine.advance_realtime(HOST_PAUSE).unwrap();
+                let result = machine.advance_external_timers(HOST_PAUSE);
+                match timer_source {
+                    TimerSource::External => result.unwrap(),
+                    TimerSource::Virtual => assert_eq!(result, Err(TimerInputError::VirtualTimers)),
+                }
                 run_guest_for(&mut machine, 1_000);
 
                 assert_eq!(
                     top_left_character(&mut machine),
                     expected,
-                    "sync_realtime={sync_realtime}: only the external clock consumes the delta"
+                    "timer_source={timer_source:?}: only the external clock consumes the delta"
                 );
             }
         })
@@ -8347,9 +8360,7 @@ fn the_pm_timer_continues_from_where_a_snapshot_left_it() {
         .unwrap();
 }
 
-/// Under `clock: sync=realtime` the PM timer uses external time, which no other
-/// part of a snapshot carries: a restored guest reads it from where the
-/// save left it, not from when the restoring machine was built.
+/// A restore must recover the same external reading for both PM and VGA.
 #[cfg(feature = "std")]
 #[test]
 fn a_realtime_pm_timer_continues_from_where_a_snapshot_left_it() {
@@ -8357,14 +8368,14 @@ fn a_realtime_pm_timer_continues_from_where_a_snapshot_left_it() {
         .stack_size(TEST_STACK_SIZE)
         .spawn(|| {
             let config = EmulatorConfig {
-                sync_realtime: true,
+                timer_source: TimerSource::External,
                 ..clock_test_config()
             };
             let program = watch_the_pm_timer();
             let mut source = machine_running(&program, config.clone());
             // Move the source ahead of a freshly constructed machine.
             source
-                .advance_realtime(std::time::Duration::from_millis(150))
+                .advance_external_timers(std::time::Duration::from_millis(150))
                 .unwrap();
             run_guest_for(&mut source, 2_000);
             let at_save = guest_reading(&mut source, 0);
@@ -8377,6 +8388,7 @@ fn a_realtime_pm_timer_continues_from_where_a_snapshot_left_it() {
                 .expect("restore");
             run_guest_for(&mut restored, 2_000);
             let after_restore = guest_reading(&mut restored, 0);
+            assert_eq!(restored.device_manager.vga_clock_usec(0), 150_000);
 
             assert_eq!(
                 after_restore, at_save,

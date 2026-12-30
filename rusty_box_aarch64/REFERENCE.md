@@ -3327,10 +3327,9 @@ one open.
   as QEMU maps it (`virt_flash_map`), and reads the part an image does not
   cover as erased flash, so a firmware image needs no padding and a
   directly booted kernel no flash images at all (`src/board.rs`).
-- **The PL031 reads a fixed value at power-on.** QEMU starts the RTC from
-  the host's wall clock; this one reads a configured value
-  (`VirtConfig::rtc_epoch_seconds`) and counts emulated seconds, so the
-  guest sees the same date on every run (`src/devices/pl031.rs`).
+- **The PL031 reads a fixed value at power-on.** The device takes the low
+  32 bits of `VirtConfig::rtc_epoch` and counts emulated seconds after the
+  guest enables it (`src/devices/pl031.rs`). See [guest time](../docs/README.md#set-guest-time-before-boot).
 - **The PL031 counts only once started, and `RTCCR` zeroes it after.**
   DDI 0224C (r1p3; Table B-2: every revision) has the RTC count only once
   a 1 is written to `RTCCR` bit 0, which then reads 1, and any later

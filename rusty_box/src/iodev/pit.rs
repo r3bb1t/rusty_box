@@ -863,7 +863,6 @@ pub struct BxPitC {
     /// `USEC_TO_TICKS(total_usec) - total_ticks` derivation.
     pit_usec_accumulator: u128,
     /// True when only explicit external deltas advance the counters.
-    #[cfg(feature = "std")]
     external_time: bool,
 }
 
@@ -906,7 +905,6 @@ impl BxPitC {
             total_usec: 0,
             usec_remainder: 0,
             pit_usec_accumulator: 0,
-            #[cfg(feature = "std")]
             external_time: false,
         };
         pit.init();
@@ -970,7 +968,6 @@ impl BxPitC {
     }
 
     /// Advance only on explicit elapsed-time inputs.
-    #[cfg(feature = "std")]
     pub fn enable_realtime_sync(&mut self) {
         self.external_time = true;
         self.usec_remainder = 0;
@@ -1048,7 +1045,6 @@ impl BxPitC {
         self.clock_pit_ticks(pit_ticks);
     }
 
-    #[cfg(feature = "std")]
     pub(crate) fn advance_realtime(&mut self, usec: u32) {
         if self.external_time {
             self.advance_by_usec(u64::from(usec));
@@ -1072,7 +1068,6 @@ impl BxPitC {
     /// IPS) from losing counter movement lives in total_usec + the exact
     /// pit_usec_accumulator, not a per-sync fractional carry.
     pub fn sync_to_icount(&mut self, clock: VmClock) {
-        #[cfg(feature = "std")]
         if self.external_time {
             self.icount_at_last_sync = clock.now().ticks();
             self.usec_remainder = 0;
@@ -1106,7 +1101,6 @@ impl BxPitC {
     /// like `BxPcSystemC::time_usec_at_ticks`, rather than a per-callback
     /// relative conversion that could lose fractional microseconds.
     pub(crate) fn sync_to_system_ticks(&mut self, clock: VmClock) {
-        #[cfg(feature = "std")]
         if self.external_time {
             return;
         }

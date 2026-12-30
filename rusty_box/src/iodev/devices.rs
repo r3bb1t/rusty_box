@@ -434,14 +434,6 @@ pub struct DeviceManager {
     /// copy, which port 0xCFC–0xCFF dispatch reads and a snapshot carries.
     /// Bochs: bx_devices_c::pci.confAddr (devices.cc)
     pub(crate) pci_conf_addr: u32,
-    /// The VGA's retrace clock on supplied time under `clock: sync=realtime`
-    /// (Bochs vgacore.cc `vsync_realtime`, reading
-    /// `bx_virt_timer.time_usec(true)`); `None` when the retrace runs on the
-    /// machine clock. Held here rather than on the card, because the card's
-    /// crate has no host to read time from: every access the VGA takes is
-    /// handed this reading as its clock ([`Self::access_clock_for`]).
-    #[cfg(feature = "std")]
-    vga_realtime: Option<super::realtime::RealtimeClock>,
     /// Work a guest I/O write asked for that needs the memory or I/O bus, so
     /// it waits for the next machine boundary. See [`PendingPlatformWork`].
     pub(crate) pending: PendingPlatformWork,
@@ -581,8 +573,6 @@ impl DeviceManager {
             serial: BxSerialC::new(1), // COM1 only
             fw_cfg: BxFwCfg::new(),
             pci_conf_addr: 0,
-            #[cfg(feature = "std")]
-            vga_realtime: None,
             pending: PendingPlatformWork::empty(),
             bios_1meg_access_pending: None,
             cmos_reset_timer_sync: None,
@@ -1618,6 +1608,34 @@ impl DeviceManager {
         )
     }
 
+    pub(crate) fn advance_realtime(&mut self, usec: u32) {
+        self.pit.advance_realtime(usec);
+        self.acpi.advance_realtime(usec);
+    }
+
+    /// The VGA's clock now, in microseconds: supplied time under
+    /// `clock: sync=realtime`, and `machine_usec` — the machine's own reading,
+    /// which only a caller holding the scheduler can take — otherwise. Bochs
+    /// vgacore.cc reads `bx_virt_timer.time_usec(vsync_realtime)` for both the
+    /// retrace waveform and its vertical timer, so both go through here.
+    pub(crate) fn vga_clock_usec(&self, machine_usec: u64) -> u64 {
+        match self.access_clock_for(DevSlot::VGA) {
+            wiring::AccessClock::Machine => machine_usec,
+            wiring::AccessClock::SuppliedMicros(usec) => usec,
+        }
+    }
+
+    /// VGA shares the ACPI elapsed clock so both resume at the same instant
+    /// after a restore. Other slots receive the machine clock.
+    pub(crate) fn access_clock_for(&self, slot: DevSlot) -> wiring::AccessClock {
+        if slot == DevSlot::VGA {
+            if let Some(usec) = self.acpi.realtime_usec() {
+                return wiring::AccessClock::SuppliedMicros(usec);
+            }
+        }
+        wiring::AccessClock::Machine
+    }
+
     /// Bind `slot` to the device that owns it, together with the machine parts
     /// its context is built from.
     ///
@@ -1637,54 +1655,6 @@ impl DeviceManager {
     /// to the timer service instead — see [`wiring::TimerHandles`]. Reading
     /// them per arm rather than up front keeps the cost off the slots that do
     /// not bind, which is most accesses.
-    /// Start the externally driven VGA clock at zero, once.
-    #[cfg(feature = "std")]
-    pub(crate) fn enable_vga_realtime_sync(&mut self) {
-        self.vga_realtime
-            .get_or_insert_with(|| super::realtime::RealtimeClock::reading(0));
-    }
-
-    #[cfg(feature = "std")]
-    pub(crate) fn advance_realtime(&mut self, usec: u32) {
-        self.pit.advance_realtime(usec);
-        self.acpi.advance_realtime(usec);
-        if let Some(clock) = &mut self.vga_realtime {
-            clock.advance(usec);
-        }
-    }
-
-    /// The VGA's supplied reading in microseconds, under `sync=realtime`.
-    #[cfg(feature = "std")]
-    pub(crate) fn vga_realtime_usec(&self) -> Option<u64> {
-        self.vga_realtime.map(|clock| clock.usec())
-    }
-
-    /// The VGA's clock now, in microseconds: supplied time under
-    /// `clock: sync=realtime`, and `machine_usec` — the machine's own reading,
-    /// which only a caller holding the scheduler can take — otherwise. Bochs
-    /// vgacore.cc reads `bx_virt_timer.time_usec(vsync_realtime)` for both the
-    /// retrace waveform and its vertical timer, so both go through here.
-    pub(crate) fn vga_clock_usec(&self, machine_usec: u64) -> u64 {
-        match self.access_clock_for(DevSlot::VGA) {
-            wiring::AccessClock::Machine => machine_usec,
-            #[cfg(feature = "std")]
-            wiring::AccessClock::HostMicros(usec) => usec,
-        }
-    }
-
-    /// The clock an access to `slot` reads: the VGA's own external reading
-    /// under `sync=realtime`, and the machine's for everything else.
-    pub(crate) fn access_clock_for(&self, slot: DevSlot) -> wiring::AccessClock {
-        #[cfg(feature = "std")]
-        if slot == DevSlot::VGA {
-            if let Some(usec) = self.vga_realtime_usec() {
-                return wiring::AccessClock::HostMicros(usec);
-            }
-        }
-        let _ = slot;
-        wiring::AccessClock::Machine
-    }
-
     pub(crate) fn bind_pio(&mut self, slot: DevSlot, port: IoPort) -> Option<PioBinding<'_>> {
         let clock = self.access_clock_for(slot);
         let Self {

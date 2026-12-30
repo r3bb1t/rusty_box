@@ -66,7 +66,7 @@ pub use run::{
 pub use rusty_box_core::machine::{Machine, RunOutcome, SerialPort};
 mod scheduler;
 mod timers;
-pub use timers::DeviceTime;
+pub use timers::{DeviceTime, TimerInputError, TimerSource};
 
 const BOCHS_APIC_BUS_ID_MASK: u32 = 0xFF;
 
@@ -266,10 +266,9 @@ pub struct EmulatorConfig {
     /// Request pacing in an interactive host. The interpreter schedules a
     /// fixed virtual boundary and never sleeps in a device callback.
     pub sync_slowdown: bool,
-    /// Use explicit external deltas for PIT, ACPI PM and VGA (std).
-    /// Supply them between runs with [`Emulator::advance_realtime`].
-    /// The default follows virtual ticks.
-    pub sync_realtime: bool,
+    /// What advances the PIT, ACPI PM timer and VGA retrace.
+    /// Independent of the initial calendar and frontend pacing.
+    pub timer_source: TimerSource,
     /// SMP scheduling quantum — Bochs `cpu: quantum=N` (config.cc
     /// BXPN_SMP_QUANTUM): maximum instructions a CPU executes before control
     /// returns to the round-robin scheduler; also caps SMP trace length
@@ -288,7 +287,7 @@ pub struct EmulatorConfig {
     /// How the RTC is seeded at power-up — Bochs `clock: time0` (config.cc
     /// BXPN_CLOCK_TIME0). Defaults to 2026-01-01 UTC. Prefer
     /// [`Self::with_rtc_epoch`] to supply an explicit, replayable sample.
-    pub rtc_time0: crate::iodev::cmos::RtcInitTime,
+    pub rtc_epoch: crate::RtcEpoch,
     /// Which clock this machine's devices run on. See [`DeviceClock`].
     pub device_clock: DeviceClock,
     /// Whether port 0xE9 is a debug console — Bochs `port_e9_hack` (config.cc
@@ -316,7 +315,7 @@ pub enum DeviceClock {
 impl EmulatorConfig {
     /// Set CMOS power-on time without changing the virtual tick rate.
     pub const fn with_rtc_epoch(mut self, epoch: crate::RtcEpoch) -> Self {
-        self.rtc_time0 = crate::RtcInitTime::from_unix_seconds(epoch.unix_seconds() as i64);
+        self.rtc_epoch = epoch;
         self
     }
 }
@@ -331,10 +330,10 @@ impl Default for EmulatorConfig {
             pci_vga: false,
             cpu_params: BxParams::default(),
             sync_slowdown: false,
-            sync_realtime: false,
+            timer_source: TimerSource::Virtual,
             smp_quantum: 16,
             cpuid_freq: CpuidFreq::default(),
-            rtc_time0: crate::iodev::cmos::RtcInitTime::default(),
+            rtc_epoch: crate::RtcEpoch::DEFAULT,
             device_clock: DeviceClock::Ticks,
             port_e9_hack: crate::iodev::PortE9Hack::Off,
         }
@@ -560,7 +559,7 @@ pub struct Emulator<T: Instrumentation = (), E = SoftwareEngine> {
     /// clock this wheel does not run on.
     pub(crate) vga_vertical_timer_handle: Option<usize>,
     /// When the VGA's vertical timer next fires, in the clock the card keeps —
-    /// host microseconds under `clock: sync=realtime` (Bochs vgacore.cc
+    /// supplied microseconds under `clock: sync=realtime` (Bochs vgacore.cc
     /// `vsync_realtime`), emulated microseconds otherwise. `None` until the
     /// retrace timing gives an interval to wait out.
     pub(crate) vga_vertical_deadline_usec: Option<u64>,
@@ -1470,7 +1469,7 @@ impl<'a, T: Instrumentation, E: SliceEngine<T>> Emulator<T, E> {
             .init(&mut self.devices, &mut self.memory)?;
         // CMOS init installs defaults. Apply time0 once afterwards, before
         // reset or any firmware read. The seed has already been captured.
-        self.device_manager.cmos.set_time0(self.config.rtc_time0);
+        self.device_manager.cmos.set_time0(self.config.rtc_epoch);
         self.put_device_clocks_on_the_machine_clock();
 
         self.configure_pci_devices();
@@ -1840,11 +1839,9 @@ impl<'a, T: Instrumentation, E: SliceEngine<T>> Emulator<T, E> {
         let now = self.pc_system.time_ticks();
         self.device_manager.pit.init_icount_sync(now, rate);
         self.device_manager.vga.set_icount_sync(rate);
-        #[cfg(feature = "std")]
-        if self.config.sync_realtime {
+        if self.config.timer_source == TimerSource::External {
             self.device_manager.pit.enable_realtime_sync();
             self.device_manager.acpi.enable_realtime_sync();
-            self.device_manager.enable_vga_realtime_sync();
         }
     }
 

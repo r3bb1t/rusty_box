@@ -1,4 +1,4 @@
-//! Explicit elapsed-time inputs for PC devices in `sync_realtime` mode.
+//! Explicit elapsed-time inputs for PC devices in `TimerSource::External` mode.
 //! Reading a register never asks the OS for the time.
 
 #[derive(Clone, Copy, Debug)]

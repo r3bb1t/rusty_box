@@ -92,7 +92,7 @@ pub struct VirtConfig {
     pub counter: CounterRate,
     /// What the RTC reads at power-on, in seconds since the Unix epoch
     /// modulo 2^32. It stays there until the guest starts the RTC.
-    pub rtc_epoch_seconds: u64,
+    pub rtc_epoch: crate::RtcEpoch,
     /// Faults that stop the machine instead of reaching the guest.
     pub debug_stops: DebugStops,
     pub on_reset_request: OnResetRequest,
@@ -128,7 +128,7 @@ impl VirtConfig {
         ips: ClockHz::BOCHS_DEFAULT,
         cpu: CpuModel::CortexA57,
         counter: CounterRate::DEFAULT,
-        rtc_epoch_seconds: Self::DEFAULT_RTC_EPOCH,
+        rtc_epoch: crate::RtcEpoch::DEFAULT,
         debug_stops: DebugStops {
             on_undefined: false,
             on_bus_fault: false,
@@ -146,7 +146,7 @@ impl VirtConfig {
 
     /// Set PL031 power-on time without changing the virtual tick rate.
     pub const fn with_rtc_epoch(mut self, epoch: crate::RtcEpoch) -> Self {
-        self.rtc_epoch_seconds = epoch.unix_seconds() as u64;
+        self.rtc_epoch = epoch;
         self
     }
 }
@@ -1730,7 +1730,8 @@ fn assemble<S: GuestStorage, L: Levels, I: Instrumentation>(
         cpu,
         board: VirtBoard::new(
             storage,
-            config.rtc_epoch_seconds,
+            // The PL031 is a 32-bit wrapping counter, including before 1970.
+            u64::from(config.rtc_epoch.unix_seconds() as u32),
             plugs,
             &identity,
             BoardGic {

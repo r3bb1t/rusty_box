@@ -548,7 +548,6 @@ fn probe() -> i32 {
         pci_enabled: true,
         pci_vga: false,
         sync_slowdown: false,
-        sync_realtime: false,
         smp_quantum: 16,
         cpuid_freq: CpuidFreq::None,
         cpu_params: host_shared(topology),

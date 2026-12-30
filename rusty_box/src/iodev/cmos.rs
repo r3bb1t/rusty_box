@@ -96,7 +96,7 @@ fn bin_to_bcd(value: u8, is_binary: bool) -> u8 {
 // =============================================================================
 // Portable UTC time conversion (Bochs iodev/utctime.h)
 //
-// Ported verbatim from `utctime_ext`/`timeutc`: pure integer math, no
+// Based on `utctime_ext`/`timeutc` with integer arithmetic and no
 // per-year/per-day iteration, so it is O(1) regardless of how far `timeval`
 // or the broken-down fields are from a sane range. A guest-written date can
 // therefore neither stall the host in `update_clock`/`update_timeval` nor
@@ -167,8 +167,11 @@ fn utctime_ext(epoch: i64, t: &mut BrokenTime) -> bool {
     }
     eyear += 400 * (etmp / 146097);
     etmp %= 146097;
-    eyear += 100 * (etmp / 36524);
-    etmp %= 36524;
+    // The fourth century has one extra day. Keep it in December of
+    // the leap year instead of advancing to a fifth century.
+    let centuries = (etmp / 36524).min(3);
+    eyear += 100 * centuries;
+    etmp -= centuries * 36524;
     eyear += 4 * (etmp / 1461);
     etmp %= 1461;
     while (eyear % 4 != 0) && (etmp >= 365) {
@@ -346,32 +349,18 @@ pub struct BxCmosC {
     /// Matches Bochs cmos.cc `cmos_ext_mem_addr`.
     cmos_ext_mem_addr: u8,
     /// A captured input. Reinitialization never samples a clock.
-    time0: RtcInitTime,
+    time0: crate::RtcEpoch,
 }
 
-/// Signed power-on seconds for the PC calendar, including pre-1970 dates.
-/// Use [`crate::RtcEpoch`] for a timestamp shared with an Arm guest.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RtcInitTime(i64);
-
-impl RtcInitTime {
-    pub const fn from_unix_seconds(seconds: i64) -> Self {
-        Self(seconds)
-    }
-
-    /// Capture the PC's traditional local calendar before building a machine.
-    /// Save this value to replay without reading the host timezone again.
-    #[cfg(feature = "std")]
-    pub fn from_host_local() -> Result<Self, crate::RtcEpochError> {
-        let now = i64::from(crate::RtcEpoch::from_host()?.unix_seconds());
-        Ok(Self(now + local_utc_offset_seconds(now)))
-    }
-}
-
-impl Default for RtcInitTime {
-    fn default() -> Self {
-        Self(i64::from(crate::RtcEpoch::DEFAULT.unix_seconds()))
-    }
+/// Capture the traditional PC local calendar once before construction.
+/// Save the resulting epoch to replay without reading the timezone again.
+#[cfg(feature = "std")]
+pub fn host_local_epoch() -> Result<crate::RtcEpoch, crate::RtcEpochError> {
+    let now = crate::RtcEpoch::from_host()?.unix_seconds();
+    let local = now
+        .checked_add(local_utc_offset_seconds(now))
+        .ok_or(crate::RtcEpochError)?;
+    Ok(crate::RtcEpoch::from_unix_seconds(local))
 }
 
 /// Host UTC offset in seconds (local − UTC) for the current moment, so a
@@ -466,7 +455,7 @@ impl BxCmosC {
             irq8_pending: false,
             irq8_lower_pending: false,
             cmos_ext_mem_addr: 0x80,
-            time0: RtcInitTime::default(),
+            time0: crate::RtcEpoch::default(),
         };
         cmos.init_defaults();
         cmos
@@ -475,9 +464,9 @@ impl BxCmosC {
     /// Set the RTC power-up time source and re-seed the clock registers. Bochs
     /// applies `clock: time0` once at init; the emulator applies it from
     /// EmulatorConfig before the machine runs.
-    pub(crate) fn set_time0(&mut self, mode: RtcInitTime) {
+    pub(crate) fn set_time0(&mut self, mode: crate::RtcEpoch) {
         self.time0 = mode;
-        self.timeval = mode.0;
+        self.timeval = mode.unix_seconds();
         self.update_clock();
     }
 
@@ -506,7 +495,7 @@ impl BxCmosC {
         self.ram[REG_EQUIPMENT as usize] = 0x06;
 
         // Retain the supplied seed across initialization.
-        self.timeval = self.time0.0;
+        self.timeval = self.time0.unix_seconds();
         self.update_clock();
         // Century and weekday are computed by update_clock() from timeval
 
@@ -631,7 +620,9 @@ impl BxCmosC {
             return false;
         }
 
-        self.timeval += 1;
+        // A restored signed timestamp can be at either numeric limit.
+        // Keep the guest-visible copy unchanged until the UIP callback.
+        self.timeval = self.calendar_seconds(i128::from(self.timeval) + 1);
 
         // Don't update the CMOS user copy of time/date in SET mode.
         if self.ram[REG_STAT_B as usize] & 0x80 != 0 {
@@ -690,34 +681,34 @@ impl BxCmosC {
         }
     }
 
-    /// Update CMOS date/time registers from internal timeval
-    /// (Bochs cmos.cc update_clock)
-    fn update_clock(&mut self) {
+    fn calendar_seconds(&self, seconds: i128) -> i64 {
         let is_binary = (self.ram[REG_STAT_B as usize] & 0x04) != 0;
-        let is_24hour = (self.ram[REG_STAT_B as usize] & 0x02) != 0;
 
         // Bochs cmos.cc update_clock: clamp timeval into the representable
         // range before decoding it, wrapping like a simple overflow — years
-        // 0000..=9999 in BCD mode, 0000..=25599 in binary mode. Each wrap
-        // subtracts or adds one range width. A timeval that `update_timeval`
-        // derives from guest-written registers lies within two widths of the
-        // range (the register bytes cap the year near 25,800), so each loop
-        // runs at most twice, and the decode that follows is O(1)
-        // (`utctime_ext`).
-        const MINTVALSET: i64 = -62_167_219_200; // year 0000-01-01
-        const MAXTVALSET_BCD: i64 = 253_402_300_799; // year 9999-12-31 23:59:59
-        const MAXTVALSET_BIN: i64 = 745_690_751_999; // year 25599-12-31 23:59:59
+        // 0000..=9999 in BCD mode, 0000..=25599 in binary mode. Wide
+        // arithmetic wraps even extreme signed seconds in constant time.
+        const MINTVALSET: i128 = -62_167_219_200; // year 0000-01-01
+        const MAXTVALSET_BCD: i128 = 253_402_300_799; // year 9999-12-31 23:59:59
+        const MAXTVALSET_BIN: i128 = 745_690_751_999; // year 25599-12-31 23:59:59
         let maxtvalset = if is_binary {
             MAXTVALSET_BIN
         } else {
             MAXTVALSET_BCD
         };
-        while self.timeval > maxtvalset {
-            self.timeval -= maxtvalset - MINTVALSET + 1;
+        if (MINTVALSET..=maxtvalset).contains(&seconds) {
+            return seconds as i64;
         }
-        while self.timeval < MINTVALSET {
-            self.timeval += maxtvalset - MINTVALSET + 1;
-        }
+        let width = maxtvalset - MINTVALSET + 1;
+        (MINTVALSET + (seconds - MINTVALSET).rem_euclid(width)) as i64
+    }
+
+    /// Update CMOS date/time registers from internal timeval
+    /// (Bochs cmos.cc update_clock)
+    fn update_clock(&mut self) {
+        let is_binary = (self.ram[REG_STAT_B as usize] & 0x04) != 0;
+        let is_24hour = (self.ram[REG_STAT_B as usize] & 0x02) != 0;
+        self.timeval = self.calendar_seconds(i128::from(self.timeval));
 
         // Bochs cmos.cc update_clock: `time_calendar = utctime(&s.timeval);`
         let mut bt = BrokenTime::default();
@@ -760,11 +751,10 @@ impl BxCmosC {
         // update month (0..11 -> 1..12)
         self.ram[REG_MONTH as usize] = bin_to_bcd((bt.mon + 1) as u8, is_binary);
 
-        // update year
-        self.ram[REG_YEAR as usize] = bin_to_bcd((bt.year % 100) as u8, is_binary);
-
-        // update century
-        self.ram[REG_CENTURY as usize] = bin_to_bcd((bt.year / 100 + 19) as u8, is_binary);
+        // Split the calendar year, since years relative to 1900 can be negative.
+        let year = bt.year + 1900;
+        self.ram[REG_YEAR as usize] = bin_to_bcd((year % 100) as u8, is_binary);
+        self.ram[REG_CENTURY as usize] = bin_to_bcd((year / 100) as u8, is_binary);
 
         // Bochs cmos.cc update_clock: some BIOSes also use reg 0x37 for the
         // century byte (critical for WinXP per Bochs comment) — mirror it.
@@ -1777,16 +1767,45 @@ mod tests {
         const MINTVALSET: i64 = -62_167_219_200;
         const MAXTVALSET_BCD: i64 = 253_402_300_799;
 
-        // A value ~317,000 years out: the clamp wraps it back into range in
-        // a few dozen iterations and utctime_ext decodes it in O(1), so this
-        // returns promptly.
-        cmos.timeval = 10_000_000_000_000; // ~317,000 years past epoch
-        cmos.update_clock();
-        assert!((MINTVALSET..=MAXTVALSET_BCD).contains(&cmos.timeval));
+        for seconds in [i64::MIN, i64::MAX, MINTVALSET - 1, MAXTVALSET_BCD + 1] {
+            cmos.set_time0(crate::RtcEpoch::from_unix_seconds(seconds));
+            assert!((MINTVALSET..=MAXTVALSET_BCD).contains(&cmos.timeval));
+            let wrapped = cmos.timeval;
+            cmos.update_timeval();
+            assert_eq!(cmos.timeval, wrapped);
+        }
+    }
 
-        cmos.timeval = -10_000_000_000_000;
-        cmos.update_clock();
-        assert!((MINTVALSET..=MAXTVALSET_BCD).contains(&cmos.timeval));
+    #[test]
+    fn rtc_crosses_the_last_second_of_a_four_century_cycle() {
+        let mut cmos = BxCmosC::new();
+        cmos.set_time0(crate::RtcEpoch::from_unix_seconds(978_307_199));
+        assert_eq!(cmos.ram[REG_MONTH as usize], 0x12);
+        assert_eq!(cmos.ram[REG_MONTH_DAY as usize], 0x31);
+        assert_eq!(cmos.ram[REG_YEAR as usize], 0x00);
+        assert!(cmos.one_second_timer());
+        cmos.uip_timer();
+        assert_eq!(cmos.ram[REG_YEAR as usize], 0x01);
+        assert_eq!(cmos.ram[REG_MONTH_DAY as usize], 0x01);
+
+        cmos.timeval = i64::MAX;
+        assert!(cmos.one_second_timer());
+        cmos.uip_timer();
+        assert!((-62_167_219_200..=253_402_300_799).contains(&cmos.timeval));
+    }
+
+    #[test]
+    fn signed_epoch_preserves_the_full_cmos_year() {
+        let mut cmos = BxCmosC::new();
+        for (seconds, century, year) in [
+            (-2_208_988_801, 0x18, 0x99),
+            (-1, 0x19, 0x69),
+            (4_294_967_296, 0x21, 0x06),
+        ] {
+            cmos.set_time0(crate::RtcEpoch::from_unix_seconds(seconds));
+            assert_eq!(cmos.ram[REG_CENTURY as usize], century);
+            assert_eq!(cmos.ram[REG_YEAR as usize], year);
+        }
     }
 
     // =========================================================================
@@ -2048,7 +2067,7 @@ mod tests {
     #[test]
     fn captured_epoch_is_reused_on_init() {
         let mut cmos = BxCmosC::new();
-        let seed = RtcInitTime::from_unix_seconds(1_000_000_000);
+        let seed = crate::RtcEpoch::from_unix_seconds(1_000_000_000);
         cmos.set_time0(seed);
         cmos.one_second_timer();
         cmos.init();
@@ -2059,9 +2078,9 @@ mod tests {
     #[test]
     fn local_sample_is_a_value_not_a_clock() {
         let mut cmos = BxCmosC::new();
-        let seed = RtcInitTime::from_host_local().unwrap();
+        let seed = host_local_epoch().unwrap();
         cmos.set_time0(seed);
-        assert_eq!(cmos.timeval, seed.0);
+        assert_eq!(cmos.timeval, seed.unix_seconds());
     }
 
     // =========================================================================

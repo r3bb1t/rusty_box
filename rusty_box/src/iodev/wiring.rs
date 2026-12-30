@@ -42,11 +42,8 @@ pub(crate) fn with_device_ctx<R>(
 pub(crate) enum AccessClock {
     /// The machine's: emulated time at the access.
     Machine,
-    /// Host time, for a device on `clock: sync=realtime` — Bochs
-    /// `bx_virt_timer.time_usec(true)` — as a reading in microseconds. A
-    /// build without `std` has no host clock to read.
-    #[cfg(feature = "std")]
-    HostMicros(u64),
+    /// Elapsed microseconds supplied by the embedding application.
+    SuppliedMicros(u64),
 }
 
 /// [`with_device_ctx`] for a device that may keep its own clock: the
@@ -63,8 +60,7 @@ pub(crate) fn with_device_ctx_on<R>(
 ) -> R {
     let clock = match clock {
         AccessClock::Machine => pc_system.clock_at(now_ticks),
-        #[cfg(feature = "std")]
-        AccessClock::HostMicros(usec) => pc_system.clock_reading_micros(usec),
+        AccessClock::SuppliedMicros(usec) => pc_system.clock_reading_micros(usec),
     };
     let mut timers = WheelTimerService {
         pc_system,

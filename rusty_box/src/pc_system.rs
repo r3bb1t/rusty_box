@@ -749,10 +749,7 @@ impl BxPcSystemC {
     }
 
     /// A clock at the machine's rate that reads `usec` microseconds — how a
-    /// device on host time is handed its reading in the shape every device
-    /// reads a clock in. Rounded up to the tick, so it reads back as exactly
-    /// `usec`.
-    #[cfg(feature = "std")]
+    /// device on supplied time receives a reading rounded up to a tick.
     pub(crate) fn clock_reading_micros(&self, usec: u64) -> VmClock {
         let rate = self.rate();
         VmClock::new(
