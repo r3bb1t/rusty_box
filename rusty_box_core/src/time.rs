@@ -36,6 +36,63 @@ const NANOS_PER_SECOND: u128 = 1_000_000_000;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TimeOverflow;
 
+/// Power-on UTC for a guest real-time clock. A value is an input to a run,
+/// independent of the tick rate. Copy it to replay a boot on either board.
+/// The portable range is the PL031's unsigned 32-bit Unix seconds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RtcEpoch(u32);
+
+/// The requested time cannot be represented by both boards without wrapping.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RtcEpochError;
+
+impl core::fmt::Display for RtcEpochError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("RTC start must be between 0 and 4294967295 Unix seconds")
+    }
+}
+
+impl core::error::Error for RtcEpochError {}
+
+impl RtcEpoch {
+    /// 2026-01-01 00:00:00 UTC, the same on every host.
+    pub const DEFAULT: Self = Self(1_767_225_600);
+
+    pub const fn from_unix_seconds(seconds: u32) -> Self {
+        Self(seconds)
+    }
+
+    /// Elapsed since 1970-01-01 UTC. Both RTCs have whole-second resolution.
+    pub const fn from_duration(
+        since_unix_epoch: core::time::Duration,
+    ) -> Result<Self, RtcEpochError> {
+        let seconds = since_unix_epoch.as_secs();
+        if seconds > u32::MAX as u64 {
+            return Err(RtcEpochError);
+        }
+        Ok(Self(seconds as u32))
+    }
+
+    /// Sample host UTC once. Save the result to reproduce this external input.
+    #[cfg(feature = "std")]
+    pub fn from_host() -> Result<Self, RtcEpochError> {
+        let elapsed = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|_| RtcEpochError)?;
+        Self::from_duration(elapsed)
+    }
+
+    pub const fn unix_seconds(self) -> u32 {
+        self.0
+    }
+}
+
+impl Default for RtcEpoch {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
 /// Ticks per second of an emulated clock — Bochs `bx_pc_system.m_ips`.
 ///
 /// Non-zero by construction because every conversion here divides by it. That
@@ -437,6 +494,26 @@ const fn narrow(value: u128) -> Result<u64, TimeOverflow> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rtc_seconds_truncate_subseconds_and_reject_wraparound() {
+        use core::time::Duration;
+
+        assert_eq!(RtcEpoch::default().unix_seconds(), 1_767_225_600);
+        assert_eq!(
+            RtcEpoch::from_duration(Duration::new(0, 999_999_999)),
+            Ok(RtcEpoch::from_unix_seconds(0))
+        );
+        let last = u64::from(u32::MAX);
+        assert_eq!(
+            RtcEpoch::from_duration(Duration::from_secs(last)),
+            Ok(RtcEpoch::from_unix_seconds(u32::MAX))
+        );
+        assert_eq!(
+            RtcEpoch::from_duration(Duration::from_secs(last + 1)),
+            Err(RtcEpochError)
+        );
+    }
 
     /// The rates a machine actually runs at, plus the awkward ones: a rate that
     /// does not divide a second evenly is where a conversion routed through

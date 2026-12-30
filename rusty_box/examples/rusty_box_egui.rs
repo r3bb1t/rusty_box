@@ -262,6 +262,7 @@ fn run_emulator(
     }
 
     let mut emu = builder.build()?;
+    emu.mirror_console_to_stdout();
 
     emu.set_stop_flag({
         let d = shared.lock().unwrap();

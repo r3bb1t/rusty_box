@@ -862,9 +862,9 @@ pub struct BxPitC {
     /// equivalent of Bochs pit.cc periodic()'s
     /// `USEC_TO_TICKS(total_usec) - total_ticks` derivation.
     pit_usec_accumulator: u128,
-    /// Last host timestamp for Bochs-style realtime PIT synchronization.
+    /// True when only explicit external deltas advance the counters.
     #[cfg(feature = "std")]
-    realtime_last: Option<std::time::Instant>,
+    external_time: bool,
 }
 
 impl Default for BxPitC {
@@ -907,7 +907,7 @@ impl BxPitC {
             usec_remainder: 0,
             pit_usec_accumulator: 0,
             #[cfg(feature = "std")]
-            realtime_last: None,
+            external_time: false,
         };
         pit.init();
         pit
@@ -937,10 +937,6 @@ impl BxPitC {
         self.icount_at_last_sync = 0;
         self.usec_remainder = 0;
         self.pit_usec_accumulator = 0;
-        #[cfg(feature = "std")]
-        if self.realtime_last.is_some() {
-            self.realtime_last = Some(std::time::Instant::now());
-        }
     }
 
     /// Guest reset — Bochs pit.cc bx_pit_c::reset delegates to pit82c54.cc
@@ -973,10 +969,10 @@ impl BxPitC {
         self.icount_at_last_sync = icount;
     }
 
-    /// Enable Bochs-style realtime synchronization for wall-clock PIT users.
+    /// Advance only on explicit elapsed-time inputs.
     #[cfg(feature = "std")]
     pub fn enable_realtime_sync(&mut self) {
-        self.realtime_last = Some(std::time::Instant::now());
+        self.external_time = true;
         self.usec_remainder = 0;
         self.pit_usec_accumulator = 0;
     }
@@ -1053,40 +1049,9 @@ impl BxPitC {
     }
 
     #[cfg(feature = "std")]
-    fn sync_to_realtime(&mut self) {
-        let Some(last) = self.realtime_last else {
-            return;
-        };
-        let now = std::time::Instant::now();
-        let elapsed = now.saturating_duration_since(last).as_micros() as u64;
-        if elapsed == 0 {
-            return;
-        }
-        self.realtime_last = Some(now);
-        self.advance_by_usec(elapsed);
-    }
-
-    /// Remaining host-time prediction for a realtime PIT owner deadline.
-    ///
-    /// A PC-system callback may arrive at its virtual prediction before the
-    /// wall clock reached the corresponding PIT event. In that case the
-    /// dispatcher rearms this delay and does not mutate PIT state.
-    pub(crate) fn host_remaining_usec(&self) -> Option<u64> {
-        #[cfg(feature = "std")]
-        {
-            let last = self.realtime_last?;
-            let elapsed = std::time::Instant::now()
-                .saturating_duration_since(last)
-                .as_micros()
-                .min(u128::from(u64::MAX)) as u64;
-            return self
-                .next_event_usec()
-                .map(|deadline| deadline.saturating_sub(elapsed));
-        }
-
-        #[cfg(not(feature = "std"))]
-        {
-            None
+    pub(crate) fn advance_realtime(&mut self, usec: u32) {
+        if self.external_time {
+            self.advance_by_usec(u64::from(usec));
         }
     }
 
@@ -1108,8 +1073,7 @@ impl BxPitC {
     /// pit_usec_accumulator, not a per-sync fractional carry.
     pub fn sync_to_icount(&mut self, clock: VmClock) {
         #[cfg(feature = "std")]
-        if self.realtime_last.is_some() {
-            self.sync_to_realtime();
+        if self.external_time {
             self.icount_at_last_sync = clock.now().ticks();
             self.usec_remainder = 0;
             return;
@@ -1143,8 +1107,7 @@ impl BxPitC {
     /// relative conversion that could lose fractional microseconds.
     pub(crate) fn sync_to_system_ticks(&mut self, clock: VmClock) {
         #[cfg(feature = "std")]
-        if self.realtime_last.is_some() {
-            self.sync_to_realtime();
+        if self.external_time {
             return;
         }
 
@@ -1160,19 +1123,6 @@ impl BxPitC {
     /// system or PIC. The dispatcher consumes the IRQ replay data and arms
     /// `rearm_usec` as the next absolute owner deadline.
     pub(crate) fn timer_callback(&mut self, clock: VmClock) -> PitTimerCallback {
-        #[cfg(feature = "std")]
-        if self.realtime_last.is_some() {
-            if let Some(remaining) = self.host_remaining_usec() {
-                if remaining > 0 {
-                    return PitTimerCallback {
-                        irq0_transitions: 0,
-                        irq0_level: self.counters[0].output,
-                        rearm_usec: Some(remaining),
-                    };
-                }
-            }
-        }
-
         self.sync_to_system_ticks(clock);
         let (irq0_transitions, irq0_level) = self.drain_irq0_events();
         PitTimerCallback {
@@ -1493,7 +1443,7 @@ impl crate::snapshot::SnapshotSection for BxPitC {
     }
 
     /// Stream all mutable PIT counter and phase state.  Registered handlers,
-    /// host-time anchors, and the configured instruction rate remain live.
+    /// clock selection, and the configured instruction rate remain live.
     fn save<W: SnapWrite>(&self, writer: &mut W) -> SnapResult<()> {
         validate_pit_phase(self.ips, self.usec_remainder, self.pit_usec_accumulator)?;
         writer.write_u32(SNAPSHOT_SECTION_VERSION)?;
@@ -1511,7 +1461,7 @@ impl crate::snapshot::SnapshotSection for BxPitC {
         writer.write_u64(self.total_usec)?;
         writer.write_bytes(&self.usec_remainder.to_le_bytes())?;
         writer.write_bytes(&self.pit_usec_accumulator.to_le_bytes())?;
-        writer.write_bool(self.realtime_last.is_some())
+        writer.write_bool(self.external_time)
     }
 
     /// Restore mutable PIT state without touching its callback topology or
@@ -1542,7 +1492,7 @@ impl crate::snapshot::SnapshotSection for BxPitC {
         reader.read_bytes(&mut pit_usec_accumulator)?;
         let pit_usec_accumulator = u128::from_le_bytes(pit_usec_accumulator);
         let realtime_sync = reader.read_bool()?;
-        if realtime_sync != self.realtime_last.is_some() {
+        if realtime_sync != self.external_time {
             return Err(pit_snapshot_invalid(
                 "PIT realtime configuration does not match",
             ));
@@ -1566,13 +1516,10 @@ impl crate::snapshot::SnapshotSection for BxPitC {
 
 #[cfg(feature = "std")]
 impl BxPitC {
-    /// Re-anchor host-only realtime state and report the final IRQ0 level
+    /// Report the final IRQ0 level
     /// after every section is restored.  The PC-system deadline already holds
     /// the exact PIT phase, so this deliberately neither arms nor replays it.
     pub(crate) fn post_restore_snapshot_v3(&mut self) -> PitSnapshotRestoreState {
-        if self.realtime_last.is_some() {
-            self.realtime_last = Some(std::time::Instant::now());
-        }
         let [counter0, _, _] = &self.counters;
         PitSnapshotRestoreState {
             timer_handle: self.timer_handle,
@@ -2245,31 +2192,26 @@ mod tests {
         pit.enable_realtime_sync();
 
         let before = pit.total_ticks;
-        std::thread::sleep(std::time::Duration::from_millis(10));
+        pit.advance_realtime(10_000);
         let _ = pit.read(PIT_COUNTER0, 1, clock_at(1_000));
 
         assert!(
             pit.total_ticks > before,
-            "PIT should advance from host realtime even when icount is unchanged"
+            "PIT should consume explicit elapsed time even when icount is unchanged"
         );
     }
 
     #[cfg(feature = "std")]
     #[test]
-    fn realtime_sync_preserves_baseline_when_elapsed_truncates_to_zero() {
+    fn realtime_does_not_advance_without_input() {
         let mut pit = BxPitC::new();
         pit.enable_realtime_sync();
-
-        let baseline = std::time::Instant::now() + std::time::Duration::from_millis(1);
-        pit.realtime_last = Some(baseline);
-
-        pit.sync_to_realtime();
-        assert_eq!(
-            pit.realtime_last,
-            Some(baseline),
-            "zero-elapsed realtime polling must not discard the sub-microsecond baseline"
-        );
+        pit.advance_realtime(7);
+        pit.sync_to_icount(clock_at(50_000_000));
+        pit.sync_to_system_ticks(clock_at(100_000_000));
+        assert_eq!(pit.time_usec(), 7);
     }
+
     #[test]
     fn pit_port_access_after_timer_span_does_not_freeze_the_clock() {
         // Bochs pit.cc keeps ONE time cursor (s.last_usec): the timer callback

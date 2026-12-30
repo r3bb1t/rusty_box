@@ -1317,8 +1317,8 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         self.cr2 = laddr.get();
         let error_code = fault | ((user as u32) << 2) | ((is_write as u32) << 1);
         // Diagnostic tripwire: a write fault in the guest's low 64 KiB is
-        // never part of a healthy Linux boot (vm.mmap_min_addr). Gated on the
-        // RUSTY_BOX_PF_DIAG env var — no-op otherwise. See cpu/pf_diag.rs.
+        // never part of a healthy Linux boot (vm.mmap_min_addr). Gated on
+        // a configured report path. See cpu/pf_diag.rs.
         #[cfg(feature = "std")]
         if is_write && laddr.get() < 0x1_0000 {
             self.null_write_fault_diag(laddr, error_code, user);

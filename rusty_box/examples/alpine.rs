@@ -338,6 +338,7 @@ fn run_alpine() -> Result<()> {
     }
 
     let mut emu = builder.build()?;
+    emu.mirror_console_to_stdout();
 
     // =========================================================================
     // Show boot state

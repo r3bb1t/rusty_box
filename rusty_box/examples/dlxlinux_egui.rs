@@ -191,6 +191,7 @@ fn run_emulator(
         builder = builder.vga_bios(vga_data);
     }
     let mut emu = builder.build()?;
+    emu.mirror_console_to_stdout();
 
     // Wire the shared stop_flag so the GUI reset button can interrupt run_interactive
     emu.set_stop_flag({

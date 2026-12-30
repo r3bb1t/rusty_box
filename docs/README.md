@@ -123,6 +123,33 @@ change the budget to two instructions. The guest adds twice and returns `45`.
 | Custom storage | `IndirectRam` for data callbacks | `PhysBus` for a custom physical bus |
 | A kernel or firmware | [PC builder](automation.md) | [virt builder](aarch64-automation.md) |
 
+## Set guest time before boot
+
+The PC and Arm virt calendars both start at **2026-01-01 00:00:00 UTC** by
+default. Choose a different starting value before building a full machine.
+Both crates export the same `RtcEpoch` type.
+
+| Starting value | Rust expression |
+| --- | --- |
+| Current UTC, sampled once with `std` | `RtcEpoch::from_host()?` |
+| Time since 1970-01-01 UTC | `RtcEpoch::from_duration(duration)?` |
+| Saved Unix seconds | `RtcEpoch::from_unix_seconds(seconds)` |
+
+```rust
+let epoch = rusty_box::RtcEpoch::from_host()?;
+let pc = rusty_box::EmulatorConfig::default().with_rtc_epoch(epoch);
+let arm = rusty_box_aarch64::VirtConfig::default().with_rtc_epoch(epoch);
+```
+
+Pass the chosen config to its `MachineBuilder::new`. Save `epoch.unix_seconds()`
+to repeat a boot. Both calendars use whole seconds. A duration drops its fractional
+part and returns an error above `u32::MAX` seconds, the Arm PL031 limit.
+
+The interpreters advance time in guest ticks. Pausing the host adds no ticks.
+For replay, supply the same images, configuration, budgets and external inputs
+at the same guest boundaries. Live input, hooks and mutable disk contents are
+the caller's responsibility. The Windows hypervisor has its own timing model.
+
 ## Local API reference
 
 From the repository root, build both crates' documentation.

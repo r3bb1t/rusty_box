@@ -180,16 +180,8 @@ pub struct BxAcpiCtrl {
     /// PCI configuration space (256 bytes)
     pub pci_conf: [u8; PCI_CONF_SIZE],
 
-    /// The PM clock on host time, when the machine runs `clock:
-    /// sync=realtime`; `None` when the PM clock is the machine's own emulated
-    /// clock.
-    ///
-    /// The PM timer keeps no count of its own. Bochs acpi.cc `get_pmtmr`
-    /// reads `bx_virt_timer.time_usec(is_realtime)` at every access, and so
-    /// does [`Self::live_time_usec`]: the machine clock a caller hands in, or
-    /// this clock's reading. Set once, when the machine's clocks are brought
-    /// up, and moved only by a snapshot restore — a reset leaves it alone, as
-    /// Bochs acpi.cc `reset` leaves the timer.
+    /// Elapsed time supplied by the caller when external timing is enabled.
+    /// A hardware reset leaves the reading alone.
     #[cfg(feature = "std")]
     realtime: Option<RealtimeClock>,
 
@@ -473,7 +465,7 @@ impl crate::snapshot::SnapshotSection for BxAcpiCtrl {
         writer.write_bytes(&self.smbus.data)?;
         writer.write_bytes(&self.pci_conf)?;
         // An emulated PM clock is the machine clock, which the PC-system
-        // section carries. A realtime one is host time, which no other section
+        // section carries. An external one is supplied time, which no other section
         // has, so its reading at the save travels here.
         writer.write_bool(self.realtime.is_some())?;
         if let Some(usec) = self.realtime_usec() {
@@ -770,16 +762,18 @@ impl BxAcpiCtrl {
         }
     }
 
-    /// Run the PM clock on host time from zero — Bochs `clock:
-    /// sync=realtime`, which acpi.cc `init` reads into `is_realtime`.
-    ///
-    /// The machine calls this while bringing its clocks up; without it the PM
-    /// clock is the machine's emulated clock. A clock already on host time is
-    /// left where it stands, because only a snapshot restore moves it.
+    /// Start an external clock at zero, preserving any previous reading.
     #[cfg(feature = "std")]
     pub fn enable_realtime_sync(&mut self) {
         self.realtime
             .get_or_insert_with(|| RealtimeClock::reading(0));
+    }
+
+    #[cfg(feature = "std")]
+    pub(crate) fn advance_realtime(&mut self, usec: u32) {
+        if let Some(clock) = &mut self.realtime {
+            clock.advance(usec);
+        }
     }
 
     // ─── PM Timer ────────────────────────────────────────────────────────
@@ -791,8 +785,7 @@ impl BxAcpiCtrl {
     }
 
     /// The PM clock, in microseconds — Bochs acpi.cc
-    /// `bx_virt_timer.time_usec(is_realtime)`: host time since the realtime
-    /// anchor under `sync=realtime`, otherwise the machine clock `clock` reads.
+    /// `bx_virt_timer.time_usec(is_realtime)`: supplied time under `sync=realtime`, otherwise the machine clock `clock` reads.
     #[inline]
     fn live_time_usec(&self, clock: VmClock) -> u64 {
         #[cfg(feature = "std")]
@@ -896,7 +889,7 @@ impl BxAcpiCtrl {
     /// Service the ACPI PM-overflow timer owner and return a rearm delay.
     ///
     /// A realtime pc-system deadline is only a prediction. If its callback is
-    /// early relative to the freshly sampled host clock, leave PM overflow
+    /// early relative to the supplied clock, leave PM overflow
     /// state unchanged and return the newly predicted remaining delay.
     pub(crate) fn overflow_timer(&mut self, clock: VmClock) -> Option<u64> {
         #[cfg(feature = "std")]
@@ -1802,7 +1795,7 @@ mod tests {
 
         let rearmed = acpi
             .overflow_timer(clock_at_usec(0))
-            .expect("early callback should rearm from host time");
+            .expect("early callback should rearm from supplied time");
         assert!(rearmed > 0);
         assert!(rearmed <= predicted);
         assert_eq!(acpi.tmr_overflow_time, overflow_time);
@@ -1820,12 +1813,12 @@ mod tests {
 
         let pm_addr = pm_port(&acpi, 0x08);
         let before = acpi.read(pm_addr, 4, clock_at_usec(1_000));
-        std::thread::sleep(std::time::Duration::from_millis(10));
+        acpi.advance_realtime(10_000);
         let after = acpi.read(pm_addr, 4, clock_at_usec(1_000));
 
         assert!(
             after > before,
-            "ACPI PM timer should advance from host realtime even when the machine clock is still"
+            "ACPI PM timer should consume explicit elapsed time even when the machine clock is still"
         );
     }
 
@@ -1841,7 +1834,7 @@ mod tests {
         acpi.enable_realtime_sync();
         let pm_timer = pm_port(&acpi, 0x08);
 
-        std::thread::sleep(std::time::Duration::from_millis(20));
+        acpi.advance_realtime(20_000);
         let before = acpi.read(pm_timer, 4, clock_at_usec(0));
         acpi.reset();
         let after = acpi.read(pm_timer, 4, clock_at_usec(0));
@@ -1862,7 +1855,7 @@ mod tests {
         acpi.enable_realtime_sync();
         let pm_timer = pm_port(&acpi, 0x08);
 
-        std::thread::sleep(std::time::Duration::from_millis(20));
+        acpi.advance_realtime(20_000);
         let before = acpi.read(pm_timer, 4, clock_at_usec(0));
         acpi.enable_realtime_sync();
         let after = acpi.read(pm_timer, 4, clock_at_usec(0));

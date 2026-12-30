@@ -325,6 +325,7 @@ fn run_alpine() -> Result<()> {
         println!("  Boot: direct kernel (EIP={:#010x})", emu.cpu().rip());
     }
 
+    emu.mirror_console_to_stdout();
     println!(
         "Starting Alpine Linux (max {} instructions)...\n",
         max_instructions

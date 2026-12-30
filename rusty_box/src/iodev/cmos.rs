@@ -344,29 +344,32 @@ pub struct BxCmosC {
     /// Bit 7 is forced on so addresses 0x80-0xFF are accessible.
     /// Matches Bochs cmos.cc `cmos_ext_mem_addr`.
     cmos_ext_mem_addr: u8,
-    /// How `timeval` is seeded at power-up — Bochs `clock: time0` (config.cc
-    /// BXPN_CLOCK_TIME0). Defaults to Utc here so direct construction is
-    /// deterministic; the emulator applies EmulatorConfig.rtc_time0 (default
-    /// Local, matching Bochs) via `set_time0` before the machine runs.
+    /// A captured input. Reinitialization never samples a clock.
     time0: RtcInitTime,
 }
 
-/// How the RTC clock is seeded at power-up — Bochs `clock: time0` (config.cc
-/// BXPN_CLOCK_TIME0). Bochs's default is `local`.
+/// Signed power-on seconds for the PC calendar, including pre-1970 dates.
+/// Use [`crate::RtcEpoch`] for a timestamp shared with an Arm guest.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RtcInitTime {
-    /// Host local wall-clock time (Bochs `time0: local`, the Bochs default).
-    Local,
-    /// Host UTC (Bochs `time0: utc`).
-    Utc,
-    /// A fixed Unix timestamp — deterministic boots (Bochs `time0: <n>`).
-    Fixed(i64),
+pub struct RtcInitTime(i64);
+
+impl RtcInitTime {
+    pub const fn from_unix_seconds(seconds: i64) -> Self {
+        Self(seconds)
+    }
+
+    /// Capture the PC's traditional local calendar before building a machine.
+    /// Save this value to replay without reading the host timezone again.
+    #[cfg(feature = "std")]
+    pub fn from_host_local() -> Result<Self, crate::RtcEpochError> {
+        let now = i64::from(crate::RtcEpoch::from_host()?.unix_seconds());
+        Ok(Self(now + local_utc_offset_seconds(now)))
+    }
 }
 
 impl Default for RtcInitTime {
     fn default() -> Self {
-        // Bochs config.cc default is BX_CLOCK_TIME0_LOCAL.
-        RtcInitTime::Local
+        Self(i64::from(crate::RtcEpoch::DEFAULT.unix_seconds()))
     }
 }
 
@@ -375,7 +378,7 @@ impl Default for RtcInitTime {
 /// registers — matching Bochs `timeutc(localtime(time(NULL)))`. Any platform
 /// error falls back to 0 (UTC), so this can never break RTC init or a boot.
 #[cfg(all(feature = "std", windows))]
-fn local_utc_offset_seconds() -> i64 {
+fn local_utc_offset_seconds(_: i64) -> i64 {
     #[repr(C)]
     struct WinSystemTime {
         _fields: [u16; 8],
@@ -414,12 +417,8 @@ fn local_utc_offset_seconds() -> i64 {
 }
 
 #[cfg(all(feature = "std", unix))]
-fn local_utc_offset_seconds() -> i64 {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as libc::time_t)
-        .unwrap_or(0);
+fn local_utc_offset_seconds(seconds: i64) -> i64 {
+    let now = seconds as libc::time_t;
     let mut tm: libc::tm = unsafe { core::mem::zeroed() };
     // SAFETY: localtime_r fills `tm` from a valid time_t; the returned pointer
     // is only checked for null (failure).
@@ -432,7 +431,7 @@ fn local_utc_offset_seconds() -> i64 {
 }
 
 #[cfg(all(feature = "std", not(any(windows, unix))))]
-fn local_utc_offset_seconds() -> i64 {
+fn local_utc_offset_seconds(_: i64) -> i64 {
     0
 }
 
@@ -465,41 +464,10 @@ impl BxCmosC {
             irq8_pending: false,
             irq8_lower_pending: false,
             cmos_ext_mem_addr: 0x80,
-            time0: RtcInitTime::Utc,
+            time0: RtcInitTime::default(),
         };
         cmos.init_defaults();
         cmos
-    }
-
-    /// Seed `timeval` from the configured `time0` source (Bochs cmos.cc init()).
-    fn seed_timeval(&mut self) {
-        // 2025-01-01 00:00:00 UTC fallback when the host clock is unavailable.
-        const FALLBACK: i64 = 1_735_732_800;
-        #[cfg(feature = "std")]
-        {
-            use std::time::{SystemTime, UNIX_EPOCH};
-            let now = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_secs() as i64)
-                .unwrap_or(FALLBACK);
-            self.timeval = match self.time0 {
-                // Bochs time0=utc: s.timeval = time(NULL).
-                RtcInitTime::Utc => now,
-                // Bochs time0=local (default): s.timeval = timeutc(localtime(now))
-                // = now + host UTC offset, so the RTC displays local wall-clock.
-                RtcInitTime::Local => now.saturating_add(local_utc_offset_seconds()),
-                // Bochs time0=<n>: a fixed timestamp (deterministic boots).
-                RtcInitTime::Fixed(ts) => ts,
-            };
-        }
-        #[cfg(not(feature = "std"))]
-        {
-            // No host clock in no_std; only a fixed seed is meaningful.
-            self.timeval = match self.time0 {
-                RtcInitTime::Fixed(ts) => ts,
-                _ => FALLBACK,
-            };
-        }
     }
 
     /// Set the RTC power-up time source and re-seed the clock registers. Bochs
@@ -507,7 +475,7 @@ impl BxCmosC {
     /// EmulatorConfig before the machine runs.
     pub(crate) fn set_time0(&mut self, mode: RtcInitTime) {
         self.time0 = mode;
-        self.seed_timeval();
+        self.timeval = mode.0;
         self.update_clock();
     }
 
@@ -535,8 +503,8 @@ impl BxCmosC {
         // Final: 0x06 = FPU + mouse port, no floppy, EGA/VGA
         self.ram[REG_EQUIPMENT as usize] = 0x06;
 
-        // Seed the RTC clock from the configured time0 source.
-        self.seed_timeval();
+        // Retain the supplied seed across initialization.
+        self.timeval = self.time0.0;
         self.update_clock();
         // Century and weekday are computed by update_clock() from timeval
 
@@ -2066,33 +2034,35 @@ mod tests {
         assert_eq!(sync.periodic, CmosTimerAction::Unchanged);
     }
 
-    // Bochs clock:time0 — the RTC power-up seed source. Fixed is deterministic;
-    // Local and Utc both seed near "now" and differ by the host UTC offset.
     #[test]
-    fn cmos_time0_seeds_from_configured_source() {
-        use std::time::{SystemTime, UNIX_EPOCH};
+    fn default_cmos_advances_on_virtual_ticks_and_keeps_time_across_reset() {
         let mut cmos = BxCmosC::new();
+        assert_eq!(cmos.ram[REG_YEAR as usize], 0x26);
+        assert_eq!(cmos.ram[REG_SEC as usize], 0);
+        assert!(cmos.one_second_timer());
+        cmos.uip_timer();
+        cmos.reset();
+        cmos.write(CMOS_ADDR, REG_SEC.into(), 1);
+        assert_eq!(cmos.read(CMOS_DATA, 1), 1);
+    }
 
-        // Fixed timestamp: exact and deterministic.
-        cmos.set_time0(RtcInitTime::Fixed(1_000_000_000));
+    #[test]
+    fn captured_epoch_is_reused_on_init() {
+        let mut cmos = BxCmosC::new();
+        let seed = RtcInitTime::from_unix_seconds(1_000_000_000);
+        cmos.set_time0(seed);
+        cmos.one_second_timer();
+        cmos.init();
         assert_eq!(cmos.timeval, 1_000_000_000);
+    }
 
-        // Utc seeds at host "now".
-        cmos.set_time0(RtcInitTime::Utc);
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs() as i64;
-        let utc = cmos.timeval;
-        assert!((utc - now).abs() <= 5, "Utc seed {utc} not near now {now}");
-
-        // Local differs from Utc by exactly the host UTC offset (bounded ±14h).
-        cmos.set_time0(RtcInitTime::Local);
-        let offset = cmos.timeval - utc;
-        assert!(
-            offset.abs() <= 14 * 3600,
-            "local−utc offset {offset}s out of range"
-        );
+    #[cfg(feature = "std")]
+    #[test]
+    fn local_sample_is_a_value_not_a_clock() {
+        let mut cmos = BxCmosC::new();
+        let seed = RtcInitTime::from_host_local().unwrap();
+        cmos.set_time0(seed);
+        assert_eq!(cmos.timeval, seed.0);
     }
 
     // =========================================================================

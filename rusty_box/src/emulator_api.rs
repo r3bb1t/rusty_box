@@ -297,6 +297,13 @@ impl<'a, T: crate::cpu::instrumentation::Instrumentation, E: SliceEngine<T>> Emu
         &self.cpu().instrumentation.tracer
     }
 
+    /// Configure an optional disk report for null-page write faults on the
+    /// boot processor. The report path belongs to this machine.
+    #[cfg(feature = "std")]
+    pub fn set_null_write_report(&mut self, path: Option<std::path::PathBuf>) {
+        self.cpu_mut().instrumentation.null_write_report = path;
+    }
+
     /// Mutable reference to the installed tracer.
     pub fn instrumentation_mut(&mut self) -> &mut T {
         &mut self.cpu_mut().instrumentation.tracer
@@ -1194,7 +1201,7 @@ impl<'a, T: crate::cpu::instrumentation::Instrumentation, E: SliceEngine<T>> Emu
     /// - RIP reaches `until` (if set)
     /// - `count` instructions have retired (if set) — exactly that many, not
     ///   approximately: a run with a count does not take the throughput path
-    /// - `timeout` wall-clock elapsed (if set, std-only)
+    /// - `timeout` elapsed in virtual time (rounded up to a tick, checked at batch boundaries)
     /// - `emu_stop`/`StopHandle::stop` was called
     /// - CPU enters HLT/MWAIT with no pending interrupts
     /// - CPU enters the shutdown state — a triple fault does, on a machine
@@ -1215,14 +1222,14 @@ impl<'a, T: crate::cpu::instrumentation::Instrumentation, E: SliceEngine<T>> Emu
         self.stop_flag.store(false, Ordering::Relaxed);
         self.cpu_mut().api_reg_write(X86Reg::Rip, begin);
 
-        #[cfg(feature = "std")]
-        let start = std::time::Instant::now();
-        #[cfg(not(feature = "std"))]
-        {
-            if timeout.is_some() {
-                return Err(Error::Cpu(crate::cpu::CpuError::UnimplementedInstruction));
-            }
-        }
+        let deadline = timeout.map(|limit| {
+            let ticks = limit
+                .as_nanos()
+                .saturating_mul(u128::from(self.config().ips.per_second()))
+                .div_ceil(1_000_000_000);
+            self.ticks()
+                .saturating_add(u64::try_from(ticks).unwrap_or(u64::MAX))
+        });
 
         // Counted from the boot processor's own retired-instruction counter,
         // not from what a batch reports. A multiprocessor batch reports elapsed
@@ -1251,7 +1258,7 @@ impl<'a, T: crate::cpu::instrumentation::Instrumentation, E: SliceEngine<T>> Emu
         // 8259 delivery of its own, and returns; the loop re-measures the boot
         // processor's counter before asking for the next. `step_one` takes the
         // same path for a count of one.
-        let bounded = watching_addresses || count.is_some();
+        let bounded = watching_addresses || count.is_some() || deadline.is_some();
 
         loop {
             if self.stop_flag.load(Ordering::Relaxed) {
@@ -1260,8 +1267,7 @@ impl<'a, T: crate::cpu::instrumentation::Instrumentation, E: SliceEngine<T>> Emu
             if count.is_some_and(|c| executed_now(self) >= c) {
                 return Ok(EmuStopReason::CountExhausted);
             }
-            #[cfg(feature = "std")]
-            if timeout.is_some_and(|t| start.elapsed() >= t) {
+            if deadline.is_some_and(|end| self.ticks() >= end) {
                 return Ok(EmuStopReason::TimedOut);
             }
             if self.cpu().is_in_shutdown() {
@@ -1272,6 +1278,7 @@ impl<'a, T: crate::cpu::instrumentation::Instrumentation, E: SliceEngine<T>> Emu
                 Some(c) => stride.min(c - executed_now(self)),
                 None => stride,
             };
+            let budget = deadline.map_or(budget, |end| budget.min(end - self.ticks()));
             let outcome = if bounded {
                 self.step_exactly(budget)?
             } else {

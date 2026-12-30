@@ -2,12 +2,8 @@
 //! on the VM's window under its run control; and without the shell, on this
 //! process's standard output and, for `display = "terminal"`, its terminal.
 //!
-//! Guest time keeps to the host clock, as QEMU's virtual clock does for
-//! `virt`: a slice of guest time that ran ahead of the host's is slept off, so
-//! a waiting guest leaves the host idle and its timers fire at their real
-//! rate, and a guest the interpreter cannot keep up with runs flat out. (The
-//! PC keeps Bochs's default, `clock: sync=none`, instead; each machine follows
-//! the emulator it is ported from.)
+//! Frontend pacing may delay a slice. Guest clocks and queued-input expiry
+//! advance only with emulated ticks.
 
 #[cfg(feature = "gui-egui")]
 use std::collections::VecDeque;
@@ -15,7 +11,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 #[cfg(feature = "gui-egui")]
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 #[cfg(feature = "gui-egui")]
 use rusty_box::gui::{host_input::AbsolutePointerEvent, shared_display::SharedDisplay};
@@ -76,7 +72,7 @@ const MAX_LAG: Duration = Duration::from_millis(100);
 #[cfg(feature = "gui-egui")]
 const IPS_INTERVAL: Duration = Duration::from_secs(1);
 
-/// How long host input waits for a guest that takes none of it before it is
+/// How much guest time host input waits for a guest that takes none of it before it is
 /// dropped: a guest that reads no input for that long (its driver not loaded
 /// yet) is not then sent a burst of stale keystrokes. A burst the guest is
 /// taking — a paste, or the keys one frame of the window delivers at once —
@@ -224,7 +220,6 @@ fn board<'i>(config: &ArmVirtConfig) -> Result<MachineBuilder<'i, NoBoot>, RunEr
         interrupts: config.interrupts,
         transport_order: config.transport_order,
         layout: config.layout,
-        rtc_epoch_seconds: host_epoch_seconds(),
         ..VirtConfig::DEFAULT
     };
     let ram = RamSize::mib(u64::from(config.memory_mib)).ok_or(RunError::InvalidVirtMemory {
@@ -329,21 +324,6 @@ fn close_disk<L: Levels>(machine: &mut Virt<L>, config: &ArmVirtConfig) -> Resul
         path: named.path.clone(),
         source,
     })
-}
-
-/// What the RTC reads at power-on: the host's time, as QEMU's PL031 does
-/// with its default `-rtc base=utc`. A host clock set before 1970 gives the
-/// board's own epoch instead.
-fn host_epoch_seconds() -> u64 {
-    match SystemTime::now().duration_since(UNIX_EPOCH) {
-        Ok(since) => since.as_secs(),
-        Err(error) => {
-            tracing::warn!(
-                "the host clock reads before 1970 ({error}); the guest's clock starts at 2026"
-            );
-            VirtConfig::DEFAULT_RTC_EPOCH
-        }
-    }
 }
 
 /// `slice` of guest time in ticks at `ips`, never none.
@@ -774,7 +754,7 @@ fn shell_run<L: Levels>(
     display: &Arc<Mutex<SharedDisplay>>,
     control: &RunControl,
 ) -> Result<RunSummary, RunError> {
-    let mut window = ShellWindow::open(display, machine, config.refresh);
+    let mut window = ShellWindow::open(display, machine, config.refresh, config.ips);
     let ran = drive_in_shell(machine, config, &mut window, control);
     finish(config, files, machine, ran)
 }
@@ -920,7 +900,8 @@ struct ShellWindow<'d> {
     /// The guest's serial output as the log shows it.
     serial_text: Utf8Carry,
     /// When the guest last took input, or had none waiting for it.
-    input_taken: Instant,
+    input_taken: u64,
+    stale_ticks: u64,
     /// The time between two pictures, as the VM's refresh rate sets it.
     frame_interval: Duration,
     last_frame: Instant,
@@ -937,6 +918,7 @@ impl<'d> ShellWindow<'d> {
         display: &'d Arc<Mutex<SharedDisplay>>,
         machine: &Virt<L>,
         refresh: crate::config::RefreshHz,
+        ips: u32,
     ) -> Self {
         if let Ok(mut shown) = display.lock() {
             shown.ips = 0;
@@ -949,7 +931,8 @@ impl<'d> ShellWindow<'d> {
             pointer: VecDeque::new(),
             serial: VecDeque::new(),
             serial_text: Utf8Carry::default(),
-            input_taken: Instant::now(),
+            input_taken: machine.ticks(),
+            stale_ticks: slice_ticks(ips, STALE_INPUT),
             frame_interval: refresh.interval(),
             last_frame: Instant::now(),
             last_rate: Instant::now(),
@@ -1013,16 +996,17 @@ impl<'d> ShellWindow<'d> {
             }
         }
         let left = self.keys.len() + self.pointer.len() + self.serial.len();
-        if left == 0 || left < waiting {
-            self.input_taken = Instant::now();
-        } else if self.input_taken.elapsed() >= STALE_INPUT {
+        let now = machine.ticks();
+        if left == 0 || left < waiting || now < self.input_taken {
+            self.input_taken = now;
+        } else if now - self.input_taken >= self.stale_ticks {
             tracing::debug!(
                 "the guest took no input for {STALE_INPUT:?}; {left} waiting events were dropped"
             );
             self.keys.clear();
             self.pointer.clear();
             self.serial.clear();
-            self.input_taken = Instant::now();
+            self.input_taken = now;
         }
     }
 
@@ -1842,7 +1826,7 @@ mod tests {
     ) -> (Virt<NoEl2>, ShellWindow<'d>) {
         let files = BootFiles::read(config).expect("the kernel");
         let machine = no_el2(build(config, &files).expect("the machine"));
-        let window = ShellWindow::open(display, &machine, config.refresh);
+        let window = ShellWindow::open(display, &machine, config.refresh, config.ips);
         (machine, window)
     }
 
@@ -1896,9 +1880,11 @@ mod tests {
         window.pump_input(&mut machine);
         assert_eq!(window.keys.len(), 400, "none taken, none dropped");
 
-        window.input_taken = Instant::now()
-            .checked_sub(STALE_INPUT)
-            .expect("the host has been up longer than the staleness bound");
+        assert_eq!(window.stale_ticks, u64::from(config.ips) * 2);
+        window.stale_ticks = 1;
+        window.pump_input(&mut machine);
+        assert_eq!(window.keys.len(), 400, "no guest time passed");
+        let _ = machine.step(RunBudget::Instructions(1));
         window.pump_input(&mut machine);
         assert!(window.keys.is_empty(), "stale input is dropped");
     }

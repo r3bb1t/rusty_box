@@ -5,7 +5,7 @@
 Use the PC when your guest expects firmware, a display, disks or a bus.
 `MachineBuilder` assembles those resources. The guest runs only when you call
 `step` or another execution method. Between calls you can examine the machine
-and deliver input.
+and deliver input. [Set the guest calendar before building](README.md#set-guest-time-before-boot).
 
 | Task | Jump to |
 | --- | --- |
@@ -13,6 +13,28 @@ and deliver input.
 | Interact | [Screen](#2-read-the-screen) · [Serial and POST](#3-serial-in-and-out-the-debug-console-and-post-codes) · [Keyboard and mouse](#4-send-keys-text-and-mouse-input) |
 | Control execution | [Budgets and breakpoints](#5-run-step-and-stop) · [Instrumentation](#7-watch-what-the-guest-does) · [Save and restore](#8-save-and-restore-a-machine) |
 | Choose a runner | [Windows hypervisor](#9-what-differs-on-the-hypervisor-engine) · [Graphical runner](#10-drive-the-graphical-runner) |
+
+## Clock and output choices
+
+Use the default virtual clocks for ordinary execution. The optional duration in
+`emu_start` now limits **guest time**, rounded up to a tick and checked between
+batches. A host timeout belongs in the driver.
+
+For a test that drives the PIT, ACPI PM timer and VGA retrace separately, set
+`EmulatorConfig::sync_realtime` and call `advance_realtime(delta)` between runs
+with `std`. These three clocks wait for supplied deltas. One call accepts up to
+`u32::MAX` whole microseconds. The calendar and CPU keep their own virtual time.
+The presentation hook in `run_interactive_with_clock` can pace a window without
+changing guest clocks.
+
+When migrating from `RtcInitTime::Local`, capture `RtcInitTime::from_host_local()?`
+before construction. For signed PC dates use `RtcInitTime::from_unix_seconds` in
+`rtc_time0`. Use the shared `RtcEpoch` for UTC.
+
+Interactive output is opt-in. Call `set_console_writer` or `mirror_console_to_stdout`
+before running. Configure boot traces with `set_interactive_trace`, fault reports
+with `set_null_write_report` and CPU features with `BxParams::excluding`.
+The interpreter no longer reads environment variables to select these behaviors.
 
 ## Setup
 

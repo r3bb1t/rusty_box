@@ -111,9 +111,8 @@ pub struct Args {
     /// write it too). Default: off.
     #[arg(long = "port-e9-hack", value_name = "MODE")]
     pub port_e9_hack: Option<String>,
-    /// Run the PIT, the ACPI timer and the VGA's vertical retrace on
-    /// wall-clock time — Bochs `clock: sync=realtime`. Default off
-    /// (`sync=none`).
+    /// Seed the PC calendar from host UTC once before boot. Device clocks
+    /// follow virtual time. The default is 2026-01-01 UTC.
     #[arg(long = "sync-realtime", action = ArgAction::SetTrue)]
     pub sync_realtime: bool,
     #[arg(long = "cpus", value_name = "N")]

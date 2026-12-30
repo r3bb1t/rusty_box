@@ -15,6 +15,25 @@ use crate::{
     cpu::{BxCpuC, cpu::CpuActivityState},
 };
 
+#[cfg(feature = "std")]
+#[derive(Default)]
+pub(super) struct InteractiveOutput {
+    pub(super) bios: Option<std::fs::File>,
+    console: Option<fn(&[u8]) -> std::io::Result<()>>,
+    trace: Option<(std::fs::File, core::num::NonZeroU64)>,
+}
+
+#[cfg(feature = "std")]
+impl InteractiveOutput {
+    fn present(&self, bytes: &[u8]) {
+        if let Some(write) = self.console {
+            if let Err(error) = write(bytes) {
+                tracing::warn!("console sink failed: {error}");
+            }
+        }
+    }
+}
+
 impl<'a, T: Instrumentation, E: SliceEngine<T>> Emulator<T, E> {
     #[cfg_attr(not(feature = "std"), allow(dead_code))]
     fn total_cpu_icount(&self) -> u64 {
@@ -25,68 +44,69 @@ impl<'a, T: Instrumentation, E: SliceEngine<T>> Emulator<T, E> {
 }
 
 impl<'a, T: Instrumentation, E: SliceEngine<T>> Emulator<T, E> {
+    /// Route serial output and unclaimed debug bytes to the supplied hook
+    /// between interactive batches. No host output is attached by default.
+    #[cfg(feature = "std")]
+    pub fn set_console_writer(&mut self, writer: fn(&[u8]) -> std::io::Result<()>) {
+        self.output.console = Some(writer);
+    }
+
+    /// Mirror interactive console output to the host terminal.
+    #[cfg(feature = "std")]
+    pub fn mirror_console_to_stdout(&mut self) {
+        self.set_console_writer(|bytes| {
+            use std::io::Write;
+            let mut out = std::io::stdout().lock();
+            out.write_all(bytes)?;
+            out.flush()
+        });
+    }
+
+    /// Record boot samples every `interval` retired instructions. The time
+    /// column uses the caller's presentation clock. Vector totals are
+    /// process-wide diagnostic counts, never guest inputs.
+    #[cfg(feature = "std")]
+    pub fn set_interactive_trace(
+        &mut self,
+        mut file: std::fs::File,
+        interval: core::num::NonZeroU64,
+    ) -> std::io::Result<()> {
+        use std::io::Write;
+        writeln!(file, "icount,elapsed_usec,ticks,rip")?;
+        self.output.trace = Some((file, interval));
+        Ok(())
+    }
+
+    /// Drain the debug and serial ports into the installed sinks. Called
+    /// between interactive batches. A closed console never stops the guest.
     #[cfg(feature = "alloc")]
-    /// Hand the guest's console bytes to their hosts.
-    ///
-    /// Port 0xE9 goes to the BIOS output file when one is installed and to
-    /// stdout otherwise; serial port 0 goes to the attached front end's log
-    /// and is mirrored to stdout. The interpreter's loop calls this once per
-    /// batch, and a driver that advances the guest by other means calls it
-    /// between steps — a machine on the hypervisor is stepped from its front
-    /// end's thread, and this is how that thread shows what the guest said.
-    ///
-    /// A closed or redirected sink must not stop the guest, but it does mean
-    /// the mirror is now lying — so a failed write is logged, once per failed
-    /// write, rather than propagated or discarded.
     pub fn present_console_output(&mut self) {
         #[cfg(feature = "std")]
         {
             use std::io::Write;
-            let e9 = self.devices.take_port_e9_output();
-            if !e9.is_empty() {
-                let written = match self.bios_output_file {
-                    Some(ref mut bios_file) => {
-                        bios_file.write_all(&e9).and_then(|()| bios_file.flush())
+            let bytes = self.devices.take_port_e9_output();
+            if !bytes.is_empty() {
+                if let Some(file) = &mut self.output.bios {
+                    if let Err(error) = file.write_all(&bytes).and_then(|()| file.flush()) {
+                        tracing::warn!("debug-console sink failed: {error}");
                     }
-                    None => {
-                        let mut out = std::io::stdout();
-                        out.write_all(&e9).and_then(|()| out.flush())
-                    }
-                };
-                if let Err(error) = written {
-                    tracing::warn!("debug-console (port 0xE9) sink failed: {error}");
+                } else {
+                    self.output.present(&bytes);
                 }
             }
         }
         #[cfg(not(feature = "std"))]
-        {
-            // No host sink exists without `std`, so the debug console has
-            // nowhere to go — drain it anyway, or its ring backs up and starts
-            // dropping the oldest bytes silently.
-            let dropped = self.devices.drain_port_e9_output().count();
-            if dropped > 0 {
-                tracing::trace!("{dropped} debug-console bytes had no host sink");
-            }
-        }
+        let _ = self.devices.drain_port_e9_output().count();
 
         let serial_bytes: Vec<u8> = self.device_manager.drain_serial_tx(0).collect();
         if serial_bytes.is_empty() {
             return;
         }
         if let Some(ref gui) = self.gui {
-            let text = String::from_utf8_lossy(&serial_bytes);
-            gui.append_serial_log(&text);
+            gui.append_serial_log(&String::from_utf8_lossy(&serial_bytes));
         }
         #[cfg(feature = "std")]
-        {
-            use std::io::Write;
-            let mirrored = std::io::stdout()
-                .write_all(serial_bytes.as_slice())
-                .and_then(|()| std::io::stdout().flush());
-            if let Err(error) = mirrored {
-                tracing::warn!("serial stdout mirror failed: {error}");
-            }
-        }
+        self.output.present(&serial_bytes);
     }
 
     #[cfg(feature = "alloc")]
@@ -100,6 +120,22 @@ impl<'a, T: Instrumentation, E: SliceEngine<T>> Emulator<T, E> {
     ///
     /// Returns the number of instructions executed, or an error.
     pub fn run_interactive(&mut self, max_instructions: u64) -> Result<u64> {
+        self.run_interactive_with_clock(max_instructions, |elapsed, _| elapsed)
+    }
+
+    /// Drive presentation with an explicit host hook between batches. The
+    /// hook receives virtual time since entry and a suggested pacing delay,
+    /// then returns elapsed presentation time for pacing and diagnostics.
+    /// This reading cannot advance the guest's clocks.
+    #[cfg(feature = "alloc")]
+    pub fn run_interactive_with_clock<F>(
+        &mut self,
+        max_instructions: u64,
+        mut clock: F,
+    ) -> Result<u64>
+    where
+        F: FnMut(core::time::Duration, core::time::Duration) -> core::time::Duration,
+    {
         // Verify VGA BIOS and IPL diagnostic ranges through block-aware RAM
         // copies; guest RAM is never borrowed as one flat slice.
         {
@@ -125,16 +161,16 @@ impl<'a, T: Instrumentation, E: SliceEngine<T>> Emulator<T, E> {
 
         let mut instructions_executed = 0u64;
         #[cfg(feature = "std")]
-        let mut last_gui_update = std::time::Instant::now();
+        let mut last_gui_update = std::time::Duration::ZERO;
         #[cfg(feature = "std")]
-        let mut last_ips_update = std::time::Instant::now();
+        let mut last_ips_update = std::time::Duration::ZERO;
         #[cfg(feature = "std")]
         let mut last_ips_instructions = self.total_cpu_icount();
         // MIPS terminal log: separate tracker fired every 5M retired instructions.
         // At 20 MIPS (active) fires every 250ms; at 40K IPS (idle) fires every ~125s.
         // This prevents flooding the terminal with "0.04 MIPS" lines during HLT idle.
         #[cfg(feature = "std")]
-        let mut last_mips_log_update = std::time::Instant::now();
+        let mut last_mips_log_update = std::time::Duration::ZERO;
         #[cfg(feature = "std")]
         let mut last_mips_log_instructions = 0u64;
         // Bochs VGA timer fires every ~40ms (25 fps). Use same interval for display parity.
@@ -145,35 +181,23 @@ impl<'a, T: Instrumentation, E: SliceEngine<T>> Emulator<T, E> {
         #[cfg(feature = "std")]
         const MIPS_LOG_INTERVAL: u64 = 50_000_000;
 
-        // BENCHMARK-ONLY (temporary, mirrors the same patch in the Bochs bench
-        // worktree): emit (icount, host_usec) samples so a guest boot can be
-        // compared phase by phase against upstream instead of as one aggregate.
-        // Sampling on the instruction axis, not emulated ticks -- ticks advance
-        // during HLT and would credit idle time as throughput. Inert unless
-        // RUSTY_BOX_BENCH_FILE is set; costs one u64 compare per batch.
+        let virtual_start = self.pc_system.time_usec();
+        let mut elapsed = core::time::Duration::ZERO;
         #[cfg(feature = "std")]
-        let mut bench_sink = std::env::var("RUSTY_BOX_BENCH_FILE")
-            .ok()
-            .and_then(|path| std::fs::File::create(path).ok());
+        let mut next_pace = 0;
         #[cfg(feature = "std")]
-        let bench_interval: u64 = std::env::var("RUSTY_BOX_BENCH_INTERVAL")
-            .ok()
-            .and_then(|value| value.parse::<u64>().ok())
-            .filter(|value| *value > 0)
-            .unwrap_or(25_000_000);
-        #[cfg(feature = "std")]
-        let bench_start = std::time::Instant::now();
-        #[cfg(feature = "std")]
-        let mut bench_next: u64 = if bench_sink.is_some() {
-            bench_interval
-        } else {
-            u64::MAX
-        };
-        #[cfg(feature = "std")]
-        if let Some(sink) = bench_sink.as_mut() {
-            use std::io::Write;
-            writeln!(sink, "icount,host_usec,ticks").map_err(Error::Io)?;
+        if self.config.sync_slowdown {
+            self.slowdown_timer.start_emulated_time_usec = virtual_start;
+            self.slowdown_timer.last_time_usec = 0;
         }
+        #[cfg(feature = "std")]
+        let mut bench_next = self
+            .output
+            .trace
+            .as_ref()
+            .map_or(u64::MAX, |(_, interval)| {
+                self.total_cpu_icount().saturating_add(interval.get())
+            });
 
         const INSTRUCTION_BATCH_SIZE: u64 = 100_000;
         const PROGRESS_LOG_INTERVAL: u64 = 10_000_000;
@@ -193,6 +217,26 @@ impl<'a, T: Instrumentation, E: SliceEngine<T>> Emulator<T, E> {
         // measures what this run retired rather than what the machine ever has.
         let icount_at_start = self.cpu_ref(0).icount;
         while instructions_executed < max_instructions && !self.stop_flag.load(Ordering::Relaxed) {
+            let virtual_elapsed = self.pc_system.time_usec().saturating_sub(virtual_start);
+            let previous = elapsed;
+            let delay = core::time::Duration::ZERO;
+            #[cfg(feature = "std")]
+            let delay = if self.config.sync_slowdown && virtual_elapsed >= next_pace {
+                let action = self.slowdown_timer.pace(
+                    self.pc_system.time_usec(),
+                    u64::try_from(previous.as_micros()).unwrap_or(u64::MAX),
+                );
+                next_pace = virtual_elapsed.saturating_add(u64::from(action.next_delay_usec));
+                if action.sleep_one_quantum {
+                    core::time::Duration::from_micros(super::SLOWDOWN_QUANTUM_USEC)
+                } else {
+                    delay
+                }
+            } else {
+                delay
+            };
+            elapsed =
+                clock(core::time::Duration::from_micros(virtual_elapsed), delay).max(previous);
             // 1. Handle GUI events (keyboard/mouse/serial input) first.
             self.pump_gui_input();
 
@@ -393,23 +437,6 @@ impl<'a, T: Instrumentation, E: SliceEngine<T>> Emulator<T, E> {
                                 | CpuActivityState::MwaitIf
                         ) && self.can_fast_forward_bsp_hlt()
                         {
-                            // CPU is halted/mwait: advance virtual clock in 10-tick steps until an
-                            // interrupt is pending. Matches Bochs handleWaitForEvent + BX_TICKN(10).
-                            //
-                            // When a GUI is attached AND the CPU is in protected mode: sleep once
-                            // after the batch to synchronise virtual time to wall-clock time.
-                            // This prevents the Linux console blank timer from firing ~360x early.
-                            //
-                            // Protected-mode-only: BIOS runs in real mode (mode=0) and its F12
-                            // boot-wait HLTs should execute at full speed so the BIOS boots
-                            // quickly. The kernel (mode=2) is what needs real-time throttling.
-                            //
-                            // We sleep ONCE per batch (not per iteration): on Windows,
-                            // thread::sleep rounds up to ~15.6ms so per-iteration sleeps of 10µs
-                            // would become 15,600ms per batch instead of 1:1.
-                            //
-                            // Without a GUI (headless): spin at full speed; the caller injects
-                            // periodic keystrokes to keep the screen alive.
                             // Bochs handleWaitForEvent (event.cc): while(1) + BX_TICKN(10).
                             // Advances pc_system time (NOT icount) until interrupt fires.
                             // TSC reads pc_system.time_ticks(), so TSC advances during HLT
@@ -464,16 +491,9 @@ impl<'a, T: Instrumentation, E: SliceEngine<T>> Emulator<T, E> {
                             // Tight MWAIT loop: process multiple wake→execute→MWAIT
                             // cycles without returning to the outer loop. This matches
                             // Bochs's dedicated CPU thread which never yields to GUI
-                            // between MWAIT wakes. Budget: 15ms wall-clock.
-                            #[cfg(feature = "std")]
-                            let mwait_wall_start = std::time::Instant::now();
-                            #[cfg(feature = "std")]
-                            let mwait_wall_budget = std::time::Duration::from_millis(15);
-                            loop {
-                                #[cfg(feature = "std")]
-                                if mwait_wall_start.elapsed() >= mwait_wall_budget {
-                                    break;
-                                }
+                            // between MWAIT wakes. Return to the host after
+                            // a fixed number of wakes even on a busy guest.
+                            for _ in 0..256 {
                                 if self.stop_flag.load(core::sync::atomic::Ordering::Relaxed) {
                                     break;
                                 }
@@ -667,12 +687,13 @@ impl<'a, T: Instrumentation, E: SliceEngine<T>> Emulator<T, E> {
                     let should_update = {
                         // Update when text is dirty, or periodically to catch any missed updates
                         let text_dirty = self.device_manager.vga.is_text_dirty();
-                        let time_since_update = last_gui_update.elapsed();
+                        let now = core::time::Duration::from_micros(virtual_elapsed);
+                        let time_since_update = now.saturating_sub(last_gui_update);
                         // Update if text changed OR periodically (like Bochs timer-based updates)
                         let should_update = text_dirty || time_since_update >= GUI_UPDATE_INTERVAL;
                         // Update timestamp if we're going to update
                         if should_update {
-                            last_gui_update = std::time::Instant::now();
+                            last_gui_update = now;
                         }
                         should_update
                     };
@@ -691,22 +712,18 @@ impl<'a, T: Instrumentation, E: SliceEngine<T>> Emulator<T, E> {
             // current while the guest runs rather than at the next redraw.
             self.present_console_output();
 
-            // BENCHMARK-ONLY (temporary): see the bench_sink setup above.
+            // Optional host trace, sampled on the instruction axis (HLT advances ticks).
             #[cfg(feature = "std")]
             {
                 let retired = self.total_cpu_icount();
                 if retired >= bench_next {
-                    if let Some(sink) = bench_sink.as_mut() {
+                    let ticks = self.pc_system.time_ticks();
+                    let rip = self.cpu_ref(0).rip();
+                    if let Some((sink, interval)) = self.output.trace.as_mut() {
                         use std::io::Write;
-                        bench_next = retired + bench_interval;
-                        let ticks = self.pc_system.time_ticks();
-                        let rip = self.cpu_ref(0).rip();
-                        writeln!(
-                            sink,
-                            "{retired},{},{ticks},{rip:x}",
-                            bench_start.elapsed().as_micros()
-                        )
-                        .map_err(Error::Io)?;
+                        bench_next = retired.saturating_add(interval.get());
+                        writeln!(sink, "{retired},{},{ticks},{rip:x}", elapsed.as_micros())
+                            .map_err(Error::Io)?;
                         let mut vec_error = None;
                         crate::vec_diag::snapshot(|index, count| {
                             if vec_error.is_none() {
@@ -735,7 +752,7 @@ impl<'a, T: Instrumentation, E: SliceEngine<T>> Emulator<T, E> {
                 // This is retired CPU instructions per real second across all configured CPUs.
                 // HLT/timer wait ticks are not CPU throughput and can sprint during firmware idle
                 // loops, so they are not shown.
-                let ips_elapsed = last_ips_update.elapsed();
+                let ips_elapsed = elapsed.saturating_sub(last_ips_update);
                 if ips_elapsed >= IPS_SHOW_INTERVAL {
                     let current_icount = self.total_cpu_icount();
                     let ips = status_ips_from_retired_instructions(
@@ -744,7 +761,7 @@ impl<'a, T: Instrumentation, E: SliceEngine<T>> Emulator<T, E> {
                         ips_elapsed,
                     );
                     last_ips_instructions = current_icount;
-                    last_ips_update = std::time::Instant::now();
+                    last_ips_update = elapsed;
                     if let Some(ref mut gui) = self.gui {
                         gui.show_ips(ips);
                     }
@@ -756,7 +773,7 @@ impl<'a, T: Instrumentation, E: SliceEngine<T>> Emulator<T, E> {
                 if instructions_executed / MIPS_LOG_INTERVAL
                     > last_mips_log_instructions / MIPS_LOG_INTERVAL
                 {
-                    let log_elapsed = last_mips_log_update.elapsed();
+                    let log_elapsed = elapsed.saturating_sub(last_mips_log_update);
                     let log_delta = instructions_executed - last_mips_log_instructions;
                     let mips = if log_elapsed.as_secs_f64() > 0.001 {
                         (log_delta as f64 / log_elapsed.as_secs_f64()) / 1_000_000.0
@@ -764,7 +781,7 @@ impl<'a, T: Instrumentation, E: SliceEngine<T>> Emulator<T, E> {
                         0.0
                     };
                     last_mips_log_instructions = instructions_executed;
-                    last_mips_log_update = std::time::Instant::now();
+                    last_mips_log_update = elapsed;
                     tracing::debug!(
                         target: "mips",
                         "[{:>6}M instr] {:>6.2} MIPS  RIP={:#010x}  CS={:#06x}  mode={}",

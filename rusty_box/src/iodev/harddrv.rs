@@ -2318,17 +2318,15 @@ impl BxHardDriveC {
         } else {
             10
         };
-        // BENCHMARK-ONLY (temporary, mirrors the same trace in the Bochs
-        // bench worktree): armed-seek trace for divergence diffing.
         #[cfg(feature = "std")]
-        if std::env::var_os("RUSTY_BOX_SEEK_LOG").is_some() {
+        if tracing::enabled!(tracing::Level::TRACE) {
             let drive = self.channels[channel].selected_drive();
             let cmd = if drive.device_type == DeviceType::Cdrom {
                 drive.atapi.command
             } else {
                 drive.controller.current_command
             };
-            tracing::debug!(
+            tracing::trace!(
                 "SEEK ch{channel} cmd={cmd:02x} prev={prev_pos} new={new_pos} t={seek_time}"
             );
         }

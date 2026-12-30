@@ -263,18 +263,12 @@ pub struct EmulatorConfig {
     pub pci_vga: bool,
     /// CPU parameters
     pub cpu_params: BxParams,
-    /// Enable sync=slowdown clock synchronization.
-    /// When true, the emulator sleeps to match wall-clock time during active
-    /// (non-HLT) execution with a GUI attached. Matches Bochs `clock: sync=slowdown`.
-    /// Default: true (GUI), false (headless). Override with RUSTY_BOX_NOSYNC=1.
+    /// Request pacing in an interactive host. The interpreter schedules a
+    /// fixed virtual boundary and never sleeps in a device callback.
     pub sync_slowdown: bool,
-    /// Advance the PIT and ACPI PM timer on host wall-clock time instead of
-    /// emulated (icount) time — Bochs `clock: sync=realtime` (pit.cc reads
-    /// bx_virt_timer with is_realtime). Default false = Bochs `sync=none`:
-    /// device timers advance strictly with emulated time, so guest PIT/TSC
-    /// calibration measures exactly the `ips` rate and boots are
-    /// deterministic. (Previously rusty_box force-enabled this in std builds,
-    /// which made PIT-based calibration measure wall-clock host throughput.)
+    /// Use explicit external deltas for PIT, ACPI PM and VGA (std).
+    /// Supply them between runs with [`Emulator::advance_realtime`].
+    /// The default follows virtual ticks.
     pub sync_realtime: bool,
     /// SMP scheduling quantum — Bochs `cpu: quantum=N` (config.cc
     /// BXPN_SMP_QUANTUM): maximum instructions a CPU executes before control
@@ -292,9 +286,8 @@ pub struct EmulatorConfig {
     /// multi-GHz TSC frequency and run all TSC-derived time `freq/ips` slow.
     pub cpuid_freq: CpuidFreq,
     /// How the RTC is seeded at power-up — Bochs `clock: time0` (config.cc
-    /// BXPN_CLOCK_TIME0). Default `Local`, matching Bochs, so the guest RTC
-    /// shows host local wall-clock time; `Utc` or a fixed timestamp are
-    /// available for UTC guests / deterministic boots.
+    /// BXPN_CLOCK_TIME0). Defaults to 2026-01-01 UTC. Prefer
+    /// [`Self::with_rtc_epoch`] to supply an explicit, replayable sample.
     pub rtc_time0: crate::iodev::cmos::RtcInitTime,
     /// Which clock this machine's devices run on. See [`DeviceClock`].
     pub device_clock: DeviceClock,
@@ -318,6 +311,14 @@ pub enum DeviceClock {
     /// The wheel is driven from a host clock by a thread of its own, so device
     /// time keeps running while the guest is on the host's processor.
     HostTime,
+}
+
+impl EmulatorConfig {
+    /// Set CMOS power-on time without changing the virtual tick rate.
+    pub const fn with_rtc_epoch(mut self, epoch: crate::RtcEpoch) -> Self {
+        self.rtc_time0 = crate::RtcInitTime::from_unix_seconds(epoch.unix_seconds() as i64);
+        self
+    }
 }
 
 impl Default for EmulatorConfig {
@@ -386,7 +387,6 @@ struct SlowdownAction {
 #[cfg(feature = "std")]
 #[derive(Debug)]
 struct SlowdownTimerState {
-    start_time: std::time::Instant,
     start_emulated_time_usec: u64,
     last_time_usec: u64,
     timer_handle: Option<usize>,
@@ -396,20 +396,13 @@ struct SlowdownTimerState {
 impl SlowdownTimerState {
     fn new() -> Self {
         Self {
-            start_time: std::time::Instant::now(),
             start_emulated_time_usec: 0,
             last_time_usec: 0,
             timer_handle: None,
         }
     }
 
-    fn initialize(
-        &mut self,
-        timer_handle: usize,
-        emulated_time_usec: u64,
-        host_time: std::time::Instant,
-    ) {
-        self.start_time = host_time;
+    fn initialize(&mut self, timer_handle: usize, emulated_time_usec: u64) {
         self.start_emulated_time_usec = emulated_time_usec;
         self.last_time_usec = 0;
         self.timer_handle = Some(timer_handle);
@@ -433,15 +426,8 @@ impl SlowdownTimerState {
         }
     }
 
-    fn handle_timer(
-        &mut self,
-        emulated_time_usec: u64,
-        host_time: std::time::Instant,
-    ) -> SlowdownAction {
+    fn pace(&mut self, emulated_time_usec: u64, total_realtime_usec: u64) -> SlowdownAction {
         let total_emulated_usec = emulated_time_usec.saturating_sub(self.start_emulated_time_usec);
-        let total_realtime_usec =
-            u64::try_from(host_time.duration_since(self.start_time).as_micros())
-                .unwrap_or(u64::MAX);
         let action = Self::decide(
             total_emulated_usec,
             total_realtime_usec,
@@ -563,11 +549,9 @@ pub struct Emulator<T: Instrumentation = (), E = SoftwareEngine> {
     /// keyboard part and a snapshot restore all of it.
     #[cfg(feature = "alloc")]
     pub(crate) host_input: crate::gui::host_input::HostInputBacklog,
-    /// Output file for the port-0xE9 debug console (std feature only). BIOS
-    /// message ports 0x400-0x403/0x500-0x503 go to the log instead, exactly
-    /// like Bochs biosdev.cc.
+    /// Presentation sinks are explicit host resources, outside guest state.
     #[cfg(feature = "std")]
-    bios_output_file: Option<std::fs::File>,
+    output: interactive::InteractiveOutput,
     /// Exit addresses for emu_start.
     pub(crate) exit_set: ExitSet,
     /// Handle of the VGA vertical-retrace timer (Bochs vgacore.cc
@@ -663,7 +647,7 @@ fn every_machine_field_is_accounted_for<T: Instrumentation>(machine: Emulator<T>
         #[cfg(feature = "alloc")]
             host_input: _,
         #[cfg(feature = "std")]
-            bios_output_file: _,
+            output: _,
         exit_set: _,
         vga_vertical_timer_handle: _,
         vga_vertical_deadline_usec: _,
@@ -1008,12 +992,8 @@ impl<'a, T: Instrumentation, E: SliceEngine<T>> Emulator<T, E> {
     /// Re-anchor host pacing after a restore and validate the Slowdown owner
     /// against the live configuration.
     ///
-    /// Host anchors (wall-clock `Instant`, accrued lead/lag) are deliberately
-    /// never serialized — host time is not guest state — so a restore must
-    /// restart lead/lag accumulation at zero from the restored virtual clock
-    /// and the current wall clock (plan restore-hook step 8: host pause time
-    /// is not charged). Cross-configuration restores are rejected like the
-    /// section's IPS-mismatch precedent.
+    /// A new presentation interval starts at the restored virtual instant.
+    /// No time spent paused contributes to the pacing calculation.
     #[cfg(feature = "std")]
     pub(crate) fn reanchor_slowdown_after_restore(&mut self) -> std::io::Result<()> {
         use std::io::{Error, ErrorKind};
@@ -1031,8 +1011,7 @@ impl<'a, T: Instrumentation, E: SliceEngine<T>> Emulator<T, E> {
                     .validate_timer_handle_owner(handle, TimerOwner::Slowdown)
                     .restated()?;
                 let emulated_now = self.pc_system.time_usec();
-                self.slowdown_timer
-                    .initialize(handle, emulated_now, std::time::Instant::now());
+                self.slowdown_timer.initialize(handle, emulated_now);
                 // A genuine snapshot always carries the one-shot armed or its
                 // fire queued; rearm defensively if neither survived so
                 // pacing resumes.
@@ -1254,7 +1233,7 @@ impl<'a, T: Instrumentation, E: SliceEngine<T>> Emulator<T, E> {
             core::ptr::addr_of_mut!((*ptr).host_input)
                 .write(crate::gui::host_input::HostInputBacklog::default());
             #[cfg(feature = "std")]
-            core::ptr::addr_of_mut!((*ptr).bios_output_file).write(None);
+            core::ptr::addr_of_mut!((*ptr).output).write(interactive::InteractiveOutput::default());
             core::ptr::addr_of_mut!((*ptr).exit_set).write(ExitSet::new());
             core::ptr::addr_of_mut!((*ptr).vga_vertical_timer_handle).write(None);
             core::ptr::addr_of_mut!((*ptr).vga_vertical_deadline_usec).write(None);
@@ -1486,15 +1465,12 @@ impl<'a, T: Instrumentation, E: SliceEngine<T>> Emulator<T, E> {
         // Step 9: Initialize devices (line 1353)
         self.devices.init(&mut self.memory)?;
 
-        // Bochs clock:time0 — apply the RTC power-up seed source (local / utc /
-        // fixed) from config. The CMOS was seeded at construction with the Utc
-        // default; re-seed it here so the guest's RTC matches the configuration
-        // before any device reset or the BIOS reads it.
-        self.device_manager.cmos.set_time0(self.config.rtc_time0);
-
         // Initialize device manager (actual hardware + I/O handler registration)
         self.device_manager
             .init(&mut self.devices, &mut self.memory)?;
+        // CMOS init installs defaults. Apply time0 once afterwards, before
+        // reset or any firmware read. The seed has already been captured.
+        self.device_manager.cmos.set_time0(self.config.rtc_time0);
         self.put_device_clocks_on_the_machine_clock();
 
         self.configure_pci_devices();
@@ -1856,7 +1832,7 @@ impl<'a, T: Instrumentation, E: SliceEngine<T>> Emulator<T, E> {
     /// rate here: the VGA derives Input Status 1 from the clock only once it
     /// has been, and both check the rate when a snapshot is restored. The
     /// ACPI PM timer needs nothing. Under `sync=realtime` all three are
-    /// anchored to host time here, once, and no reset moves an anchor.
+    /// driven by supplied deltas. Reads and resets never sample the host.
     fn put_device_clocks_on_the_machine_clock(&mut self) {
         let rate = self.pc_system.ips();
         let now = self.pc_system.time_ticks();
@@ -1967,10 +1943,10 @@ impl<'a, T: Instrumentation, E: SliceEngine<T>> Emulator<T, E> {
     /// feature). BIOS message ports (0x400-0x403/0x500-0x503) are routed to
     /// the log per Bochs biosdev.cc and never appear in this stream.
     ///
-    /// When set, port-0xE9 output will be written to this file instead of stdout.
+    /// When set, port-0xE9 output goes to this file even when a console hook is installed.
     #[cfg(feature = "std")]
     pub fn set_bios_output_file(&mut self, file: std::fs::File) {
-        self.bios_output_file = Some(file);
+        self.output.bios = Some(file);
     }
 
     /// Attach a hard disk image (requires std feature)

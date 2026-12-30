@@ -2400,12 +2400,6 @@ impl<T: crate::cpu::instrumentation::Instrumentation> super::exec_ctx::ExecCtx<'
         // in `tick_surplus` (Bochs string.cc BX_TICKN(count-1)), so they
         // appear in neither counter.
         let icount_start = self.icount;
-        #[cfg(feature = "profiling")]
-        let mut prof_assign_ns = 0u64;
-        #[cfg(feature = "profiling")]
-        let mut prof_exec_ns = 0u64;
-        #[cfg(feature = "profiling")]
-        let mut prof_icache_ns = 0u64;
 
         // SAFETY: segment cache populated during segment load; union read matches descriptor type
         tracing::trace!(
@@ -2457,18 +2451,11 @@ impl<T: crate::cpu::instrumentation::Instrumentation> super::exec_ctx::ExecCtx<'
             if iteration >= max_instructions {
                 #[cfg(feature = "profiling")]
                 tracing::trace!(
-                    "CPU-LOOP-STATS: {} instr, icache={}ms assign={}ms exec={}ms",
+                    "CPU-LOOP-STATS: {} iterations, {} icache misses, {} prefetches",
                     iteration,
-                    prof_icache_ns / 1_000_000,
-                    prof_assign_ns / 1_000_000,
-                    prof_exec_ns / 1_000_000
+                    self.perf_icache_miss,
+                    self.perf_prefetch
                 );
-                #[cfg(feature = "profiling")]
-                {
-                    prof_icache_ns = 0;
-                    prof_assign_ns = 0;
-                    prof_exec_ns = 0;
-                }
                 #[cfg(feature = "profiling")]
                 {
                     self.perf_icache_miss = 0;
@@ -2507,8 +2494,6 @@ impl<T: crate::cpu::instrumentation::Instrumentation> super::exec_ctx::ExecCtx<'
                 }
             }
 
-            #[cfg(feature = "profiling")]
-            let _t0 = std::time::Instant::now();
             let (mut instr_idx, mut trace_end) = {
                 let entry = self.get_icache_entry();
                 match entry {
@@ -2547,10 +2532,6 @@ impl<T: crate::cpu::instrumentation::Instrumentation> super::exec_ctx::ExecCtx<'
                 let trace_budget = usize::try_from(max_instructions.saturating_sub(iteration))
                     .unwrap_or(usize::MAX);
                 trace_end = trace_end.min(instr_idx.saturating_add(trace_budget));
-            }
-            #[cfg(feature = "profiling")]
-            {
-                prof_icache_ns += _t0.elapsed().as_nanos() as u64;
             }
             let is_real = self.real_mode();
 

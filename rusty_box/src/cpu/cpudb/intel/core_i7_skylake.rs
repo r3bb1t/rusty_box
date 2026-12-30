@@ -6,26 +6,6 @@ use crate::cpu::cpuid::{BxCpuIdTrait, CpuidFreq, CpuidLeaf};
 use crate::cpu::decoder::BX_ISA_EXTENSIONS_ARRAY_SIZE;
 use crate::cpu::decoder::features::X86Feature;
 
-/// When RUSTY_BOX_NO_AVX is set, strip AVX/FMA/AVX2/BMI1/BMI2/AVX-512 from
-/// CPUID and ISA extensions. Forces kernel to SSE2-only code paths for
-/// diagnosing instruction emulation bugs.
-#[cfg(feature = "std")]
-fn no_avx_mode() -> bool {
-    static NO_AVX: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *NO_AVX.get_or_init(|| {
-        let active = std::env::var("RUSTY_BOX_NO_AVX").is_ok();
-        if active {
-            tracing::debug!("[CPUID] RUSTY_BOX_NO_AVX: stripping AVX/FMA/AVX2/BMI1/BMI2/AVX-512");
-        }
-        active
-    })
-}
-
-#[cfg(not(feature = "std"))]
-fn no_avx_mode() -> bool {
-    false
-}
-
 // ─── CPUID Leaf 1 ECX feature flags (Bochs cpuid.h) ────────────────
 
 bitflags! {
@@ -501,19 +481,6 @@ impl BxCpuIdTrait for Corei7SkylakeX {
         enable_extension(&mut b, X86Feature::IsaAvx512Bw);
         enable_extension(&mut b, X86Feature::IsaClflushopt);
         enable_extension(&mut b, X86Feature::IsaClwb);
-        if no_avx_mode() {
-            let disable = |b: &mut [u32; BX_ISA_EXTENSIONS_ARRAY_SIZE], f: X86Feature| {
-                let idx = f as usize;
-                b[idx / 32] &= !(1 << (idx % 32));
-            };
-            disable(&mut b, X86Feature::IsaAvx);
-            disable(&mut b, X86Feature::IsaAvxFma);
-            disable(&mut b, X86Feature::IsaAvx2);
-            disable(&mut b, X86Feature::IsaAvxF16c);
-            disable(&mut b, X86Feature::IsaBmi1);
-            disable(&mut b, X86Feature::IsaBmi2);
-            disable(&mut b, X86Feature::IsaAvx512);
-        }
         b
     }
 
@@ -544,13 +511,7 @@ impl BxCpuIdTrait for Corei7SkylakeX {
             // ── Leaf 1: Version / Feature Flags ─────────────────────────
             // Bochs corei7_skylake-x.cc
             0x00000001 => {
-                let mut ecx = LEAF1_ECX_BASE;
-                if no_avx_mode() {
-                    ecx = ecx
-                        .difference(CpuIdStd1Ecx::FMA)
-                        .difference(CpuIdStd1Ecx::AVX)
-                        .difference(CpuIdStd1Ecx::AVX_F16C);
-                }
+                let ecx = LEAF1_ECX_BASE;
                 (0x00050654, 0x00100800, ecx.bits(), LEAF1_EDX_BASE.bits())
             }
 
@@ -590,15 +551,7 @@ impl BxCpuIdTrait for Corei7SkylakeX {
             0x00000007 => {
                 match ecx {
                     0 => {
-                        let mut ebx = LEAF7_EBX_BASE;
-                        if no_avx_mode() {
-                            ebx = ebx
-                                .difference(CpuIdStd7Ebx::AVX2)
-                                .difference(CpuIdStd7Ebx::BMI1)
-                                .difference(CpuIdStd7Ebx::BMI2)
-                                .difference(CpuIdStd7Ebx::AVX512F)
-                                .difference(CpuIdStd7Ebx::AVX512VL);
-                        }
+                        let ebx = LEAF7_EBX_BASE;
                         (
                             0x00000000, // EAX: max sub-leaf = 0
                             ebx.bits(), // EBX: feature flags

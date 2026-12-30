@@ -1009,7 +1009,7 @@ fn test_emulator_creation() {
             let config = EmulatorConfig::default();
             let emu = Emulator::new(config).unwrap();
             #[cfg(feature = "std")]
-            assert!(emu.bios_output_file.is_none());
+            assert!(emu.output.bios.is_none());
         })
         .unwrap()
         .join()
@@ -7722,11 +7722,10 @@ fn a_built_machine_hands_its_guest_a_counting_pit() {
         .unwrap();
 }
 
-/// A machine configured for `clock: sync=realtime` runs its PM timer on
-/// host time from the moment `build()` returns (Bochs acpi.cc reads
-/// `bx_virt_timer.time_usec(is_realtime)`).
+/// Only explicit input moves an externally driven timer. Even a wildly
+/// different presentation clock must leave the guest reading unchanged.
 #[test]
-fn a_machine_built_for_realtime_sync_runs_its_pm_timer_on_host_time() {
+fn guest_pm_timer_ignores_presentation_time() {
     std::thread::Builder::new()
         .stack_size(TEST_STACK_SIZE)
         .spawn(|| {
@@ -7739,18 +7738,20 @@ fn a_machine_built_for_realtime_sync_runs_its_pm_timer_on_host_time() {
 
             run_guest_for(&mut machine, 2_000);
             let before = guest_reading(&mut machine, 0);
-            std::thread::sleep(HOST_PAUSE);
+            run_guest_for(&mut machine, 2_000);
+            assert_eq!(guest_reading(&mut machine, 0), before);
+            machine
+                .run_interactive_with_clock(2_000, |_, _| std::time::Duration::from_secs(99_000))
+                .unwrap();
+            assert_eq!(guest_reading(&mut machine, 0), before);
+            assert!(machine.advance_realtime(std::time::Duration::MAX).is_err());
+            machine.advance_realtime(HOST_PAUSE).unwrap();
             run_guest_for(&mut machine, 2_000);
             let after = guest_reading(&mut machine, 0);
 
-            // 4,000 instructions are 80 µs at 50 MIPS; the pause alone is
-            // 30 ms. Two-thirds of it is past anything emulated time
-            // could account for.
-            let elapsed = after.wrapping_sub(before) & 0xFF_FFFF;
-            let two_thirds_of_the_pause = 3_579_545 / 50;
-            assert!(
-                elapsed >= two_thirds_of_the_pause,
-                "the PM timer must count the host's time: {elapsed} ticks across a 30 ms pause"
+            assert_eq!(
+                after.wrapping_sub(before) & 0xFF_FFFF,
+                3_579_545 * 30 / 1000
             );
         })
         .unwrap()
@@ -7939,14 +7940,9 @@ fn a_new_frame_start_address_takes_effect_when_the_retrace_ends() {
         .unwrap();
 }
 
-/// Under `clock: sync=realtime` the vertical timer counts the host's
-/// microseconds, so a frame passes while a guest that has barely executed
-/// stands still — Bochs vgacore.cc registers `vga vsync` with
-/// `vsync_realtime` and reads `bx_virt_timer.time_usec(vsync_realtime)`.
-/// The default `sync=none` is the control: the same host pause moves
-/// nothing, because that machine's retrace counts only what the guest ran.
+/// Only an externally driven VGA consumes an injected delta.
 #[test]
-fn a_machine_built_for_realtime_sync_runs_its_vga_retrace_on_host_time() {
+fn guest_retrace_uses_the_selected_clock() {
     std::thread::Builder::new()
         .stack_size(TEST_STACK_SIZE)
         .spawn(|| {
@@ -7960,14 +7956,13 @@ fn a_machine_built_for_realtime_sync_runs_its_vga_retrace_on_host_time() {
                     ..clock_test_config()
                 });
 
-                std::thread::sleep(HOST_PAUSE);
+                machine.advance_realtime(HOST_PAUSE).unwrap();
                 run_guest_for(&mut machine, 1_000);
 
                 assert_eq!(
                     top_left_character(&mut machine),
                     expected,
-                    "sync_realtime={sync_realtime}: the host pause must move the retrace \
-                         exactly when the card keeps host time"
+                    "sync_realtime={sync_realtime}: only the external clock consumes the delta"
                 );
             }
         })
@@ -8326,7 +8321,7 @@ fn the_pm_timer_continues_from_where_a_snapshot_left_it() {
         .unwrap();
 }
 
-/// Under `clock: sync=realtime` the PM timer is host time, which no other
+/// Under `clock: sync=realtime` the PM timer uses external time, which no other
 /// part of a snapshot carries: a restored guest reads it from where the
 /// save left it, not from when the restoring machine was built.
 #[cfg(feature = "std")]
@@ -8341,9 +8336,10 @@ fn a_realtime_pm_timer_continues_from_where_a_snapshot_left_it() {
             };
             let program = watch_the_pm_timer();
             let mut source = machine_running(&program, config.clone());
-            // Long enough that the restoring machine, built after it, has a
-            // realtime clock of its own well behind the source's.
-            std::thread::sleep(std::time::Duration::from_millis(150));
+            // Move the source ahead of a freshly constructed machine.
+            source
+                .advance_realtime(std::time::Duration::from_millis(150))
+                .unwrap();
             run_guest_for(&mut source, 2_000);
             let at_save = guest_reading(&mut source, 0);
             let mut snapshot = Vec::new();
@@ -8356,8 +8352,8 @@ fn a_realtime_pm_timer_continues_from_where_a_snapshot_left_it() {
             run_guest_for(&mut restored, 2_000);
             let after_restore = guest_reading(&mut restored, 0);
 
-            assert!(
-                after_restore >= at_save,
+            assert_eq!(
+                after_restore, at_save,
                 "the restored realtime PM timer must continue from the save: \
                      read {after_restore} after {at_save}"
             );

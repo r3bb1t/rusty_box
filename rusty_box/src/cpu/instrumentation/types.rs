@@ -955,7 +955,7 @@ pub enum EmuStopReason {
     ReachedUntil,
     /// Instruction count limit reached.
     CountExhausted,
-    /// Wall-clock timeout elapsed.
+    /// The requested virtual duration elapsed.
     TimedOut,
     /// `emu_stop()` (or `StopHandle::stop()`) was called.
     Stopped,

@@ -14,9 +14,7 @@
 //! * **genuine execution** (data-side corruption or #PF RIP mis-report): every
 //!   cached trace matches memory, so suspicion moves to operand/state bugs.
 //!
-//! Read-only with respect to guest-visible state; gated on the
-//! `RUSTY_BOX_PF_DIAG` environment variable (its value is the report path,
-//! appended per hit). Compiled only with the `std` feature.
+//! Opt in with `Emulator::set_null_write_report` before execution.
 
 use std::fmt::Write as _;
 use std::io::Write as _;
@@ -42,7 +40,7 @@ impl<T: Instrumentation> crate::cpu::exec_ctx::ExecCtx<'_, T> {
         error_code: u32,
         user: bool,
     ) {
-        let Some(path) = std::env::var_os("RUSTY_BOX_PF_DIAG") else {
+        let Some(path) = self.instrumentation.null_write_report.clone() else {
             return;
         };
 
@@ -278,7 +276,7 @@ fn writeln_hex(dst: &mut String, addr: u64, byte: u8, is_rip: bool) -> core::fmt
     )
 }
 
-fn append_report(path: &std::ffi::OsStr, report: &str) {
+fn append_report(path: &std::path::Path, report: &str) {
     match std::fs::OpenOptions::new()
         .create(true)
         .append(true)

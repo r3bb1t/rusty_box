@@ -9,7 +9,9 @@ use core::sync::atomic::{AtomicBool, Ordering};
 mod qemu_virt;
 #[cfg(feature = "alloc")]
 use qemu_virt::qemu_virt_interrupts;
-use rusty_box_aarch64::board::{GPIO_BASE, RAM_BASE, RTC_BASE, UART0_BASE};
+#[cfg(feature = "alloc")]
+use rusty_box_aarch64::board::GPIO_BASE;
+use rusty_box_aarch64::board::{RAM_BASE, RTC_BASE, UART0_BASE};
 use rusty_box_aarch64::boot::{LinuxImage, PlacementError, fdt};
 use rusty_box_aarch64::cpu::{
     ExceptionClass, Level, NoTranslation, TranslationFault, TranslationStage,
@@ -598,6 +600,29 @@ fn the_power_button_holds_its_gpio_line_for_100_ms() {
         assert_eq!(m.reg_read(Reg::X1), 0, "{layout}: and low once released");
         assert_eq!(m.ticks_to_next_timer_deadline(), None);
     }
+}
+
+#[test]
+fn guest_reads_the_supplied_pl031_epoch() {
+    use core::time::Duration;
+
+    use rusty_box_aarch64::RtcEpoch;
+
+    let epoch = RtcEpoch::from_duration(Duration::new(42, 900_000_000)).unwrap();
+    let mut ram = vec![0u8; RAM_LEN];
+    let mut machine = MachineBuilder::new(VirtConfig::DEFAULT.with_rtc_epoch(epoch))
+        .ram(ram_size())
+        .bare()
+        .build_in(MemoryLoan {
+            ram: &mut ram,
+            vars: &mut [],
+        })
+        .unwrap();
+    load(&mut machine, RAM_BASE, &[0xB940_0022, SPIN]); // ldr w2,[x1]
+    machine.reg_write(Reg::X1, RTC_BASE);
+    let out = machine.emu_start(RAM_BASE, Some(RAM_BASE + 4), Some(2));
+    assert_eq!(out.stop, StopReason::ExitReached);
+    assert_eq!(machine.reg_read(Reg::X2), 42);
 }
 
 /// `str w3, [x0, #0xc]` (RTCCR) to start the RTC, `str w1, [x0, #4]`

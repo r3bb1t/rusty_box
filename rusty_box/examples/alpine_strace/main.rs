@@ -395,6 +395,7 @@ fn run_emulator(boot: &BootConfig, shared: Arc<Mutex<SharedDisplay>>) -> Result<
         }
     };
 
+    emu.mirror_console_to_stdout();
     // Wire the GUI stop flag so closing the window stops execution.
     emu.set_stop_flag(Arc::clone(&shared.lock().unwrap().stop_flag));
 

@@ -123,7 +123,7 @@ The board has one processor. Choose Cortex-A57 or Armv9.2 with SME2.
   | Input | A virtio `Keyboard` and a virtio `Tablet (absolute pointer)` |
 
 - **Console.** With a virtio-gpu the page shows what the guest's driver draws (Linux's `virtio_gpu` with `console=tty0` puts its console there at the size asked for). With a tablet the host pointer is the guest's absolute pointer over the picture, and the cursor is hidden there; nothing needs capturing. Keys go to the virtio keyboard, or, without one, to the serial console as an xterm would send them. Input the guest takes none of for two seconds (its driver not loaded yet) is dropped rather than sent late. EDK2's `ArmVirtQemu` puts no console on a virtio-gpu (QEMU's does not either), so a firmware boot's menus are on the serial console.
-- **Time.** Guest time keeps to the host clock, as QEMU's does for `virt`: a guest that waits leaves the host idle, and one the interpreter cannot keep up with runs flat out. The RTC starts at the host's time.
+- **Time.** The Arm RTC starts at 2026-01-01 UTC. The window can pace execution, while guest clocks and pending input expiry use virtual ticks.
 - **Power.** A guest's PSCI `SYSTEM_RESET` resets the board in place; `SYSTEM_OFF` ends the run. A firmware boot's variable store is written back to its file when the run ends, if the firmware changed it.
 - **Disk.** The guest reads and writes the image in place, and what it wrote is flushed to the host's disk when the run ends, however it ends, as QEMU flushes a drive it closes; a flush that fails ends the run with `failed to make what the guest wrote to the disk <path> durable: <error>`. A host error a guest request meets is told to the guest as an I/O error and logged as a warning.
 
@@ -269,7 +269,7 @@ the observed peak, such as `120000000` for a peak near 106 million.
 | Setting | Effect |
 | --- | --- |
 | `sync_slowdown` | Lets the host sleep when the guest runs ahead of real time. |
-| `sync_realtime` | Drives the PIT, ACPI timer and VGA retrace from host time. Leave it off when timing must follow guest work. |
+| `sync_realtime` | Samples host UTC once for the PC calendar before boot. The interpreter now drives PIT, ACPI and VGA from guest ticks in both modes. |
 | `max_instructions` | Stops an interpreter run at a work limit. Omit it for normal use. Zero in the UI means unlimited. Zero in TOML or on the command line requests no work. |
 
 The guest sees sockets × cores × threads through CPUID and firmware tables.
@@ -470,7 +470,7 @@ Use `[boot]` with `order = ["disk", "cdrom"]` to try the disk first. An empty di
 | `emulator.ips` | Instructions-per-second target | `4000000` | `--ips` |
 | `emulator.pci` | PCI bus | `true` | `--pci` / `--no-pci` |
 | `emulator.sync_slowdown` | Sync-slowdown pacing | `false` | `--sync-slowdown` / `--no-sync-slowdown` |
-| `emulator.sync_realtime` | Run the PIT, the ACPI timer and the VGA's vertical retrace on wall-clock time (Bochs `clock: sync=realtime`) | `false` | `--sync-realtime` |
+| `emulator.sync_realtime` | Seed the PC calendar from host UTC once before launch | `false` | `--sync-realtime` |
 | `emulator.smp_quantum` | SMP scheduling quantum, 1-32 (Bochs `cpu: quantum=`) | `16` | `--smp-quantum` |
 | `emulator.max_instructions` | Stop after this many instructions | unlimited | `--max-instructions` |
 | `emulator.cpuid_freq` | How CPUID leaves 0x15/0x16 report frequency: `"hardware"`, `"none"` or `"ips"` (Bochs `cpu: cpuid_freq=`) | `"none"` | `--cpuid-freq` |
@@ -588,7 +588,7 @@ All other flags mirror a TOML key in the table above. Some rules for combining t
 - `--cpu-sockets`, `--cpu-cores` and `--cpu-threads` conflict with `--cpus`.
 - `--create-disk`, `--create-disk-size` and `--overwrite-created-disk` conflict with `--disk` and `--disk-chs`.
 - `--pci` conflicts with `--no-pci`, and `--sync-slowdown` with `--no-sync-slowdown`.
-- `--sync-realtime` can only turn realtime sync on.
+- `--sync-realtime` opts into one host clock sample. Leave it off for a repeatable calendar.
 - `--display egui` exists only in builds with the `gui-egui` feature.
 
 `--engine`, `--cpu-capabilities` and `--log-level` are each one VM's own setting, so they need a machine to apply to. On a command line that names none — no `--config` and no flag that describes a machine — they are refused rather than dropped, with the flags it set named: `` `--engine`, `--log-level` without a machine: this command line sets how a machine runs but names none. Pass --config FILE or --bios/--cdrom/--disk…, or set it per VM (in the shell: Hardware › Processors › Engine, Hardware › Display › Log level; in the VM file: `emulator.engine`, `emulator.cpu_capabilities`, `logging.level`) ``. `--display egui` alone, like an empty command line, opens the library.

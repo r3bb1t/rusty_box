@@ -513,10 +513,8 @@ pub struct EmulatorToml {
     pub ips: Option<u32>,
     pub pci: Option<bool>,
     pub sync_slowdown: Option<bool>,
-    /// Run the PIT, the ACPI timer and the VGA's vertical retrace on
-    /// wall-clock time — Bochs `clock: sync=realtime`. Default false
-    /// (`sync=none`): they follow emulated time, PIT calibration measures
-    /// exactly `ips`, boots deterministic.
+    /// Sample host UTC once before launch for the PC calendar. Device
+    /// clocks keep using virtual time. Defaults to a fixed epoch.
     pub sync_realtime: Option<bool>,
     pub smp_quantum: Option<u32>,
     pub max_instructions: Option<u64>,
@@ -1474,7 +1472,7 @@ fn resolve_pc(
         .max_instructions
         .or(file.emulator.max_instructions)
         .unwrap_or(DEFAULT_MAX_INSTRUCTIONS);
-    // Bochs `clock: sync=realtime`; default none (see EmulatorToml docs).
+    // Resolve the host calendar opt-in before building the machine.
     let sync_realtime = if args.sync_realtime {
         true
     } else {

@@ -267,6 +267,7 @@ fn run_dlxlinux() -> Result<()> {
     }
 
     let mut emu = builder.build()?;
+    emu.mirror_console_to_stdout();
     tracing::info!(
         "✓ Machine ready: BIOS {} KB, disk CHS={}/{}/{}",
         bios_data.len() / 1024,

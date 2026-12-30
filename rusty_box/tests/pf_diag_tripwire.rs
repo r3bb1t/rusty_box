@@ -1,4 +1,4 @@
-//! Positive control for the `RUSTY_BOX_PF_DIAG` null-write tripwire
+//! Positive control for the `Emulator::set_null_write_report` tripwire
 //! (cpu/pf_diag.rs).
 //!
 //! The tripwire exists to catch an intermittent Ubuntu guest segfault; a
@@ -41,11 +41,10 @@ fn pf_diag_tripwire_reports_a_null_page_write_fault() {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => panic!("could not clear stale diag file: {e}"),
             }
-            std::env::set_var("RUSTY_BOX_PF_DIAG", &diag_path);
-
             let cfg = EmulatorConfig::default();
             let mut emu =
                 Emulator::new_with_mode(cfg, CpuSetupMode::FlatLong64).expect("new emulator");
+            emu.set_null_write_report(Some(diag_path.clone()));
 
             // xor eax,eax ; invlpg [rax] ; mov [rax],rax ; jmp $
             emu.mem_write(

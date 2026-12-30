@@ -2,7 +2,7 @@
 //! patch in the Bochs bench worktree): per-vector interrupt-delivery
 //! histogram. Slots 0-255 count LAPIC `acknowledge_int` vectors, 256-511
 //! count PIC `iac` vectors. Snapshots are written into the
-//! `RUSTY_BOX_BENCH_FILE` sample stream so counts can be read at any icount.
+//! `set_interactive_trace` sample stream so counts can be read at any icount.
 //! One relaxed fetch_add per delivered interrupt; removed when the
 //! perf-parity campaign ends.
 
@@ -20,7 +20,7 @@ pub(crate) fn count(index: usize) {
 }
 
 /// Snapshot every non-zero slot as `(index, count)`. Only the
-/// `RUSTY_BOX_BENCH_FILE` sampler calls this, and that is std-only.
+/// `set_interactive_trace` sampler calls this, and that is std-only.
 #[cfg(feature = "std")]
 pub(crate) fn snapshot(mut visit: impl FnMut(usize, u64)) {
     for (index, slot) in VEC_COUNTS.iter().enumerate() {

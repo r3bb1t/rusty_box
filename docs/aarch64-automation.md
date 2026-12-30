@@ -5,7 +5,8 @@
 Use `VirtMachine` to run a guest built for a `virt` board. The builder supplies a
 processor, interrupt controller, timer and serial console. Choose UEFI, direct Linux
 boot or a bare machine before building. Add a display, input devices or a disk if
-your guest needs them.
+your guest needs them. [Set the PL031 calendar before building](README.md#set-guest-time-before-boot).
+The guest starts the PL031 counter by writing its control register.
 
 | Task | Jump to |
 | --- | --- |

@@ -75,6 +75,8 @@ pub struct InstrumentationRegistry<T: Instrumentation = ()> {
     /// that an empty slot produced, without anyone having to ask whether the
     /// slot is empty.
     pub(crate) tracer: T,
+    #[cfg(feature = "std")]
+    pub(crate) null_write_report: Option<std::path::PathBuf>,
 }
 
 impl<T: Instrumentation + Default> Default for InstrumentationRegistry<T> {
@@ -91,6 +93,8 @@ impl<T: Instrumentation> InstrumentationRegistry<T> {
             stop_request: false,
             stop_honored: false,
             tracer,
+            #[cfg(feature = "std")]
+            null_write_report: None,
         };
         reg.refresh_active();
         reg
@@ -281,6 +285,8 @@ impl InstrumentationRegistry<()> {
             stop_request: false,
             stop_honored: false,
             tracer: (),
+            #[cfg(feature = "std")]
+            null_write_report: None,
         }
     }
 }

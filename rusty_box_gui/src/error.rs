@@ -326,6 +326,9 @@ pub enum RunError {
     },
 
     #[error(transparent)]
+    Clock(#[from] rusty_box::RtcEpochError),
+
+    #[error(transparent)]
     Emulator(#[from] rusty_box::Error),
 }
 

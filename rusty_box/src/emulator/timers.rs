@@ -25,6 +25,24 @@ pub struct DeviceTime {
 }
 
 impl<'a, T: Instrumentation, E: SliceEngine<T>> Emulator<T, E> {
+    /// Supply elapsed time to the PIT, PM timer and VGA between runs.
+    /// Only a PC configured with `sync_realtime` consumes these inputs. The
+    /// caller owns the sampling policy and can replay the same deltas.
+    /// The resolution is one microsecond. A delta above u32::MAX microseconds
+    /// is refused before any device changes.
+    #[cfg(feature = "std")]
+    pub fn advance_realtime(&mut self, elapsed: core::time::Duration) -> Result<()> {
+        let micros = u32::try_from(elapsed.as_micros())?;
+        if self.config.sync_realtime && micros != 0 {
+            self.device_manager.advance_realtime(micros);
+            let ticks = self.pc_system.time_ticks();
+            self.fire_pit_timer(ticks);
+            self.fire_acpi_timer(1, ticks);
+            self.sync_vga_vertical_timer();
+        }
+        Ok(())
+    }
+
     /// Advance device time by `elapsed_ticks`, and do everything a scheduler
     /// boundary does with it.
     ///
@@ -254,11 +272,8 @@ impl<'a, T: Instrumentation, E: SliceEngine<T>> Emulator<T, E> {
                 Activation::Inactive,
                 "slowdown",
             )?;
-            self.slowdown_timer.initialize(
-                handle,
-                self.pc_system.time_usec(),
-                std::time::Instant::now(),
-            );
+            self.slowdown_timer
+                .initialize(handle, self.pc_system.time_usec());
             self.pc_system.activate_timer_usec(
                 handle,
                 SLOWDOWN_QUANTUM_USEC as u32,
@@ -438,32 +453,7 @@ impl<'a, T: Instrumentation, E: SliceEngine<T>> Emulator<T, E> {
                     counts[entry],
                     current_ticks,
                 ),
-                TimerOwner::AcpiPmOverflow => {
-                    let mut handles = crate::iodev::wiring::TimerHandles::default();
-                    handles.set(
-                        crate::iodev::acpi::BxAcpiCtrl::OVERFLOW_TIMER_LOCAL,
-                        self.device_manager.acpi.overflow_timer_handle,
-                    );
-                    let crate::iodev::devices::DeviceManager {
-                        ref mut acpi,
-                        ref mut irq,
-                        ..
-                    } = self.device_manager;
-                    crate::iodev::wiring::with_device_ctx(
-                        irq,
-                        &mut self.pc_system,
-                        handles,
-                        current_ticks,
-                        |ctx| {
-                            rusty_box_devices::api::TimedDevice::timer_fired(
-                                acpi,
-                                crate::iodev::acpi::BxAcpiCtrl::OVERFLOW_TIMER_LOCAL,
-                                counts[entry],
-                                ctx,
-                            )
-                        },
-                    );
-                }
+                TimerOwner::AcpiPmOverflow => self.fire_acpi_timer(counts[entry], current_ticks),
                 // Both UART timers run through the device API: the device
                 // raises its own interrupts and re-arms itself from inside the
                 // callback, as Bochs serial.cc tx_timer does.
@@ -491,23 +481,15 @@ impl<'a, T: Instrumentation, E: SliceEngine<T>> Emulator<T, E> {
                 }
                 #[cfg(feature = "std")]
                 TimerOwner::Slowdown => {
-                    for _ in 0..counts[entry] {
-                        let action = self
-                            .slowdown_timer
-                            .handle_timer(self.pc_system.time_usec(), std::time::Instant::now());
-                        if let Some(handle) = self.slowdown_timer.timer_handle {
-                            if let Err(error) = self.pc_system.activate_timer_usec(
-                                handle,
-                                action.next_delay_usec,
-                                Repeat::Once,
-                            ) {
-                                tracing::error!("slowdown timer reactivation failed: {error:?}");
-                            }
-                        }
-                        if action.sleep_one_quantum {
-                            std::thread::sleep(std::time::Duration::from_micros(
-                                SLOWDOWN_QUANTUM_USEC,
-                            ));
+                    // Only the interactive host paces presentation. Keep
+                    // the scheduler's wakeups independent of host load.
+                    if let Some(handle) = self.slowdown_timer.timer_handle {
+                        if let Err(error) = self.pc_system.activate_timer_usec(
+                            handle,
+                            SLOWDOWN_QUANTUM_USEC as u32,
+                            Repeat::Once,
+                        ) {
+                            tracing::error!("slowdown timer reactivation failed: {error:?}");
                         }
                     }
                 }
@@ -646,6 +628,35 @@ impl<'a, T: Instrumentation, E: SliceEngine<T>> Emulator<T, E> {
             crate::iodev::wiring::TimerHandles::default(),
             current_ticks,
             |ctx| rusty_box_devices::api::TimedDevice::timer_fired(keyboard, 0, fires, ctx),
+        );
+    }
+
+    /// Re-evaluate the overflow and SCI on either a scheduled wakeup or a
+    /// supplied delta. The next predicted wakeup may be much later.
+    fn fire_acpi_timer(&mut self, fires: u32, current_ticks: u64) {
+        let mut handles = crate::iodev::wiring::TimerHandles::default();
+        handles.set(
+            crate::iodev::acpi::BxAcpiCtrl::OVERFLOW_TIMER_LOCAL,
+            self.device_manager.acpi.overflow_timer_handle,
+        );
+        let crate::iodev::devices::DeviceManager {
+            ref mut acpi,
+            ref mut irq,
+            ..
+        } = self.device_manager;
+        crate::iodev::wiring::with_device_ctx(
+            irq,
+            &mut self.pc_system,
+            handles,
+            current_ticks,
+            |ctx| {
+                rusty_box_devices::api::TimedDevice::timer_fired(
+                    acpi,
+                    crate::iodev::acpi::BxAcpiCtrl::OVERFLOW_TIMER_LOCAL,
+                    fires,
+                    ctx,
+                )
+            },
         );
     }
 

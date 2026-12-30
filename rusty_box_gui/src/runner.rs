@@ -305,6 +305,11 @@ where
         slots,
     } = prepared;
 
+    let epoch = if config.sync_realtime {
+        rusty_box::RtcEpoch::from_host()?
+    } else {
+        rusty_box::RtcEpoch::DEFAULT
+    };
     let emulator_config = EmulatorConfig {
         // The GUI exposes both sizes, so a configuration that asks for a
         // guest larger than its host backing gets the overflow file it asked
@@ -318,7 +323,6 @@ where
         pci_enabled: config.pci,
         pci_vga: config.pci_vga,
         sync_slowdown: config.sync_slowdown,
-        sync_realtime: config.sync_realtime,
         smp_quantum: config.smp_quantum,
         cpuid_freq: config.cpuid_freq,
         port_e9_hack: config.port_e9_hack,
@@ -327,7 +331,8 @@ where
         // clock the wheel runs on.
         device_clock: device_clock_for(config.engine),
         ..EmulatorConfig::default()
-    };
+    }
+    .with_rtc_epoch(epoch);
 
     let mut builder = MachineBuilder::new(emulator_config)
         .gui(gui)
@@ -425,6 +430,7 @@ fn arrange_for_boot<T, E>(
     T: Instrumentation,
     E: SliceEngine<T>,
 {
+    emu.mirror_console_to_stdout();
     if let Some(stop_flag) = stop_flag {
         emu.set_stop_flag(stop_flag);
     }
@@ -447,6 +453,19 @@ fn arrange_for_boot<T, E>(
     }
 }
 
+/// Only the frontend owns the live presentation clock and pacing policy.
+/// Each resume starts a new sample interval, excluding time spent paused.
+fn presentation_clock()
+-> impl FnMut(std::time::Duration, std::time::Duration) -> std::time::Duration {
+    let start = std::time::Instant::now();
+    move |_, delay| {
+        if !delay.is_zero() {
+            std::thread::sleep(delay);
+        }
+        start.elapsed()
+    }
+}
+
 /// Bring a built machine up and run it on the interpreter's own loop.
 ///
 /// Generic over the engine because `run_interactive` is: any engine that runs
@@ -466,7 +485,8 @@ where
     arrange_for_boot(emu.as_mut(), config, control.as_ref().map(stop_flag_of));
     // A run nobody can pause runs to its end in one call.
     let Some(control) = control else {
-        let instructions_executed = emu.run_interactive(config.max_instructions)?;
+        let instructions_executed =
+            emu.run_interactive_with_clock(config.max_instructions, presentation_clock())?;
         return Ok(RunEnd {
             summary: RunSummary {
                 instructions_executed: Some(instructions_executed),
@@ -497,7 +517,8 @@ where
     apply_breakpoints(emu.as_mut(), &control, &control.breakpoints());
     while retired < config.max_instructions {
         let left = config.max_instructions - retired;
-        retired = retired.saturating_add(emu.run_interactive(left)?);
+        retired =
+            retired.saturating_add(emu.run_interactive_with_clock(left, presentation_clock())?);
         // A processor that stopped at a breakpoint pauses the run on it,
         // unless the breakpoint is a program's line and that program is not
         // loaded where it stopped: the run goes on through it, serving what

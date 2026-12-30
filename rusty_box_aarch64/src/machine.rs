@@ -142,7 +142,13 @@ impl VirtConfig {
         layout: DeviceLayout::DEFAULT,
     };
     /// 2026-01-01T00:00:00Z.
-    pub const DEFAULT_RTC_EPOCH: u64 = 1_767_225_600;
+    pub const DEFAULT_RTC_EPOCH: u64 = crate::RtcEpoch::DEFAULT.unix_seconds() as u64;
+
+    /// Set PL031 power-on time without changing the virtual tick rate.
+    pub const fn with_rtc_epoch(mut self, epoch: crate::RtcEpoch) -> Self {
+        self.rtc_epoch_seconds = epoch.unix_seconds() as u64;
+        self
+    }
 }
 
 impl Default for VirtConfig {

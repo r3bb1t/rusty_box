@@ -51,6 +51,6 @@ pub use snap::{
     MAX_COUNT, MAX_SECTION_LEN, SnapError, SnapRead, SnapResult, SnapWrite, SnapshotSection,
 };
 pub use time::{
-    ClockHz, Cycles, HostClock, HostInstant, MicrosPhase, TimeOverflow, VmClock, VmDuration,
-    VmInstant,
+    ClockHz, Cycles, HostClock, HostInstant, MicrosPhase, RtcEpoch, RtcEpochError, TimeOverflow,
+    VmClock, VmDuration, VmInstant,
 };
