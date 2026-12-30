@@ -2,7 +2,7 @@
 
 use core::num::NonZeroU16;
 
-use rusty_box_devices::composition::{MmioEvent, publish_events};
+use rusty_box_devices::composition::{MmioEvent, RegisterBlock, publish_events, register_bytes};
 
 use super::{
     BxPhyAddress, ComposedIrqs, Emit, EventEndpoint, ExecutionRequest, IsaIrq, MmioModel,
@@ -125,6 +125,79 @@ impl<D: PcMmioDevice> MmioWindow<D> {
             PcDevice::Borrowed(&mut self.device),
         );
         Ok(())
+    }
+}
+
+/// A portable register block and its subscribers. PC page padding and
+/// unsupported scalar accesses read as zero and ignore writes.
+pub struct BlockWindow<D, S> {
+    block: D,
+    sink: S,
+}
+
+type BlockEvent<D> = <<D as RegisterBlock>::Events as IntoIterator>::Item;
+
+impl<D: RegisterBlock + Send> MmioWindow<BlockWindow<D, Subscriptions<BlockEvent<D>>>> {
+    /// Reserve whole pages for the block. Only its declared registers respond.
+    pub fn from_block(block: D) -> Self {
+        Self {
+            size: register_bytes::<D>().div_ceil(4096) * 4096,
+            lines: 0,
+            device: BlockWindow {
+                block,
+                sink: Subscriptions::new(),
+            },
+        }
+    }
+
+    pub fn with_events<S>(self, sink: S) -> MmioWindow<BlockWindow<D, S>>
+    where
+        S: Emit<BlockEvent<D>, Error: Into<SubscriberError>> + Send,
+    {
+        self.map_device(|device| BlockWindow {
+            block: device.block,
+            sink,
+        })
+    }
+}
+
+impl<D: RegisterBlock, S> BlockWindow<D, S> {
+    fn accepts(offset: WindowOffset, len: usize) -> bool {
+        let width = D::WIDTH.bytes();
+        len == width as usize
+            && offset.get().is_multiple_of(width)
+            && offset.get() < register_bytes::<D>()
+    }
+}
+
+impl<D, S> PcMmioDevice for BlockWindow<D, S>
+where
+    D: RegisterBlock + Send,
+    S: Emit<BlockEvent<D>, Error: Into<SubscriberError>> + Send,
+{
+    fn hardware_reset(&mut self) {
+        self.block.reset();
+    }
+
+    fn read(&mut self, offset: WindowOffset, len: usize) -> u64 {
+        if Self::accepts(offset, len) {
+            self.block.read(offset) & D::WIDTH.mask()
+        } else {
+            0
+        }
+    }
+
+    fn write(
+        &mut self,
+        mut access: MmioWrite,
+        _: &mut PcDma<'_>,
+        _: &mut PcInterrupt<'_>,
+    ) -> Result<ExecutionRequest, SubscriberError> {
+        if !Self::accepts(access.offset, access.len) {
+            return Ok(ExecutionRequest::None);
+        }
+        access.value &= D::WIDTH.mask();
+        publish_events(self.block.write(access), &mut self.sink, &mut ()).map_err(Into::into)
     }
 }
 
@@ -353,6 +426,10 @@ pub struct IrqWindow<D> {
 }
 
 impl<D: PcMmioDevice> PcMmioDevice for IrqWindow<D> {
+    fn hardware_reset(&mut self) {
+        self.device.hardware_reset();
+    }
+
     fn read(&mut self, offset: WindowOffset, len: usize) -> u64 {
         self.device.read(offset, len)
     }
@@ -375,6 +452,11 @@ pub struct WindowPair<L, R> {
 }
 
 impl<L: PcMmioDevice, R: PcMmioDevice> PcMmioDevice for WindowPair<L, R> {
+    fn hardware_reset(&mut self) {
+        self.left.hardware_reset();
+        self.right.hardware_reset();
+    }
+
     fn read(&mut self, offset: WindowOffset, len: usize) -> u64 {
         if offset.get() < self.split {
             self.left.read(offset, len)

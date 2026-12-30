@@ -105,7 +105,9 @@ impl<B: MachineBoard, L: Levels> Aarch64Machine<B, L> {
     }
 }
 
-impl<D: DeviceMap, L: Levels, I: Instrumentation> Aarch64Machine<AddressSpace<'_, D>, L, I> {
+impl<D: DeviceMap, L: Levels, I: Instrumentation, const N: usize>
+    Aarch64Machine<AddressSpace<'_, D, N>, L, I>
+{
     /// Edit mounted models without invalidating CPU caches or reservations.
     /// The next run settles device signals and deadlines at the current tick.
     ///

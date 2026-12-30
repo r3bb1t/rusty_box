@@ -342,9 +342,19 @@ Printed Hello
 Arm guest counted 6 bytes
 ```
 
-The PC maps a page, so the printer checks offsets and widths itself. Arm also
-checks each access against its two-byte range. Each machine owns a fresh printer
-and line buffer. The two guests run independently.
+Implement `RegisterBlock` for a device with fixed-width registers. The printer
+declares two `U8` registers and implements `read`, `write` and `reset`. The board
+checks the width and alignment before calling it. Offsets count bytes.
+
+| Board | Mount | Unsupported access |
+| --- | --- | --- |
+| x86 PC | `MmioWindow::from_block(printer)` | Reads return zero and writes are ignored, including page padding |
+| Arm | `MappedDevice::from_block(base, printer)` | The bus reports an unmapped access |
+
+Both mounts accept `.with_events(app)`. Each machine owns its printer and line
+buffer. Hardware reset resets the printer and keeps its subscribers. A PC
+software reset leaves the printer alone. Use `IrqMmioModel` when the device
+needs to drive an interrupt line.
 
 **Try it.** Change `MESSAGE` to `b"Hi!\n"`. Both counts become four. Remove the
 newline and each guest counts three bytes, but the handler keeps the unfinished

@@ -1750,6 +1750,8 @@ impl<'a, T: Instrumentation, E: SliceEngine<T>> Emulator<T, E> {
             // Step 2: Bochs `bx_reset_plugins(type)` — every device the
             // device manager owns, and the PCI configuration address.
             self.device_manager.reset(reset_type)?;
+            // External MMIO endpoints are owned by the boot CPU's registry.
+            self.cpu_mut().mmio.reset_composed();
             self.rearm_device_timers_after_hardware_reset();
 
             // Step 3: Bochs `paste.stop`. Keyboard input held for room is this

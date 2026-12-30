@@ -185,16 +185,37 @@ transfer. An optional reverse link runs after the forward link. Replaying a run
 requires identical starting state, clock rates, quantum and inputs at the same
 ticks. Use tick budgets to include time spent waiting for interrupts.
 
+## Add RAM or route a second interrupt
+
+The [printer example](../examples/portable_printer/src/main.rs) keeps code and
+input in separate arrays. Build the map once, then add all extra banks together
+before handing the board to the CPU.
+
+```rust
+let input = Ram::new(PhysAddr::new(0x20000), &mut data)?;
+let board = board.with_extra_ram([input]).map_err(|error| error.reason)?;
+```
+
+Each bank holds an exclusive loan. A collision with RAM, ROM or a device returns
+the original board and banks in `error.resources`. A scalar access or host copy
+must fit in one bank. `ram()` returns the primary bank. Use `read_ram` for any
+bank and `write_ram` inside `with_board_mut` to invalidate cached instructions,
+translations and exclusive reservations.
+
+Devices drive IRQ by default. Call `device.with_interrupt(InterruptRoute::Fiq)`
+before placement to drive FIQ instead. Each line stays asserted while any device
+routed to it is active. These are two physical CPU inputs. For interrupt IDs,
+priority and acknowledgement use a board with an interrupt controller.
+
 ## Limits
 
 `ConnectedPair` supports two EL1 AArch64 `AddressSpace` machines. It rejects
 incompatible rates, clock skew and a zero quantum. There is no hot-plug,
 sub-round delivery or mixed-architecture scheduler.
 
-The checked map provides one RAM bank, optional ROM, fixed scalar device registers
-and a shared level-triggered interrupt. MMIO rejects instruction fetch and translation
-descriptor access. Edit RAM through `with_board_mut` to invalidate cached code,
-translations and exclusive reservations. For another bus or interrupt policy implement
+The checked map accepts one optional ROM and fixed-width device registers.
+MMIO rejects instruction fetch and translation descriptor access.
+For another bus or interrupt policy implement
 `PhysBus` and `MachineBoard`. Signal device memory writes in `BoardInputs::memory_changed`
 and keep `devices_touched()` set for guest-triggered changes.
 

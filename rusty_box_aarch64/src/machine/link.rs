@@ -109,19 +109,20 @@ pub struct PairOutcome {
 /// moves before second-to-first, if configured. The peripherals see the
 /// incoming frames on their next run. A full receiving register keeps the
 /// outgoing frame queued. A terminal stop leaves the barrier incomplete.
-pub struct ConnectedPair<'first, 'second, A, B, P: Protocol> {
-    first: Aarch64Machine<AddressSpace<'first, A>, NoEl2>,
-    second: Aarch64Machine<AddressSpace<'second, B>, NoEl2>,
+pub struct ConnectedPair<'first, 'second, A, B, P: Protocol, const N: usize = 0, const M: usize = 0>
+{
+    first: Aarch64Machine<AddressSpace<'first, A, N>, NoEl2>,
+    second: Aarch64Machine<AddressSpace<'second, B, M>, NoEl2>,
     forward: Link<A, B, P>,
     reverse: Option<Link<B, A, P>>,
 }
 
-impl<'first, 'second, A: DeviceMap, B: DeviceMap, P: Protocol>
-    ConnectedPair<'first, 'second, A, B, P>
+impl<'first, 'second, A: DeviceMap, B: DeviceMap, P: Protocol, const N: usize, const M: usize>
+    ConnectedPair<'first, 'second, A, B, P, N, M>
 {
     pub fn new(
-        first: Aarch64Machine<AddressSpace<'first, A>, NoEl2>,
-        second: Aarch64Machine<AddressSpace<'second, B>, NoEl2>,
+        first: Aarch64Machine<AddressSpace<'first, A, N>, NoEl2>,
+        second: Aarch64Machine<AddressSpace<'second, B, M>, NoEl2>,
         forward: Link<A, B, P>,
     ) -> Result<Self, PairError> {
         let pair = Self {
@@ -139,19 +140,19 @@ impl<'first, 'second, A: DeviceMap, B: DeviceMap, P: Protocol>
         self
     }
 
-    pub fn first(&self) -> &Aarch64Machine<AddressSpace<'first, A>, NoEl2> {
+    pub fn first(&self) -> &Aarch64Machine<AddressSpace<'first, A, N>, NoEl2> {
         &self.first
     }
 
-    pub fn second(&self) -> &Aarch64Machine<AddressSpace<'second, B>, NoEl2> {
+    pub fn second(&self) -> &Aarch64Machine<AddressSpace<'second, B, M>, NoEl2> {
         &self.second
     }
 
-    pub fn first_mut(&mut self) -> &mut Aarch64Machine<AddressSpace<'first, A>, NoEl2> {
+    pub fn first_mut(&mut self) -> &mut Aarch64Machine<AddressSpace<'first, A, N>, NoEl2> {
         &mut self.first
     }
 
-    pub fn second_mut(&mut self) -> &mut Aarch64Machine<AddressSpace<'second, B>, NoEl2> {
+    pub fn second_mut(&mut self) -> &mut Aarch64Machine<AddressSpace<'second, B, M>, NoEl2> {
         &mut self.second
     }
 

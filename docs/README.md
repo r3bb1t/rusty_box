@@ -119,7 +119,7 @@ change the budget to two instructions. The guest adds twice and returns `45`.
 | What you want to supply | x86 | Arm |
 | --- | --- | --- |
 | One writable slice | `MemorySession` with `FlatMemory` | `AddressSpace` with `Ram` |
-| Separate ranges | `MappedMemory` for one allocation or `DirectMemory` for several | One RAM bank, optional ROM and mapped devices |
+| Separate ranges | `MappedMemory` for one allocation or `DirectMemory` for several | `AddressSpace::with_extra_ram`, optional ROM and mapped devices |
 | Custom storage | `IndirectRam` for data callbacks | `PhysBus` for a custom physical bus |
 | A kernel or firmware | [PC builder](automation.md) | [virt builder](aarch64-automation.md) |
 

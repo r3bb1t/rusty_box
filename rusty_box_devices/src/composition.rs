@@ -29,12 +29,61 @@ pub struct MmioWrite {
     pub value: u64,
 }
 
+/// Width of a memory-mapped register. Names specify bits independently of
+/// the board's terminology for words and double words.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RegisterWidth {
+    U8,
+    U16,
+    U32,
+    U64,
+}
+
+impl RegisterWidth {
+    pub const fn bytes(self) -> u64 {
+        match self {
+            Self::U8 => 1,
+            Self::U16 => 2,
+            Self::U32 => 4,
+            Self::U64 => 8,
+        }
+    }
+
+    pub const fn mask(self) -> u64 {
+        u64::MAX >> (64 - self.bytes() * 8)
+    }
+}
+
+/// A portable block of consecutive, naturally aligned registers.
+///
+/// The board owns the address, checks the access before calling the model,
+/// and keeps the subscriber on hardware reset. Offsets are in bytes.
+/// Use [`IrqMmioModel`] for a device that needs an interrupt output.
+pub trait RegisterBlock {
+    type Events: IntoIterator;
+
+    const WIDTH: RegisterWidth;
+    const COUNT: core::num::NonZeroU16 = core::num::NonZeroU16::MIN;
+
+    fn read(&mut self, offset: WindowOffset) -> u64;
+    fn write(&mut self, access: MmioWrite) -> Self::Events;
+    fn reset(&mut self);
+}
+
+/// The exact byte extent, before board-specific mapping granularity.
+pub const fn register_bytes<D: RegisterBlock>() -> u64 {
+    D::WIDTH.bytes() * D::COUNT.get() as u64
+}
+
 /// A scalar register model that can use DMA and drive an interrupt line.
 /// A write returns an owned notification sequence. An optional event or a
 /// fixed array can be used without allocation. Commit device effects in
 /// the write itself, before subscriber delivery begins.
 pub trait MmioModel {
     type Events: IntoIterator;
+
+    /// Reset device state when the board resets its hardware.
+    fn hardware_reset(&mut self) {}
 
     fn read(&mut self, offset: WindowOffset, len: usize) -> u64;
 
@@ -54,6 +103,9 @@ pub type MmioEvent<D> = <<D as MmioModel>::Events as IntoIterator>::Item;
 pub trait IrqMmioModel {
     type Events: IntoIterator;
 
+    /// Reset model state on a hardware reset. The board clears its IRQ line.
+    fn reset_registers(&mut self) {}
+
     fn read(&mut self, offset: WindowOffset, len: usize) -> u64;
 
     fn write(&mut self, access: MmioWrite, irq: &mut impl InterruptOutput) -> Self::Events;
@@ -61,6 +113,10 @@ pub trait IrqMmioModel {
 
 impl<D: IrqMmioModel> MmioModel for D {
     type Events = D::Events;
+
+    fn hardware_reset(&mut self) {
+        self.reset_registers();
+    }
 
     #[inline]
     fn read(&mut self, offset: WindowOffset, len: usize) -> u64 {

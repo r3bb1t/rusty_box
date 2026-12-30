@@ -14,6 +14,205 @@ use rusty_box_aarch64::{
 use rusty_box_embedded_controller::{Gpio, OutputChanged};
 
 #[test]
+fn guest_executes_and_updates_independently_borrowed_banks() {
+    let mut primary = [0; 16];
+    let mut code = [0; 16];
+    let mut data = [0; 16];
+    // mov w0,#1 / str w0,[x1] / ldr w2,[x1] / b back to mov
+    for (bytes, word) in code.as_chunks_mut::<4>().0.iter_mut().zip([
+        0x5280_0020u32,
+        0xB900_0020,
+        0xB940_0022,
+        0x17FF_FFFD,
+    ]) {
+        *bytes = word.to_le_bytes();
+    }
+    let board = AddressSpace::new(Ram::new(PhysAddr::new(0), &mut primary).unwrap(), None, ())
+        .unwrap()
+        .with_extra_ram([
+            Ram::new(PhysAddr::new(0x2000), &mut data).unwrap(),
+            Ram::new(PhysAddr::new(0x1000), &mut code).unwrap(),
+        ])
+        .unwrap();
+    let cpu = Cpu::<NoEl2>::new(
+        CpuModel::CortexA57,
+        CpuConfig {
+            ips: ClockHz::BOCHS_DEFAULT,
+            reset_pc: 0x1000,
+        },
+    );
+    let mut machine = Aarch64Machine::new(cpu, board);
+    machine.reg_write(Reg::X1, 0x2000);
+    assert_eq!(
+        machine.step(RunBudget::Instructions(4)).unwrap().stop,
+        StopReason::BudgetExhausted
+    );
+    assert_eq!(machine.reg_read(Reg::X2), 1);
+    let clock = machine.clock();
+    machine.with_board_mut(|board| {
+        let descriptor = PhysAddr::new(0x2008);
+        assert_eq!(
+            board.swap_descriptor(descriptor, 0, 0x703, clock),
+            Ok(DescriptorSwap::Swapped)
+        );
+        assert_eq!(board.read_descriptor(descriptor, clock), Ok(0x703));
+        assert_eq!(
+            board.write_ram(PhysAddr::new(0x200F), &[1, 2]),
+            Err(BusFault::Unmapped)
+        );
+        assert_eq!(board.read_ram(PhysAddr::new(0x200F), 1).unwrap(), &[0]);
+        board
+            .write_ram(PhysAddr::new(0x1000), &0x5280_0040u32.to_le_bytes())
+            .unwrap();
+    });
+    assert_eq!(
+        machine.step(RunBudget::Instructions(4)).unwrap().stop,
+        StopReason::BudgetExhausted
+    );
+    assert_eq!(machine.reg_read(Reg::X2), 2);
+    assert_eq!(machine.board().ram(), &[0; 16]);
+    drop(machine);
+    assert_eq!(data[0], 2);
+}
+
+#[test]
+fn extra_banks_cannot_shadow_any_other_region() {
+    for collision in [0, 16, 32, 48] {
+        let mut ram = [0; 16];
+        let mut a = [0; 16];
+        let mut b = [0; 16];
+        let gpio = MappedDevice::new(
+            AddressRange::new(PhysAddr::new(32), 8).unwrap(),
+            AccessWidth::Word,
+            Gpio::default(),
+        )
+        .unwrap();
+        let board = AddressSpace::new(
+            Ram::new(PhysAddr::new(0), &mut ram).unwrap(),
+            Some(Rom::new(PhysAddr::new(16), &[0; 16]).unwrap()),
+            gpio,
+        )
+        .unwrap();
+        let Err(refusal) = board.with_extra_ram([
+            Ram::new(PhysAddr::new(48), &mut a).unwrap(),
+            Ram::new(PhysAddr::new(collision), &mut b).unwrap(),
+        ]) else {
+            panic!("accepted a bank at {collision}");
+        };
+        assert_eq!(refusal.reason, MapError::Overlap);
+        assert_eq!(refusal.resources.board.ram().len(), 16);
+    }
+}
+
+#[test]
+fn portable_block_checks_access_and_resets_the_original_model() {
+    use rusty_box_aarch64::board::address_space::{
+        MmioWrite, RegisterBlock, RegisterWidth, WindowOffset,
+    };
+
+    struct Latch(u64);
+
+    impl RegisterBlock for Latch {
+        type Events = Option<()>;
+
+        const WIDTH: RegisterWidth = RegisterWidth::U16;
+
+        fn read(&mut self, offset: WindowOffset) -> u64 {
+            assert_eq!(offset.get(), 0);
+            self.0
+        }
+
+        fn write(&mut self, access: MmioWrite) -> Self::Events {
+            assert_eq!(access.len, 2);
+            self.0 = access.value;
+            None
+        }
+
+        fn reset(&mut self) {
+            self.0 = 7;
+        }
+    }
+
+    let Err(error) = MappedDevice::from_block(PhysAddr::new(33), Latch(9)) else {
+        panic!("accepted an unaligned register");
+    };
+    assert_eq!(error.reason, MapError::InvalidRange);
+    let base = PhysAddr::new(32);
+    let latch = MappedDevice::from_block(base, error.resources).unwrap();
+    let mut bytes = [0; 8];
+    let ram = Ram::new(PhysAddr::new(0), &mut bytes).unwrap();
+    let mut board = AddressSpace::new(ram, None, latch).unwrap();
+    let clock = VmClock::new(VmInstant::from_ticks(0), ClockHz::BOCHS_DEFAULT);
+    assert_eq!(
+        board.write(base, AccessWidth::Byte, 1, clock),
+        Err(BusFault::Unmapped)
+    );
+    assert_eq!(board.read(base, AccessWidth::Half, clock), Ok(9));
+    board
+        .write(base, AccessWidth::Half, 0x1002A, clock)
+        .unwrap();
+    assert_eq!(board.read(base, AccessWidth::Half, clock), Ok(42));
+    board.reset(clock);
+    assert_eq!(board.read(base, AccessWidth::Half, clock), Ok(7));
+}
+
+#[test]
+fn guest_sees_independent_irq_and_fiq_levels() {
+    use rusty_box_aarch64::board::address_space::{
+        ClockedDevice, InterruptOutput, InterruptRoute, IrqMmioModel, MmioWrite, WindowOffset,
+    };
+
+    struct Switch;
+    impl IrqMmioModel for Switch {
+        type Events = Option<()>;
+
+        fn read(&mut self, _: WindowOffset, _: usize) -> u64 {
+            0
+        }
+
+        fn write(&mut self, access: MmioWrite, line: &mut impl InterruptOutput) -> Self::Events {
+            line.set_level(access.value != 0);
+            None
+        }
+    }
+    impl ClockedDevice for Switch {}
+
+    let switch = |base| {
+        let range = AddressRange::new(PhysAddr::new(base), 4).unwrap();
+        MappedDevice::new(range, AccessWidth::Word, Switch).unwrap()
+    };
+    let fiq = switch(0x2000).with_interrupt(InterruptRoute::Fiq);
+    let devices = DevicePair::new(switch(0x1000), fiq).unwrap();
+    // Interrupts are masked. After each store read both physical lines via ISR_EL1.
+    let mut program = [0; 32];
+    let stores = [0xB900_0020u32, 0xB900_0040, 0xB900_003F, 0xB900_005F];
+    for (slot, word) in program.as_chunks_mut::<8>().0.iter_mut().zip(stores) {
+        slot[..4].copy_from_slice(&word.to_le_bytes());
+        slot[4..].copy_from_slice(&0xD538_C10Au32.to_le_bytes()); // mrs x10, ISR_EL1
+    }
+    let ram = Ram::new(PhysAddr::new(0), &mut program).unwrap();
+    let board = AddressSpace::new(ram, None, devices).unwrap();
+    let cpu = Cpu::<NoEl2>::new(
+        CpuModel::CortexA57,
+        CpuConfig {
+            ips: ClockHz::BOCHS_DEFAULT,
+            reset_pc: 0,
+        },
+    );
+    let mut machine = Aarch64Machine::new(cpu, board);
+    machine.reg_write(Reg::X0, 1);
+    machine.reg_write(Reg::X1, 0x1000);
+    machine.reg_write(Reg::X2, 0x2000);
+    for lines in [0x80, 0xC0, 0x40, 0] {
+        assert_eq!(
+            machine.step(RunBudget::Instructions(2)).unwrap().stop,
+            StopReason::BudgetExhausted
+        );
+        assert_eq!(machine.reg_read(Reg::X10) & 0xC0, lines);
+    }
+}
+
+#[test]
 fn typed_device_subscribers_stop_after_the_guest_write_commits() {
     let mut ram = [0; 4096];
     // mov w0,#42; str w0,[x1,#4]; mov w2,#7

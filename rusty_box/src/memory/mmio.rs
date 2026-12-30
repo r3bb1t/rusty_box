@@ -137,6 +137,14 @@ pub struct MmioRegistry {
 }
 
 impl MmioRegistry {
+    pub(crate) fn reset_composed(&mut self) {
+        for region in self.regions.iter_mut().flatten() {
+            if let Target::Composed(attached) = &mut region.target {
+                attached.device.endpoint().hardware_reset();
+            }
+        }
+    }
+
     pub fn new() -> Self {
         Self {
             regions: core::array::from_fn(|_| None),

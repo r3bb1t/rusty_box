@@ -55,6 +55,111 @@ fn start(pc: &mut Emulator, code: &[u8], count: u64) -> EmuStopReason {
 }
 
 #[test]
+fn duration_budget_measures_guest_ticks() {
+    use std::time::Duration;
+
+    let mut machine = pc();
+    machine.mem_write(phy(CODE), &[0x40, 0xEB, 0xFD]).unwrap(); // inc eax / jmp back
+    for _ in 0..2 {
+        machine.regs().write(EAX, 0);
+        let before = machine.ticks();
+        let stop = machine
+            .emu_start(CODE.into(), None, Some(Duration::from_nanos(99)), Some(32))
+            .unwrap();
+        assert_eq!(stop, EmuStopReason::TimedOut);
+        assert_eq!(machine.ticks() - before, 5);
+        assert_eq!(machine.regs().read(EAX), 3);
+    }
+}
+
+#[test]
+fn guest_reads_the_supplied_cmos_epoch() {
+    use std::time::Duration;
+
+    use rusty_box::RtcEpoch;
+
+    let supplied = RtcEpoch::from_duration(Duration::new(42, 900_000_000)).unwrap();
+    for (epoch, bcd) in [(RtcEpoch::DEFAULT, 0), (supplied, 0x42), (supplied, 0x42)] {
+        let config = EmulatorConfig::default().with_rtc_epoch(epoch);
+        let mut pc = MachineBuilder::new(config).build().unwrap();
+        pc.setup_cpu_mode(CpuSetupMode::FlatProtected32).unwrap();
+        // mov al,0 / out 70h,al / in al,71h (CMOS seconds, BCD)
+        start(&mut pc, &[0xB0, 0, 0xE6, 0x70, 0xE4, 0x71], 3);
+        assert_eq!(pc.regs().read(EAX) & 255, bcd);
+    }
+}
+
+#[test]
+fn portable_blocks_reset_together_and_ignore_padding() {
+    use rusty_box::cpu::ResetReason;
+    use rusty_box::emulator::hardware::{RegisterBlock, RegisterWidth};
+
+    struct Latch(u64);
+
+    impl RegisterBlock for Latch {
+        type Events = Option<u64>;
+
+        const WIDTH: RegisterWidth = RegisterWidth::U32;
+
+        fn read(&mut self, offset: WindowOffset) -> u64 {
+            assert_eq!(offset.get(), 0);
+            self.0
+        }
+
+        fn write(&mut self, access: MmioWrite) -> Self::Events {
+            assert_eq!(access.offset.get(), 0);
+            assert_eq!(access.len, 4);
+            self.0 = access.value;
+            Some(access.value)
+        }
+
+        fn reset(&mut self) {
+            self.0 = 7;
+        }
+    }
+
+    let mut machine = board();
+    let count = Arc::new(AtomicUsize::new(0));
+    let received = count.clone();
+    let app = rusty_box::events::App::new()
+        .route(move |_: &u64| {
+            received.fetch_add(1, Ordering::Relaxed);
+        })
+        .with_state(());
+    MmioWindow::from_block(Latch(0))
+        .with_events(app)
+        .then(MmioWindow::from_block(Latch(0)))
+        .unwrap()
+        .install(&mut machine, phy(FIRST))
+        .unwrap();
+    let mut program = Vec::new();
+    store(&mut program, FIRST, 21);
+    store(&mut program, SECOND, 42);
+    store(&mut program, FIRST + 4, 99);
+    start(&mut machine, &program, 3);
+    let read = |machine: &mut Emulator, base: u32| {
+        let mut code = vec![0xA1]; // mov eax,[base]
+        code.extend_from_slice(&base.to_le_bytes());
+        start(machine, &code, 1);
+        machine.regs().read(EAX)
+    };
+    assert_eq!(read(&mut machine, FIRST + 4), 0);
+    for (reason, left, right) in [
+        (ResetReason::Software, 21, 42),
+        (ResetReason::Hardware, 7, 7),
+    ] {
+        machine.reset(reason).unwrap();
+        machine
+            .setup_cpu_mode(CpuSetupMode::FlatProtected32)
+            .unwrap();
+        assert_eq!(read(&mut machine, FIRST), left);
+        assert_eq!(read(&mut machine, SECOND), right);
+    }
+    start(&mut machine, &program, 3);
+    assert_eq!(count.load(Ordering::Relaxed), 2);
+}
+
+#[test]
 fn handlers_finish_before_the_next_guest_read_in_one_run() {
     let mut pc = pc();
     let calls = Arc::new(AtomicUsize::new(0));

@@ -176,6 +176,10 @@ where
     D: MmioModel + Send,
     S: for<'a> Emit<MmioEvent<D>, PcInterrupt<'a>, Error: Into<SubscriberError>> + Send,
 {
+    fn hardware_reset(&mut self) {
+        self.model.hardware_reset();
+    }
+
     fn read(&mut self, offset: WindowOffset, len: usize) -> u64 {
         self.model.read(offset, len)
     }

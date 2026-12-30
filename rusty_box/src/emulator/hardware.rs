@@ -14,7 +14,7 @@ use rusty_box_devices::api::IrqLine;
 pub use rusty_box_devices::api::WindowOffset;
 pub use rusty_box_devices::composition::{
     DmaWrite, Emit, ExecutionRequest, InterruptOutput, IrqMmioModel, MmioModel, MmioWrite,
-    Subscriptions,
+    RegisterBlock, RegisterWidth, Subscriptions,
 };
 
 use crate::config::BxPhyAddress;
@@ -27,7 +27,7 @@ mod event_endpoint;
 pub use event_endpoint::EventEndpoint;
 mod topology;
 pub use topology::{
-    DetachedMmioBus, IrqWindow, MmioBusAttachRefusal, MmioBusRefused, MmioJoinError,
+    BlockWindow, DetachedMmioBus, IrqWindow, MmioBusAttachRefusal, MmioBusRefused, MmioJoinError,
     MmioTopologyError, MmioWindow, RegisterWindow, WindowPair,
 };
 
@@ -53,6 +53,10 @@ pub struct MmioSubscriberError {
 
 /// An endpoint on a single-CPU software PC, with offsets local to its window.
 pub trait PcMmioDevice: Send {
+    /// Reset a mounted endpoint on a PC hardware reset. CPU-only software
+    /// resets leave peripherals and subscriptions intact.
+    fn hardware_reset(&mut self) {}
+
     fn read(&mut self, offset: WindowOffset, len: usize) -> u64;
 
     /// Service the write, then deliver any notifications before returning.
@@ -82,6 +86,10 @@ impl<D, F: FnMut(MmioWrite, Result<ExecutionRequest, SubscriberError>)> ObserveW
 impl<D: PcMmioDevice, F: FnMut(MmioWrite, Result<ExecutionRequest, SubscriberError>) + Send>
     PcMmioDevice for ObserveWrites<D, F>
 {
+    fn hardware_reset(&mut self) {
+        self.device.hardware_reset();
+    }
+
     fn read(&mut self, offset: WindowOffset, len: usize) -> u64 {
         self.device.read(offset, len)
     }

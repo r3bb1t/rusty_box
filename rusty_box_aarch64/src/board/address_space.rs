@@ -1,7 +1,8 @@
 //! Checked, static physical mappings for small AArch64 boards.
 //!
 //! A [`MappedDevice`] serves guest loads and stores in one [`AddressRange`].
-//! Use [`MappedDevice::registers`] for ordinary read, write and reset methods.
+//! Use [`MappedDevice::from_block`] for a shared [`RegisterBlock`] or
+//! [`MappedDevice::registers`] to attach existing read, write and reset methods.
 //! For interrupts or deadlines, implement [`IrqMmioModel`] and [`ClockedDevice`]
 //! and use [`MappedDevice::new`]. The map checks alignment and access width
 //! before calling the model. Use [`MappedDevice::with_events`] to deliver
@@ -13,8 +14,12 @@ use core::marker::PhantomData;
 
 use rusty_box_core::{VmClock, VmInstant};
 pub use rusty_box_devices::api::WindowOffset;
-use rusty_box_devices::composition::{Emit, ExecutionRequest, Subscriptions, publish_events};
-pub use rusty_box_devices::composition::{InterruptOutput, IrqMmioModel, MmioWrite};
+use rusty_box_devices::composition::{
+    Emit, ExecutionRequest, Subscriptions, publish_events, register_bytes,
+};
+pub use rusty_box_devices::composition::{
+    InterruptOutput, IrqMmioModel, MmioWrite, RegisterBlock, RegisterWidth,
+};
 
 use crate::bus::{
     AccessWidth, BusFault, CodeEpoch, FetchSource, PhysAddr, PhysBus, load_le, store_le,
@@ -141,7 +146,9 @@ pub trait ClockedDevice: IrqMmioModel {
         None
     }
 
-    fn reset(&mut self, clock: VmClock);
+    fn reset(&mut self, _clock: VmClock) {
+        self.reset_registers();
+    }
 }
 
 type Event<D> = <<D as IrqMmioModel>::Events as IntoIterator>::Item;
@@ -155,12 +162,22 @@ impl InterruptOutput for Line {
     }
 }
 
+/// Physical processor input driven by a device. Each input ORs its own
+/// sources. A board requiring interrupt IDs or priorities needs a controller.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum InterruptRoute {
+    #[default]
+    Irq,
+    Fiq,
+}
+
 /// A model and one naturally aligned scalar access width in a physical range.
 pub struct MappedDevice<D: ClockedDevice, S = Subscriptions<Event<D>>> {
     range: AddressRange,
     width: AccessWidth,
     device: D,
     irq: Line,
+    route: InterruptRoute,
     sink: S,
     stop: ExecutionRequest,
 }
@@ -188,8 +205,56 @@ impl<D: ClockedDevice> MappedDevice<D> {
             width,
             device,
             irq: Line::default(),
+            route: InterruptRoute::Irq,
             sink: Subscriptions::new(),
             stop: ExecutionRequest::None,
+        })
+    }
+}
+
+/// A portable block on the Arm bus. Only the register methods see accesses.
+pub struct Passive<D>(pub D);
+
+impl<D: RegisterBlock> IrqMmioModel for Passive<D> {
+    type Events = D::Events;
+
+    fn read(&mut self, offset: WindowOffset, _: usize) -> u64 {
+        self.0.read(offset)
+    }
+
+    fn write(&mut self, access: MmioWrite, _: &mut impl InterruptOutput) -> Self::Events {
+        self.0.write(access)
+    }
+
+    fn reset_registers(&mut self) {
+        self.0.reset();
+    }
+}
+
+impl<D: RegisterBlock> ClockedDevice for Passive<D> {}
+
+impl<D: RegisterBlock> MappedDevice<Passive<D>> {
+    /// Mount the exact register extent at a board-selected physical address.
+    /// On overflow or misalignment the caller recovers the original block.
+    pub fn from_block(base: PhysAddr, block: D) -> Result<Self, MappingRefused<D>> {
+        let width = match D::WIDTH {
+            RegisterWidth::U8 => AccessWidth::Byte,
+            RegisterWidth::U16 => AccessWidth::Half,
+            RegisterWidth::U32 => AccessWidth::Word,
+            RegisterWidth::U64 => AccessWidth::Dword,
+        };
+        let range = match AddressRange::new(base, register_bytes::<D>()) {
+            Ok(range) => range,
+            Err(reason) => {
+                return Err(MappingRefused {
+                    reason,
+                    resources: block,
+                });
+            }
+        };
+        Self::new(range, width, Passive(block)).map_err(|error| MappingRefused {
+            reason: error.reason,
+            resources: error.resources.device.0,
         })
     }
 }
@@ -305,6 +370,13 @@ where
 }
 
 impl<D: ClockedDevice, S> MappedDevice<D, S> {
+    /// Select the physical input before mounting. Defaults to IRQ.
+    #[must_use]
+    pub fn with_interrupt(mut self, route: InterruptRoute) -> Self {
+        self.route = route;
+        self
+    }
+
     /// Replace the sink before constructing the board. Delivery lends only
     /// the event and can request a stop after the register write.
     pub fn with_events<T>(self, sink: T) -> MappedDevice<D, T>
@@ -316,6 +388,7 @@ impl<D: ClockedDevice, S> MappedDevice<D, S> {
             width: self.width,
             device: self.device,
             irq: self.irq,
+            route: self.route,
             sink,
             stop: self.stop,
         }
@@ -484,6 +557,7 @@ mod sealed {
     #[derive(Default)]
     pub struct Signals {
         pub(super) irq: bool,
+        pub(super) fiq: bool,
         pub(super) deadline: Option<VmInstant>,
         pub(super) stop: bool,
     }
@@ -570,7 +644,10 @@ where
         if let Some(at) = self.device.advance(clock, &mut self.irq) {
             signals.deadline = Some(signals.deadline.map_or(at, |earlier| earlier.min(at)));
         }
-        signals.irq |= self.irq.0;
+        match self.route {
+            InterruptRoute::Irq => signals.irq |= self.irq.0,
+            InterruptRoute::Fiq => signals.fiq |= self.irq.0,
+        }
         signals.stop |= core::mem::take(&mut self.stop) == ExecutionRequest::Stop;
     }
 
@@ -617,11 +694,12 @@ impl<A: DeviceMap, B: DeviceMap> Regions for DevicePair<A, B> {
     }
 }
 
-/// One borrowed RAM bank, optional immutable ROM, and a statically composed
-/// device tree. Device IRQs are level-ORed onto the processor's physical IRQ.
-/// Other interrupt controllers can implement `MachineBoard` separately.
-pub struct AddressSpace<'mem, D> {
+/// Primary RAM, optional extra RAM banks, optional ROM and a static device tree.
+/// A scalar access must fit in one region. Extra banks are searched only
+/// after missing primary RAM. The default has no secondary lookup.
+pub struct AddressSpace<'mem, D, const EXTRA: usize = 0> {
     ram: Ram<'mem>,
+    extra: [Ram<'mem>; EXTRA],
     rom: Option<Rom<'mem>>,
     devices: D,
     touched: bool,
@@ -651,12 +729,66 @@ impl<'mem, D: DeviceMap> AddressSpace<'mem, D> {
         }
         Ok(Self {
             ram,
+            extra: [],
             rom,
             devices,
             touched: false,
         })
     }
 
+    /// Add independently borrowed banks before launching the machine. On
+    /// failure all loans, devices and subscriptions remain recoverable.
+    ///
+    /// ```compile_fail,E0506
+    /// use rusty_box_aarch64::{PhysAddr, board::address_space::{AddressSpace, Ram}};
+    /// let mut main = [0; 8];
+    /// let mut data = [0; 8];
+    /// let board = AddressSpace::new(Ram::new(PhysAddr::new(0), &mut main).unwrap(), None, ())
+    ///     .unwrap()
+    ///     .with_extra_ram([Ram::new(PhysAddr::new(8), &mut data).unwrap()])
+    ///     .unwrap();
+    /// data[0] = 1; // The board still owns the exclusive loan.
+    /// let _ = board.read_ram(PhysAddr::new(8), 1);
+    /// ```
+    pub fn with_extra_ram<const N: usize>(
+        self,
+        banks: [Ram<'mem>; N],
+    ) -> Result<AddressSpace<'mem, D, N>, MappingRefused<ExtraRam<'mem, D, N>>> {
+        for (index, bank) in banks.iter().enumerate() {
+            let range = bank.range;
+            if self.ram.range.overlaps(range)
+                || self
+                    .rom
+                    .as_ref()
+                    .is_some_and(|rom| rom.range.overlaps(range))
+                || self.devices.overlaps(range)
+                || banks[..index]
+                    .iter()
+                    .any(|other| other.range.overlaps(range))
+            {
+                return Err(MappingRefused {
+                    reason: MapError::Overlap,
+                    resources: ExtraRam { board: self, banks },
+                });
+            }
+        }
+        Ok(AddressSpace {
+            ram: self.ram,
+            extra: banks,
+            rom: self.rom,
+            devices: self.devices,
+            touched: self.touched,
+        })
+    }
+}
+
+/// Resources returned if [`AddressSpace::with_extra_ram`] finds an overlap.
+pub struct ExtraRam<'mem, D, const N: usize> {
+    pub board: AddressSpace<'mem, D>,
+    pub banks: [Ram<'mem>; N],
+}
+
+impl<'mem, D: DeviceMap, const EXTRA: usize> AddressSpace<'mem, D, EXTRA> {
     pub fn devices(&self) -> &D {
         &self.devices
     }
@@ -667,18 +799,38 @@ impl<'mem, D: DeviceMap> AddressSpace<'mem, D> {
         DevicesMut(&mut self.devices)
     }
 
+    /// The primary RAM bank, as passed to [`AddressSpace::new`].
     pub fn ram(&self) -> &[u8] {
         self.ram.bytes
+    }
+
+    /// A physical subrange of any one bank, excluding ROM and device registers.
+    pub fn read_ram(&self, address: PhysAddr, len: usize) -> Result<&[u8], BusFault> {
+        let bank = core::iter::once(&self.ram)
+            .chain(&self.extra)
+            .find(|bank| bank.range.offset(address).is_some())
+            .ok_or(BusFault::Unmapped)?;
+        let start = (address.get() - bank.range.base.get()) as usize;
+        let end = start.checked_add(len).ok_or(BusFault::Unmapped)?;
+        bank.bytes.get(start..end).ok_or(BusFault::Unmapped)
+    }
+
+    #[inline]
+    fn writable(&mut self, address: PhysAddr) -> Option<&mut [u8]> {
+        if let Some(offset) = self.ram.range.offset(address) {
+            return self.ram.bytes.get_mut(offset as usize..);
+        }
+        self.extra.iter_mut().find_map(|bank| {
+            let offset = bank.range.offset(address)?;
+            bank.bytes.get_mut(offset as usize..)
+        })
     }
 
     /// Write bytes to RAM between runs, borrowing the board through its
     /// machine so the processor invalidates old code and translations.
     pub fn write_ram(&mut self, address: PhysAddr, data: &[u8]) -> Result<(), BusFault> {
-        let start = self.ram.range.offset(address).ok_or(BusFault::Unmapped)? as usize;
-        let end = start.checked_add(data.len()).ok_or(BusFault::Unmapped)?;
-        self.ram
-            .bytes
-            .get_mut(start..end)
+        self.writable(address)
+            .and_then(|bytes| bytes.get_mut(..data.len()))
             .ok_or(BusFault::Unmapped)?
             .copy_from_slice(data);
         Ok(())
@@ -688,6 +840,7 @@ impl<'mem, D: DeviceMap> AddressSpace<'mem, D> {
     fn memory_read(&self, address: PhysAddr, width: AccessWidth) -> Option<u64> {
         self.ram
             .read(address, width)
+            .or_else(|| self.extra.iter().find_map(|bank| bank.read(address, width)))
             .or_else(|| self.rom.as_ref()?.read(address, width))
     }
 
@@ -714,7 +867,7 @@ impl<'mem, D: DeviceMap> AddressSpace<'mem, D> {
     }
 }
 
-impl<D: DeviceMap> PhysBus for AddressSpace<'_, D> {
+impl<D: DeviceMap, const EXTRA: usize> PhysBus for AddressSpace<'_, D, EXTRA> {
     #[inline]
     fn read(&mut self, addr: PhysAddr, width: AccessWidth, _: VmClock) -> Result<u64, BusFault> {
         if let Some(value) = self.memory_read(addr, width) {
@@ -731,9 +884,8 @@ impl<D: DeviceMap> PhysBus for AddressSpace<'_, D> {
         value: u64,
         _: VmClock,
     ) -> Result<(), BusFault> {
-        if let Some(offset) = self.ram.range.offset(addr) {
-            return store_le(self.ram.bytes, offset as usize, width, value)
-                .ok_or(BusFault::Unmapped);
+        if let Some(bytes) = self.writable(addr) {
+            return store_le(bytes, 0, width, value).ok_or(BusFault::Unmapped);
         }
         self.write_device(addr, width, value)
     }
@@ -755,6 +907,10 @@ impl<D: DeviceMap> PhysBus for AddressSpace<'_, D> {
     fn fetch_source(&self, addr: PhysAddr) -> FetchSource {
         if self.ram.range.offset(addr).is_some()
             || self
+                .extra
+                .iter()
+                .any(|bank| bank.range.offset(addr).is_some())
+            || self
                 .rom
                 .as_ref()
                 .is_some_and(|rom| rom.range.offset(addr).is_some())
@@ -771,13 +927,14 @@ impl<D: DeviceMap> PhysBus for AddressSpace<'_, D> {
     }
 }
 
-impl<D: DeviceMap> MachineBoard for AddressSpace<'_, D> {
+impl<D: DeviceMap, const EXTRA: usize> MachineBoard for AddressSpace<'_, D, EXTRA> {
     fn synchronize(&mut self, clock: VmClock, _: ProcessorOutputs) -> BoardInputs {
         self.touched = false;
         let mut signals = Signals::default();
         self.devices.advance(clock, &mut signals);
         BoardInputs {
             irq: signals.irq,
+            fiq: signals.fiq,
             deadline: signals.deadline,
             stop: signals.stop,
             ..BoardInputs::IDLE
