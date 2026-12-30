@@ -156,7 +156,8 @@ pub fn decode_optional_streams(stream: Bytes<'_>, header: &DbiHeader) -> Optiona
 
 /// Each section's RVA, from a stream of `IMAGE_SECTION_HEADER`s.
 pub fn section_rvas(stream: &[u8]) -> Result<Vec<u64>, PdbError> {
-    let count = stream.len().checked_div(SECTION_HEADER_BYTES).unwrap_or(0);
+    let (headers, _) = stream.as_chunks::<SECTION_HEADER_BYTES>();
+    let count = headers.len();
     if count > MAX_SECTIONS {
         return Err(PdbError::TooMany {
             what: "sections",
@@ -169,7 +170,7 @@ pub fn section_rvas(stream: &[u8]) -> Result<Vec<u64>, PdbError> {
             what: "sections",
             bytes: count as u64,
         })?;
-    for header in stream.chunks_exact(SECTION_HEADER_BYTES) {
+    for header in headers {
         let rva = Bytes::new(header)
             .u32_le(12)
             .map_err(|source| short("section header", source))?;
@@ -187,12 +188,13 @@ pub struct OmapEntry {
 
 /// `OMAP_FROM_SRC`, sorted by source RVA.
 pub fn omap(stream: &[u8]) -> Result<Vec<OmapEntry>, PdbError> {
-    if stream.len().checked_rem(OMAP_ENTRY_BYTES).unwrap_or(1) != 0 {
+    let (records, remainder) = stream.as_chunks::<OMAP_ENTRY_BYTES>();
+    if !remainder.is_empty() {
         return Err(PdbError::Omap {
             bytes: stream.len(),
         });
     }
-    let count = stream.len().checked_div(OMAP_ENTRY_BYTES).unwrap_or(0);
+    let count = records.len();
     let mut entries = Vec::new();
     entries
         .try_reserve_exact(count)
@@ -200,7 +202,7 @@ pub fn omap(stream: &[u8]) -> Result<Vec<OmapEntry>, PdbError> {
             what: "OMAP",
             bytes: count as u64,
         })?;
-    for raw in stream.chunks_exact(OMAP_ENTRY_BYTES) {
+    for raw in records {
         let raw = Bytes::new(raw);
         let from = raw.u32_le(0).map_err(|source| short("OMAP", source))?;
         let to = raw.u32_le(4).map_err(|source| short("OMAP", source))?;

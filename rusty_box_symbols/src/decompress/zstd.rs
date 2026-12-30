@@ -1384,23 +1384,20 @@ fn merge(hash: u64, accumulator: u64) -> u64 {
 #[cfg_attr(all(test, not(debug_assertions)), no_panic)]
 #[must_use]
 pub fn xxh64(data: &[u8], seed: u64) -> u64 {
-    // Every lane is an exact 8-byte chunk, so the read cannot fail.
-    let lane = |bytes: &[u8]| Bytes::new(bytes).u64_le(0).unwrap_or(0);
-    let mut stripes = data.chunks_exact(32);
-    let mut hash = if data.len() >= 32 {
+    let (stripes, rest) = data.as_chunks::<32>();
+    let mut hash = if stripes.is_empty() {
+        seed.wrapping_add(PRIME64_5)
+    } else {
         let mut accumulators = [
             seed.wrapping_add(PRIME64_1).wrapping_add(PRIME64_2),
             seed.wrapping_add(PRIME64_2),
             seed,
             seed.wrapping_sub(PRIME64_1),
         ];
-        for stripe in stripes.by_ref() {
-            let stripe = Bytes::new(stripe);
-            for (index, accumulator) in accumulators.iter_mut().enumerate() {
-                *accumulator = round(
-                    *accumulator,
-                    stripe.u64_le(index.wrapping_mul(8)).unwrap_or(0),
-                );
+        for stripe in stripes {
+            let (lanes, _) = stripe.as_chunks::<8>();
+            for (accumulator, &lane) in accumulators.iter_mut().zip(lanes) {
+                *accumulator = round(*accumulator, u64::from_le_bytes(lane));
             }
         }
         let [a, b, c, d] = accumulators;
@@ -1413,20 +1410,16 @@ pub fn xxh64(data: &[u8], seed: u64) -> u64 {
             hash = merge(hash, accumulator);
         }
         hash
-    } else {
-        seed.wrapping_add(PRIME64_5)
     };
     hash = hash.wrapping_add(data.len() as u64);
-    let rest = stripes.remainder();
-    let mut words = rest.chunks_exact(8);
-    for word in words.by_ref() {
-        hash ^= round(0, lane(word));
+    let (words, mut tail) = rest.as_chunks::<8>();
+    for &word in words {
+        hash ^= round(0, u64::from_le_bytes(word));
         hash = hash
             .rotate_left(27)
             .wrapping_mul(PRIME64_1)
             .wrapping_add(PRIME64_4);
     }
-    let mut tail = words.remainder();
     if tail.len() >= 4 {
         let half = Bytes::new(tail).u32_le(0).unwrap_or(0);
         hash ^= u64::from(half).wrapping_mul(PRIME64_1);

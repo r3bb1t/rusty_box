@@ -641,8 +641,9 @@ where
             });
         }
     }
-    let codeview = entries
-        .chunks_exact(DEBUG_ENTRY_BYTES)
+    let (records, _) = entries.as_chunks::<DEBUG_ENTRY_BYTES>();
+    let codeview = records
+        .iter()
         .filter_map(|raw| decode_debug_entry(Bytes::new(raw)).ok())
         .find(|entry| entry.kind == IMAGE_DEBUG_TYPE_CODEVIEW);
     let Some(entry) = codeview else {

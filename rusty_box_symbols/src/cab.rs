@@ -125,13 +125,12 @@ fn cut(what: &'static str, source: ReadError) -> CabError {
 #[must_use]
 pub fn checksum(bytes: &[u8], seed: u32) -> u32 {
     let mut sum = seed;
-    let mut words = bytes.chunks_exact(4);
-    for word in words.by_ref() {
-        // Every chunk is exactly four bytes, so the read cannot fail.
-        sum ^= Bytes::new(word).u32_le(0).unwrap_or(0);
+    let (words, remainder) = bytes.as_chunks::<4>();
+    for &word in words {
+        sum ^= u32::from_le_bytes(word);
     }
     let mut tail = 0u32;
-    for byte in words.remainder() {
+    for byte in remainder {
         tail = tail.wrapping_shl(8) | u32::from(*byte);
     }
     sum ^ tail
