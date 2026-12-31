@@ -13,6 +13,7 @@ pub fn exercise_image(buffer: &mut [u8]) {
     let store = write::create(store, options).unwrap();
     let mut image = WritableImage::open(store).unwrap();
     image.write(GuestOffset::ZERO, &[0x51; 512]).unwrap();
+    image.amend_refcount_width(RefcountWidth::Eight).unwrap();
     image.flush().unwrap();
 
     let mut image = Image::open(image.into_store()).unwrap();
@@ -73,17 +74,20 @@ pub fn exercise_qemu() {
         VmClockNanos, VmStateOffset,
     };
     use rusty_box_core::snap::qemu::configuration::MachineProfile;
+    use rusty_box_core::snap::qemu::ram::{RamBlock, RamBlockName, RamPageOffset};
     use rusty_box_core::snap::qemu::{
-        DecodeOptions, MigrationRecord, MigrationVersion, decode_checkpoint,
+        CheckpointLayout, CheckpointSource, DecodeOptions, DeviceSection, EncodeOptions,
+        MigrationRecord, MigrationSectionId, MigrationVersion, decode_checkpoint,
+        encode_checkpoint,
     };
-    use rusty_box_core::snap::{SnapError, SnapWrite, StreamResult};
+    use rusty_box_core::snap::{ByteCount, SnapError, SnapWrite, StreamResult};
 
-    struct Output {
-        bytes: [u8; 9],
+    struct Output<const N: usize> {
+        bytes: [u8; N],
         len: usize,
     }
 
-    impl SnapWrite for Output {
+    impl<const N: usize> SnapWrite for Output<N> {
         type Error = Infallible;
 
         fn write_bytes(&mut self, data: &[u8]) -> StreamResult<Self::Error> {
@@ -94,7 +98,7 @@ pub fn exercise_qemu() {
         }
     }
 
-    impl ReadCheckpointState for Output {
+    impl<const N: usize> ReadCheckpointState for Output<N> {
         type Error = Infallible;
 
         fn state_length(&self) -> StateLength {
@@ -146,6 +150,55 @@ pub fn exercise_qemu() {
         rusty_box_aarch64::qemu_state::inspect_arm_checkpoint(input, &mut scratch),
         Err(SnapError::Rejected(_))
     ));
+
+    struct EmptyRam;
+
+    impl CheckpointSource for EmptyRam {
+        type Fault = Infallible;
+
+        fn read_ram_page(
+            &mut self,
+            _: &RamBlock,
+            _: RamPageOffset,
+            page: &mut [u8; 4096],
+        ) -> Result<(), Self::Fault> {
+            page.fill(0);
+            Ok(())
+        }
+
+        fn write_device<W: SnapWrite>(
+            &mut self,
+            _: &DeviceSection,
+            _: &mut W,
+        ) -> Result<(), SnapError<Self::Fault, W::Error>> {
+            Ok(())
+        }
+    }
+
+    let mut exported = Output {
+        bytes: [0; 128],
+        len: 0,
+    };
+    let blocks = core::hint::black_box([RamBlock::new(
+        RamBlockName::new(b"pc.ram").unwrap(),
+        ByteCount::new(4096),
+    )]);
+    encode_checkpoint(
+        &mut exported,
+        EncodeOptions {
+            profile: MachineProfile::PcI440FxV11_2,
+            ram_section: MigrationSectionId::from_wire(1),
+            description: None,
+        },
+        CheckpointLayout {
+            ram: &blocks,
+            devices: &[],
+        },
+        &mut scratch,
+        &mut EmptyRam,
+    )
+    .unwrap();
+    assert_eq!(&exported.bytes[..4], b"QEVM");
 
     let mut storage = [0; 8192];
     let options = CreateOptions::v3(

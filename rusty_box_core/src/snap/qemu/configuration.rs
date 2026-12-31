@@ -7,10 +7,11 @@ use core::fmt;
 
 use super::ram::{RamBlock, RamCursor, RamFault, RamPageSize, RamRecord};
 use super::{
-    DeviceSection, EncodedMarker, FramingFault, MigrationRecord, MigrationSectionId,
-    MigrationSectionVersion, MigrationVersion, SUBSECTION, SectionFooters, SectionName, be32,
+    DeviceSection, DeviceSubsection, EncodedMarker, FramingFault, MigrationInstanceId,
+    MigrationRecord, MigrationSectionId, MigrationSectionVersion, MigrationVersion, SUBSECTION,
+    SectionFooters, SectionName, be32,
 };
-use crate::snap::{ByteCount, SnapError, SnapRead};
+use crate::snap::{ByteCount, SnapError, SnapRead, SnapWrite};
 
 const MAX_MACHINE_NAME: usize = 64;
 const TARGET_PAGE_BITS: &[u8] = b"configuration/target-page-bits";
@@ -44,6 +45,34 @@ impl MachineProfile {
             Self::ArmVirtV11_2 => b"mach-virt.ram",
         }
     }
+}
+
+pub(super) fn write_savevm_prefix<W: SnapWrite>(
+    target: &mut W,
+    profile: MachineProfile,
+    ram_id: MigrationSectionId,
+) -> Result<(), SnapError<FramingFault, W::Error>> {
+    MigrationVersion::V3.write(target)?;
+    MigrationRecord::Configuration.write(target)?;
+    let name = profile.machine_name();
+    target.write_bytes(&(name.len() as u32).to_be_bytes())?;
+    target.write_bytes(name)?;
+    if profile.legacy_page_bits() != PAGE_BITS {
+        let version = MigrationSectionVersion::from_wire(1);
+        DeviceSubsection::new(TARGET_PAGE_BITS, version)
+            .map_err(SnapError::Rejected)?
+            .write(target)?;
+        target.write_bytes(&PAGE_BITS.bits().to_be_bytes())?;
+    }
+    let ram = DeviceSection::new(
+        ram_id,
+        b"ram",
+        MigrationInstanceId::from_wire(0),
+        RAM_VERSION,
+    )
+    .map_err(SnapError::Rejected)?;
+    MigrationRecord::Start(ram).write(target)?;
+    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

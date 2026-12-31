@@ -4,6 +4,7 @@
 use super::{ByteCount, SnapError, SnapRead, SnapWrite, StreamResult};
 pub mod configuration;
 mod decode;
+mod encode;
 pub mod ram;
 mod reader;
 
@@ -11,6 +12,9 @@ use core::fmt;
 
 pub use decode::{
     CheckpointInventory, CheckpointSink, DecodeFault, DecodeOptions, decode_checkpoint,
+};
+pub use encode::{
+    CheckpointLayout, CheckpointSource, EncodeFault, EncodeOptions, encode_checkpoint,
 };
 pub use reader::{DeviceSubsection, SectionReader};
 

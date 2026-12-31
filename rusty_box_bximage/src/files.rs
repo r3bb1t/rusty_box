@@ -23,6 +23,8 @@ pub use conversion::{
     FileConversionSourceFault, FileConvertError, FileRebaseError, convert_file,
     convert_open_snapshot, convert_snapshot, rebase_qcow2_to,
 };
+mod external;
+pub use external::{ExternalCreateError, create_external};
 mod graph;
 pub use graph::{ChainDepth, GraphEdge, GraphFault, GraphReadFault, HostedGraphFile};
 mod publication;

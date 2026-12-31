@@ -36,6 +36,31 @@ impl StateOffset {
     pub const ZERO: Self = Self(0);
 }
 
+/// Identity of a disk across writes and successive immutable generations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CheckpointDiskIdentity {
+    slot: DiskSlot,
+    medium: MediaIdentity,
+}
+
+impl CheckpointDiskIdentity {
+    pub const fn new(slot: DiskSlot, medium: MediaIdentity) -> Self {
+        Self { slot, medium }
+    }
+
+    pub const fn slot(self) -> DiskSlot {
+        self.slot
+    }
+
+    pub const fn medium(self) -> MediaIdentity {
+        self.medium
+    }
+
+    pub const fn with_generation(self, generation: DiskGeneration) -> DiskBinding {
+        DiskBinding::new(self.slot, self.medium, generation)
+    }
+}
+
 /// An identity for one immutable generation of one disk in a machine slot.
 ///
 /// A storage backend is responsible for deriving these identities from its
@@ -68,6 +93,10 @@ impl DiskBinding {
 
     pub const fn generation(self) -> DiskGeneration {
         self.generation
+    }
+
+    pub const fn identity(self) -> CheckpointDiskIdentity {
+        CheckpointDiskIdentity::new(self.slot, self.medium)
     }
 
     pub fn encode(self) -> [u8; Self::ENCODED_BYTES] {

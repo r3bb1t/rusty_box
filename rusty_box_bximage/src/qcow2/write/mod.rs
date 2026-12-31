@@ -33,8 +33,10 @@ use compressed::PayloadClusters;
 pub use compressed::ZstandardEncoder;
 pub use compressed::{CompressedWrite, CompressionEncoder, EncodeFault, ZstandardEncodeStatus};
 pub use create::{
-    BackingFile, BackingFormat, CreateOptions, CreationFault, CreationMeasure, Preallocation,
-    create, create_backed, create_preallocated, measure,
+    BackingFile, BackingFormat, CreateOptions, CreationFault, CreationMeasure,
+    ExternalCreationMeasure, ExternalDataMode, ExternalDataOptions, ExternalDataPolicy,
+    ExternalStores, Preallocation, create, create_backed, create_backed_preallocated,
+    create_external, create_preallocated, measure, measure_backed, measure_external,
 };
 use geometry::{MutationStatus, WriteGeometry, WriteLayout};
 pub use resize::ResizeFault;
@@ -153,10 +155,17 @@ pub enum WriteError<E> {
     BackingRead { offset: GuestOffset, source: E },
     #[error("could not read QCOW2 external data at {offset:?}")]
     DataFileRead { offset: FileOffset, source: E },
+    #[error("could not get QCOW2 external data file length")]
+    DataFileLength(#[source] E),
     #[error("could not write QCOW2 external data at {offset:?}")]
     DataFileWrite { offset: FileOffset, source: E },
     #[error("could not resize the QCOW2 external data file to {length:?}")]
     DataFileResize { length: FileLength, source: E },
+    #[error("could not reserve physical QCOW2 external data storage to {length:?}")]
+    DataFileReserve {
+        length: FileLength,
+        source: crate::storage::ReserveError<E>,
+    },
     #[error("could not sync the QCOW2 external data file")]
     DataFileFlush(#[source] E),
     #[error("could not write committed backing data at {offset:?}")]

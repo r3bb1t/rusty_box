@@ -5,6 +5,7 @@
 //! reading. Each managed member is an independent, standalone QCOW2 copy.
 
 mod manifest;
+mod runtime;
 mod source;
 
 use std::fs::{self, File, OpenOptions};
@@ -13,6 +14,10 @@ use std::path::{Path, PathBuf};
 use std::vec::Vec;
 
 use manifest::{Manifest, Member, StoredState};
+pub use runtime::{
+    CaptureRuntimeCheckpoint, PublishedRuntimeCheckpoint, RuntimeCheckpointError,
+    RuntimeCheckpointRequest, RuntimeCheckpointStage, RuntimeStateWriter,
+};
 use source::{Source, SourceDisk, acquire, file_generation};
 
 use super::publication::{PublicationDirectory, replacement_matches};
@@ -27,7 +32,8 @@ use crate::checkpoint::{
 };
 use crate::conversion::{QcowConversionError, flatten_qcow2};
 use crate::disk::{
-    AttachableDisk, Attachment, AttachmentError, GuestCapacity, GuestOffset, ReadDisk, WriteDisk,
+    AttachableDisk, Attachment, AttachmentError, DiskAccess, GuestCapacity, GuestOffset, ReadDisk,
+    WriteDisk,
 };
 use crate::qcow2::write::{
     CreateOptions, SnapshotCapture, SnapshotStateWriteError, WritableImage, WriteError,
@@ -104,6 +110,26 @@ pub enum HostedCheckpointError {
         slot: DiskSlot,
         source: QcowConversionError<AttachmentError, io::Error>,
     },
+    #[error("runtime disk {slot:?} has no checkpoint identity")]
+    MissingRuntimeIdentity { slot: DiskSlot },
+    #[error("runtime disk {slot:?} cannot provide write access")]
+    RuntimeAccess { slot: DiskSlot },
+    #[error("could not flush runtime disk {slot:?}")]
+    RuntimeFlush {
+        slot: DiskSlot,
+        source: AttachmentError,
+    },
+    #[error("could not stage a copy of runtime disk {slot:?}")]
+    RuntimeCopy {
+        slot: DiskSlot,
+        source: QcowConversionError<AttachmentError, io::Error>,
+    },
+    #[error("the runtime checkpoint already has machine state")]
+    RuntimeStageSealed,
+    #[error("runtime checkpoint capture ended without machine state")]
+    RuntimeStateMissing,
+    #[error("checkpoint {id:?} lacks a native runtime capture")]
+    NotRuntimeCheckpoint { id: CheckpointId },
     #[error("checkpoint disk could not be saved")]
     Save(#[from] WriteError<io::Error>),
     #[error("checkpoint snapshot state could not be preserved")]
@@ -211,11 +237,7 @@ impl CheckpointStore {
             source.paths.verify()?;
         }
 
-        self.verify_root()?;
-        let destination = self.checkpoint_path(id);
-        let path = self.root.join(std::format!("stage-{:016x}", id.0));
-        let mut transaction = Transaction::begin(path, destination)?;
-        self.directory.sync()?;
+        let mut transaction = self.begin_transaction(id)?;
         let mut members = Vec::with_capacity(sources.len());
         for (binding, source) in &mut sources {
             members.push(stage_disk(
@@ -238,13 +260,34 @@ impl CheckpointStore {
         for (binding, source) in &sources {
             source.verify(*binding, scratch)?;
         }
+        self.finish_transaction(
+            &mut transaction,
+            Manifest {
+                id,
+                snapshot_id: capture.id().bytes().into(),
+                state,
+                members,
+            },
+        )
+    }
+
+    fn begin_transaction(&self, id: CheckpointId) -> Result<Transaction, HostedCheckpointError> {
         self.verify_root()?;
-        transaction.commit(Manifest {
-            id,
-            snapshot_id: capture.id().bytes().into(),
-            state,
-            members,
-        })?;
+        let destination = self.checkpoint_path(id);
+        let path = self.root.join(std::format!("stage-{:016x}", id.0));
+        let transaction = Transaction::begin(path, destination)?;
+        self.directory.sync()?;
+        Ok(transaction)
+    }
+
+    fn finish_transaction(
+        &self,
+        transaction: &mut Transaction,
+        manifest: Manifest,
+    ) -> Result<(), HostedCheckpointError> {
+        self.verify_root()?;
+        let id = manifest.id;
+        transaction.commit(manifest)?;
         self.directory
             .sync()
             .map_err(|source| HostedCheckpointError::SyncPublished { id, source })
@@ -258,6 +301,23 @@ impl CheckpointStore {
         required: &[DiskBinding],
         scratch: &mut [u8],
     ) -> Result<HostedCheckpoint, HostedCheckpointError> {
+        self.open_checkpoint_with(id, scratch, |manifest| {
+            check_bindings(required, manifest.members.len(), |index| {
+                manifest.members[index].source
+            })?;
+            Ok(required.to_vec())
+        })
+    }
+
+    fn open_checkpoint_with<F>(
+        &self,
+        id: CheckpointId,
+        scratch: &mut [u8],
+        verify: F,
+    ) -> Result<HostedCheckpoint, HostedCheckpointError>
+    where
+        F: FnOnce(&Manifest) -> Result<Vec<DiskBinding>, HostedCheckpointError>,
+    {
         check_workspace(scratch)?;
         self.verify_root()?;
         let path = self.checkpoint_path(id);
@@ -266,24 +326,17 @@ impl CheckpointStore {
         }
         let directory = PublicationDirectory::open(&path)?;
         let manifest = Manifest::read(&mut open_regular(&path.join(MANIFEST))?, id)?;
-        check_bindings(required, manifest.members.len(), |index| {
-            manifest.members[index].source
-        })?;
+        let bindings = verify(&manifest)?;
         let carrier = manifest.state.carrier();
-        check_carrier(required, carrier)?;
+        check_carrier(&bindings, carrier)?;
         let mut checkpoint = HostedCheckpoint {
             carrier,
-            bindings: required.to_vec(),
+            bindings,
             disks: Vec::with_capacity(manifest.members.len()),
         };
+        let snapshot_id = manifest.snapshot_id()?;
         for member in &manifest.members {
-            let disk = open_member(
-                &path,
-                member,
-                manifest.snapshot_id(),
-                manifest.state,
-                scratch,
-            )?;
+            let disk = open_member(&path, member, snapshot_id, manifest.state, scratch)?;
             checkpoint.disks.push(BoundDisk::new(member.source, disk));
         }
         if !directory.matches(&path)? {
@@ -352,7 +405,8 @@ impl HostedCheckpoint {
         self.disks
     }
 
-    /// Stage a private, standalone writable QCOW2 copy for each leased disk.
+    /// Stage a private, standalone QCOW2 copy for each leased disk, with
+    /// the access mode recorded in the manifest.
     /// The temporary files live through their attachments. A pristine copy
     /// carries the source binding verified by the publication manifest. Guest
     /// writes invalidate that binding on the affected attachment.
@@ -367,6 +421,7 @@ impl HostedCheckpoint {
         for member in &mut self.disks {
             let binding = member.binding();
             let disk = member.disk_mut();
+            let access = disk.access;
             let options = CreateOptions::new(disk.capacity());
             let target = FileStore::new(tempfile::tempfile_in(directory)?);
             let fork = flatten_qcow2(disk, target, options, scratch).map_err(|source| {
@@ -376,7 +431,11 @@ impl HostedCheckpoint {
                 }
             })?;
             let writer = WritableImage::open(fork.into_store())?;
-            let attachment = Attachment::own_writable(AttachableDisk::new(writer));
+            let disk = AttachableDisk::new(writer);
+            let attachment = match access {
+                DiskAccess::ReadOnly => Attachment::own_read_only(disk),
+                DiskAccess::ReadWrite => Attachment::own_writable(disk),
+            };
             forks.push(BoundDisk::new(binding, attachment));
         }
         self.verify_files(scratch)?;
@@ -400,6 +459,7 @@ pub struct HostedCheckpointDisk {
     disk: QcowSnapshot,
     file: File,
     generation: DiskGeneration,
+    access: DiskAccess,
     state: Option<SeparateState>,
 }
 
@@ -549,6 +609,7 @@ fn stage_disk(
     Ok(Member {
         source: binding,
         generation,
+        access: DiskAccess::ReadWrite,
     })
 }
 
@@ -610,7 +671,9 @@ fn open_member(
     };
     validate_state_role(embedded, slot, disk.state_length())?;
     let separate = match state {
-        StoredState::Separate(owner, expected) if owner == slot => {
+        StoredState::Separate(owner, expected) | StoredState::Runtime(owner, expected)
+            if owner == slot =>
+        {
             let file = open_regular(&path.join(STATE))?;
             lock_immutable(&file)?;
             verify_state(&file, expected, scratch)?;
@@ -628,6 +691,7 @@ fn open_member(
         disk,
         file,
         generation: member.generation,
+        access: member.access,
         state: separate,
     })
 }

@@ -1275,6 +1275,11 @@ impl AtaDrive {
     }
 
     #[cfg(feature = "std")]
+    pub(crate) fn image_attachment_mut(&mut self) -> Option<&mut Attachment> {
+        self.image_attachment.as_mut()
+    }
+
+    #[cfg(feature = "std")]
     pub(crate) fn uses_legacy_disk_file(&self) -> bool {
         self.image.is_some()
     }
@@ -6025,7 +6030,7 @@ impl AtaDrive {
     fn snapshot_media_descriptor(&self) -> SnapResult<SnapshotMediaDescriptor> {
         if let Some(disk) = self
             .image_attachment()
-            .filter(|disk| disk.checkpoint_binding().is_some())
+            .filter(|disk| disk.checkpoint_identity().is_some())
         {
             return Ok(SnapshotMediaDescriptor {
                 tag: SNAPSHOT_MEDIA_BOUND_IMAGE,

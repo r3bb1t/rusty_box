@@ -3,6 +3,9 @@
 
 #![cfg(feature = "qemu-interop")]
 
+#[path = "support/qemu_savevm.rs"]
+mod qemu_savevm;
+
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1063,12 +1066,31 @@ fn snapshot_vm_state_is_separate_from_disk_bytes() {
             assert_eq!(ready.machine_mut(), b"QEVM\0\0\0\x03");
             assert!(ready.disk_mut(peer_slot).is_some());
         });
-        verify_exported_checkpoint(&managed.0.join("set-0000000000000001"), profile);
+        let directory = managed.0.join("set-0000000000000001");
+        verify_exported_checkpoint(&directory, profile, None);
+        let regenerated = qemu_savevm::reencode_ram(vm_profile, &saved_state);
+        verify_exported_checkpoint(
+            &directory,
+            profile,
+            Some(RebuiltCheckpoint {
+                capture,
+                stream: &regenerated,
+            }),
+        );
         verify_saved_generations_after_writes(&qemu, profile, name, &saved_state);
     }
 }
 
-fn verify_exported_checkpoint(managed: &std::path::Path, profile: MachineProfile) {
+struct RebuiltCheckpoint<'a> {
+    capture: rusty_box_bximage::qcow2::write::SnapshotCapture<'a>,
+    stream: &'a [u8],
+}
+
+fn verify_exported_checkpoint(
+    managed: &std::path::Path,
+    profile: MachineProfile,
+    rebuilt: Option<RebuiltCheckpoint<'_>>,
+) {
     use rusty_box_bximage::disk::WriteDisk;
     use rusty_box_bximage::files::open_writable_qcow2;
 
@@ -1080,6 +1102,17 @@ fn verify_exported_checkpoint(managed: &std::path::Path, profile: MachineProfile
         let destination = exported.0.join(path);
         fs::copy(managed.join(member), &destination).unwrap();
         let mut disk = open_writable_qcow2(&destination).unwrap();
+        if let Some(rebuilt) = &rebuilt {
+            let name = SnapshotKey::Name(SnapshotName::new(b"anchor").unwrap());
+            disk.delete_snapshot(name).unwrap();
+            if path == "vm.qcow2" {
+                let mut stream = qemu_savevm::SavedStream(rebuilt.stream);
+                disk.create_snapshot_with_state(rebuilt.capture, &mut stream, &mut [0; 4096])
+                    .unwrap();
+            } else {
+                disk.create_snapshot(rebuilt.capture).unwrap();
+            }
+        }
         disk.write(GuestOffset::ZERO, &[0xA6; 512]).unwrap();
         disk.flush().unwrap();
         drop(disk);

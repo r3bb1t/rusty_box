@@ -118,6 +118,14 @@ impl Disk {
         }
     }
 
+    #[cfg(feature = "std")]
+    pub(crate) fn image_attachment_mut(&mut self) -> Option<&mut Attachment> {
+        match &mut self.backing {
+            Backing::Image(image) => Some(image),
+            _ => None,
+        }
+    }
+
     /// Take the latest failure from an image-backed request.
     pub fn take_image_error(&mut self) -> Option<AttachmentError> {
         self.image_error.take()

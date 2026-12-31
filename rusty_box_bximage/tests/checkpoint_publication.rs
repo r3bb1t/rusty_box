@@ -1,17 +1,21 @@
 #![cfg(all(feature = "std", any(unix, windows)))]
 
 use std::fs::{self, File};
-use std::io;
+use std::io::{self, Write};
 use std::path::Path;
 use std::process::Command;
 
 use rusty_box_bximage::checkpoint::{
-    CheckpointFault, DiskSlot, MediaIdentity, ReadCheckpointState, StateLength, StateOffset,
+    CheckpointDiskIdentity, CheckpointFault, DiskSlot, MediaIdentity, ReadCheckpointState,
+    StateLength, StateOffset,
 };
-use rusty_box_bximage::disk::{DiskAccess, GuestCapacity, GuestOffset, ReadDisk, WriteDisk};
+use rusty_box_bximage::disk::{
+    AttachableDisk, Attachment, DiskAccess, GuestCapacity, GuestOffset, ReadDisk, WriteDisk,
+};
 use rusty_box_bximage::files::checkpoint::{
-    CheckpointId, CheckpointSource, CheckpointState, CheckpointStore, CheckpointView,
-    HostedCheckpointError, checkpoint_source_bindings,
+    CaptureRuntimeCheckpoint, CheckpointId, CheckpointSource, CheckpointState, CheckpointStore,
+    CheckpointView, HostedCheckpointError, RuntimeCheckpointError, RuntimeCheckpointRequest,
+    RuntimeCheckpointStage, checkpoint_source_bindings,
 };
 use rusty_box_bximage::files::{self, DiskFormat, ImageSelection};
 use rusty_box_bximage::qcow2::write::{
@@ -20,7 +24,8 @@ use rusty_box_bximage::qcow2::write::{
 use rusty_box_bximage::qcow2::{
     SnapshotId, SnapshotKey, SnapshotName, SnapshotTime, SubsecondNanos, UnixSeconds, VmClockNanos,
 };
-use rusty_box_bximage::storage::FileStore;
+use rusty_box_bximage::raw::RawDisk;
+use rusty_box_bximage::storage::{FileStore, SliceStore, SliceStoreMut};
 
 const BOOT: DiskSlot = DiskSlot::new(0);
 const DATA: DiskSlot = DiskSlot::new(1);
@@ -269,12 +274,109 @@ fn separate_state_and_disk_content_are_checked_on_open() {
     ));
     let path = directory.join("manifest");
     let mut manifest = fs::read(&path).unwrap();
-    manifest[8..10].copy_from_slice(&2u16.to_le_bytes());
+    manifest[8..10].copy_from_slice(&3u16.to_le_bytes());
     fs::write(path, manifest).unwrap();
     assert!(matches!(
         store.open_checkpoint(SAVED, &expected, &mut scratch),
-        Err(HostedCheckpointError::ManifestVersion { version: 2 })
+        Err(HostedCheckpointError::ManifestVersion { version: 3 })
     ));
+}
+
+#[test]
+fn live_capture_retries_after_state_failure_and_keeps_guest_access_modes() {
+    struct Runtime {
+        boot: Attachment,
+        data: Attachment,
+        state: io::Result<()>,
+    }
+
+    impl CaptureRuntimeCheckpoint for Runtime {
+        type Error = io::Error;
+
+        fn capture_checkpoint(
+            &mut self,
+            stage: &mut RuntimeCheckpointStage<'_, '_>,
+        ) -> Result<(), RuntimeCheckpointError<Self::Error>> {
+            let boot = stage.stage_disk(BOOT, &mut self.boot, DiskAccess::ReadWrite)?;
+            let data = stage.stage_disk(DATA, &mut self.data, DiskAccess::ReadOnly)?;
+            stage.write_state(|file| {
+                file.write_all(&boot.encode())?;
+                file.write_all(&data.encode())?;
+                std::mem::replace(&mut self.state, Ok(()))
+            })
+        }
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let store = CheckpointStore::open(temp.path()).unwrap();
+    let bytes = Box::leak(Box::new([0x11; 512]));
+    let boot = RawDisk::open(SliceStoreMut::new(bytes)).unwrap();
+    let boot = Attachment::own_writable(AttachableDisk::new(boot)).with_checkpoint_identity(
+        CheckpointDiskIdentity::new(BOOT, MediaIdentity::from_bytes([1; 32])),
+    );
+    let data = RawDisk::open(SliceStore::new(&[0x22; 512])).unwrap();
+    let data = Attachment::own_read_only(AttachableDisk::new(data)).with_checkpoint_identity(
+        CheckpointDiskIdentity::new(DATA, MediaIdentity::from_bytes([2; 32])),
+    );
+    let mut machine = Runtime {
+        boot,
+        data,
+        state: Err(io::Error::from(io::ErrorKind::WriteZero)),
+    };
+    machine.boot.write(GuestOffset::ZERO, &[0x33; 512]).unwrap();
+    let request = RuntimeCheckpointRequest {
+        id: SAVED,
+        carrier: BOOT,
+        snapshot: capture(),
+    };
+    let mut scratch = vec![0; 65536];
+    assert!(matches!(
+        store.publish_runtime(request, &mut machine, &mut scratch),
+        Err(RuntimeCheckpointError::Machine(error)) if error.kind() == io::ErrorKind::WriteZero
+    ));
+    assert!(!temp.path().join("stage-0000000000000001").exists());
+    assert!(!temp.path().join("set-0000000000000001").exists());
+
+    let saved = store
+        .publish_runtime(request, &mut machine, &mut scratch)
+        .unwrap();
+    drop(store);
+    let store = CheckpointStore::open(temp.path()).unwrap();
+    let wrong = CheckpointDiskIdentity::new(BOOT, MediaIdentity::from_bytes([7; 32]));
+    assert!(matches!(
+        store.open_runtime_checkpoint(
+            saved.id(),
+            &[wrong, saved.bindings()[1].identity()],
+            &mut scratch
+        ),
+        Err(HostedCheckpointError::Binding(
+            CheckpointFault::MediumMismatch { slot: BOOT, .. }
+        ))
+    ));
+    let mut checkpoint = store
+        .open_runtime_checkpoint(
+            saved.id(),
+            &[
+                saved.bindings()[0].identity(),
+                saved.bindings()[1].identity(),
+            ],
+            &mut scratch,
+        )
+        .unwrap();
+    let forks = checkpoint
+        .fork_for_runtime(temp.path(), &mut scratch)
+        .unwrap();
+    let mut forks = forks.into_iter().map(|disk| disk.into_attachment());
+    let mut boot = forks.next().unwrap();
+    let mut data = forks.next().unwrap();
+    let mut bytes = [0; 512];
+    assert_eq!(boot.access(), DiskAccess::ReadWrite);
+    boot.read(GuestOffset::ZERO, &mut bytes).unwrap();
+    assert_eq!(bytes, [0x33; 512]);
+    assert_eq!(data.access(), DiskAccess::ReadOnly);
+    data.read(GuestOffset::ZERO, &mut bytes).unwrap();
+    assert_eq!(bytes, [0x22; 512]);
+    assert!(data.write(GuestOffset::ZERO, &[0]).is_err());
 }
 
 #[test]
@@ -316,6 +418,14 @@ fn runtime_forks_keep_pristine_bindings_and_isolate_guest_writes() {
         .open_checkpoint(SAVED, &bindings, &mut scratch)
         .unwrap();
     let forks = checkpoint.fork_for_runtime(&runtime, &mut scratch).unwrap();
+    assert!(matches!(
+        store.open_runtime_checkpoint(
+            SAVED,
+            &[bindings[0].identity(), bindings[1].identity()],
+            &mut scratch
+        ),
+        Err(HostedCheckpointError::NotRuntimeCheckpoint { .. })
+    ));
     assert_eq!(forks.len(), 2);
     for (fork, original) in forks.into_iter().zip(&bindings) {
         assert_eq!(fork.binding(), *original);

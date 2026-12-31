@@ -4,7 +4,7 @@
 
 use core::fmt;
 
-use crate::snap::{ByteCount, ItemCount, SnapError, SnapRead, StreamResult};
+use crate::snap::{ByteCount, ItemCount, SnapError, SnapRead, SnapWrite, StreamResult};
 
 const ZERO: u64 = 0x02;
 const MEM_SIZE: u64 = 0x04;
@@ -14,7 +14,7 @@ const CONTINUE: u64 = 0x20;
 
 /// Bound the storage used for RAM block names and lengths independently of
 /// the stream. The supported PC and Arm fixture profiles fit this inventory.
-const MAX_RAM_BLOCKS: usize = 32;
+pub(super) const MAX_RAM_BLOCKS: usize = 32;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RamPageSize {
@@ -59,6 +59,11 @@ impl RamBlockName {
         &self.bytes[..usize::from(self.length)]
     }
 
+    fn write<W: SnapWrite>(&self, target: &mut W) -> StreamResult<W::Error> {
+        target.write_u8(self.length)?;
+        target.write_bytes(self.as_bytes())
+    }
+
     fn read<R: SnapRead>(source: &mut R) -> Result<Self, SnapError<RamFault, R::Error>> {
         let length = source.read_u8()?;
         let mut bytes = [0; u8::MAX as usize];
@@ -98,6 +103,10 @@ pub struct RamBlock {
 }
 
 impl RamBlock {
+    pub const fn new(name: RamBlockName, length: ByteCount) -> Self {
+        Self { name, length }
+    }
+
     pub const fn name(&self) -> &RamBlockName {
         &self.name
     }
@@ -105,6 +114,43 @@ impl RamBlock {
     pub const fn length(&self) -> ByteCount {
         self.length
     }
+}
+
+pub(super) fn write_inventory<W: SnapWrite>(
+    target: &mut W,
+    blocks: &[RamBlock],
+    total: ByteCount,
+) -> StreamResult<W::Error> {
+    target.write_bytes(&(total.bytes() | MEM_SIZE).to_be_bytes())?;
+    for block in blocks {
+        block.name.write(target)?;
+        target.write_bytes(&block.length.bytes().to_be_bytes())?;
+    }
+    write_end(target)
+}
+
+pub(super) fn write_page<W: SnapWrite>(
+    target: &mut W,
+    name: &RamBlockName,
+    offset: RamPageOffset,
+    data: &[u8],
+) -> StreamResult<W::Error> {
+    let zero = data.iter().all(|byte| *byte == 0);
+    let continuation = if offset.bytes() == 0 { 0 } else { CONTINUE };
+    let kind = if zero { ZERO } else { PAGE };
+    target.write_bytes(&(offset.bytes() | kind | continuation).to_be_bytes())?;
+    if continuation == 0 {
+        name.write(target)?;
+    }
+    if zero {
+        target.write_u8(0)
+    } else {
+        target.write_bytes(data)
+    }
+}
+
+pub(super) fn write_end<W: SnapWrite>(target: &mut W) -> StreamResult<W::Error> {
+    target.write_bytes(&EOS.to_be_bytes())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

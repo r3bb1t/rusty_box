@@ -1,6 +1,8 @@
-use super::super::{CompressionDecoder, QcowVersion};
-use super::{WritableAuxiliary, WritableImage, WriteError, write_at};
-use crate::storage::WriteStore;
+mod refcount_width;
+
+use super::super::{CompressionDecoder, QcowVersion, RefcountWidth};
+use super::{ReferenceCount, WritableAuxiliary, WritableImage, WriteError, write_at};
+use crate::storage::{FileOffset, WriteStore};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RefcountMode {
@@ -12,6 +14,14 @@ pub enum RefcountMode {
 pub enum AmendFault {
     #[error("lazy refcounts require QCOW2 version 3")]
     LazyNeedsVersion3,
+    #[error("QCOW2 version 2 requires sixteen-bit refcounts")]
+    RefcountWidthNeedsVersion3 { requested: RefcountWidth },
+    #[error("reference count {count:?} at {offset:?} exceeds {requested:?} width")]
+    RefcountWidthTooSmall {
+        offset: FileOffset,
+        count: ReferenceCount,
+        requested: RefcountWidth,
+    },
 }
 
 impl<S: WriteStore, C: CompressionDecoder, A: WritableAuxiliary<S::Error>> WritableImage<S, C, A> {

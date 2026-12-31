@@ -196,10 +196,37 @@ Create a sparse QCOW2 disk for a PC configuration with
 An existing image is retained unless replacement is explicitly requested.
 File creation and attachment report errors with structured source chains.
 
+For an external QCOW2 data file, use `qcow2::write::create_external` with
+separate writable stores, or `files::create_external` to publish a new image
+on the host. Hosted creation records an absolute data path so QEMU can
+open the image from any working directory. `ExternalDataOptions` selects
+ordinary or raw data and whether to create or keep the data file.
+Raw mode promotes sparse creation to
+metadata preallocation. `Keep` preserves all existing bytes.
+`KeepAndZeroPadding` matches QEMU 11.2.0's behavior of zeroing the padding
+between the guest's end and the next cluster or subcluster boundary.
+Extended L2 keeps the preallocated external subclusters logically
+unallocated, so an existing raw file can contain bytes that are initially
+hidden in the QCOW2 view. `measure_external` reports metadata and data sizes
+separately.
+
+Use `create_backed_preallocated` to preallocate an embedded overlay with
+extended L2 entries. Guest reads still fall through to the backing file.
+`CreateOptions::with_refcount_mode` can set the v3 lazy-refcounts feature
+at creation. `WritableImage::amend_refcount_width` repacks an existing v3
+image without changing its disk or snapshot contents.
+
 Internal snapshot sectors and a checkpoint's saved machine state are
 available through separate readers. The optional QEMU migration framing
-reads v3 stream records. Native continuation of arbitrary QEMU CPU and
+reads and writes v3 stream records. Native continuation of arbitrary QEMU CPU and
 device state requires machine-specific translation.
+
+For native PC and Arm checkpoints, assign each attached disk a
+`CheckpointDiskIdentity` that identifies its VM slot and medium across
+writes. `CheckpointStore::publish_runtime` captures the current disks and
+machine state through an exclusive machine borrow. Reopen by checkpoint
+ID and disk identities with `open_runtime_checkpoint`, and attach the
+private disk forks before restoring the saved native state.
 
 Run the suite against the pinned QEMU 11.2.0 build with
 `cargo test --release -p rusty_box_bximage --features qemu-interop`.

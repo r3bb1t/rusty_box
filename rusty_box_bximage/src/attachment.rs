@@ -2,7 +2,7 @@
 
 use core::fmt;
 
-use crate::checkpoint::DiskBinding;
+use crate::checkpoint::{CheckpointDiskIdentity, DiskBinding, DiskGeneration};
 use crate::disk::{
     AddressFault, ByteCount, GuestCapacity, GuestOffset, GuestRange, ReadDisk, WriteDisk,
 };
@@ -120,7 +120,12 @@ where
 /// boards have concrete device slots (R8).
 pub struct Attachment {
     backend: Backend,
-    checkpoint: Option<DiskBinding>,
+    checkpoint: Option<CheckpointDisk>,
+}
+
+struct CheckpointDisk {
+    identity: CheckpointDiskIdentity,
+    generation: Option<DiskGeneration>,
 }
 
 enum Backend {
@@ -171,14 +176,40 @@ impl Attachment {
     }
 
     pub(crate) fn with_checkpoint_binding(mut self, binding: DiskBinding) -> Self {
-        self.checkpoint = Some(binding);
+        self.checkpoint = Some(CheckpointDisk {
+            identity: binding.identity(),
+            generation: Some(binding.generation()),
+        });
         self
+    }
+
+    /// Assign a stable identity for future checkpoint captures.
+    pub const fn with_checkpoint_identity(mut self, identity: CheckpointDiskIdentity) -> Self {
+        self.checkpoint = Some(CheckpointDisk {
+            identity,
+            generation: None,
+        });
+        self
+    }
+
+    /// The identity used when capturing this disk after a guest write.
+    pub const fn checkpoint_identity(&self) -> Option<CheckpointDiskIdentity> {
+        match &self.checkpoint {
+            Some(checkpoint) => Some(checkpoint.identity),
+            None => None,
+        }
     }
 
     /// Proof for the bytes at attachment time. Any nonempty guest write may
     /// invalidate it, even when the backend reports an I/O failure.
     pub const fn checkpoint_binding(&self) -> Option<DiskBinding> {
-        self.checkpoint
+        match &self.checkpoint {
+            Some(CheckpointDisk {
+                identity,
+                generation: Some(generation),
+            }) => Some(identity.with_generation(*generation)),
+            _ => None,
+        }
     }
 
     pub const fn access(&self) -> DiskAccess {
@@ -195,7 +226,9 @@ impl Attachment {
     pub fn write(&mut self, at: GuestOffset, data: &[u8]) -> Result<(), AttachmentError> {
         GuestRange::checked(at, ByteCount::of(data), self.capacity())?;
         if self.access() == DiskAccess::ReadWrite && !data.is_empty() {
-            self.checkpoint = None;
+            if let Some(checkpoint) = &mut self.checkpoint {
+                checkpoint.generation = None;
+            }
         }
         match &mut self.backend {
             Backend::BorrowedWrite(disk) => disk.write(at, data),

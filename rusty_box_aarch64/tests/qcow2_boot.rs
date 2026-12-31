@@ -11,11 +11,18 @@ use std::time::{Duration, Instant, SystemTime};
 use rusty_box_aarch64::boot::LinuxImage;
 use rusty_box_aarch64::cpu::DebugStops;
 use rusty_box_aarch64::{
-    Disk, InstructionCount, MachineBuilder, RamSize, RunBudget, StopReason, VirtConfig,
+    Disk, InstructionCount, MachineBuilder, RamSize, Reg, RunBudget, StopReason, VirtConfig,
 };
-use rusty_box_bximage::disk::{DiskAccess, GuestCapacity, GuestOffset};
+use rusty_box_bximage::checkpoint::{CheckpointDiskIdentity, DiskSlot, MediaIdentity, StateOffset};
+use rusty_box_bximage::disk::{DiskAccess, GuestCapacity, GuestOffset, ReadDisk};
+use rusty_box_bximage::files::checkpoint::{
+    CheckpointId, CheckpointStore, RuntimeCheckpointRequest,
+};
 use rusty_box_bximage::files::{self, FileImage};
-use rusty_box_bximage::qcow2::write::CreateOptions;
+use rusty_box_bximage::qcow2::write::{CreateOptions, SnapshotCapture};
+use rusty_box_bximage::qcow2::{
+    SnapshotId, SnapshotName, SnapshotTime, SubsecondNanos, UnixSeconds, VmClockNanos,
+};
 
 const KERNEL: &[u8] = include_bytes!("qcow2_boot.bin");
 const SUCCESS: &[u8] = b"QCOW2 ARM OK\n";
@@ -150,21 +157,84 @@ fn arm_qemu_and_rusty_box_boot_and_exchange_a_qcow2_disk() {
         },
         ..VirtConfig::default()
     });
-    let mut machine = MachineBuilder::new(config)
-        .ram(RamSize::bytes(64 * 1024 * 1024).unwrap())
-        .virtio_disk(Disk::from_attachment(attachment))
-        .linux(LinuxImage::parse(KERNEL).unwrap())
-        .build()
+    let build = |disk| {
+        MachineBuilder::new(config)
+            .ram(RamSize::bytes(64 * 1024 * 1024).unwrap())
+            .virtio_disk(Disk::from_attachment(disk))
+            .linux(LinuxImage::parse(KERNEL).unwrap())
+            .build()
+            .unwrap()
+    };
+    const BOOT: DiskSlot = DiskSlot::new(0);
+    let identity = CheckpointDiskIdentity::new(BOOT, MediaIdentity::from_bytes([7; 32]));
+    let mut machine = build(attachment.with_checkpoint_identity(identity));
+    let psci_off = KERNEL
+        .windows(4)
+        .position(|instruction| instruction == [2, 0, 0, 0xD4])
         .unwrap();
-    let outcome = machine.step(RunBudget::Instructions(InstructionCount::new(1_000_000)));
+    let entry = machine.reg_read(Reg::Pc);
+    let continuation = entry + psci_off as u64;
+    let outcome = machine.emu_start(entry, Some(continuation), Some(1_000_000));
     let serial: Vec<_> = machine.serial(0).unwrap().take_output().collect();
     assert_eq!(
         outcome.stop,
-        StopReason::PoweredOff,
+        StopReason::ExitReached,
         "{outcome:?}, UART {serial:?}"
     );
     assert_eq!(serial, SUCCESS);
+    let checkpoints = dir.0.join("checkpoints");
+    fs::create_dir(&checkpoints).unwrap();
+    let store = CheckpointStore::open(&checkpoints).unwrap();
+    let mut work = vec![0; 65536];
+    let saved = store
+        .publish_runtime(
+            RuntimeCheckpointRequest {
+                id: CheckpointId::new(1),
+                carrier: BOOT,
+                snapshot: SnapshotCapture::new(
+                    SnapshotId::new(b"1").unwrap(),
+                    SnapshotName::new(b"arm-state").unwrap(),
+                    SnapshotTime::new(UnixSeconds::new(0), SubsecondNanos::new(0).unwrap()),
+                    VmClockNanos::new(0),
+                ),
+            },
+            &mut machine,
+            &mut work,
+        )
+        .unwrap();
     drop(machine);
+    drop(store);
+
+    let store = CheckpointStore::open(&checkpoints).unwrap();
+    let mut checkpoint = store
+        .open_runtime_checkpoint(saved.id(), &[identity], &mut work)
+        .unwrap();
+    let mut disk = checkpoint
+        .fork_for_runtime(&dir.0, &mut work)
+        .unwrap()
+        .pop()
+        .unwrap()
+        .into_attachment();
+    let mut sector = [0; 512];
+    disk.read(GuestOffset::ZERO, &mut sector).unwrap();
+    assert_eq!(sector, [0x53; 512]);
+    let state = checkpoint
+        .validate()
+        .unwrap()
+        .unwrap()
+        .inspect(|carrier| {
+            let mut state = vec![0; usize::try_from(carrier.length().bytes()).unwrap()];
+            carrier.read(StateOffset::ZERO, &mut state)?;
+            Ok::<_, rusty_box_bximage::checkpoint::StateReadError<_>>(state)
+        })
+        .unwrap();
+    let mut resumed = build(disk);
+    resumed
+        .restore_bound_snapshot(&mut state.as_slice())
+        .unwrap();
+    assert_eq!(resumed.reg_read(Reg::Pc), continuation);
+    let outcome = resumed.step(RunBudget::Instructions(InstructionCount::new(1)));
+    assert_eq!(outcome.stop, StopReason::PoweredOff);
 
     qemu_tool(
         &dir.0,

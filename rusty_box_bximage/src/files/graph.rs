@@ -8,7 +8,7 @@ use super::{
     DiskFormat, FileImageError, QcowFileWriter, detect, lock, parent_directory, same_file,
 };
 use crate::disk::{ByteCount, DiskAccess, GuestCapacity, GuestOffset, ReadDisk, WriteDisk};
-use crate::qcow2::write::{CommitAuxiliary, CommitFault, WritableImage, WriteError};
+use crate::qcow2::write::{BackingFormat, CommitAuxiliary, CommitFault, WritableImage, WriteError};
 use crate::qcow2::{Auxiliary, DataFile, FileSpan, Header, Image, OwnedCompression, QcowError};
 use crate::storage::{FileLength, FileOffset, FileStore, ReadStore, WriteStore};
 
@@ -566,6 +566,46 @@ pub(super) fn contains_file(
     Ok(files.contains(&target))
 }
 
+pub(super) struct BackingGraphLease {
+    pub(super) paths: ImagePaths,
+    _backing: Backing,
+}
+
+/// The would-be data file may be reached anywhere in the backing graph.
+/// Register it first so alias detection runs before acquiring a graph lock.
+pub(super) fn lease_overlay_backing(
+    path: &Path,
+    format: BackingFormat,
+    data_path: &Path,
+    data: &FileStore,
+) -> Result<BackingGraphLease, FileImageError> {
+    let access = DiskAccess::ReadOnly;
+    let mut paths = ImagePaths::default();
+    let mut files = ResolvedFiles {
+        identities: std::vec![identity(data, data_path)?],
+        paths: Some(&mut paths),
+        immutable: true,
+        ..ResolvedFiles::default()
+    };
+    let expected = match format {
+        BackingFormat::Detect => None,
+        BackingFormat::Qcow2 => Some(DiskFormat::Qcow2),
+        BackingFormat::Raw => Some(DiskFormat::Raw),
+    };
+    let mut parent = open_reference(path, GraphEdge::Backing, &mut files, access)?;
+    let backing = match resolve_backing_format(path, &mut parent, expected)? {
+        DiskFormat::Qcow2 => {
+            let image = resolve_qcow(path, parent, ChainDepth(2), &mut files, access, None)?;
+            Backing::Qcow(Box::new(image))
+        }
+        DiskFormat::Raw => Backing::Raw(RawBacking::new(parent, path, access)?),
+    };
+    Ok(BackingGraphLease {
+        paths,
+        _backing: backing,
+    })
+}
+
 #[derive(Default)]
 struct ResolvedFiles<'a> {
     identities: Vec<FileIdentity>,
@@ -699,20 +739,7 @@ fn resolve_qcow(
                 return Err(GraphFault::CommitTargetMismatch { path: target }.into());
             }
         }
-        let format = match expected {
-            Some(DiskFormat::Raw) => DiskFormat::Raw,
-            Some(DiskFormat::Qcow2) | None => detect(&target, &mut parent)?,
-        };
-        if let Some(expected) = expected {
-            if expected != format {
-                return Err(GraphFault::FormatMismatch {
-                    path: target,
-                    expected,
-                    actual: format,
-                }
-                .into());
-            }
-        }
+        let format = resolve_backing_format(&target, &mut parent, expected)?;
         let next = depth.next().ok_or(GraphFault::Depth {
             limit: ChainDepth::MAX,
         })?;
@@ -738,6 +765,28 @@ fn resolve_qcow(
         .map_err(|source| FileImageError::Reader { source })
 }
 
+fn resolve_backing_format(
+    path: &Path,
+    store: &mut FileStore,
+    expected: Option<DiskFormat>,
+) -> Result<DiskFormat, FileImageError> {
+    let actual = match expected {
+        Some(DiskFormat::Raw) => DiskFormat::Raw,
+        Some(DiskFormat::Qcow2) | None => detect(path, store)?,
+    };
+    if let Some(expected) = expected {
+        if expected != actual {
+            return Err(GraphFault::FormatMismatch {
+                path: path.to_path_buf(),
+                expected,
+                actual,
+            }
+            .into());
+        }
+    }
+    Ok(actual)
+}
+
 fn read_reference(
     store: &mut FileStore,
     span: FileSpan,
@@ -751,7 +800,11 @@ fn read_reference(
     Ok(bytes)
 }
 
-fn referenced_path(parent: &Path, name: &[u8], edge: GraphEdge) -> Result<PathBuf, GraphFault> {
+pub(super) fn referenced_path(
+    parent: &Path,
+    name: &[u8],
+    edge: GraphEdge,
+) -> Result<PathBuf, GraphFault> {
     if name.is_empty() {
         return Err(GraphFault::EmptyName { edge });
     }

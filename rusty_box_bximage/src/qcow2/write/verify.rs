@@ -581,10 +581,13 @@ impl WriteGeometry {
             }
         }
         if embedded && data != 0 {
+            // Metadata preallocation may end inside the last host cluster.
+            // Only mapped bytes must exist past its start. The claim still
+            // covers the entire cluster for ownership and refcount checks.
             self.record_range(
                 window,
                 data,
-                self.cluster,
+                mapped_bytes.max(1),
                 file_bytes,
                 Claim {
                     owner: Owner::Data,

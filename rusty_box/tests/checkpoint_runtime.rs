@@ -1,44 +1,24 @@
 #![cfg(all(feature = "std", any(unix, windows)))]
 
-use std::io::{self, Read};
-
 use rusty_box::Emulator;
 use rusty_box::config::BxPhyAddress;
 use rusty_box::cpu::X86Reg;
-use rusty_box::cpu::instrumentation::CpuSetupMode;
+use rusty_box::cpu::instrumentation::{CpuSetupMode, EmuStopReason};
 use rusty_box::emulator::{
     AtaSlot, DiskGeometry, EmulatorConfig, EncodedChs, InstructionCount, MachineBuilder,
     MemorySize, RunBudget,
 };
-use rusty_box_bximage::checkpoint::{
-    DiskSlot, MediaIdentity, ReadCheckpointState, StateLength, StateOffset,
-};
-use rusty_box_bximage::disk::Attachment;
+use rusty_box_bximage::checkpoint::{DiskSlot, MediaIdentity, StateOffset};
+use rusty_box_bximage::disk::{Attachment, GuestOffset, ReadDisk};
 use rusty_box_bximage::files::checkpoint::{
     CheckpointId, CheckpointSource, CheckpointState, CheckpointStore, CheckpointView,
-    checkpoint_source_bindings,
+    RuntimeCheckpointRequest, checkpoint_source_bindings,
 };
 use rusty_box_bximage::files::{DiskFormat, ImageSelection};
 use rusty_box_bximage::qcow2::write::SnapshotCapture;
 use rusty_box_bximage::qcow2::{
     SnapshotId, SnapshotName, SnapshotTime, SubsecondNanos, UnixSeconds, VmClockNanos,
 };
-
-struct NativeState<'a>(&'a [u8]);
-
-impl ReadCheckpointState for NativeState<'_> {
-    type Error = io::Error;
-
-    fn state_length(&self) -> StateLength {
-        StateLength::from_bytes(self.0.len() as u64)
-    }
-
-    fn read_checkpoint_state(&mut self, offset: StateOffset, out: &mut [u8]) -> io::Result<()> {
-        let offset = usize::try_from(offset.bytes()).map_err(io::Error::other)?;
-        let mut reader = self.0.get(offset..).ok_or(io::ErrorKind::UnexpectedEof)?;
-        reader.read_exact(out)
-    }
-}
 
 fn machine(disk: Attachment) -> Box<Emulator> {
     let geometry = DiskGeometry::decode(EncodedChs {
@@ -61,11 +41,12 @@ fn machine(disk: Attachment) -> Box<Emulator> {
 }
 
 #[test]
-fn published_native_checkpoint_resumes_on_an_isolated_qcow2_fork() {
+fn native_checkpoint_captures_guest_writes_and_resumes_from_a_private_fork() {
     std::thread::Builder::new()
         .stack_size(64 * 1024 * 1024)
         .spawn(|| {
             const CODE: u64 = 0x1000;
+            const BUFFER: u64 = 0x2000;
             const BOOT: DiskSlot = DiskSlot::new(0);
             let temp = tempfile::tempdir().unwrap();
             let raw = temp.path().join("boot.raw");
@@ -108,54 +89,69 @@ fn published_native_checkpoint_resumes_on_an_isolated_qcow2_fork() {
                 .unwrap();
             let mut running = machine(disk.into_attachment());
             running
-                .mem_write(BxPhyAddress::new(CODE), &[0x40, 0x40, 0xF4])
+                .mem_write(BxPhyAddress::new(CODE), WRITE_FIRST_SECTOR)
                 .unwrap();
-            running.reg_write(X86Reg::Rip, CODE);
-            running.reg_write(X86Reg::Rax, 41);
             running
-                .step(RunBudget::Instructions(InstructionCount::new(1)))
+                .mem_write(BxPhyAddress::new(BUFFER), &[0xA7; 512])
                 .unwrap();
+            let continuation = CODE + WRITE_FIRST_SECTOR.len() as u64 - 2;
+            assert_eq!(
+                running
+                    .emu_start(CODE, Some(continuation), None, Some(4096))
+                    .unwrap(),
+                EmuStopReason::ReachedUntil,
+            );
+            assert_eq!(running.reg_read(X86Reg::Rip), continuation);
             assert_eq!(running.reg_read(X86Reg::Rax), 42);
-            let mut native = Vec::new();
-            running.save_bound_snapshot(&mut native).unwrap();
-            drop(running);
-
-            let checkpoint_id = CheckpointId::new(2);
-            store
-                .publish(
-                    checkpoint_id,
-                    &expected,
-                    &sources,
-                    capture,
-                    CheckpointState::Separate {
+            assert!(running.save_bound_snapshot(&mut Vec::new()).is_err());
+            let published = store
+                .publish_runtime(
+                    RuntimeCheckpointRequest {
+                        id: CheckpointId::new(2),
                         carrier: BOOT,
-                        stream: &mut NativeState(&native),
+                        snapshot: capture,
                     },
+                    &mut *running,
                     &mut workspace,
                 )
                 .unwrap();
+            assert_ne!(published.bindings(), &expected);
+            assert_eq!(published.bindings()[0].identity(), expected[0].identity());
+            drop(running);
             drop(store);
             let store = CheckpointStore::open(&directory).unwrap();
+            assert!(
+                store
+                    .open_checkpoint(published.id(), &expected, &mut workspace)
+                    .is_err()
+            );
             let mut checkpoint = store
-                .open_checkpoint(checkpoint_id, &expected, &mut workspace)
+                .open_runtime_checkpoint(published.id(), &[expected[0].identity()], &mut workspace)
                 .unwrap();
             let disk = checkpoint
                 .fork_for_runtime(temp.path(), &mut workspace)
                 .unwrap()
                 .pop()
                 .unwrap();
-            let mut state = vec![0; native.len()];
-            checkpoint
+            let mut disk = disk.into_attachment();
+            let mut saved_sector = [0; 512];
+            disk.read(GuestOffset::ZERO, &mut saved_sector).unwrap();
+            assert_eq!(saved_sector, [0xA7; 512]);
+            let state = checkpoint
                 .validate()
                 .unwrap()
                 .unwrap()
-                .inspect(|carrier| carrier.read(StateOffset::ZERO, &mut state))
+                .inspect(|carrier| {
+                    let mut state = vec![0; usize::try_from(carrier.length().bytes()).unwrap()];
+                    carrier.read(StateOffset::ZERO, &mut state)?;
+                    Ok::<_, rusty_box_bximage::checkpoint::StateReadError<_>>(state)
+                })
                 .unwrap();
-            let mut restored = machine(disk.into_attachment());
+            let mut restored = machine(disk);
             restored
                 .restore_bound_snapshot(&mut state.as_slice())
                 .unwrap();
-            assert_eq!(restored.reg_read(X86Reg::Rip), CODE + 1);
+            assert_eq!(restored.reg_read(X86Reg::Rip), continuation);
             restored
                 .step(RunBudget::Instructions(InstructionCount::new(1)))
                 .unwrap();
@@ -166,3 +162,13 @@ fn published_native_checkpoint_resumes_on_an_isolated_qcow2_fork() {
         .join()
         .unwrap();
 }
+
+// Flat 32-bit guest code. Write the sector at LBA 0 from DS:0x2000,
+// wait for the ATA command to finish, then leave two increments to observe.
+const WRITE_FIRST_SECTOR: &[u8] = &[
+    0xFC, 0xBA, 0xF6, 0x01, 0x00, 0x00, 0xB0, 0xE0, 0xEE, 0xBA, 0xF2, 0x01, 0x00, 0x00, 0xB0, 0x01,
+    0xEE, 0x42, 0x31, 0xC0, 0xEE, 0x42, 0xEE, 0x42, 0xEE, 0xBA, 0xF7, 0x01, 0x00, 0x00, 0xB0, 0x30,
+    0xEE, 0xEC, 0xA8, 0x80, 0x75, 0xFB, 0xA8, 0x08, 0x74, 0xF7, 0xBA, 0xF0, 0x01, 0x00, 0x00, 0xBE,
+    0x00, 0x20, 0x00, 0x00, 0xB9, 0x00, 0x01, 0x00, 0x00, 0x66, 0xF3, 0x6F, 0xBA, 0xF7, 0x01, 0x00,
+    0x00, 0xEC, 0xA8, 0x80, 0x75, 0xFB, 0xB8, 0x29, 0x00, 0x00, 0x00, 0x40, 0x40, 0xF4,
+];

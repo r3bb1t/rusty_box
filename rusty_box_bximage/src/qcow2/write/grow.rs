@@ -4,7 +4,7 @@ use super::{
 };
 use crate::storage::{FileLength, FileOffset, WriteStore};
 
-const MAX_REFCOUNT_TABLE_BYTES: u64 = 8 * 1024 * 1024;
+pub(super) const MAX_REFCOUNT_TABLE_BYTES: u64 = 8 * 1024 * 1024;
 
 impl WriteGeometry {
     // Grow the table before appending a data cluster or a missing refcount

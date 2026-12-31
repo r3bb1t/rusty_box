@@ -402,6 +402,116 @@ fn write_test_device(buffer: &mut Buffer, id: u32, name: &[u8]) {
     SectionFooters::Present.write(buffer, id).unwrap();
 }
 
+struct FixtureCheckpoint;
+
+impl CheckpointSource for FixtureCheckpoint {
+    type Fault = Infallible;
+
+    fn read_ram_page(
+        &mut self,
+        _: &RamBlock,
+        offset: RamPageOffset,
+        page: &mut [u8; 4096],
+    ) -> Result<(), Self::Fault> {
+        page.fill(if offset.bytes() == 0 { 0x68 } else { 0 });
+        Ok(())
+    }
+
+    fn write_device<W: SnapWrite>(
+        &mut self,
+        _: &DeviceSection,
+        target: &mut W,
+    ) -> Result<(), SnapError<Self::Fault, W::Error>> {
+        Ok(target.write_bytes(&0x1932_u16.to_be_bytes())?)
+    }
+}
+
+#[test]
+fn encodes_ram_inventory_and_versioned_devices_with_bounded_scratch() {
+    use rusty_box_core::snap::qemu::configuration::MachineProfile;
+
+    let name = RamBlockName::new(b"pc.ram").unwrap();
+    let blocks = [RamBlock::new(name, ByteCount::new(4096))];
+    let device = DeviceSection::new(
+        MigrationSectionId::from_wire(2),
+        b"test-device",
+        MigrationInstanceId::from_wire(0),
+        MigrationSectionVersion::from_wire(1),
+    )
+    .unwrap();
+    let options = EncodeOptions {
+        profile: MachineProfile::PcI440FxV11_2,
+        ram_section: MigrationSectionId::from_wire(1),
+        description: Some(b"{}"),
+    };
+    let mut buffer = Buffer(Vec::new());
+    let mut scratch = [0; 4096];
+    encode_checkpoint(
+        &mut buffer,
+        options,
+        CheckpointLayout {
+            ram: &blocks,
+            devices: &[device],
+        },
+        &mut scratch,
+        &mut FixtureCheckpoint,
+    )
+    .unwrap();
+
+    let mut expected = staged_fixture();
+    write_test_device(&mut expected, 2, b"test-device");
+    MigrationRecord::End.write(&mut expected).unwrap();
+    MigrationRecord::Description(DescriptionLength::from_wire(2))
+        .write(&mut expected)
+        .unwrap();
+    expected.write_bytes(b"{}").unwrap();
+    assert_eq!(buffer.0, expected.0);
+
+    let blocks = [RamBlock::new(name, ByteCount::new(8192))];
+    buffer.0.clear();
+    encode_checkpoint(
+        &mut buffer,
+        options,
+        CheckpointLayout {
+            ram: &blocks,
+            devices: &[device],
+        },
+        &mut scratch,
+        &mut FixtureCheckpoint,
+    )
+    .unwrap();
+    assert!(buffer.0.len() < 4300);
+    let mut sink = StagedCheckpoint::default();
+    decode_checkpoint(
+        buffer.0.as_slice(),
+        DecodeOptions::new(options.profile)
+            .with_description_limit(ByteCount::new(2))
+            .with_required_end(),
+        &mut scratch,
+        &mut [None],
+        &mut sink,
+    )
+    .unwrap();
+    assert_eq!(&sink.primary_pages[..4096], &[0x68; 4096]);
+    assert_eq!(&sink.primary_pages[4096..], &[0; 4096]);
+
+    buffer.0.clear();
+    assert!(matches!(
+        encode_checkpoint(
+            &mut buffer,
+            options,
+            CheckpointLayout {
+                ram: &blocks,
+                devices: &[device, device]
+            },
+            &mut scratch,
+            &mut FixtureCheckpoint,
+        ),
+        Err(SnapError::Rejected(EncodeFault::DuplicateSectionId { .. }))
+    ));
+    assert!(buffer.0.is_empty());
+}
+
 #[test]
 fn decoder_stages_ram_and_versioned_devices_through_eof() {
     use rusty_box_core::snap::qemu::configuration::MachineProfile;

@@ -24,6 +24,11 @@ use core::marker::PhantomData;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use rusty_box_bximage::checkpoint::{CheckpointFault, DiskBinding, DiskSlot};
+#[cfg(feature = "std")]
+use rusty_box_bximage::{
+    disk::DiskAccess,
+    files::checkpoint::{CaptureRuntimeCheckpoint, RuntimeCheckpointError, RuntimeCheckpointStage},
+};
 use rusty_box_core::input::pointer::{PointerButton, PointerInput, PointerPos, WheelSteps};
 use rusty_box_core::input::terminal::TerminalKeyboard;
 use rusty_box_core::input::{Key, KeyAction, KeyStroke, KeyboardInput, Typed};
@@ -2918,6 +2923,14 @@ impl<S: GuestStorage, L: Levels, I: Instrumentation> VirtMachine<S, L, I> {
     /// generation. The storage backend supplies the binding before attachment.
     pub fn save_bound_snapshot<W: SnapWrite>(&self, w: &mut W) -> SnapResult<(), W::Error> {
         let disk = self.bound_snapshot_disk()?;
+        self.write_bound_snapshot(w, disk)
+    }
+
+    fn write_bound_snapshot<W: SnapWrite>(
+        &self,
+        w: &mut W,
+        disk: SnapshotDisk,
+    ) -> SnapResult<(), W::Error> {
         w.write_bytes(&SNAPSHOT_MAGIC)?;
         w.write_u32(BOUND_SNAPSHOT_VERSION)?;
         w.write_bytes(&disk.binding.encode())?;
@@ -3113,6 +3126,52 @@ impl<S: GuestStorage, L: Levels, I: Instrumentation> VirtMachine<S, L, I> {
         self.board.sync_device_lines();
         self.sync_events();
         Ok(())
+    }
+}
+
+#[cfg(feature = "std")]
+impl<S: GuestStorage, L: Levels, I: Instrumentation> CaptureRuntimeCheckpoint
+    for VirtMachine<S, L, I>
+{
+    type Error = SnapError<ArmSnapshotFault, std::io::Error>;
+
+    fn capture_checkpoint(
+        &mut self,
+        stage: &mut RuntimeCheckpointStage<'_, '_>,
+    ) -> Result<(), RuntimeCheckpointError<Self::Error>> {
+        let unbound = || {
+            RuntimeCheckpointError::Machine(SnapError::Rejected(ArmSnapshotFault::Machine(
+                MachineSnapshotFault::UnboundDisk,
+            )))
+        };
+        let disk = self.disk_mut().ok_or_else(unbound)?;
+        let access = disk.access();
+        let attachment = disk.image_attachment_mut().ok_or_else(unbound)?;
+        let guest_access = match access {
+            Access::ReadOnly => DiskAccess::ReadOnly,
+            Access::ReadWrite => DiskAccess::ReadWrite,
+        };
+        let binding = stage.stage_disk(DiskSlot::new(0), attachment, guest_access)?;
+        stage.write_state(|file| {
+            self.write_bound_snapshot(
+                &mut CheckpointFileWriter(file),
+                SnapshotDisk { binding, access },
+            )
+        })
+    }
+}
+
+#[cfg(feature = "std")]
+struct CheckpointFileWriter<'a, W>(&'a mut W);
+
+#[cfg(feature = "std")]
+impl<W: std::io::Write> SnapWrite for CheckpointFileWriter<'_, W> {
+    type Error = std::io::Error;
+
+    fn write_bytes(&mut self, bytes: &[u8]) -> rusty_box_core::snap::StreamResult<Self::Error> {
+        self.0
+            .write_all(bytes)
+            .map_err(|source| rusty_box_core::snap::StreamError::Write { at: None, source })
     }
 }
 

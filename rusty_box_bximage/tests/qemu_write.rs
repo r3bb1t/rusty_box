@@ -704,6 +704,12 @@ fn amends_lazy_refcounts_without_changing_guest_data() {
         image.amend_refcount_mode(RefcountMode::Lazy),
         Err(WriteError::Amend(AmendFault::LazyNeedsVersion3))
     ));
+    assert!(matches!(
+        image.amend_refcount_width(RefcountWidth::Eight),
+        Err(WriteError::Amend(AmendFault::RefcountWidthNeedsVersion3 {
+            requested: RefcountWidth::Eight
+        }))
+    ));
     drop(image);
     v2.check();
 
@@ -738,6 +744,142 @@ fn amends_lazy_refcounts_without_changing_guest_data() {
         &["-f", "qcow2", "-c", "read -P 99 0 512"],
     );
     v3.check();
+}
+
+#[test]
+fn repacks_refcounts_with_shared_data_and_snapshot_roots() {
+    use rusty_box_bximage::qcow2::Header;
+    use rusty_box_bximage::qcow2::write::{AmendFault, WriteError};
+
+    let path = TempImage::new();
+    drop(
+        create(
+            path.create(),
+            CreateOptions::v3(
+                GuestCapacity::from_bytes(2 * 1024 * 1024).unwrap(),
+                Layout::Standard(ClusterBits::from_encoded(9).unwrap()),
+                RefcountWidth::Sixteen,
+            ),
+        )
+        .unwrap(),
+    );
+    path.qemu(
+        "QEMU_IO",
+        "qemu-io",
+        &["-f", "qcow2", "-c", "write -P 97 0 256k"],
+    );
+    path.qemu("QEMU_IMG", "qemu-img", &["snapshot", "-c", "before"]);
+    path.qemu(
+        "QEMU_IO",
+        "qemu-io",
+        &["-f", "qcow2", "-c", "write -P 98 0 512"],
+    );
+
+    let original = fs::read(&path.0).unwrap();
+    let mut image = WritableImage::open(path.open()).unwrap();
+    assert!(matches!(
+        image.amend_refcount_width(RefcountWidth::One),
+        Err(WriteError::Amend(AmendFault::RefcountWidthTooSmall {
+            count,
+            requested: RefcountWidth::One,
+            ..
+        })) if count.count() > 1
+    ));
+    assert_eq!(fs::read(&path.0).unwrap(), original);
+    drop(image);
+
+    for width in [
+        RefcountWidth::Two,
+        RefcountWidth::SixtyFour,
+        RefcountWidth::Four,
+        RefcountWidth::Eight,
+    ] {
+        let mut image = WritableImage::open(path.open()).unwrap();
+        image.amend_refcount_width(width).unwrap();
+        let mut data = [0; 512];
+        image.read(GuestOffset::ZERO, &mut data).unwrap();
+        assert_eq!(data, [0x62; 512]);
+        image
+            .read(GuestOffset::from_bytes(255 * 1024), &mut data)
+            .unwrap();
+        assert_eq!(data, [0x61; 512]);
+        drop(image);
+        assert_eq!(
+            Header::read(&mut path.open()).unwrap().refcount_width(),
+            width
+        );
+        path.check();
+    }
+
+    path.qemu("QEMU_IMG", "qemu-img", &["amend", "-o", "refcount_bits=32"]);
+    assert_eq!(
+        Header::read(&mut path.open()).unwrap().refcount_width(),
+        RefcountWidth::ThirtyTwo
+    );
+    let mut image = WritableImage::open(path.open()).unwrap();
+    image.write(GuestOffset::ZERO, &[0x63; 512]).unwrap();
+    drop(image);
+    path.qemu(
+        "QEMU_IO",
+        "qemu-io",
+        &["-f", "qcow2", "-c", "read -P 99 0 512"],
+    );
+    path.qemu("QEMU_IMG", "qemu-img", &["snapshot", "-a", "before"]);
+    path.qemu(
+        "QEMU_IO",
+        "qemu-io",
+        &["-f", "qcow2", "-c", "read -P 97 0 256k"],
+    );
+    path.check();
+    path.qemu("QEMU_IMG", "qemu-img", &["snapshot", "-d", "before"]);
+    let mut image = WritableImage::open(path.open()).unwrap();
+    image.amend_refcount_width(RefcountWidth::One).unwrap();
+    drop(image);
+    assert_eq!(
+        Header::read(&mut path.open()).unwrap().refcount_width(),
+        RefcountWidth::One
+    );
+    path.check();
+}
+
+#[test]
+fn writing_after_refcount_repack_does_not_reuse_an_unmapped_refcount_group() {
+    use rusty_box_bximage::disk::{ByteCount, GuestRange};
+    use rusty_box_bximage::qcow2::Header;
+    use rusty_box_bximage::qcow2::write::{Preallocation, create_preallocated};
+
+    let path = TempImage::new();
+    let bits = ClusterBits::from_encoded(9).unwrap();
+    let cluster = bits.size().bytes();
+    let capacity = GuestCapacity::from_bytes(1 << 20).unwrap();
+    let options = CreateOptions::v3(capacity, Layout::Standard(bits), RefcountWidth::Sixteen);
+    let mut store = create_preallocated(path.create(), options, Preallocation::Metadata).unwrap();
+    let l1 = Header::read(&mut store).unwrap().active_l1().offset();
+    let mut encoded = [0; 8];
+    store.read_exact_at(l1, &mut encoded).unwrap();
+    let l2 = FileOffset::from_bytes(u64::from_be_bytes(encoded) & 0x00FF_FFFF_FFFF_FE00);
+    store.read_exact_at(l2, &mut encoded).unwrap();
+    let first_payload = (u64::from_be_bytes(encoded) & 0x00FF_FFFF_FFFF_FE00) / cluster;
+    let entries_in_new_block = cluster * 8 / u64::from(RefcountWidth::SixtyFour.bits());
+    let first_complete_group = first_payload.div_ceil(entries_in_new_block) * entries_in_new_block;
+    let first_guest_sector = first_complete_group - first_payload;
+    let range = GuestRange::checked(
+        GuestOffset::from_bytes(first_guest_sector * cluster),
+        ByteCount::from_bytes(entries_in_new_block * cluster),
+        capacity,
+    )
+    .unwrap();
+
+    let mut image = WritableImage::open(store).unwrap();
+    image.discard(range).unwrap();
+    image
+        .amend_refcount_width(RefcountWidth::SixtyFour)
+        .unwrap();
+    image.write(range.start(), &[0xA7; 512]).unwrap();
+    drop(image);
+    let command = format!("read -P 167 {} 512", range.start().bytes());
+    path.qemu("QEMU_IO", "qemu-io", &["-f", "qcow2", "-c", &command]);
+    path.check();
 }
 
 #[test]
@@ -1393,6 +1535,51 @@ fn every_write_cut_keeps_clean_old_or_new_data_or_requires_recovery() {
         }
     }
     assert!(crossed_every_cut);
+}
+
+#[test]
+fn interrupted_refcount_amendment_can_reopen_or_requires_repair() {
+    use rusty_box_bximage::qcow2::Image;
+    use rusty_box_bximage::qcow2::write::{WritableProfileFault, WriteError};
+
+    let options = CreateOptions::v3(
+        GuestCapacity::from_bytes(1 << 20).unwrap(),
+        Layout::Standard(ClusterBits::from_encoded(9).unwrap()),
+        RefcountWidth::Sixteen,
+    );
+    let mut image =
+        WritableImage::open(create(InterruptedStore::default(), options).unwrap()).unwrap();
+    image.write(GuestOffset::ZERO, &[0xA7; 512]).unwrap();
+    let baseline = image.into_store();
+    let mut completed = false;
+    for cut in 0..96 {
+        let mut store = baseline.clone();
+        store.before_cut = Some(cut);
+        let mut image = WritableImage::open(store).unwrap();
+        let result = image.amend_refcount_width(RefcountWidth::SixtyFour);
+        if result.is_err() {
+            assert!(matches!(
+                image.flush(),
+                Err(WriteError::WriterNeedsRecovery)
+            ));
+        }
+        let durable = image.into_store().durable;
+        match WritableImage::open(InterruptedStore::from_durable(durable.clone())) {
+            Ok(_) => {}
+            Err(WriteError::Profile(WritableProfileFault::NeedsRepair)) => assert!(result.is_err()),
+            Err(error) => panic!("unexpected failure after cut {cut}: {error}"),
+        }
+        let mut image = Image::open(InterruptedStore::from_durable(durable)).unwrap();
+        let mut sector = [0; 512];
+        image.read(GuestOffset::ZERO, &mut sector).unwrap();
+        assert_eq!(sector, [0xA7; 512]);
+        if result.is_ok() {
+            assert_eq!(image.header().refcount_width(), RefcountWidth::SixtyFour);
+            completed = true;
+            break;
+        }
+    }
+    assert!(completed);
 }
 
 #[derive(Clone, Copy)]

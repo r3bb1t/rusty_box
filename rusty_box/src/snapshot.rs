@@ -20,6 +20,7 @@ pub type PcSnapshotError = SnapError<io::Error>;
 use rusty_box_bximage::{
     checkpoint::{CheckpointFault, DiskBinding, DiskSlot},
     disk::DiskAccess,
+    files::checkpoint::{CaptureRuntimeCheckpoint, RuntimeCheckpointError, RuntimeCheckpointStage},
 };
 
 #[cfg(feature = "std")]
@@ -761,6 +762,14 @@ impl<T: crate::cpu::instrumentation::Instrumentation, E: SliceEngine<T>> Emulato
     /// Image attachments must be immutable generations or pristine writable forks.
     pub fn save_bound_snapshot<W: Write>(&mut self, writer: &mut W) -> Result<(), PcSnapshotError> {
         let disks = self.bound_snapshot_disks()?;
+        self.write_bound_snapshot(writer, disks)
+    }
+
+    fn write_bound_snapshot<W: Write>(
+        &mut self,
+        writer: &mut W,
+        disks: [Option<BoundAtaDisk>; CHECKPOINT_ATA_SLOTS.len()],
+    ) -> Result<(), PcSnapshotError> {
         let mut sink = IoSink::new(writer);
         sink.write_bytes(SNAPSHOT_MAGIC)?;
         sink.write_u32(BOUND_SNAPSHOT_VERSION)?;
@@ -1423,6 +1432,37 @@ impl<T: crate::cpu::instrumentation::Instrumentation, E: SliceEngine<T>> Emulato
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(feature = "std")]
+impl<T: crate::cpu::instrumentation::Instrumentation, E: SliceEngine<T>> CaptureRuntimeCheckpoint
+    for Emulator<T, E>
+{
+    type Error = PcSnapshotError;
+
+    fn capture_checkpoint(
+        &mut self,
+        stage: &mut RuntimeCheckpointStage<'_, '_>,
+    ) -> Result<(), RuntimeCheckpointError<Self::Error>> {
+        self.check_snapshot_mappings()
+            .map_err(RuntimeCheckpointError::Machine)?;
+        let mut captured = [None; CHECKPOINT_ATA_SLOTS.len()];
+        for (index, slot) in CHECKPOINT_ATA_SLOTS.into_iter().enumerate() {
+            let drive =
+                &mut self.device_manager.ide.drives.channels[slot.channel()].drives[slot.drive()];
+            if drive.uses_legacy_disk_file() {
+                return Err(RuntimeCheckpointError::Machine(SnapError::Rejected(
+                    PcSnapshotFault::UnboundDisk { slot },
+                )));
+            }
+            if let Some(disk) = drive.image_attachment_mut() {
+                let access = disk.access();
+                let binding = stage.stage_disk(DiskSlot::new(index as u16), disk, access)?;
+                captured[index] = Some(BoundAtaDisk { binding, access });
+            }
+        }
+        stage.write_state(|target| self.write_bound_snapshot(target, captured))
     }
 }
 
