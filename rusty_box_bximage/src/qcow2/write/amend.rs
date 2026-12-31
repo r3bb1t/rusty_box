@@ -1,9 +1,10 @@
+mod downgrade;
 mod refcount_width;
 mod version;
 
-use super::super::{CompressionDecoder, QcowVersion, RefcountWidth};
+use super::super::{CompressionDecoder, QcowVersion, RefcountWidth, SnapshotIndex, VmStateLength};
 use super::{ReferenceCount, WritableAuxiliary, WritableImage, WriteError, write_at};
-use crate::disk::ByteCount;
+use crate::disk::{ByteCount, GuestCapacity};
 use crate::storage::{FileOffset, WriteStore};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -16,16 +17,30 @@ pub enum RefcountMode {
 pub enum AmendFault {
     #[error("lazy refcounts require QCOW2 version 3")]
     LazyNeedsVersion3,
-    #[error("version upgrade needs {required:?} of header workspace, supplied {supplied:?}")]
+    #[error("version amendment needs {required:?} of header workspace, supplied {supplied:?}")]
     VersionWorkspace {
         required: ByteCount,
         supplied: ByteCount,
     },
-    #[error("the upgraded header needs {required:?}, which exceeds the cluster size {cluster:?}")]
+    #[error("the rewritten header needs {required:?}, which exceeds the cluster size {cluster:?}")]
     VersionHeaderSpace {
         required: ByteCount,
         cluster: ByteCount,
     },
+    #[error("QCOW2 version 2 cannot use an external data file")]
+    DowngradeExternalData,
+    #[error("QCOW2 version 2 cannot use extended L2 entries")]
+    DowngradeExtendedL2,
+    #[error(
+        "snapshot {snapshot:?} with capacity {capacity:?} and VM state length {vm_state:?} cannot be represented in version 2"
+    )]
+    DowngradeSnapshot {
+        snapshot: SnapshotIndex,
+        capacity: GuestCapacity,
+        vm_state: VmStateLength,
+    },
+    #[error("QCOW2 version 2 cannot represent the Zstandard cluster at {entry:?}")]
+    DowngradeZstandard { entry: FileOffset },
     #[error("QCOW2 version 2 requires sixteen-bit refcounts")]
     RefcountWidthNeedsVersion3 { requested: RefcountWidth },
     #[error("reference count {count:?} at {offset:?} exceeds {requested:?} width")]
