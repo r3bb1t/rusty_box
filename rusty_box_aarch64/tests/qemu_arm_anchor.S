@@ -128,7 +128,7 @@ _start:
     mov w20, #4
     str w20, [x12, #0x104]
     mov w23, #0
-    msr vbar_el1, xzr
+    nop
     msr daifclr, #2
     isb
 10:
@@ -220,6 +220,10 @@ _start:
     add x27, x26, #1, lsl #12
     add x28, x27, #1, lsl #12
     add x29, x26, #0x100
+    at s1e1r, x26
+    isb
+    mrs x20, par_el1
+    str x20, [x26, #0x510]
     str wzr, [x25, #0x70]
     mov w20, #1
     str w20, [x25, #0x70]
@@ -271,6 +275,23 @@ _start:
     mov w20, #1
     b 14f
 13:
+    mrs x20, par_el1
+    ldr x21, [x26, #0x510]
+    cmp x20, x21
+    b.ne 16f
+    mrs x20, rvbar_el1
+    cbnz x20, 16f
+    mrs x20, tpidr_el1
+    mov x21, #0x1234
+    cmp x20, x21
+    b.ne 16f
+    mrs x20, cntfrq_el0
+    mov w21, #0xaca0
+    movk w21, #0x03b9, lsl #16
+    cmp x20, x21
+    b.ne 16f
+    mrs x20, cntv_ctl_el0
+    tbz x20, #0, 16f
     mov w20, #7
     str w20, [x25, #0x14]
     ldr w20, [x25, #0x10]

@@ -1,12 +1,13 @@
 #![cfg(feature = "qemu-state")]
 
-use rusty_box_aarch64::qemu_state::{ArmCpuFault, ArmCpuSection};
-use rusty_box_aarch64::{El, SysReg};
+use rusty_box_aarch64::qemu_state::{ArmCpuFault, ArmCpuSection, ArmExecutionState};
+use rusty_box_aarch64::{CounterRate, El, SysReg};
 use rusty_box_core::snap::SnapError;
 use rusty_box_core::snap::qemu::{
     DeviceSection, MigrationInstanceId, MigrationSectionId, MigrationSectionVersion,
     SectionFooters, SectionReader,
 };
+use rusty_box_core::{ClockHz, VmClock, VmInstant};
 
 // CPU section body and footer from QMP snapshot-save on QEMU 11.2.0 TCG,
 // virt-11.2, cortex-a57, one vCPU, GICv2, no EL2/EL3, fixed icount shift 0.
@@ -91,6 +92,48 @@ fn refuses_bad_arm_cpu_state() {
     assert!(matches!(
         decode(bytes.as_slice()),
         Err(SnapError::Rejected(ArmCpuFault::RegisterOrder { .. }))
+    ));
+}
+
+#[test]
+fn projects_qemu_el1_system_state_and_counter() {
+    let bytes = fixture();
+    let state =
+        ArmCpuSection::read(&cpu_section(22), &mut SectionReader::new(bytes.as_slice())).unwrap();
+    let clock = VmClock::new(
+        VmInstant::from_ticks(1024),
+        ClockHz::new(1_000_000_000).unwrap(),
+    );
+    let execution = ArmExecutionState {
+        halted: 0,
+        interrupt_request: 0,
+        exception_index: None,
+        crash_occurred: None,
+    };
+    let counter = CounterRate::new(62_500_000).unwrap();
+    let cpu = state
+        .project_cortex_a57_el1(execution, clock, counter)
+        .unwrap();
+    assert_eq!(cpu.pc(), 0x70);
+    assert_eq!(cpu.sysreg(SysReg::TPIDR_EL1), Ok(0x1234));
+    assert_eq!(cpu.sysreg(SysReg::VBAR_EL1), Ok(0));
+    assert_eq!(cpu.sysreg(SysReg::CNTFRQ_EL0), Ok(62_500_000));
+    assert_eq!(cpu.sysreg(SysReg::CNTVCT_EL0), Ok(64));
+    assert_eq!(cpu.sysreg(SysReg::CNTV_CVAL_EL0), Ok(1 << 60));
+    assert!(matches!(
+        state.project_cortex_a57_el1(execution, clock, CounterRate::new(64_000_000).unwrap()),
+        Err(ArmCpuFault::CounterRate { .. })
+    ));
+    assert!(matches!(
+        state.project_cortex_a57_el1(
+            ArmExecutionState {
+                halted: 1,
+                ..execution
+            },
+            clock,
+            counter
+        ),
+        Err(ArmCpuFault::Halted)
     ));
 }
 

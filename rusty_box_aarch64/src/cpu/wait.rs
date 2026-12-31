@@ -125,6 +125,11 @@ enum WfxType {
 }
 
 impl<L: Levels> Cpu<L> {
+    #[cfg(feature = "qemu-state")]
+    pub(crate) fn restore_event_register(&mut self, set: bool) {
+        self.event = EventRegister::at(set, self.counter());
+    }
+
     /// Arm `SendEventLocal`: set the Event Register. With one processor,
     /// `SEV`'s `SendEvent` is this too.
     #[inline]

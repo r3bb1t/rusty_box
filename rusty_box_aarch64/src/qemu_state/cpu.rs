@@ -2,14 +2,15 @@
 
 use core::fmt;
 
-use rusty_box_core::ClockHz;
 use rusty_box_core::snap::qemu::{
     DeviceSection, DeviceSubsection, FramingFault, MigrationSectionVersion, SectionReader,
 };
 use rusty_box_core::snap::{ItemCount, ItemLimit, SnapError, SnapRead, SnapWrite, StreamResult};
+use rusty_box_core::{ClockHz, VmClock, VmInstant};
 
+use super::platform::ArmExecutionState;
 use crate::cpu::{Cpu, CpuConfig, CpuModel, NoEl2, Reg};
-use crate::{El, Pstate, SysReg};
+use crate::{CounterRate, El, Pstate, SysReg};
 
 const CPU: &[u8] = b"cpu";
 const VFP: &[u8] = b"cpu/vfp";
@@ -23,6 +24,36 @@ const CPU_VERSION: u32 = 22;
 const REG_LIMIT: usize = 512;
 const FPSCR_STATUS: u32 = 0xF800_009F;
 const FPSCR_CONTROL: u32 = 0x07FF_9F00;
+const FIXED_ICOUNT_RATE: u64 = 1_000_000_000;
+const QEMU_IRQ: u32 = 0x0002;
+const QEMU_FIQ: u32 = 0x0010;
+const QEMU_EXIT_TB: u32 = 0x0004;
+// QEMU migrates PAR_EL1 through its nonsecure AArch32 CP15 64-bit alias.
+const NONSECURE_AARCH32_PAR: KvmRegisterId = KvmRegisterId(0x4030_0000_200F_0380);
+const EL1_SYSTEM_REGISTERS: &[SysReg] = &[
+    SysReg::SCTLR_EL1,
+    SysReg::ACTLR_EL1,
+    SysReg::CPACR_EL1,
+    SysReg::TTBR0_EL1,
+    SysReg::TTBR1_EL1,
+    SysReg::TCR_EL1,
+    SysReg::ESR_EL1,
+    SysReg::FAR_EL1,
+    SysReg::PAR_EL1,
+    SysReg::MAIR_EL1,
+    SysReg::AMAIR_EL1,
+    SysReg::VBAR_EL1,
+    SysReg::CONTEXTIDR_EL1,
+    SysReg::TPIDR_EL0,
+    SysReg::TPIDRRO_EL0,
+    SysReg::TPIDR_EL1,
+    SysReg::CNTKCTL_EL1,
+    SysReg::CNTFRQ_EL0,
+    SysReg::CNTP_CVAL_EL0,
+    SysReg::CNTV_CVAL_EL0,
+    SysReg::CNTP_CTL_EL0,
+    SysReg::CNTV_CTL_EL0,
+];
 
 type CpuResult<T, E> = Result<T, SnapError<ArmCpuFault, E>>;
 
@@ -67,6 +98,28 @@ pub enum ArmCpuFault {
     },
     UnavailableEl2Bank,
     UnavailableRegister(SysReg),
+    MissingSystemRegister(SysReg),
+    ClockRate {
+        found: ClockHz,
+    },
+    ClockRange {
+        found: VmInstant,
+    },
+    CounterRate {
+        found: CounterRate,
+    },
+    PoweredOff,
+    Halted,
+    PendingSynchronousException,
+    Crashed,
+    ActiveWaitTimer,
+    ActiveExclusiveMonitor,
+    UnsupportedInterruptLines,
+    UnsupportedInterruptRequest,
+    InconsistentInterruptLines,
+    TimerSchedule {
+        timer: ArmTimerKind,
+    },
 }
 
 impl fmt::Display for ArmCpuFault {
@@ -105,11 +158,18 @@ impl ArmCpuRegisters {
     /// Create an isolated EL1 Cortex-A57 with this AArch64 register file.
     /// Its other system registers, clock, and execution state start at reset.
     pub fn cortex_a57_core(&self, ips: ClockHz) -> Result<Cpu<NoEl2>, ArmCpuFault> {
-        let config = CpuConfig {
-            ips,
-            reset_pc: self.pc,
-        };
-        let mut cpu: Cpu<NoEl2> = Cpu::new(CpuModel::CortexA57, config);
+        self.cortex_a57_with_counter(ips, CounterRate::DEFAULT, self.pc)
+    }
+
+    fn cortex_a57_with_counter(
+        &self,
+        ips: ClockHz,
+        counter: CounterRate,
+        reset_pc: u64,
+    ) -> Result<Cpu<NoEl2>, ArmCpuFault> {
+        let config = CpuConfig { ips, reset_pc };
+        let implementation = CpuModel::CortexA57.implementation().counting_at(counter);
+        let mut cpu: Cpu<NoEl2> = Cpu::implementing(config, implementation);
         if self.pstate.el > El::El1 || cpu.held(self.pstate) != self.pstate {
             return Err(ArmCpuFault::UnsupportedPstate {
                 encoded: self.pstate.to_spsr(),
@@ -150,6 +210,12 @@ pub struct ArmTimerDeadlines {
     pub physical_ns: Option<i64>,
     pub virtual_ns: Option<i64>,
     pub wait_ns: Option<i64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ArmTimerKind {
+    Physical,
+    Virtual,
 }
 
 /// An owned, bounded QEMU CPU section, including the wire state beyond the
@@ -393,10 +459,148 @@ impl ArmCpuSection {
     }
 
     pub fn system_register(&self, register: SysReg) -> Option<u64> {
-        let index = self.cpreg_ids[..self.cpreg_count]
-            .binary_search(&KvmRegisterId::of_sysreg(register))
-            .ok()?;
+        self.coprocessor_register(KvmRegisterId::of_sysreg(register))
+            .or_else(|| {
+                if register == SysReg::PAR_EL1 {
+                    self.coprocessor_register(NONSECURE_AARCH32_PAR)
+                } else {
+                    None
+                }
+            })
+    }
+
+    fn coprocessor_register(&self, id: KvmRegisterId) -> Option<u64> {
+        let index = self.cpreg_ids[..self.cpreg_count].binary_search(&id).ok()?;
         Some(self.cpreg_values[index])
+    }
+
+    /// Project the AArch64 register file, EL1 translation and exception
+    /// registers, thread pointers and architectural timers into a Cortex-A57.
+    /// The caller sets the fixed shift-zero virtual clock and the configured
+    /// hardware system-counter rate. CPU run statistics start on projection.
+    /// The saved CPU must be running. Device interrupts still need the
+    /// destination controller's routing.
+    /// Debug, PMU and implementation-defined registers retain their reset state.
+    pub fn project_cortex_a57_el1(
+        &self,
+        execution: ArmExecutionState,
+        clock: VmClock,
+        counter: CounterRate,
+    ) -> Result<Cpu<NoEl2>, ArmCpuFault> {
+        if clock.rate().get() != FIXED_ICOUNT_RATE {
+            return Err(ArmCpuFault::ClockRate {
+                found: clock.rate(),
+            });
+        }
+        if i64::try_from(clock.now().ticks()).is_err() {
+            return Err(ArmCpuFault::ClockRange { found: clock.now() });
+        }
+        if FIXED_ICOUNT_RATE % counter.hz().get() != 0 {
+            return Err(ArmCpuFault::CounterRate { found: counter });
+        }
+        if self.powered_off {
+            return Err(ArmCpuFault::PoweredOff);
+        }
+        if execution.halted != 0 {
+            return Err(ArmCpuFault::Halted);
+        }
+        if execution.exception_index.is_some_and(|index| index != -1) {
+            return Err(ArmCpuFault::PendingSynchronousException);
+        }
+        if execution.crash_occurred == Some(true) {
+            return Err(ArmCpuFault::Crashed);
+        }
+        if self.timer_deadlines().wait_ns.is_some() {
+            return Err(ArmCpuFault::ActiveWaitTimer);
+        }
+        if self.exclusive_addr != u64::MAX {
+            return Err(ArmCpuFault::ActiveExclusiveMonitor);
+        }
+        if self.irq_line_state & !(QEMU_IRQ | QEMU_FIQ) != 0 {
+            return Err(ArmCpuFault::UnsupportedInterruptLines);
+        }
+        if execution.interrupt_request & !(QEMU_IRQ | QEMU_FIQ | QEMU_EXIT_TB) != 0 {
+            return Err(ArmCpuFault::UnsupportedInterruptRequest);
+        }
+        if execution.interrupt_request & (QEMU_IRQ | QEMU_FIQ) != self.irq_line_state {
+            return Err(ArmCpuFault::InconsistentInterruptLines);
+        }
+
+        let period = FIXED_ICOUNT_RATE / counter.hz().get();
+        self.check_timer_schedule(ArmTimerKind::Physical, clock.now(), period)?;
+        self.check_timer_schedule(ArmTimerKind::Virtual, clock.now(), period)?;
+
+        let reset_pc = self
+            .system_register(SysReg::RVBAR_EL1)
+            .ok_or(ArmCpuFault::MissingSystemRegister(SysReg::RVBAR_EL1))?;
+        let mut cpu = self
+            .registers()?
+            .cortex_a57_with_counter(clock.rate(), counter, reset_pc)?;
+        cpu.icount = clock.now().ticks();
+        for &register in EL1_SYSTEM_REGISTERS {
+            let value = self
+                .system_register(register)
+                .ok_or(ArmCpuFault::MissingSystemRegister(register))?;
+            cpu.host_sysreg_write(register, value)
+                .map_err(|_| ArmCpuFault::UnavailableRegister(register))?;
+
+            // ISTATUS is derived from the scheduled architectural timer.
+            let mask = match register {
+                SysReg::CNTP_CTL_EL0 | SysReg::CNTV_CTL_EL0 => 3,
+                _ => u64::MAX,
+            };
+            let restored = cpu
+                .sysreg(register)
+                .map_err(|_| ArmCpuFault::UnavailableRegister(register))?;
+            if restored & mask != value & mask {
+                return Err(ArmCpuFault::UnavailableRegister(register));
+            }
+        }
+        cpu.restore_event_register(self.event_register());
+        cpu.set_interrupt_lines(
+            self.irq_line_state & QEMU_IRQ != 0,
+            self.irq_line_state & QEMU_FIQ != 0,
+        );
+        Ok(cpu)
+    }
+
+    fn check_timer_schedule(
+        &self,
+        kind: ArmTimerKind,
+        now: VmInstant,
+        period_ns: u64,
+    ) -> Result<(), ArmCpuFault> {
+        let (control, compare, saved_deadline) = match kind {
+            ArmTimerKind::Physical => (
+                SysReg::CNTP_CTL_EL0,
+                SysReg::CNTP_CVAL_EL0,
+                self.physical_timer,
+            ),
+            ArmTimerKind::Virtual => (
+                SysReg::CNTV_CTL_EL0,
+                SysReg::CNTV_CVAL_EL0,
+                self.virtual_timer,
+            ),
+        };
+        let control_word = self
+            .system_register(control)
+            .ok_or(ArmCpuFault::MissingSystemRegister(control))?;
+        let compare_value = self
+            .system_register(compare)
+            .ok_or(ArmCpuFault::MissingSystemRegister(compare))?;
+        let enabled = control_word & 1 != 0;
+        let expired = enabled && now.ticks() / period_ns >= compare_value;
+        let deadline = if !enabled {
+            None
+        } else if expired {
+            Some(i64::MAX)
+        } else {
+            Some(i64::try_from(compare_value.saturating_mul(period_ns)).unwrap_or(i64::MAX))
+        };
+        if timer(saved_deadline) != deadline || (control_word & 4 != 0) != expired {
+            return Err(ArmCpuFault::TimerSchedule { timer: kind });
+        }
+        Ok(())
     }
 
     pub const fn timer_deadlines(&self) -> ArmTimerDeadlines {

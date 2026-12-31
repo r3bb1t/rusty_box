@@ -15,7 +15,9 @@ mod platform;
 mod virtio_blk;
 
 pub use acpi_ged::{ArmGedFault, ArmGedSection, GedEvent, QemuVirtGed};
-pub use cpu::{ArmCpuFault, ArmCpuRegisters, ArmCpuSection, ArmTimerDeadlines, KvmRegisterId};
+pub use cpu::{
+    ArmCpuFault, ArmCpuRegisters, ArmCpuSection, ArmTimerDeadlines, ArmTimerKind, KvmRegisterId,
+};
 pub use firmware::{
     ArmAcpiBuildFault, ArmAcpiBuildState, EncodedAcpiPatchedFlag, FirmwareAcpiState,
     FirmwareCatalog, FirmwareDmaMemory, FirmwareRegisterWrite, FirmwareRestoreFault,
