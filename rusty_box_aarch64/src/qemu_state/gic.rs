@@ -122,6 +122,52 @@ pub struct ArmGicSection {
 }
 
 impl ArmGicSection {
+    pub(super) fn capture_from(gic: &GicV2) -> Result<Self, ArmGicFault> {
+        let shape = gic.shape();
+        let virtual_interface =
+            gic.extensions() == crate::devices::gicv2::GicExtensions::Virtualization;
+        if shape.spis.get() != (IRQ_COUNT - PRIVATE_IRQ_COUNT) as u32
+            || shape.priority_bits != PriorityBits::Eight
+            || virtual_interface
+        {
+            return Err(ArmGicFault::NativeShape {
+                shape,
+                virtual_interface,
+            });
+        }
+        let state = gic.physical_checkpoint();
+        let interrupts = core::array::from_fn(|id| {
+            let saved = gic.physical_interrupt(id);
+            let shared = if id < PRIVATE_IRQ_COUNT { 1 } else { 0xFF };
+            GicInterrupt {
+                enabled: if id < SGI_COUNT {
+                    0xFF
+                } else {
+                    u8::from(saved.enabled) * shared
+                },
+                pending: u8::from(saved.pending),
+                active: u8::from(saved.active),
+                level: u8::from(saved.level) * shared,
+                edge_trigger: saved.edge,
+                group: u8::from(saved.group1) * shared,
+                priority: saved.priority,
+            }
+        });
+        Ok(Self {
+            dist_ctlr: state.dist_ctlr,
+            cpu_ctlr: state.cpu_ctlr,
+            interrupts,
+            sgi_sources: state.sgi_sources,
+            priority_mask: state.pmr,
+            running_priority: state.running_priority,
+            current_pending: state.current_pending,
+            binary_point: state.bpr,
+            aliased_binary_point: state.abpr,
+            apr: state.apr,
+            nsapr: state.nsapr,
+        })
+    }
+
     /// Decode the pinned physical GIC without reading an unknown subsection.
     pub fn read<R: SnapRead>(
         section: &DeviceSection,

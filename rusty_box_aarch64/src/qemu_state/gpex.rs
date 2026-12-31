@@ -184,6 +184,13 @@ pub struct QemuVirtPci {
 }
 
 impl QemuVirtPci {
+    pub(super) fn reset(&mut self) {
+        // QEMU pci_do_device_reset leaves device-specific registers alone.
+        for index in [0x04, 0x05, 0x06, 0x07, 0x0C, 0x3C] {
+            self.config[index] &= !(write_mask(index) | clear_mask(index));
+        }
+    }
+
     pub fn capture_root(&self) -> ArmPciRootSection {
         ArmPciRootSection {
             config: self.config,

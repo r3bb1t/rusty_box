@@ -49,10 +49,9 @@ const ERASE_REGIONS: usize = 1;
 /// query structure's last erase block region, which starts at 0x2D and
 /// takes four bytes.
 const PRI_TABLE: usize = 0x2D + 4 * ERASE_REGIONS;
-/// The query table's length: the CFI query structure and the extended
-/// query table of version 1.0, which ends with its Vpp optimum at offset
-/// 0xD of it. Every offset beyond reads 0.
-const CFI_TABLE_LEN: usize = PRI_TABLE + 0xE;
+/// The CFI query structure and extended table through QEMU's protection
+/// field count at 0x0E. Every offset beyond reads 0.
+const CFI_TABLE_LEN: usize = PRI_TABLE + 0xF;
 /// The lowest and highest supply voltages the CFI query structure's Vcc
 /// fields can state (a BCD volt digit in bits 7:4 and a BCD 100 mV digit in
 /// bits 3:0): 0.0 V and 9.9 V. The device has no supply, so it programs
@@ -218,6 +217,27 @@ impl CfiFlash {
         }
     }
 
+    /// QEMU 11.2 `pflash_cfi01_fill_cfi_table` on virt's interleaved
+    /// x16 parts. The bank geometry is already configured by `new`.
+    #[cfg(feature = "qemu-state")]
+    pub(crate) fn with_qemu_11_2_query(mut self) -> Self {
+        for (index, value) in [
+            (0x1B, 0x45),
+            (0x1C, 0x55),
+            (0x1F, 0x07),
+            (0x20, 0x07),
+            (0x21, 0x0A),
+            (0x23, 0x04),
+            (0x24, 0x04),
+            (0x25, 0x04),
+            (0x28, 0x02),
+            (0x3F, 0x01),
+        ] {
+            self.cfi_table[index] = value;
+        }
+        self
+    }
+
     /// Whether a read returns the array, without changing anything (QEMU
     /// `pflash_read` in read-array mode, the mode `pflash_mem_read_with_attrs`
     /// serves straight from the ROM device).
@@ -278,6 +298,22 @@ impl CfiFlash {
             .as_ref()
             .map_or([0; WRITEBLOCK_SIZE], |buffer| buffer.bytes);
         Ok(())
+    }
+
+    #[cfg(feature = "qemu-state")]
+    pub(crate) fn capture_qemu_commands(&self) -> crate::qemu_state::FlashSection {
+        use crate::qemu_state::{FlashSection, FlashWriteBuffer};
+
+        FlashSection {
+            cycle: self.wcycle,
+            command: self.cmd,
+            status: self.status,
+            counter: u64::from(self.counter),
+            write_buffer: self.blk_offset.map(|offset| FlashWriteBuffer {
+                offset: offset as u32,
+                bytes: self.blk_bytes,
+            }),
+        }
     }
 
     fn set_read_array(&mut self) {

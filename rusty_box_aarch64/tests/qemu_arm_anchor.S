@@ -192,7 +192,11 @@ _start:
     str w7, [x6]
 .endif
 1:
+.ifdef CHECKPOINT_NATIVE_ROUNDTRIP
+    b roundtrip_write
+.else
     b 1b
+.endif
 .ifdef CHECKPOINT_ACTIVE_UART
     // VBAR_EL1 is zero. This is the EL1h IRQ vector.
     .org 0x280
@@ -381,4 +385,60 @@ _start:
     mov w7, #'?'
     str w7, [x6]
     ret
+.endif
+
+.ifdef CHECKPOINT_NATIVE_ROUNDTRIP
+roundtrip_write:
+    mov w20, #1
+    str w20, [x29]
+    mov w20, #2
+    str x20, [x29, #8]
+    mov w20, #1
+    strh w20, [x26, #0x1c]
+    str w20, [x25, #0x64]
+    mov w20, #0xff
+    strb w20, [x26, #0x400]
+    dmb oshst
+    mov w20, #3
+    strh w20, [x27, #2]
+    dmb oshst
+    str wzr, [x25, #0x50]
+1:
+    ldrh w21, [x28, #2]
+    cmp w21, w20
+    b.ne 1b
+    dmb oshld
+    ldrb w21, [x26, #0x400]
+    cbnz w21, roundtrip_failure
+roundtrip_check:
+    str wzr, [x29]
+    str wzr, [x26, #0x200]
+    mov w20, #3
+    strh w20, [x26, #0x1c]
+    mov w20, #0xff
+    strb w20, [x26, #0x400]
+    dmb oshst
+    mov w20, #4
+    strh w20, [x27, #2]
+    dmb oshst
+    str wzr, [x25, #0x50]
+1:
+    ldrh w21, [x28, #2]
+    cmp w21, w20
+    b.ne 1b
+    dmb oshld
+    ldrb w21, [x26, #0x400]
+    cbnz w21, roundtrip_failure
+    ldr w20, [x26, #0x200]
+    mov w21, #0xb426
+    cmp w20, w21
+    b.ne roundtrip_failure
+    mov w7, #'~'
+    b 2f
+roundtrip_failure:
+    mov w7, #'?'
+2:
+    str w7, [x6]
+3:
+    b 3b
 .endif

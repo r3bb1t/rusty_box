@@ -597,12 +597,16 @@ impl Transport {
         disk: crate::Disk,
         ram: &GuestRam<'_>,
         state: BlockTransportRestore,
+        serial: block::BlockSerial,
     ) -> Result<Self, queue::SplitQueueRestoreFault> {
         fn split(address: u64) -> [u32; 2] {
             [address as u32, (address >> 32) as u32]
         }
 
-        let mut transport = Self::new(state.slot, Device::Block(block::Block::new(disk)));
+        let mut transport = Self::new(
+            state.slot,
+            Device::Block(block::Block::new(disk).with_qemu_serial(serial)),
+        );
         transport.core.host_features = state.host_features;
         transport.core.guest_features = state.guest_features;
         transport.core.queue_sel = state.queue_sel;
@@ -634,6 +638,40 @@ impl Transport {
     #[cfg(feature = "qemu-state")]
     pub(crate) fn read_device_config(&self, out: &mut [u8]) {
         self.device.get_config(out);
+    }
+
+    #[cfg(feature = "qemu-state")]
+    pub(crate) fn block_disk_mut(&mut self) -> Option<&mut crate::Disk> {
+        match &mut self.device {
+            Device::Block(block) => Some(block.disk_mut()),
+            _ => None,
+        }
+    }
+
+    #[cfg(feature = "qemu-state")]
+    pub(crate) fn capture_drained_block(
+        &self,
+        memory: &[u8],
+    ) -> Result<BlockTransportRestore, queue::SplitQueueRestoreFault> {
+        let latch = self.proxy[0];
+        Ok(BlockTransportRestore {
+            slot: self.slot,
+            ring: self.queues[0].capture_drained_split(memory)?,
+            latched_entries: latch.num,
+            latched_desc: ProxyQueue::address(latch.desc),
+            latched_avail: ProxyQueue::address(latch.avail),
+            latched_used: ProxyQueue::address(latch.used),
+            queue_ready: self.enabled.get(0),
+            queue_sel: self.core.queue_sel,
+            host_features_sel: self.host_features_sel,
+            guest_features_sel: self.guest_features_sel,
+            host_features: self.core.host_features,
+            guest_features: self.core.guest_features,
+            latched_features: u64::from(self.guest_features[0])
+                | (u64::from(self.guest_features[1]) << 32),
+            status: self.core.status,
+            isr: self.core.isr,
+        })
     }
 
     /// Which input device this is, if it is one.

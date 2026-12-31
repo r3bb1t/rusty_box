@@ -690,6 +690,62 @@ fn decoder_stages_ram_and_versioned_devices_through_eof() {
 }
 
 #[test]
+fn optional_description_accepts_eof_and_still_checks_the_trailer() {
+    use rusty_box_core::snap::qemu::configuration::MachineProfile;
+
+    let mut buffer = staged_fixture();
+    write_test_device(&mut buffer, 2, b"test-device");
+    MigrationRecord::End.write(&mut buffer).unwrap();
+    let eof = buffer.0.len();
+    let options = DecodeOptions::new(MachineProfile::PcI440FxV11_2)
+        .with_optional_description_limit(ByteCount::new(2))
+        .with_required_end();
+    let decode = |bytes: &[u8], sink: &mut StagedCheckpoint| {
+        decode_checkpoint(bytes, options, &mut [0; 4096], &mut [None], sink).map(|_| ())
+    };
+
+    let mut sink = StagedCheckpoint::default();
+    decode(&buffer.0, &mut sink).unwrap();
+    assert!(sink.finished);
+
+    MigrationRecord::Description(DescriptionLength::from_wire(2))
+        .write(&mut buffer)
+        .unwrap();
+    buffer.0.extend_from_slice(b"{}");
+    let mut sink = StagedCheckpoint::default();
+    decode(&buffer.0, &mut sink).unwrap();
+    assert!(sink.finished);
+
+    for length in [eof + 1, buffer.0.len() - 1] {
+        let mut sink = StagedCheckpoint::default();
+        assert!(matches!(
+            decode(&buffer.0[..length], &mut sink),
+            Err(SnapError::Stream(_))
+        ));
+        assert!(!sink.finished);
+    }
+
+    buffer.0.push(0x55);
+    let mut sink = StagedCheckpoint::default();
+    assert!(matches!(
+        decode(&buffer.0, &mut sink),
+        Err(SnapError::Rejected(DecodeFault::TrailingBytes { .. }))
+    ));
+    assert!(!sink.finished);
+
+    buffer.0.truncate(eof);
+    MigrationRecord::Description(DescriptionLength::from_wire(3))
+        .write(&mut buffer)
+        .unwrap();
+    assert!(matches!(
+        decode(&buffer.0, &mut sink),
+        Err(SnapError::Rejected(DecodeFault::DescriptionTooLong { declared, limit }))
+            if declared.bytes() == 3 && limit.bytes() == 2
+    ));
+    assert!(!sink.finished);
+}
+
+#[test]
 fn incomplete_checkpoints_never_finish_the_staged_machine() {
     use rusty_box_core::snap::qemu::configuration::MachineProfile;
 

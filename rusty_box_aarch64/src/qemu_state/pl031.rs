@@ -53,6 +53,10 @@ impl QemuRtcInstant {
         self.0 as u64
     }
 
+    pub(super) fn saturating_from_nanos(nanos: u64) -> Self {
+        Self(nanos.min(i64::MAX as u64) as i64)
+    }
+
     fn seconds(self) -> u32 {
         (self.0 / NANOS_PER_SECOND) as u32
     }

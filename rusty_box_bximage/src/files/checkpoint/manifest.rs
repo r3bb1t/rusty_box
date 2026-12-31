@@ -16,13 +16,17 @@ pub(super) enum StoredState {
     Snapshot(DiskSlot),
     Separate(DiskSlot, DiskGeneration),
     Runtime(DiskSlot, DiskGeneration),
+    RuntimeSnapshot(DiskSlot),
 }
 
 impl StoredState {
     pub(super) const fn carrier(self) -> Option<DiskSlot> {
         match self {
             Self::DiskOnly => None,
-            Self::Snapshot(slot) | Self::Separate(slot, _) | Self::Runtime(slot, _) => Some(slot),
+            Self::Snapshot(slot)
+            | Self::Separate(slot, _)
+            | Self::Runtime(slot, _)
+            | Self::RuntimeSnapshot(slot) => Some(slot),
         }
     }
 }
@@ -60,6 +64,10 @@ impl Manifest {
                 out.write_all(&[3])?;
                 out.write_all(&slot.index().to_le_bytes())?;
                 out.write_all(&generation.bytes())?;
+            }
+            StoredState::RuntimeSnapshot(slot) => {
+                out.write_all(&[4])?;
+                out.write_all(&slot.index().to_le_bytes())?;
             }
         }
         let length = u16::try_from(self.snapshot_id.len()).map_err(io::Error::other)?;
@@ -99,6 +107,7 @@ impl Manifest {
             3 if version == VERSION => {
                 StoredState::Runtime(read_slot(input)?, read_generation(input)?)
             }
+            4 if version == VERSION => StoredState::RuntimeSnapshot(read_slot(input)?),
             _ => return Err(HostedCheckpointError::InvalidManifest),
         };
         let length = u16::from_le_bytes(read_array(input)?);

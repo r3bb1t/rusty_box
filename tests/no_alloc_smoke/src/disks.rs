@@ -67,13 +67,20 @@ pub fn attach_pc(
 pub fn exercise_qemu() {
     use core::convert::Infallible;
 
-    use rusty_box_bximage::checkpoint::{ReadCheckpointState, StateLength, StateOffset};
+    use rusty_box_aarch64::qemu_state::{
+        ArmAuxiliaryRam, ArmResumeInputs, FirmwareAcpiState, FirmwareCatalog, resume_arm_checkpoint,
+    };
+    use rusty_box_bximage::checkpoint::{
+        BoundDisk, CheckpointSet, ReadCheckpointState, StateLength, StateOffset,
+    };
+    use rusty_box_bximage::disk::Attachment;
     use rusty_box_bximage::qcow2::write::SnapshotCapture;
     use rusty_box_bximage::qcow2::{
         SnapshotId, SnapshotKey, SnapshotName, SnapshotTime, SubsecondNanos, UnixSeconds, ViewSize,
         VmClockNanos, VmStateOffset,
     };
     use rusty_box_core::snap::qemu::configuration::MachineProfile;
+    use rusty_box_core::snap::qemu::firmware::{FirmwareCursor, FirmwareSelector};
     use rusty_box_core::snap::qemu::ram::{RamBlock, RamBlockName, RamPageOffset};
     use rusty_box_core::snap::qemu::{
         CheckpointLayout, CheckpointSource, DecodeOptions, DeviceSection, EncodeOptions,
@@ -115,6 +122,51 @@ pub fn exercise_qemu() {
             Ok(())
         }
     }
+
+    struct NoFirmware;
+
+    impl FirmwareCatalog for NoFirmware {
+        type RestoreError = Infallible;
+
+        fn restore_acpi(&mut self, _: FirmwareAcpiState) -> Result<(), Infallible> {
+            Ok(())
+        }
+
+        fn select(&mut self, _: FirmwareSelector) {}
+
+        fn entry(&self, _: FirmwareSelector) -> Option<&[u8]> {
+            None
+        }
+
+        fn writable_entry(&mut self, _: FirmwareSelector) -> Option<&mut [u8]> {
+            None
+        }
+
+        fn written(&mut self, _: FirmwareSelector, _: FirmwareCursor, _: ByteCount) {}
+    }
+
+    impl ArmAuxiliaryRam for NoFirmware {
+        fn ram_region(&self, _: &RamBlockName) -> Option<&[u8]> {
+            None
+        }
+
+        fn ram_region_mut(&mut self, _: &RamBlockName) -> Option<&mut [u8]> {
+            None
+        }
+    }
+
+    fn arm_roundtrip(
+        checkpoint: CheckpointSet<'_, Output<9>>,
+        disk: BoundDisk<Attachment>,
+        inputs: ArmResumeInputs<'_, NoFirmware>,
+        scratch: &mut [u8],
+        target: &mut Output<128>,
+    ) {
+        if let Ok(mut machine) = resume_arm_checkpoint(checkpoint, disk, inputs, scratch) {
+            let _ = machine.write_qemu_checkpoint(target, scratch);
+        }
+    }
+    core::hint::black_box(arm_roundtrip as fn(_, _, _, _, _));
 
     let mut sink = Output {
         bytes: [0; 9],

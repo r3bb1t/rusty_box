@@ -8,13 +8,13 @@ use super::{
     check_workspace, file_generation, member_path, new_file,
 };
 use crate::checkpoint::{
-    CheckpointDiskIdentity, CheckpointFault, DiskBinding, DiskGeneration, DiskSlot, StateLength,
-    validate_state_role,
+    CheckpointDiskIdentity, CheckpointFault, DiskBinding, DiskSlot, ReadCheckpointState,
+    StateLength, StateOffset, validate_state_role,
 };
 use crate::conversion::flatten_qcow2;
 use crate::disk::{Attachment, DiskAccess, ReadDisk, WriteDisk};
 use crate::qcow2::write::{CreateOptions, SnapshotCapture, WritableImage};
-use crate::storage::FileStore;
+use crate::storage::{FileOffset, FileStore, ReadStore};
 
 /// A stopped machine with exclusive access to its writable media.
 pub trait CaptureRuntimeCheckpoint {
@@ -65,7 +65,25 @@ pub struct RuntimeCheckpointStage<'work, 'metadata> {
     carrier: DiskSlot,
     snapshot: SnapshotCapture<'metadata>,
     members: Vec<Member>,
-    state: Option<DiskGeneration>,
+    state: Option<StoredState>,
+}
+
+struct RuntimeSnapshotReader {
+    store: FileStore,
+    length: StateLength,
+}
+
+impl ReadCheckpointState for RuntimeSnapshotReader {
+    type Error = io::Error;
+
+    fn state_length(&self) -> StateLength {
+        self.length
+    }
+
+    fn read_checkpoint_state(&mut self, offset: StateOffset, out: &mut [u8]) -> io::Result<()> {
+        self.store
+            .read_exact_at(FileOffset::from_bytes(offset.bytes()), out)
+    }
 }
 
 /// Sequential output for a staged state's contents.
@@ -89,6 +107,46 @@ impl RuntimeCheckpointStage<'_, '_> {
         slot: DiskSlot,
         disk: &mut Attachment,
         access: DiskAccess,
+    ) -> Result<DiskBinding, HostedCheckpointError> {
+        self.stage_member(slot, disk, access, None)
+    }
+
+    /// Stage the carrier with its live VMState in the QCOW2 internal snapshot.
+    /// Stage any peers first. The callback serializes the stopped machine
+    /// before the destination is built and its final generation is calculated.
+    pub fn stage_snapshot_carrier<'machine, E>(
+        &mut self,
+        capture: impl FnOnce(&mut RuntimeStateWriter<'_>) -> Result<&'machine mut Attachment, E>,
+    ) -> Result<DiskBinding, RuntimeCheckpointError<E>> {
+        if self.state.is_some() {
+            return Err(HostedCheckpointError::RuntimeStageSealed.into());
+        }
+        let mut output = tempfile::tempfile_in(self.path).map_err(HostedCheckpointError::from)?;
+        let disk = capture(&mut RuntimeStateWriter(&mut output))
+            .map_err(RuntimeCheckpointError::Machine)?;
+        let length = StateLength::from_bytes(
+            output
+                .metadata()
+                .map_err(HostedCheckpointError::from)?
+                .len(),
+        );
+        validate_state_role(Some(self.carrier), self.carrier, length)
+            .map_err(HostedCheckpointError::from)?;
+        let mut state = RuntimeSnapshotReader {
+            store: FileStore::new(output),
+            length,
+        };
+        let binding = self.stage_member(self.carrier, disk, disk.access(), Some(&mut state))?;
+        self.state = Some(StoredState::RuntimeSnapshot(self.carrier));
+        Ok(binding)
+    }
+
+    fn stage_member(
+        &mut self,
+        slot: DiskSlot,
+        disk: &mut Attachment,
+        access: DiskAccess,
+        state: Option<&mut RuntimeSnapshotReader>,
     ) -> Result<DiskBinding, HostedCheckpointError> {
         if self.state.is_some() {
             return Err(HostedCheckpointError::RuntimeStageSealed);
@@ -125,7 +183,11 @@ impl RuntimeCheckpointStage<'_, '_> {
         let staged = flatten_qcow2(disk, FileStore::new(output), options, self.scratch)
             .map_err(|source| HostedCheckpointError::RuntimeCopy { slot, source })?;
         let mut writer = WritableImage::open(staged.into_store())?;
-        writer.create_snapshot(self.snapshot)?;
+        if let Some(state) = state {
+            writer.create_snapshot_with_state(self.snapshot, state, self.scratch)?;
+        } else {
+            writer.create_snapshot(self.snapshot)?;
+        }
         writer.flush()?;
         let generation = file_generation(writer.into_store().file(), self.scratch)?;
         let binding = identity.with_generation(generation);
@@ -169,8 +231,10 @@ impl RuntimeCheckpointStage<'_, '_> {
             StateLength::from_bytes(length),
         )
         .map_err(HostedCheckpointError::from)?;
-        self.state =
-            Some(file_generation(&output, self.scratch).map_err(HostedCheckpointError::from)?);
+        self.state = Some(StoredState::Runtime(
+            self.carrier,
+            file_generation(&output, self.scratch).map_err(HostedCheckpointError::from)?,
+        ));
         Ok(())
     }
 }
@@ -195,14 +259,14 @@ impl CheckpointStore {
             state: None,
         };
         machine.capture_checkpoint(&mut stage)?;
-        let generation = stage
+        let state = stage
             .state
             .ok_or(HostedCheckpointError::RuntimeStateMissing)?;
         let bindings = stage.members.iter().map(|member| member.source).collect();
         let manifest = Manifest {
             id: request.id,
             snapshot_id: request.snapshot.id().bytes().into(),
-            state: StoredState::Runtime(request.carrier, generation),
+            state,
             members: stage.members,
         };
         self.finish_transaction(&mut transaction, manifest)?;
@@ -222,7 +286,10 @@ impl CheckpointStore {
         scratch: &mut [u8],
     ) -> Result<super::HostedCheckpoint, HostedCheckpointError> {
         self.open_checkpoint_with(id, scratch, |manifest| {
-            if !matches!(manifest.state, StoredState::Runtime(..)) {
+            if !matches!(
+                manifest.state,
+                StoredState::Runtime(..) | StoredState::RuntimeSnapshot(_)
+            ) {
                 return Err(HostedCheckpointError::NotRuntimeCheckpoint { id });
             }
             let mut bindings = Vec::with_capacity(required.len());

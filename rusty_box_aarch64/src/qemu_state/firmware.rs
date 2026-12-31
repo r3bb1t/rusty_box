@@ -111,6 +111,20 @@ pub trait FirmwareCatalog {
     /// Validate the ACPI configuration and apply the saved RAM-backed region
     /// lengths and rebuild flag before any resumed guest access.
     fn restore_acpi(&mut self, acpi: FirmwareAcpiState) -> Result<(), Self::RestoreError>;
+
+    /// A callback-backed catalog may report its current ACPI rebuild flag.
+    fn acpi_build_state(&self) -> Option<ArmAcpiBuildState> {
+        None
+    }
+
+    /// Lengths of callback-backed RAM entries, if the catalog manages them.
+    fn acpi_regions(&self) -> Option<FirmwareAcpiRegions> {
+        None
+    }
+
+    /// Reset callback-backed entries according to this catalog's board policy.
+    fn reset(&mut self) {}
+
     fn select(&mut self, selector: FirmwareSelector);
     fn entry(&self, selector: FirmwareSelector) -> Option<&[u8]>;
 
@@ -175,8 +189,21 @@ impl<C: FirmwareCatalog> QemuVirtFirmware<C> {
         self.state
     }
 
+    pub(super) fn capture(&self) -> FirmwareConfiguration {
+        let mut state = self.state;
+        if let Some(regions) = self.catalog.acpi_regions() {
+            state.acpi = Some(regions);
+        }
+        state
+    }
+
     pub const fn catalog(&self) -> &C {
         &self.catalog
+    }
+
+    pub(super) fn reset(&mut self) {
+        self.catalog.reset();
+        self.select(0);
     }
 
     /// Register values use the little-endian Arm bus convention. The firmware

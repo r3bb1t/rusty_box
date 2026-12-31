@@ -364,6 +364,22 @@ impl<'a, D: ReadCheckpointState> CheckpointSet<'a, D> {
         })
     }
 
+    /// Validate the runtime attachment for a machine with just its carrier disk.
+    pub fn require_single_disk(&self, binding: DiskBinding) -> Result<(), CheckpointFault> {
+        let carrier = self.disks[self.carrier].binding();
+        carrier.require_match(binding)?;
+        if let Some(peer) = self
+            .disks
+            .iter()
+            .find(|disk| disk.binding().slot != carrier.slot)
+        {
+            return Err(CheckpointFault::UnexpectedDisk {
+                slot: peer.binding().slot,
+            });
+        }
+        Ok(())
+    }
+
     /// Decode into a fresh, inactive machine. A failed decode creates no
     /// activation token and releases the set's borrow.
     pub fn prepare<M, E, F>(mut self, decode: F) -> Result<PreparedCheckpoint<'a, D, M>, E>
@@ -462,6 +478,11 @@ pub struct ActivatedCheckpoint<'a, D, M> {
 impl<D, M> ActivatedCheckpoint<'_, D, M> {
     pub fn machine_mut(&mut self) -> &mut M {
         &mut self.machine
+    }
+
+    /// Take a machine that already owns its verified runtime attachments.
+    pub fn into_machine(self) -> M {
+        self.machine
     }
 
     pub fn disks(&self) -> &[BoundDisk<D>] {

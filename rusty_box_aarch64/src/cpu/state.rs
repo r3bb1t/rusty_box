@@ -392,7 +392,7 @@ impl<L: Levels> Cpu<L> {
         *impdef = ImpdefRegs::reset(imp.impdef);
         *pmu = Pmu::reset(imp.features, imp.pmu, *retired);
         *monitor = ExclusiveMonitor::CLEAR;
-        *event = EventRegister::at(false, count);
+        event.reset(count);
         tlb.reset();
         traces.flush();
         *trace_break = true;

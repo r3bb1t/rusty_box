@@ -20,7 +20,8 @@ pub use runtime::{
 };
 use source::{Source, SourceDisk, acquire, file_generation};
 
-use super::publication::{PublicationDirectory, replacement_matches};
+use super::publication::{PublicationDirectory, parent_directory, replacement_matches};
+use super::relocation::copy_sparse;
 use super::{
     FileConversionSourceFault, FileImageError, ImageSelection, QcowSnapshot, lock_immutable,
     snapshot_from_store,
@@ -130,10 +131,14 @@ pub enum HostedCheckpointError {
     RuntimeStateMissing,
     #[error("checkpoint {id:?} lacks a native runtime capture")]
     NotRuntimeCheckpoint { id: CheckpointId },
+    #[error("checkpoint slot {slot:?} has a separate machine-state file")]
+    SeparateStateExport { slot: DiskSlot },
     #[error("checkpoint disk could not be saved")]
     Save(#[from] WriteError<io::Error>),
     #[error("checkpoint snapshot state could not be preserved")]
     SnapshotState(#[from] SnapshotStateWriteError<io::Error, AttachmentError>),
+    #[error("could not embed live machine state in checkpoint snapshot")]
+    RuntimeSnapshot(#[from] SnapshotStateWriteError<io::Error, io::Error>),
     #[error("could not read checkpoint state at {offset:?}")]
     StateRead {
         offset: StateOffset,
@@ -405,6 +410,40 @@ impl HostedCheckpoint {
         self.disks
     }
 
+    /// Publish an independent QCOW2 copy for another tool to open for writing.
+    /// Keeps the internal snapshot and any embedded machine state. For a
+    /// multi-disk checkpoint, copy all members before resuming the guest.
+    pub fn export_qcow2_member(
+        &mut self,
+        slot: DiskSlot,
+        destination: &Path,
+        scratch: &mut [u8],
+    ) -> Result<(), HostedCheckpointError> {
+        check_workspace(scratch)?;
+        let member = self
+            .disks
+            .iter_mut()
+            .find(|member| member.binding().slot() == slot)
+            .ok_or(CheckpointFault::MissingDisk { slot })?
+            .disk_mut();
+        if member.state.is_some() {
+            return Err(HostedCheckpointError::SeparateStateExport { slot });
+        }
+        let parent = parent_directory(destination);
+        let directory = PublicationDirectory::open(parent)?;
+        let mut staged = tempfile::NamedTempFile::new_in(parent)?;
+        copy_sparse(&member.file, staged.as_file_mut())?;
+        verify_generation(staged.as_file(), member.generation, slot, scratch)?;
+        if !directory.matches(parent)? {
+            return Err(HostedCheckpointError::DirectoryChanged);
+        }
+        staged
+            .persist_noclobber(destination)
+            .map_err(|error| error.error)?;
+        directory.sync()?;
+        Ok(())
+    }
+
     /// Stage a private, standalone QCOW2 copy for each leased disk, with
     /// the access mode recorded in the manifest.
     /// The temporary files live through their attachments. A pristine copy
@@ -666,7 +705,7 @@ fn open_member(
         ViewSize::Saved,
     )?;
     let embedded = match state {
-        StoredState::Snapshot(owner) => Some(owner),
+        StoredState::Snapshot(owner) | StoredState::RuntimeSnapshot(owner) => Some(owner),
         _ => None,
     };
     validate_state_role(embedded, slot, disk.state_length())?;

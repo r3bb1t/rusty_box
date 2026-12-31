@@ -1,7 +1,12 @@
-//! Read-only inspection of QEMU state on a validated checkpoint set.
+//! Inspection and hosted restoration of QEMU checkpoints.
 
 use rusty_box::qemu_state::{PcCheckpointSections, PcStateFault};
 use rusty_box_aarch64::qemu_state::{ArmCheckpointFault, ArmCheckpointInspection};
+pub use rusty_box_aarch64::qemu_state::{
+    ArmResumeInputs, ArmResumedCheckpoint, HostedArmCaptureFault, HostedArmResumeFault,
+    QemuArmFlashAccess, QemuArmFlashProfile, QemuArmMemory, QemuArmResumeProfile,
+    resume_hosted_arm_checkpoint,
+};
 use rusty_box_bximage::checkpoint::{
     CheckpointSet, ReadCheckpointState, StateOffset, StateReadError,
 };

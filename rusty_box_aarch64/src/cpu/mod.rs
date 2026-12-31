@@ -719,6 +719,45 @@ impl<L: Levels> Cpu<L> {
         Self::leveled(config, imp.with_levels::<L>())
     }
 
+    #[cfg(feature = "qemu-state")]
+    pub(crate) fn check_qemu_unprojected_state(
+        &self,
+    ) -> Result<(), crate::qemu_state::ArmCpuFault> {
+        use crate::qemu_state::ArmCpuFault;
+
+        let reset = SysRegs::reset(self.imp.get(), self.sys.rvbar);
+        let sys = &self.sys;
+        if sys.mdscr_el1 != reset.mdscr_el1
+            || sys.mdccint_el1 != reset.mdccint_el1
+            || sys.oslsr_el1 != reset.oslsr_el1
+            || sys.osdlr_el1 != reset.osdlr_el1
+            || sys.oseccr_el1 != reset.oseccr_el1
+            || sys.dbgprcr_el1 != reset.dbgprcr_el1
+            || sys.dbgclaim != reset.dbgclaim
+            || sys.dbgbvr != reset.dbgbvr
+            || sys.dbgbcr != reset.dbgbcr
+            || sys.dbgwvr != reset.dbgwvr
+            || sys.dbgwcr != reset.dbgwcr
+            || sys.dtrrx != reset.dtrrx
+            || sys.dtrtx != reset.dtrtx
+            || self.stepped != debug::Stepped::Nothing
+        {
+            return Err(ArmCpuFault::UnsupportedDebugState);
+        }
+        let pmu = pmu::Pmu::reset(self.imp.features, self.imp.pmu, self.pmu.counts.settled);
+        if self.pmu != pmu {
+            return Err(ArmCpuFault::UnsupportedPmuState);
+        }
+        if sys.afsr0_el1 != reset.afsr0_el1
+            || sys.afsr1_el1 != reset.afsr1_el1
+            || sys.rmr != reset.rmr
+            || self.impdef != impdef::ImpdefRegs::reset(self.imp.impdef)
+        {
+            return Err(ArmCpuFault::UnsupportedImplementationState);
+        }
+        Ok(())
+    }
+
     /// A processor implementing `imp`, leveled for `L` already, in its
     /// reset state.
     pub(crate) fn leveled(config: CpuConfig, imp: features::LeveledImplementation<L>) -> Self {

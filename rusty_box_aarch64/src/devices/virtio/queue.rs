@@ -168,9 +168,13 @@ impl<'a> GuestRam<'a> {
     }
 
     fn range(&self, addr: u64, len: u64) -> Option<core::ops::Range<usize>> {
+        Self::range_in(addr, len, self.ram.len())
+    }
+
+    fn range_in(addr: u64, len: u64, capacity: usize) -> Option<core::ops::Range<usize>> {
         let start = usize::try_from(addr.checked_sub(RAM_BASE)?).ok()?;
         let end = start.checked_add(usize::try_from(len).ok()?)?;
-        (end <= self.ram.len()).then_some(start..end)
+        (end <= capacity).then_some(start..end)
     }
 
     /// Whether `len` bytes at `addr` are all guest RAM, the only memory the
@@ -629,6 +633,47 @@ pub enum SplitQueueRestoreFault {
 }
 
 impl Queue {
+    #[cfg(feature = "qemu-state")]
+    pub(crate) fn capture_drained_split(
+        &self,
+        memory: &[u8],
+    ) -> Result<DrainedSplitQueue, SplitQueueRestoreFault> {
+        if self.inuse != 0 || self.used_idx != self.last_avail_idx {
+            return Err(SplitQueueRestoreFault::InFlight {
+                available: self.last_avail_idx,
+                used: self.used_idx,
+            });
+        }
+        if self.mapped {
+            let index = |ring: u64| {
+                let at = ring.checked_add(2)?;
+                let range = GuestRam::range_in(at, 2, memory.len())?;
+                Some(u16::from_le_bytes(memory[range].try_into().ok()?))
+            };
+            let avail = index(self.avail).ok_or(SplitQueueRestoreFault::Addresses)?;
+            if avail.wrapping_sub(self.last_avail_idx) > self.num {
+                return Err(SplitQueueRestoreFault::AvailableIndex {
+                    guest: avail,
+                    device: self.last_avail_idx,
+                });
+            }
+            let used = index(self.used).ok_or(SplitQueueRestoreFault::Addresses)?;
+            if used != self.used_idx {
+                return Err(SplitQueueRestoreFault::InFlight {
+                    available: self.last_avail_idx,
+                    used,
+                });
+            }
+        }
+        Ok(DrainedSplitQueue {
+            entries: self.num,
+            desc: self.desc,
+            avail: self.avail,
+            used: self.used,
+            last_avail_idx: self.last_avail_idx,
+        })
+    }
+
     /// A queue of `size` entries, as QEMU's `virtio_add_queue` makes it; a
     /// size of 0 is a queue the device does not have.
     pub const fn new(size: u16) -> Self {

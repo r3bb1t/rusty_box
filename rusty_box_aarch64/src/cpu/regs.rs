@@ -200,6 +200,7 @@ sysregs! {
     ID_AA64PFR0_EL1 = (3, 0, 0, 4, 0);
     ID_AA64ISAR0_EL1 = (3, 0, 0, 6, 0);
     ID_AA64MMFR0_EL1 = (3, 0, 0, 7, 0);
+    CSSELR_EL1 = (3, 2, 0, 0, 0);
     SCTLR_EL1 = (3, 0, 1, 0, 0);
     ACTLR_EL1 = (3, 0, 1, 0, 1);
     CPACR_EL1 = (3, 0, 1, 0, 2);

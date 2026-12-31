@@ -44,7 +44,7 @@ custom-board = []
 # Additive, as in rusty_box_core: neither changes the shape of the core.
 alloc = ["rusty_box_core/alloc", "rusty_box_bximage/alloc"]
 std = ["alloc", "rusty_box_core/std", "rusty_box_bximage/std"]
-qemu-state = ["rusty_box_core/qemu-state"]
+qemu-state = ["custom-board", "rusty_box_core/qemu-state"]
 qemu-interop = ["std", "rusty_box_bximage/qemu-interop"]
 
 [lints]

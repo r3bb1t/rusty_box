@@ -12,28 +12,41 @@ use rusty_box_aarch64::cpu::Step;
 use rusty_box_aarch64::devices::cfi_flash::{CfiFlash, FlashArray};
 use rusty_box_aarch64::devices::gicv2::GicV2;
 use rusty_box_aarch64::identity::FlashIdentity;
+use rusty_box_aarch64::machine::StopReason;
 use rusty_box_aarch64::qemu_state::{
-    ArmFlashRestoreFault, ArmGedFault, ArmGedSection, ArmGicFault, ArmGicSection, ArmPciBusSection,
-    ArmPciFault, ArmPciHostSection, ArmPciRootSection, ArmRtcFault, ArmRtcSection, ArmUartFault,
-    ArmUartSection, ArmVirtioBlockFault, BlockFeatures, BlockGeometry, BlockProfile, FlashSection,
-    GedEvent, GicCpuField, GuestRam, QemuRtcClocks, QemuRtcInstant, QemuVirtGed, QemuVirtPci,
-    QemuVirtRtc, QemuVirtUart, QemuVirtioBlock, SplitQueueRestoreFault,
-    inspect_arm_checkpoint_with_ram,
+    ArmAuxiliaryRam, ArmFlashRestoreFault, ArmGedFault, ArmGedSection, ArmGicFault, ArmGicSection,
+    ArmPciBusSection, ArmPciFault, ArmPciHostSection, ArmPciRootSection, ArmResumeInputs,
+    ArmRtcFault, ArmRtcSection, ArmUartFault, ArmUartSection, ArmVirtioBlockFault, BlockFeatures,
+    BlockGeometry, BlockProfile, BlockSerial, FirmwareAcpiState, FirmwareCatalog, FlashSection,
+    GedEvent, GicCpuField, GuestRam, QemuArmFlashProfile, QemuArmMemory, QemuArmResumeProfile,
+    QemuRtcClocks, QemuRtcInstant, QemuVirtGed, QemuVirtPci, QemuVirtRtc, QemuVirtUart,
+    QemuVirtioBlock, SplitQueueRestoreFault, inspect_arm_checkpoint_with_ram,
+    inspect_arm_checkpoint_with_ram_records, resume_hosted_arm_checkpoint,
 };
 use rusty_box_aarch64::snapshot::QueueCapacity;
 use rusty_box_aarch64::{
     AccessWidth, CounterRate, Disk, El, GicShape, NoInstrumentation, PriorityBits, SpiCount, SysReg,
 };
+use rusty_box_bximage::checkpoint::{DiskSlot, MediaIdentity, StateOffset};
 use rusty_box_bximage::disk::{GuestCapacity, GuestOffset, ReadDisk, WriteDisk};
 use rusty_box_bximage::files;
-use rusty_box_bximage::qcow2::write::CreateOptions;
-use rusty_box_bximage::qcow2::{SnapshotKey, SnapshotName, ViewSize, VmStateOffset};
+use rusty_box_bximage::files::checkpoint::{
+    CheckpointId, CheckpointSource, CheckpointState, CheckpointStore, CheckpointView,
+    RuntimeCheckpointRequest, checkpoint_source_bindings,
+};
+use rusty_box_bximage::qcow2::write::{CreateOptions, SnapshotCapture};
+use rusty_box_bximage::qcow2::{
+    SnapshotId, SnapshotKey, SnapshotName, SnapshotTime, SubsecondNanos, UnixSeconds, ViewSize,
+    VmClockNanos, VmStateOffset,
+};
+use rusty_box_core::snap::qemu::firmware::{FirmwareCursor, FirmwareSelector};
+use rusty_box_core::snap::qemu::ram::{RamBlockName, RamRecord};
 use rusty_box_core::snap::qemu::{
     DeviceSection, DeviceSubsection, MigrationInstanceId, MigrationRecord, MigrationSectionId,
     MigrationSectionVersion, SectionFooters, SectionReader,
 };
 use rusty_box_core::snap::{BoundedReader, ByteCount, SnapError, StreamOffset};
-use rusty_box_core::{ClockHz, VmClock, VmInstant};
+use rusty_box_core::{ClockHz, InstructionCount, RunBudget, VmClock, VmInstant};
 use serde_json::{Value, json};
 
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -49,6 +62,7 @@ const ECAM_LENGTH: u64 = 0x1000_0000;
 const PAGE_SIZE: usize = 4096;
 const GUEST_DONE_PC: u64 = 0x278;
 const GUEST_IRQ_PC: u64 = 0x280;
+const GUEST_ROUNDTRIP_PC: u64 = 0x584;
 const DISK_BYTES: usize = 16 * 1024 * 1024;
 const QUEUE_FEATURES: usize = 0x10500;
 const QUEUE_AVAILABLE: usize = 0x11000;
@@ -511,6 +525,70 @@ fn bios() -> Vec<u8> {
     words.into_iter().flat_map(u32::to_le_bytes).collect()
 }
 
+fn roundtrip_bios() -> Vec<u8> {
+    // CHECKPOINT_NATIVE_ROUNDTRIP writes a sector before the exported boundary,
+    // then reads that sector back from QEMU after loading the snapshot.
+    let mut rom = bios();
+    let branch = GUEST_DONE_PC as usize;
+    rom[branch..branch + 4].copy_from_slice(&0x1400_00AF_u32.to_le_bytes());
+    let words: [u32; 46] = [
+        0x52800034, 0xB90003B4, 0x52800054, 0xF90007B4, 0x52800034, 0x79003B54, 0xB9006734,
+        0x52801FF4, 0x39100354, 0xD50332BF, 0x52800074, 0x79000774, 0xD50332BF, 0xB900533F,
+        0x79400795, 0x6B1402BF, 0x54FFFFC1, 0xD50331BF, 0x39500355, 0x35000315, 0xB90003BF,
+        0xB902035F, 0x52800074, 0x79003B54, 0x52801FF4, 0x39100354, 0xD50332BF, 0x52800094,
+        0x79000774, 0xD50332BF, 0xB900533F, 0x79400795, 0x6B1402BF, 0x54FFFFC1, 0xD50331BF,
+        0x39500355, 0x350000F5, 0xB9420354, 0x529684D5, 0x6B15029F, 0x54000061, 0x52800FC7,
+        0x14000002, 0x528007E7, 0xB90000C7, 0x14000000,
+    ];
+    rom.extend(words.into_iter().flat_map(u32::to_le_bytes));
+    rom
+}
+
+#[derive(Default)]
+struct RoundtripFirmware {
+    regions: Vec<(RamBlockName, Vec<u8>)>,
+}
+
+impl FirmwareCatalog for RoundtripFirmware {
+    type RestoreError = core::convert::Infallible;
+
+    fn restore_acpi(&mut self, _: FirmwareAcpiState) -> Result<(), Self::RestoreError> {
+        Ok(())
+    }
+
+    fn select(&mut self, _: FirmwareSelector) {}
+
+    fn entry(&self, selector: FirmwareSelector) -> Option<&[u8]> {
+        match selector.wire() {
+            0 => Some(b"QEMU"),
+            1 => Some(&[3, 0, 0, 0]),
+            _ => None,
+        }
+    }
+
+    fn writable_entry(&mut self, _: FirmwareSelector) -> Option<&mut [u8]> {
+        None
+    }
+
+    fn written(&mut self, _: FirmwareSelector, _: FirmwareCursor, _: ByteCount) {}
+}
+
+impl ArmAuxiliaryRam for RoundtripFirmware {
+    fn ram_region(&self, name: &RamBlockName) -> Option<&[u8]> {
+        self.regions
+            .iter()
+            .find(|(region, _)| region == name)
+            .map(|(_, bytes)| bytes.as_slice())
+    }
+
+    fn ram_region_mut(&mut self, name: &RamBlockName) -> Option<&mut [u8]> {
+        self.regions
+            .iter_mut()
+            .find(|(region, _)| region == name)
+            .map(|(_, bytes)| bytes.as_mut_slice())
+    }
+}
+
 fn wait_for_serial(directory: &Path, expected: &[u8]) -> Vec<u8> {
     let deadline = Instant::now() + TIMEOUT;
     loop {
@@ -529,6 +607,192 @@ fn wait_for_serial(directory: &Path, expected: &[u8]) -> Vec<u8> {
         );
         thread::sleep(Duration::from_millis(20));
     }
+}
+
+#[test]
+fn qemu_arm_snapshot_runs_natively_and_loads_back_into_qemu() {
+    let root = Scratch::new();
+    let source_dir = root.0.join("source");
+    let target_dir = root.0.join("target");
+    let checkpoints = root.0.join("checkpoints");
+    for path in [&source_dir, &target_dir, &checkpoints] {
+        fs::create_dir(path).unwrap();
+    }
+    let disk = source_dir.join("arm.qcow2");
+    let disk_capacity = GuestCapacity::from_bytes(DISK_BYTES as u64).unwrap();
+    files::create(&disk, CreateOptions::new(disk_capacity)).unwrap();
+    let mut data = [0xA3; SECTOR_SIZE];
+    data[..4].copy_from_slice(&FIRST_DATA.to_le_bytes());
+    let mut image = files::open_writable_qcow2(&disk).unwrap();
+    image.write(GuestOffset::from_bytes(0), &data).unwrap();
+    data[..4].copy_from_slice(&SECOND_DATA.to_le_bytes());
+    image
+        .write(GuestOffset::from_bytes(SECTOR_SIZE as u64), &data)
+        .unwrap();
+    image.flush().unwrap();
+    drop(image);
+    let rom = roundtrip_bios();
+    fs::write(source_dir.join("bios.bin"), &rom).unwrap();
+    fs::write(target_dir.join("bios.bin"), &rom).unwrap();
+    let mut qemu = Qmp::launch(&source_dir);
+    qemu.command(json!({"execute":"cont"}));
+    wait_for_serial(&source_dir, b"IJKLMNOPQRSTUVWX");
+    qemu.command(json!({"execute":"stop"}));
+    qemu.command(json!({
+        "execute":"pmemsave",
+        "arguments":{"val":UART_BASE, "size":4, "filename":"uart-dr.bin"},
+    }));
+    assert_eq!(
+        fs::read(source_dir.join("uart-dr.bin")).unwrap(),
+        [b'I', 0, 0, 0]
+    );
+    qemu.power_button();
+    qemu.checkpoint("snapshot-save");
+    qemu.quit();
+
+    let slot = DiskSlot::new(0);
+    let name = SnapshotName::new(b"anchor").unwrap();
+    let sources = [CheckpointSource {
+        slot,
+        medium: MediaIdentity::from_bytes([0xA5; 32]),
+        path: &disk,
+        view: CheckpointView::Snapshot(SnapshotKey::Name(name)),
+    }];
+    let capture = |id, nanos| {
+        SnapshotCapture::new(
+            SnapshotId::new(id).unwrap(),
+            name,
+            SnapshotTime::new(UnixSeconds::new(0), SubsecondNanos::new(0).unwrap()),
+            VmClockNanos::new(nanos),
+        )
+    };
+    let mut scratch = vec![0; 64 * 1024];
+    let bindings = checkpoint_source_bindings(&sources, &mut scratch).unwrap();
+    let store = CheckpointStore::open(&checkpoints).unwrap();
+    store
+        .publish(
+            CheckpointId::new(1),
+            &bindings,
+            &sources,
+            capture(b"1", 0),
+            CheckpointState::Snapshot(slot),
+            &mut scratch,
+        )
+        .unwrap();
+    let mut checkpoint = store
+        .open_checkpoint(CheckpointId::new(1), &bindings, &mut scratch)
+        .unwrap();
+
+    let mut catalog = RoundtripFirmware::default();
+    let mut advertised = [0; 8];
+    let mut set = checkpoint.validate().unwrap().unwrap();
+    set.inspect(|state| {
+        let reader = BoundedReader::new(
+            ByteCount::new(state.length().bytes()),
+            |offset: StreamOffset, out: &mut [u8]| {
+                state.read(StateOffset::from_bytes(offset.bytes()), out)
+            },
+        );
+        inspect_arm_checkpoint_with_ram_records(reader, &mut scratch, |record| match record {
+            RamRecord::Block(block)
+                if !matches!(
+                    block.name().as_bytes(),
+                    b"virt.flash0" | b"virt.flash1" | b"mach-virt.ram"
+                ) =>
+            {
+                catalog
+                    .regions
+                    .push((*block.name(), vec![0; block.length().bytes() as usize]));
+            }
+            RamRecord::Page(page)
+                if page.name().as_bytes() == b"mach-virt.ram"
+                    && page.offset().bytes() == (QUEUE_FEATURES / PAGE_SIZE * PAGE_SIZE) as u64 =>
+            {
+                let at = QUEUE_FEATURES % PAGE_SIZE;
+                advertised.copy_from_slice(&page.data()[at..at + 8]);
+            }
+            _ => {}
+        })
+    })
+    .unwrap();
+    let mut ram = vec![0xA5; 32 * 1024 * 1024];
+    let mut flash0 = vec![0xA5; FLASH_BANK_SIZE as usize];
+    let mut flash1 = vec![0xA5; FLASH_BANK_SIZE as usize];
+    let inputs = ArmResumeInputs {
+        memory: QemuArmMemory {
+            ram: &mut ram,
+            flash0: &mut flash0,
+            flash1: &mut flash1,
+        },
+        catalog,
+        profile: QemuArmResumeProfile {
+            counter: CounterRate::new(62_500_000).unwrap(),
+            flash: QemuArmFlashProfile::WRITABLE,
+            block: BlockProfile {
+                serial: BlockSerial::EMPTY,
+                host_features: BlockFeatures::from_bits(u64::from_le_bytes(advertised)),
+                queue_capacity: QueueCapacity::Present(256_u16.try_into().unwrap()),
+                disk_capacity,
+                geometry: BlockGeometry {
+                    cylinders: 32,
+                    heads: 16,
+                    sectors_per_track: 63,
+                },
+            },
+        },
+    };
+    let mut native =
+        resume_hosted_arm_checkpoint(&mut checkpoint, &root.0, inputs, &mut scratch).unwrap();
+    for _ in 0..512 {
+        if native.machine().cpu().pc() == GUEST_ROUNDTRIP_PC {
+            break;
+        }
+        let outcome = native
+            .machine_mut()
+            .step(RunBudget::Instructions(InstructionCount::new(1)))
+            .unwrap();
+        assert_eq!(outcome.stop, StopReason::BudgetExhausted);
+    }
+    assert_eq!(native.machine().cpu().pc(), GUEST_ROUNDTRIP_PC);
+    assert_eq!(native.machine().board().ram()[QUEUE_USED + 2], 3);
+    assert_eq!(&native.machine().board().ram()[0x10200..0x10400], &data);
+    let mut serial = [0; 256];
+    let count = native.machine_mut().read_serial(&mut serial).bytes() as usize;
+    assert!(serial[..count].ends_with(b"D!"), "{:?}", &serial[..count]);
+    let clock = native.machine().clock().now().ticks();
+    let id = CheckpointId::new(2);
+    let published = store
+        .publish_runtime(
+            RuntimeCheckpointRequest {
+                id,
+                carrier: slot,
+                snapshot: capture(b"2", clock),
+            },
+            &mut native,
+            &mut scratch,
+        )
+        .unwrap();
+    let identities = [published.bindings()[0].identity()];
+    let mut reopened = store
+        .open_runtime_checkpoint(id, &identities, &mut scratch)
+        .unwrap();
+    assert!(reopened.validate().unwrap().is_some());
+    let exported_disk = target_dir.join("arm.qcow2");
+    reopened
+        .export_qcow2_member(slot, &exported_disk, &mut scratch)
+        .unwrap();
+    let check = Command::new(std::env::var_os("QEMU_IMG").unwrap_or_else(|| "qemu-img".into()))
+        .args(["check", "-f", "qcow2"])
+        .arg(&exported_disk)
+        .output()
+        .unwrap();
+    assert!(check.status.success(), "{check:?}");
+    let mut qemu = Qmp::launch(&target_dir);
+    qemu.checkpoint("snapshot-load");
+    qemu.command(json!({"execute":"cont"}));
+    let serial = wait_for_serial(&target_dir, b"~");
+    assert_eq!(serial, b"~");
+    qemu.quit();
 }
 
 #[test]
@@ -837,6 +1101,7 @@ fn arm_checkpoint_from_qmp() {
             .unwrap(),
     );
     let profile = BlockProfile {
+        serial: BlockSerial::EMPTY,
         host_features,
         queue_capacity: QueueCapacity::Present(
             u16::try_from(configured_queue).unwrap().try_into().unwrap(),

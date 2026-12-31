@@ -103,6 +103,15 @@ impl<B: MachineBoard, L: Levels> Aarch64Machine<B, L> {
     pub fn new(cpu: Cpu<L>, board: B) -> Self {
         Self::with_instrumentation(cpu, board, NoInstrumentation)
     }
+
+    /// Pair an already running processor with a board whose reset vector is
+    /// independent of the processor's current PC.
+    #[cfg(feature = "qemu-state")]
+    pub(crate) fn from_checkpoint(cpu: Cpu<L>, board: B, reset_pc: crate::bus::PhysAddr) -> Self {
+        let mut machine = Self::new(cpu, board);
+        machine.reset_pc = reset_pc.get();
+        machine
+    }
 }
 
 impl<D: DeviceMap, L: Levels, I: Instrumentation, const N: usize>
@@ -171,6 +180,23 @@ impl<B: MachineBoard, L: Levels, I: Instrumentation> Aarch64Machine<B, L, I> {
 
     pub fn board(&self) -> &B {
         &self.board
+    }
+
+    /// The suspended processor's architectural state.
+    pub fn cpu(&self) -> &Cpu<L> {
+        &self.cpu
+    }
+
+    /// Checkpoint coordination may borrow a disk attachment without lending
+    /// the guest memory or disturbing the processor's runtime state.
+    #[cfg(feature = "qemu-state")]
+    pub(crate) fn checkpoint_board(&mut self) -> &mut B {
+        &mut self.board
+    }
+
+    #[cfg(feature = "qemu-state")]
+    pub(crate) fn settle_checkpoint(&mut self) -> Result<(), InvalidDeadline> {
+        self.synchronize().map(|_| ())
     }
 
     /// Lend the board while execution is suspended. The next run settles its

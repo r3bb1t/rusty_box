@@ -283,6 +283,25 @@ pub struct QemuVirtUart {
 }
 
 impl QemuVirtUart {
+    pub(super) fn reset(&mut self) {
+        self.registers = Registers {
+            flags: FLAG_RX_EMPTY | FLAG_TX_EMPTY,
+            line_control: 0,
+            receive_status: 0,
+            control: 0x300,
+            dma_control: 0,
+            interrupt_mask: 0,
+            interrupt_status: 0,
+            receive_fifo: self.registers.receive_fifo,
+            irda_low_power: 0,
+            integer_divisor: 0,
+            fractional_divisor: 0,
+            fifo_levels: 0x12,
+            receive_position: 0,
+            receive_count: 0,
+        };
+    }
+
     /// Capture the current UART state if QEMU can reload it.
     pub fn capture(&self) -> Result<ArmUartSection, ArmUartFault> {
         self.registers.check_fifo()?;

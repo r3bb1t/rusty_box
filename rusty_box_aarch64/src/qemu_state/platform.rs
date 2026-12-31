@@ -3,12 +3,13 @@ use core::fmt;
 use rusty_box_core::snap::qemu::configuration::MachineProfile;
 use rusty_box_core::snap::qemu::firmware::{FirmwareConfiguration, FirmwareStateFault};
 use rusty_box_core::snap::qemu::global_state::{GlobalState, GlobalStateFault};
-use rusty_box_core::snap::qemu::ram::{RamBlock, RamPage};
+use rusty_box_core::snap::qemu::ram::{RamBlock, RamBlockName, RamPage, RamPageOffset, RamRecord};
 use rusty_box_core::snap::qemu::{
     CheckpointInventory, CheckpointSink, DecodeFault, DecodeOptions, DeviceSection,
-    DeviceSubsection, FramingFault, SectionReader, decode_checkpoint,
+    DeviceSubsection, FramingFault, MigrationSectionId, MigrationSectionVersion, SectionReader,
+    decode_checkpoint,
 };
-use rusty_box_core::snap::{ByteCount, SnapError, SnapRead};
+use rusty_box_core::snap::{ByteCount, ItemCount, SnapError, SnapRead, SnapWrite};
 
 use super::acpi_ged::GED;
 use super::gic::GIC;
@@ -34,6 +35,9 @@ const CRASH_OCCURRED: &[u8] = b"cpu_common/crash_occurred";
 const CPU: &[u8] = b"cpu";
 const WRITE_BLOCK: usize = 4096;
 const FLASH_NAMES: [&[u8]; 2] = [b"virt.flash0", b"virt.flash1"];
+pub(super) const DEVICE_SECTIONS: usize = 17;
+pub(super) const RAM_SECTIONS: usize = 16;
+const DESCRIPTION_LIMIT: ByteCount = ByteCount::new(16 << 20);
 
 type ArmResult<T, E> = Result<T, SnapError<ArmCheckpointFault, E>>;
 
@@ -58,6 +62,59 @@ pub struct ArmCheckpointInspection {
     pub first_unsupported: Option<DeviceSection>,
 }
 
+impl ArmCheckpointInspection {
+    pub(super) fn write_device_body<W: SnapWrite>(
+        &self,
+        section: &DeviceSection,
+        dest: &mut W,
+    ) -> ArmResult<(), W::Error> {
+        match section.name().as_bytes() {
+            TIMER => self.clock.write_body(dest),
+            FLASH => self
+                .flash
+                .get(section.instance().wire() as usize)
+                .ok_or(SnapError::Rejected(
+                    ArmCheckpointFault::SectionVersionOrInstance(*section),
+                ))?
+                .write_body(dest),
+            CPU_COMMON => self.execution.write_body(dest),
+            CPU => self
+                .cpu
+                .write(dest)
+                .map_err(|error| error.map_fault(ArmCheckpointFault::Cpu)),
+            GIC => Ok(self.gic.write_body(dest)?),
+            PL011 => self
+                .uart
+                .write_body(dest)
+                .map_err(|error| error.map_fault(ArmCheckpointFault::Uart)),
+            PL031 => self
+                .rtc
+                .write_body(dest)
+                .map_err(|error| error.map_fault(ArmCheckpointFault::Rtc)),
+            ROOT => Ok(self.pci_root.write_body(dest)?),
+            HOST => Ok(self.pci_host.write_body(dest)?),
+            BUS => Ok(self.pci_bus.write_body(dest)?),
+            GED => self
+                .ged
+                .write_body(dest)
+                .map_err(|error| error.map_fault(ArmCheckpointFault::Ged)),
+            b"fw_cfg" => self
+                .firmware
+                .write(dest)
+                .map_err(|error| error.map_fault(ArmCheckpointFault::Firmware)),
+            BLOCK => self
+                .block
+                .write_body(dest)
+                .map_err(|error| error.map_fault(ArmCheckpointFault::VirtioBlock)),
+            b"virt_acpi_build" => Ok(self.acpi_build.write(dest)?),
+            b"globalstate" => Ok(self.global.write(dest)?),
+            _ => Err(SnapError::Rejected(ArmCheckpointFault::UnsupportedSection(
+                *section,
+            ))),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ArmCheckpointFault {
     Cpu(ArmCpuFault),
@@ -75,12 +132,41 @@ pub enum ArmCheckpointFault {
     UnsupportedSection(DeviceSection),
     Subsection(DeviceSubsection),
     RepeatedSubsection(DeviceSubsection),
-    MissingSection { name: &'static [u8], instance: u32 },
-    FlashLength { instance: u32, length: ByteCount },
-    FlashCommandCycle { instance: u32, cycle: u8 },
-    FlashBufferRange { instance: u32, offset: u32 },
-    MissingFlashRam { instance: u32 },
+    MissingSection {
+        name: &'static [u8],
+        instance: u32,
+    },
+    FlashLength {
+        instance: u32,
+        length: ByteCount,
+    },
+    FlashCommandCycle {
+        instance: u32,
+        cycle: u8,
+    },
+    FlashBufferRange {
+        instance: u32,
+        offset: u32,
+    },
+    MissingFlashRam {
+        instance: u32,
+    },
     NonzeroTimerReservedField,
+    RamInventoryFull {
+        limit: ItemCount,
+    },
+    RamStorageMissing {
+        name: RamBlockName,
+    },
+    RamStorageLength {
+        name: RamBlockName,
+        required: ByteCount,
+        supplied: ByteCount,
+    },
+    RamStorageRange {
+        name: RamBlockName,
+        offset: RamPageOffset,
+    },
 }
 
 impl fmt::Display for ArmCheckpointFault {
@@ -116,6 +202,20 @@ pub struct ArmClockState {
     pub icount: Option<IcountState>,
 }
 
+impl ArmClockState {
+    fn write_body<W: SnapWrite>(self, dest: &mut W) -> ArmResult<(), W::Error> {
+        dest.write_bytes(&self.cpu_ticks_offset.to_be_bytes())?;
+        dest.write_bytes(&[0; 8])?;
+        dest.write_bytes(&self.virtual_clock_offset_ns.to_be_bytes())?;
+        if let Some(icount) = self.icount {
+            write_subsection(dest, ICOUNT)?;
+            dest.write_bytes(&icount.bias_ns.to_be_bytes())?;
+            dest.write_bytes(&icount.instructions.to_be_bytes())?;
+        }
+        Ok(())
+    }
+}
+
 /// Fixed-rate `timer/icount` v1. QEMU takes the shift from machine settings.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct IcountState {
@@ -132,6 +232,22 @@ pub struct ArmExecutionState {
     pub crash_occurred: Option<bool>,
 }
 
+impl ArmExecutionState {
+    fn write_body<W: SnapWrite>(self, dest: &mut W) -> ArmResult<(), W::Error> {
+        dest.write_bytes(&self.halted.to_be_bytes())?;
+        dest.write_bytes(&self.interrupt_request.to_be_bytes())?;
+        if let Some(exception) = self.exception_index {
+            write_subsection(dest, EXCEPTION_INDEX)?;
+            dest.write_bytes(&exception.to_be_bytes())?;
+        }
+        if let Some(crash) = self.crash_occurred {
+            write_subsection(dest, CRASH_OCCURRED)?;
+            dest.write_bool(crash)?;
+        }
+        Ok(())
+    }
+}
+
 /// One `pflash_cfi01` v1 command state. Flash contents are in RAM sections.
 /// The QEMU `virt` wiring has two x16 devices per bank with a 4 KiB buffer.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -141,6 +257,25 @@ pub struct FlashSection {
     pub status: u8,
     pub counter: u64,
     pub write_buffer: Option<FlashWriteBuffer>,
+}
+
+impl FlashSection {
+    fn write_body<W: SnapWrite>(&self, dest: &mut W) -> ArmResult<(), W::Error> {
+        dest.write_bytes(&[self.cycle, self.command, self.status])?;
+        dest.write_bytes(&self.counter.to_be_bytes())?;
+        if let Some(buffer) = &self.write_buffer {
+            write_subsection(dest, FLASH_WRITE)?;
+            dest.write_bytes(&buffer.bytes)?;
+            dest.write_bytes(&buffer.offset.to_be_bytes())?;
+        }
+        Ok(())
+    }
+}
+
+fn write_subsection<W: SnapWrite>(dest: &mut W, name: &[u8]) -> ArmResult<(), W::Error> {
+    let subsection = DeviceSubsection::new(name, MigrationSectionVersion::from_wire(1))
+        .map_err(|error| SnapError::Rejected(ArmCheckpointFault::Framing(error)))?;
+    Ok(subsection.write(dest)?)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -181,28 +316,26 @@ pub fn inspect_arm_checkpoint<R: SnapRead>(
 pub fn inspect_arm_checkpoint_with_ram<R: SnapRead, F: FnMut(RamPage<'_>)>(
     source: R,
     scratch: &mut [u8],
-    ram_page: F,
+    mut ram_page: F,
 ) -> Result<ArmCheckpointInspection, SnapError<DecodeFault<ArmCheckpointFault>, R::Error>> {
-    let mut sections = [None; 17];
-    let mut sink = ArmInspectionSink {
-        ram_page,
-        clock: None,
-        flash: [None, None],
-        flash_ram: [false, false],
-        execution: None,
-        cpu: None,
-        gic: None,
-        uart: None,
-        rtc: None,
-        pci_root: None,
-        pci_host: None,
-        pci_bus: None,
-        ged: None,
-        firmware: None,
-        block: None,
-        acpi_build: None,
-        global: None,
-    };
+    inspect_arm_checkpoint_with_ram_records(source, scratch, |record| {
+        if let RamRecord::Page(page) = record {
+            ram_page(page);
+        }
+    })
+}
+
+/// Inspect named RAM declarations and pages to size caller-provided storage.
+pub fn inspect_arm_checkpoint_with_ram_records<R: SnapRead, F: FnMut(RamRecord<'_>)>(
+    source: R,
+    scratch: &mut [u8],
+    mut receive: F,
+) -> Result<ArmCheckpointInspection, SnapError<DecodeFault<ArmCheckpointFault>, R::Error>> {
+    let mut sections = [None; DEVICE_SECTIONS];
+    let mut sink = ArmInspectionSink::new(|record: RamRecord<'_>| {
+        receive(record);
+        Ok(())
+    });
     let result = decode_checkpoint(
         source,
         DecodeOptions::new(MachineProfile::ArmVirtV11_2),
@@ -221,8 +354,117 @@ pub fn inspect_arm_checkpoint_with_ram<R: SnapRead, F: FnMut(RamPage<'_>)>(
         .map_err(|error| SnapError::Rejected(DecodeFault::Destination(error)))
 }
 
+/// Backing bytes for named RAM regions supplied by the matching firmware and
+/// device configuration, such as the firmware catalog's ACPI table regions.
+/// Views for one name must refer to the same storage and retain its length.
+pub trait ArmAuxiliaryRam {
+    fn ram_region(&self, name: &RamBlockName) -> Option<&[u8]>;
+    fn ram_region_mut(&mut self, name: &RamBlockName) -> Option<&mut [u8]>;
+}
+
+pub(super) struct ArmStreamLayout {
+    pub(super) ram_id: MigrationSectionId,
+    pub(super) blocks: [Option<RamBlock>; RAM_SECTIONS],
+    pub(super) sections: [Option<DeviceSection>; DEVICE_SECTIONS],
+}
+
+pub(super) struct LoadedArmState {
+    pub(super) state: ArmCheckpointInspection,
+    pub(super) layout: ArmStreamLayout,
+}
+
+pub(super) fn load_arm_state<R: SnapRead, A: ArmAuxiliaryRam>(
+    source: R,
+    scratch: &mut [u8],
+    ram: &mut [u8],
+    mut flash: [&mut [u8]; 2],
+    auxiliary: &mut A,
+) -> Result<LoadedArmState, SnapError<DecodeFault<ArmCheckpointFault>, R::Error>> {
+    let mut sections = [None; DEVICE_SECTIONS];
+    let mut blocks = [None; RAM_SECTIONS];
+    let mut block_count = 0;
+    let mut sink = ArmInspectionSink::new(|record: RamRecord<'_>| match record {
+        RamRecord::Block(block) => {
+            let name = block.name();
+            let target = ram_target(ram, &mut flash, auxiliary, name)?;
+            let supplied = ByteCount::new(target.len() as u64);
+            if block.length() != supplied {
+                return Err(ArmCheckpointFault::RamStorageLength {
+                    name: *name,
+                    required: block.length(),
+                    supplied,
+                });
+            }
+            let slot = blocks
+                .get_mut(block_count)
+                .ok_or(ArmCheckpointFault::RamInventoryFull {
+                    limit: ItemCount::new(RAM_SECTIONS),
+                })?;
+            *slot = Some(block);
+            block_count += 1;
+            target.fill(0);
+            Ok(())
+        }
+        RamRecord::Page(page) => {
+            let name = page.name();
+            let target = ram_target(ram, &mut flash, auxiliary, name)?;
+            let region = usize::try_from(page.offset().bytes())
+                .ok()
+                .and_then(|offset| {
+                    target
+                        .get_mut(offset..)
+                        .and_then(|last| last.get_mut(..page.data().len()))
+                })
+                .ok_or(ArmCheckpointFault::RamStorageRange {
+                    name: *name,
+                    offset: page.offset(),
+                })?;
+            region.copy_from_slice(page.data());
+            Ok(())
+        }
+        RamRecord::End => Ok(()),
+    });
+    let inventory = decode_checkpoint(
+        source,
+        DecodeOptions::new(MachineProfile::ArmVirtV11_2)
+            .with_optional_description_limit(DESCRIPTION_LIMIT)
+            .with_required_end(),
+        scratch,
+        &mut sections,
+        &mut sink,
+    )?;
+    let ram_id = inventory.prefix().ram_section().id();
+    let state = sink
+        .into_inspection(None)
+        .map_err(|error| SnapError::Rejected(DecodeFault::Destination(error)))?;
+    Ok(LoadedArmState {
+        state,
+        layout: ArmStreamLayout {
+            ram_id,
+            blocks,
+            sections,
+        },
+    })
+}
+
+fn ram_target<'a, A: ArmAuxiliaryRam>(
+    ram: &'a mut [u8],
+    flash: &'a mut [&mut [u8]; 2],
+    auxiliary: &'a mut A,
+    name: &RamBlockName,
+) -> Result<&'a mut [u8], ArmCheckpointFault> {
+    match name.as_bytes() {
+        b"mach-virt.ram" => Ok(ram),
+        b"virt.flash0" => Ok(flash[0]),
+        b"virt.flash1" => Ok(flash[1]),
+        _ => auxiliary
+            .ram_region_mut(name)
+            .ok_or(ArmCheckpointFault::RamStorageMissing { name: *name }),
+    }
+}
+
 struct ArmInspectionSink<F> {
-    ram_page: F,
+    ram_record: F,
     clock: Option<ArmClockState>,
     flash: [Option<FlashSection>; 2],
     flash_ram: [bool; 2],
@@ -242,6 +484,28 @@ struct ArmInspectionSink<F> {
 }
 
 impl<F> ArmInspectionSink<F> {
+    fn new(ram_record: F) -> Self {
+        Self {
+            ram_record,
+            clock: None,
+            flash: [None, None],
+            flash_ram: [false, false],
+            execution: None,
+            cpu: None,
+            gic: None,
+            uart: None,
+            rtc: None,
+            pci_root: None,
+            pci_host: None,
+            pci_bus: None,
+            ged: None,
+            firmware: None,
+            block: None,
+            acpi_build: None,
+            global: None,
+        }
+    }
+
     fn into_inspection(
         self,
         first_unsupported: Option<DeviceSection>,
@@ -271,7 +535,9 @@ impl<F> ArmInspectionSink<F> {
     }
 }
 
-impl<F: FnMut(RamPage<'_>)> CheckpointSink for ArmInspectionSink<F> {
+impl<F: FnMut(RamRecord<'_>) -> Result<(), ArmCheckpointFault>> CheckpointSink
+    for ArmInspectionSink<F>
+{
     type Fault = ArmCheckpointFault;
 
     fn ram_block(&mut self, block: RamBlock) -> Result<(), Self::Fault> {
@@ -286,12 +552,11 @@ impl<F: FnMut(RamPage<'_>)> CheckpointSink for ArmInspectionSink<F> {
                 self.flash_ram[instance] = true;
             }
         }
-        Ok(())
+        (self.ram_record)(RamRecord::Block(block))
     }
 
     fn ram_page(&mut self, page: RamPage<'_>) -> Result<(), Self::Fault> {
-        (self.ram_page)(page);
-        Ok(())
+        (self.ram_record)(RamRecord::Page(page))
     }
 
     fn complete_section<R: SnapRead>(

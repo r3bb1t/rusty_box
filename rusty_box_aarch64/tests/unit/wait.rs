@@ -480,6 +480,84 @@ fn the_event_stream_sets_the_event_register_and_ends_a_wfe() {
     }
 }
 
+#[cfg(feature = "qemu-state")]
+fn qemu_event_stream_cpu() -> Cpu<NoEl2> {
+    use rusty_box_core::ClockHz;
+
+    use super::super::{CounterRate, CpuConfig};
+
+    let rate = CounterRate::new(62_500_000).unwrap();
+    let ips = ClockHz::new(1_000_000_000).unwrap();
+    let mut cpu = Cpu::implementing(
+        CpuConfig {
+            ips,
+            reset_pc: CODE,
+        },
+        Implementation::CORTEX_A57.counting_at(rate),
+    );
+    cpu.use_qemu_11_2_event_stream();
+    cpu
+}
+
+#[cfg(feature = "qemu-state")]
+#[test]
+fn qemu_event_stream_matches_the_pinned_wfe_trace() {
+    let mut cpu = qemu_event_stream_cpu();
+    cpu.x[0] = EVNTEN | (6 << 4);
+    assert_eq!(run(&mut cpu, MSR_CNTKCTL), Outcome::Retired);
+    cpu.wait_until(tick(6));
+    // Pinned QEMU 11.2 TCG, fixed shift zero: CNTVCT reads before and
+    // after three consecutive WFE instructions give 0, 4, 4, 4.
+    assert_eq!(cpu.virtual_count(), count(0));
+    assert_eq!(run(&mut cpu, WFE), Outcome::Waiting(Wait::Event));
+    assert_eq!(cpu.wake_deadline(), Some(tick(64)));
+    cpu.wait_until(tick(63));
+    assert!(!cpu.wake_if_pending());
+    cpu.wait_until(tick(64));
+    assert!(cpu.wake_if_pending());
+    assert_eq!(cpu.virtual_count(), count(4));
+    assert!(cpu.event_register());
+    assert_eq!(run(&mut cpu, WFE), Outcome::Retired);
+    assert!(!cpu.event_register());
+    assert_eq!(cpu.virtual_count(), count(4));
+    assert_eq!(run(&mut cpu, WFE), Outcome::Waiting(Wait::Event));
+    assert_eq!(cpu.wake_deadline(), Some(tick(60)));
+    assert!(cpu.wake_if_pending());
+    assert_eq!(cpu.virtual_count(), count(4));
+
+    let mut cpu = qemu_event_stream_cpu();
+    cpu.x[0] = EVNTEN | (6 << 4);
+    assert_eq!(run(&mut cpu, MSR_CNTKCTL), Outcome::Retired);
+    cpu.wait_until(tick(15));
+    assert_eq!(run(&mut cpu, WFE), Outcome::Waiting(Wait::Event));
+    // At retirement the hardware count has reached 1, so the pinned
+    // QEMU deadline is 63 ns when WFE is the sixteenth instruction.
+    assert_eq!(cpu.wake_deadline(), Some(tick(63)));
+}
+
+#[cfg(feature = "qemu-state")]
+#[test]
+fn qemu_event_stream_ignores_running_transitions_and_cancels_on_irq() {
+    let mut cpu = qemu_event_stream_cpu();
+    cpu.x[0] = EVNTEN | (6 << 4);
+    assert_eq!(run(&mut cpu, MSR_CNTKCTL), Outcome::Retired);
+    assert_eq!(run(&mut cpu, WFE), Outcome::Waiting(Wait::Event));
+    cpu.wait_until(tick(32));
+    wake_by_interrupt(&mut cpu);
+    cpu.wait_until(tick(1025));
+    assert!(!cpu.event_register());
+    assert_eq!(run(&mut cpu, WFE), Outcome::Waiting(Wait::Event));
+    assert_eq!(cpu.wake_deadline(), Some(tick(128)));
+    assert!(cpu.wake_if_pending());
+
+    cpu.reset_keeping_time(CODE);
+    assert!(!cpu.event_register());
+    cpu.x[0] = EVNTEN | (6 << 4);
+    assert_eq!(run(&mut cpu, MSR_CNTKCTL), Outcome::Retired);
+    assert_eq!(run(&mut cpu, WFE), Outcome::Waiting(Wait::Event));
+    assert_eq!(cpu.wake_deadline(), Some(tick(128)));
+}
+
 /// A write of `CNTKCTL_EL1` judges the count before it by the controls that
 /// held then: an event the stream generated before the stream is turned off
 /// stays in the Event Register, and the count a stream turned on has

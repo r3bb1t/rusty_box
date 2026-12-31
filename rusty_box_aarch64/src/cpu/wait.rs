@@ -29,6 +29,9 @@
 //! clears the global monitor, which is a wake-up event, and a device's DMA
 //! is such a store, which this processor does not watch. QEMU's
 //! `HELPER(wfe)` makes the same choice.
+//!
+//! The pinned QEMU checkpoint profile uses QEMU 11.2 TCG's separate WFE
+//! timer. `CNTKCTL_EL1` transitions do not set its event latch while running.
 
 use rusty_box_core::VmInstant;
 
@@ -60,7 +63,18 @@ pub enum Wait {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct EventRegister {
     set: bool,
-    folded_to: Count,
+    stream: EventStream,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EventStream {
+    Architectural {
+        folded_to: Count,
+    },
+    #[cfg(feature = "qemu-state")]
+    Qemu11_2 {
+        deadline: Option<VmInstant>,
+    },
 }
 
 impl EventRegister {
@@ -69,7 +83,16 @@ impl EventRegister {
     pub(crate) const fn at(set: bool, count: Count) -> Self {
         Self {
             set,
-            folded_to: count,
+            stream: EventStream::Architectural { folded_to: count },
+        }
+    }
+
+    pub(crate) fn reset(&mut self, count: Count) {
+        self.set = false;
+        match &mut self.stream {
+            EventStream::Architectural { folded_to } => *folded_to = count,
+            #[cfg(feature = "qemu-state")]
+            EventStream::Qemu11_2 { deadline } => *deadline = None,
         }
     }
 }
@@ -127,7 +150,13 @@ enum WfxType {
 impl<L: Levels> Cpu<L> {
     #[cfg(feature = "qemu-state")]
     pub(crate) fn restore_event_register(&mut self, set: bool) {
-        self.event = EventRegister::at(set, self.counter());
+        self.event.reset(self.counter());
+        self.event.set = set;
+    }
+
+    #[cfg(feature = "qemu-state")]
+    pub(crate) fn use_qemu_11_2_event_stream(&mut self) {
+        self.event.stream = EventStream::Qemu11_2 { deadline: None };
     }
 
     /// Arm `SendEventLocal`: set the Event Register. With one processor,
@@ -141,22 +170,31 @@ impl<L: Levels> Cpu<L> {
     /// included.
     pub(crate) fn event_register(&self) -> bool {
         self.event.set
-            || self
-                .stream_event_after(self.event.folded_to)
-                .is_some_and(|count| count <= self.counter())
+            || match self.event.stream {
+                EventStream::Architectural { folded_to } => self
+                    .stream_event_after(folded_to)
+                    .is_some_and(|count| count <= self.counter()),
+                #[cfg(feature = "qemu-state")]
+                EventStream::Qemu11_2 { .. } => false,
+            }
     }
 
     /// Bring the Event Register up to the count now: set it if the event
     /// stream has generated an event since it was last brought up to date.
     pub(crate) fn fold_event_stream(&mut self) {
+        let folded_to = match self.event.stream {
+            EventStream::Architectural { folded_to } => folded_to,
+            #[cfg(feature = "qemu-state")]
+            EventStream::Qemu11_2 { .. } => return,
+        };
         let now = self.counter();
         if self
-            .stream_event_after(self.event.folded_to)
+            .stream_event_after(folded_to)
             .is_some_and(|count| count <= now)
         {
             self.event.set = true;
         }
-        self.event.folded_to = now;
+        self.event.stream = EventStream::Architectural { folded_to: now };
     }
 
     /// `IsEventRegisterSet`, then `ClearEventRegister`: whether the register
@@ -206,6 +244,20 @@ impl<L: Levels> Cpu<L> {
             return true;
         };
         let interrupt = self.interrupt_pending();
+        #[cfg(feature = "qemu-state")]
+        if let (Wait::Event, EventStream::Qemu11_2 { deadline }) = (wait, self.event.stream) {
+            if deadline.is_some_and(|at| at <= self.now()) {
+                // QEMU's timer interrupts the halt and leaves the event set
+                // for a later WFE to consume. An IRQ alone cancels the timer.
+                self.event.set = true;
+            }
+            if self.event.set || interrupt {
+                self.event.stream = EventStream::Qemu11_2 { deadline: None };
+                self.activity = Activity::Running;
+                return true;
+            }
+            return false;
+        }
         let wake = match wait {
             Wait::Interrupt => interrupt,
             Wait::InterruptUntil(timeout) => interrupt || self.virtual_count() >= timeout,
@@ -229,9 +281,12 @@ impl<L: Levels> Cpu<L> {
         let Activity::Waiting(wait) = self.activity else {
             return None;
         };
-        let stream = || {
-            self.stream_event_after(self.event.folded_to)
-                .and_then(|count| self.tick_reaching(count))
+        let stream = || match self.event.stream {
+            EventStream::Architectural { folded_to } => self
+                .stream_event_after(folded_to)
+                .and_then(|count| self.tick_reaching(count)),
+            #[cfg(feature = "qemu-state")]
+            EventStream::Qemu11_2 { deadline } => deadline,
         };
         match wait {
             Wait::Interrupt => None,
@@ -282,8 +337,41 @@ impl<L: Levels> Cpu<L> {
     /// Start waiting for what `wait` names: the one place a processor's
     /// activity becomes a wait, which [`Flow::Wait`] then reports.
     pub(crate) fn begin_wait(&mut self, wait: Wait) -> Flow {
+        #[cfg(feature = "qemu-state")]
+        if wait == Wait::Event && matches!(self.event.stream, EventStream::Qemu11_2 { .. }) {
+            self.event.stream = EventStream::Qemu11_2 {
+                deadline: self.qemu_wfe_deadline(),
+            };
+        }
         self.activity = Activity::Waiting(wait);
         Flow::Wait
+    }
+
+    /// QEMU 11.2 `gt_recalc_one_evt` for EL1, where CNTVOFF is zero.
+    #[cfg(feature = "qemu-state")]
+    fn qemu_wfe_deadline(&self) -> Option<VmInstant> {
+        let ctl = self.sys.cntkctl_el1;
+        if ctl & EVNTEN == 0 {
+            return None;
+        }
+        let bit = ((ctl >> EVNTI_SHIFT) & 0xF) as u32;
+        let target = 1u64 << bit;
+        // TCG charges WFE before its helper samples the counter.
+        let count = self.counter_at(self.icount.saturating_add(1)).get();
+        // QEMU uses MAKE_64BIT_MASK(0, bit - 1). The pinned x86-64
+        // executable takes the low six shift bits for bit 0 and bit 1.
+        let low_mask = u64::MAX.wrapping_shr(65 - bit);
+        let mut next = target.wrapping_sub(count & low_mask);
+        if ((count & target) != 0) ^ (ctl & EVNTDIR != 0) {
+            next = next.wrapping_add(target);
+        }
+        let period = 1_000_000_000 / self.imp.counter_hz.get();
+        if next > i64::MAX as u64 / period {
+            next = i64::MAX as u64;
+        }
+        // WFE passes this relative count to its ns-scaled timer as an
+        // absolute deadline, even when the deadline has already passed.
+        (next != 0).then_some(VmInstant::from_ticks(next))
     }
 
     /// `WaitForEvent`: wait for what `wait` names, unless the exclusive

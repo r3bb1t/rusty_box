@@ -176,7 +176,7 @@ fn copy_to_destination(
     })
 }
 
-fn copy_sparse(mut source: &File, destination: &mut File) -> io::Result<()> {
+pub(super) fn copy_sparse(mut source: &File, destination: &mut File) -> io::Result<()> {
     let metadata = source.metadata()?;
     let length = metadata.len();
     source.seek(SeekFrom::Start(0))?;

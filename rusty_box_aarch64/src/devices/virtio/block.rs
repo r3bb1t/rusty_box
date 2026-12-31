@@ -128,8 +128,52 @@ const RANGE_MAX_SECTORS: u32 = u32::MAX;
 const SEG_MAX: u32 = QUEUE_SIZE as u32 - 2;
 /// `VIRTIO_BLK_ID_BYTES`.
 const ID_BYTES: u64 = 20;
-/// QEMU's `serial` property, unset.
-const SERIAL: &[u8] = b"";
+/// The ordinary board's unset block identifier, padded as virtio requires.
+const EMPTY_SERIAL: [u8; ID_BYTES as usize] = [0; ID_BYTES as usize];
+
+/// The configured bytes returned by QEMU's `VIRTIO_BLK_T_GET_ID`.
+#[cfg(feature = "qemu-state")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BlockSerial([u8; ID_BYTES as usize]);
+
+#[cfg(feature = "qemu-state")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BlockSerialFault {
+    TooLong(rusty_box_core::snap::ByteCount),
+    EmbeddedNul,
+}
+
+#[cfg(feature = "qemu-state")]
+impl core::fmt::Display for BlockSerialFault {
+    fn fmt(&self, out: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(out, "QEMU virtio block serial: {self:?}")
+    }
+}
+
+#[cfg(feature = "qemu-state")]
+impl core::error::Error for BlockSerialFault {}
+
+#[cfg(feature = "qemu-state")]
+impl BlockSerial {
+    pub const EMPTY: Self = Self(EMPTY_SERIAL);
+
+    /// Configure an identifier of up to 20 non-NUL bytes. Short identifiers
+    /// are padded with NULs when the guest reads them.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, BlockSerialFault> {
+        let mut serial = Self::EMPTY;
+        let output = serial
+            .0
+            .get_mut(..bytes.len())
+            .ok_or(BlockSerialFault::TooLong(
+                rusty_box_core::snap::ByteCount::new(bytes.len() as u64),
+            ))?;
+        if bytes.contains(&0) {
+            return Err(BlockSerialFault::EmbeddedNul);
+        }
+        output.copy_from_slice(bytes);
+        Ok(serial)
+    }
+}
 
 /// `struct virtio_blk_outhdr`: type, priority, sector.
 const OUT_HEADER_LEN: usize = 16;
@@ -188,6 +232,8 @@ pub struct Block {
     disk: Disk,
     zero_scratch: ZeroScratch,
     cache: Cache,
+    #[cfg(feature = "qemu-state")]
+    qemu_serial: Option<BlockSerial>,
 }
 
 impl Block {
@@ -197,7 +243,15 @@ impl Block {
             disk,
             zero_scratch: ZeroScratch::new(),
             cache: Cache::WriteBack,
+            #[cfg(feature = "qemu-state")]
+            qemu_serial: None,
         }
+    }
+
+    #[cfg(feature = "qemu-state")]
+    pub(super) fn with_qemu_serial(mut self, serial: BlockSerial) -> Self {
+        self.qemu_serial = Some(serial);
+        self
     }
 
     pub fn disk(&self) -> &Disk {
@@ -326,7 +380,7 @@ impl Block {
             T_IN => self.read(vdev, chain, sector),
             T_OUT => Outcome::status(self.write(vdev, chain, sector)),
             T_FLUSH => Outcome::status(self.sync()),
-            T_GET_ID => Self::get_id(vdev, chain),
+            T_GET_ID => self.get_id(vdev, chain),
             T_DISCARD | T_WRITE_ZEROES => {
                 let range_room = chain.readable_len - OUT_HEADER_LEN as u64;
                 if range_room > RANGE_LEN as u64 {
@@ -346,9 +400,11 @@ impl Block {
 
     /// `VIRTIO_BLK_T_GET_ID`: the identifier, NUL-padded to 20 bytes (5.2.6),
     /// as much of it as the buffers before the status byte hold.
-    fn get_id(vdev: &mut Vdev<'_, '_>, chain: &Chain) -> Outcome {
-        let mut id = [0u8; ID_BYTES as usize];
-        id[..SERIAL.len()].copy_from_slice(SERIAL);
+    fn get_id(&self, vdev: &mut Vdev<'_, '_>, chain: &Chain) -> Outcome {
+        #[cfg(feature = "qemu-state")]
+        let id = self.qemu_serial.map_or(EMPTY_SERIAL, |serial| serial.0);
+        #[cfg(not(feature = "qemu-state"))]
+        let id = EMPTY_SERIAL;
         let len = (chain.writable_len - 1).min(ID_BYTES) as usize;
         // `len` leaves the status byte free, so the whole identifier fits
         // the chain that was just checked.
@@ -377,14 +433,11 @@ impl Block {
         last
     }
 
-    /// QEMU `virtio_blk_req_complete`: the device-writable bytes the request
-    /// did not write before the status zeroed, the status, then the chain
-    /// back with every device-writable byte counted, all of them now written
-    /// (2.7.8.2: "The device MUST write at least len bytes ... beginning at
-    /// the first device-writable buffer"). The status byte is then within
-    /// the used length, which a driver may not look past (2.7.8.3), and a
-    /// failed read leaves zeros, not what the buffers held. Zeroing costs
-    /// no more than the RAM the buffers cover ([`Chain::zero`]).
+    /// Return the request with its status and writable length. The ordinary
+    /// board zeroes any part of the used range left unwritten by the operation
+    /// (virtio 2.7.8.2). The QEMU profile follows `virtio_blk_req_complete`,
+    /// which returns the writable length and writes the status; the selected
+    /// request handler controls the data bytes.
     ///
     /// The request's own writes may have rewritten its descriptors, so the
     /// chain walked again can end sooner; the used length is then the
@@ -399,7 +452,13 @@ impl Block {
         outcome: Outcome,
     ) -> Result<(), QueueFault> {
         let data_len = chain.writable_len - 1;
-        let written = if outcome.data < data_len {
+        // QEMU's completion returns the whole writable length. The operation
+        // itself owns which bytes to write, such as the first 20 in GET_ID.
+        #[cfg(feature = "qemu-state")]
+        let zero_remainder = self.qemu_serial.is_none();
+        #[cfg(not(feature = "qemu-state"))]
+        let zero_remainder = true;
+        let written = if zero_remainder && outcome.data < data_len {
             let rest = data_len - outcome.data;
             let zeroed = chain.zero(vdev.ram, outcome.data, rest, &mut self.zero_scratch)?;
             if zeroed == rest {

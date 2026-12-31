@@ -630,6 +630,36 @@ impl Default for GicV2 {
 }
 
 impl GicV2 {
+    #[cfg(feature = "qemu-state")]
+    pub(crate) fn physical_checkpoint(&self) -> PhysicalGicState {
+        PhysicalGicState {
+            priority_bits: self.shape.priority_bits,
+            dist_ctlr: self.dist_ctlr,
+            cpu_ctlr: self.cpu_ctlr,
+            sgi_sources: core::array::from_fn(|id| u8::from(self.pending.get(id))),
+            pmr: self.pmr,
+            running_priority: self.running_priority,
+            current_pending: self.current_pending as u16,
+            bpr: self.bpr,
+            abpr: self.abpr,
+            apr: self.apr,
+            nsapr: self.nsapr,
+        }
+    }
+
+    #[cfg(feature = "qemu-state")]
+    pub(crate) fn physical_interrupt(&self, id: usize) -> PhysicalInterruptState {
+        PhysicalInterruptState {
+            enabled: self.enabled.get(id),
+            pending: self.pending.get(id),
+            active: self.active.get(id),
+            level: self.level.get(id),
+            group1: self.group1.get(id),
+            edge: self.edge.get(id),
+            priority: self.priority[id],
+        }
+    }
+
     /// A GIC out of reset with `extensions`, of the GIC-400's shape.
     pub fn with_extensions(extensions: GicExtensions) -> Self {
         Self::out_of_reset(extensions, GicShape::DEFAULT, GicNames::NONE, None)

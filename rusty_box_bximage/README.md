@@ -228,6 +228,23 @@ machine state through an exclusive machine borrow. Reopen by checkpoint
 ID and disk identities with `open_runtime_checkpoint`, and attach the
 private disk forks before restoring the saved native state.
 
+For QEMU 11.2.0 Arm `virt-11.2`, the Arm crate's `qemu-state`
+feature supports a native continuation path for the one-CPU Cortex-A57
+TCG profile with GICv2 and a single virtio-mmio block device. Preserve the
+source internal snapshot using `CheckpointStore::publish` with
+`CheckpointState::Snapshot`. Supply the original firmware catalog, flash
+access modes and block configuration to `resume_hosted_arm_checkpoint`.
+The source must use `-icount shift=0,sleep=off` and `-rtc clock=vm` with
+virtualization and secure state disabled.
+
+After running the guest, publish the resumed machine with
+`CheckpointStore::publish_runtime`. The new internal snapshot carries the
+live QEMU stream. Use `HostedCheckpoint::export_qcow2_member` to make an
+independent writable copy, and load its internal snapshot in QEMU using
+the same VM configuration. The Workstation `--disk-snapshot` option opens
+a saved disk view. The whole-machine path is available through the
+checkpoint APIs.
+
 Run the suite against the pinned QEMU 11.2.0 build with
 `cargo test --release -p rusty_box_bximage --features qemu-interop`.
 Put the image tools and x86_64 and AArch64 system emulators on `PATH`.

@@ -9,7 +9,7 @@ use rusty_box_core::snap::{ItemCount, ItemLimit, SnapError, SnapRead, SnapWrite,
 use rusty_box_core::{ClockHz, VmClock, VmInstant};
 
 use super::platform::ArmExecutionState;
-use crate::cpu::{Cpu, CpuConfig, CpuModel, NoEl2, Reg};
+use crate::cpu::{Activity, Cpu, CpuConfig, CpuModel, GicCpuInterface, NoEl2, Reg};
 use crate::{CounterRate, El, Pstate, SysReg};
 
 const CPU: &[u8] = b"cpu";
@@ -25,12 +25,15 @@ const REG_LIMIT: usize = 512;
 const FPSCR_STATUS: u32 = 0xF800_009F;
 const FPSCR_CONTROL: u32 = 0x07FF_9F00;
 const FIXED_ICOUNT_RATE: u64 = 1_000_000_000;
+const CORTEX_A57_COUNTER_HZ: u64 = 62_500_000;
+const CORTEX_A57_CPREG_COUNT: usize = 274;
 const QEMU_IRQ: u32 = 0x0002;
 const QEMU_FIQ: u32 = 0x0010;
 const QEMU_EXIT_TB: u32 = 0x0004;
 // QEMU migrates PAR_EL1 through its nonsecure AArch32 CP15 64-bit alias.
 const NONSECURE_AARCH32_PAR: KvmRegisterId = KvmRegisterId(0x4030_0000_200F_0380);
 const EL1_SYSTEM_REGISTERS: &[SysReg] = &[
+    SysReg::CSSELR_EL1,
     SysReg::SCTLR_EL1,
     SysReg::ACTLR_EL1,
     SysReg::CPACR_EL1,
@@ -53,6 +56,91 @@ const EL1_SYSTEM_REGISTERS: &[SysReg] = &[
     SysReg::CNTV_CVAL_EL0,
     SysReg::CNTP_CTL_EL0,
     SysReg::CNTV_CTL_EL0,
+];
+
+// Some QEMU CP15 entries migrate even though their storage is shared with
+// an AArch64 register. Emit the corresponding 32-bit slice for each one.
+const NONSECURE_CP15_ALIASES: &[(SysReg, u16, u32)] = &[
+    (SysReg::CPACR_EL1, 0x0802, 0),
+    (SysReg::FAR_EL1, 0x3000, 0),
+    (SysReg::FAR_EL1, 0x3002, 32),
+    (SysReg::MAIR_EL1, 0x5100, 0),
+    (SysReg::MAIR_EL1, 0x5101, 32),
+    (SysReg::CONTEXTIDR_EL1, 0x6801, 0),
+    (SysReg::TPIDR_EL0, 0x6802, 0),
+    (SysReg::TPIDRRO_EL0, 0x6803, 0),
+    (SysReg::TPIDR_EL1, 0x6804, 0),
+    (SysReg::CNTKCTL_EL1, 0x7080, 0),
+];
+
+// Nonzero QEMU reset values outside the live projection, captured with
+// QEMU 11.2 TCG, virt-11.2, Cortex-A57, GICv2, EL2 and EL3 disabled.
+// This table includes model identity and inactive debug and PMU controls.
+// The remaining non-projected coprocessor entries are zero at reset.
+const CORTEX_A57_RESET_CPREGS: &[(u64, u64)] = &[
+    (0x4020_0000_200E_0000, 0x3516_D000),
+    (0x4020_0000_200E_0884, 0xA),
+    (0x4020_0000_200E_3801, 0x2),
+    (0x4020_0000_200E_3802, 0x0111_0F13),
+    (0x4020_0000_200F_0001, 0x8444_C004),
+    (0x4020_0000_200F_0009, 0x0A20_0023),
+    (0x4020_0000_200F_0080, 0x131),
+    (0x4020_0000_200F_0082, 0x0300_0006),
+    (0x4020_0000_200F_0084, 0x1010_1105),
+    (0x4020_0000_200F_0085, 0x4000_0000),
+    (0x4020_0000_200F_0086, 0x0126_0000),
+    (0x4020_0000_200F_0087, 0x0210_2211),
+    (0x4020_0000_200F_0100, 0x0210_1110),
+    (0x4020_0000_200F_0101, 0x1311_2111),
+    (0x4020_0000_200F_0102, 0x2123_2042),
+    (0x4020_0000_200F_0103, 0x0111_2131),
+    (0x4020_0000_200F_0104, 0x0001_1142),
+    (0x4020_0000_200F_0105, 0x0001_1121),
+    (0x4020_0000_200F_0882, 0xC00),
+    (0x4020_0000_200F_4E06, 0x0002_0101),
+    (0x4020_0000_200F_6002, 0x1),
+    (0x4020_0000_200F_7988, 0x0800_0000),
+    (0x6030_0000_0013_808C, 0xA),
+    (0x6030_0000_0013_C008, 0x131),
+    (0x6030_0000_0013_C00A, 0x0300_0006),
+    (0x6030_0000_0013_C00C, 0x1010_1105),
+    (0x6030_0000_0013_C00D, 0x4000_0000),
+    (0x6030_0000_0013_C00E, 0x0126_0000),
+    (0x6030_0000_0013_C00F, 0x0210_2211),
+    (0x6030_0000_0013_C010, 0x0210_1110),
+    (0x6030_0000_0013_C011, 0x1311_2111),
+    (0x6030_0000_0013_C012, 0x2123_2042),
+    (0x6030_0000_0013_C013, 0x0111_2131),
+    (0x6030_0000_0013_C014, 0x0001_1142),
+    (0x6030_0000_0013_C015, 0x0001_1121),
+    (0x6030_0000_0013_C018, 0x1011_0222),
+    (0x6030_0000_0013_C019, 0x1211_1111),
+    (0x6030_0000_0013_C01A, 0x43),
+    (0x6030_0000_0013_C028, 0x1030_5106),
+    (0x6030_0000_0013_C038, 0x1124),
+    (0x6030_0000_0013_C602, 0x1),
+    (0x6030_0000_0013_C801, 0x0A20_0023),
+    (0x6030_0000_0013_CF98, 0x0800_0000),
+    (0x6030_0000_0013_D801, 0x8444_C004),
+    (0x6030_0000_0013_DCE0, 0x4101_3000),
+    (0x6030_0000_0013_DCE6, 0x0002_0101),
+];
+const CORTEX_A57_AARCH32_VFP: [u32; 15] = [
+    0x4103_4070,
+    0,
+    0,
+    0,
+    0x43,
+    0x1211_1111,
+    0x1011_0222,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
 ];
 
 type CpuResult<T, E> = Result<T, SnapError<ArmCpuFault, E>>;
@@ -99,6 +187,15 @@ pub enum ArmCpuFault {
     UnavailableEl2Bank,
     UnavailableRegister(SysReg),
     MissingSystemRegister(SysReg),
+    MissingCoprocessorRegister(KvmRegisterId),
+    UnsupportedCoprocessorState(KvmRegisterId),
+    InconsistentCoprocessorAlias(KvmRegisterId),
+    UnsupportedCpuModel,
+    UnsupportedCpuTemplate,
+    UnsupportedDebugState,
+    UnsupportedPmuState,
+    UnsupportedImplementationState,
+    ResetVectorMismatch,
     ClockRate {
         found: ClockHz,
     },
@@ -107,6 +204,9 @@ pub enum ArmCpuFault {
     },
     CounterRate {
         found: CounterRate,
+    },
+    HardwareCounterRate {
+        found: ClockHz,
     },
     PoweredOff,
     Halted,
@@ -432,6 +532,15 @@ impl ArmCpuSection {
             u64::from(self.vfp.fpscr & FPSCR_CONTROL),
             u64::from(self.vfp.fpscr & FPSCR_STATUS),
         ));
+        if self
+            .system_register(SysReg::FPCR)
+            .is_some_and(|value| value != fpcr)
+            || self
+                .system_register(SysReg::FPSR)
+                .is_some_and(|value| value != fpsr)
+        {
+            return Err(ArmCpuFault::ConflictingFpState);
+        }
         // aarch64_banked_spsr_index uses the SVC and HYP slots for EL1/2.
         Ok(ArmCpuRegisters {
             x,
@@ -470,8 +579,51 @@ impl ArmCpuSection {
     }
 
     fn coprocessor_register(&self, id: KvmRegisterId) -> Option<u64> {
-        let index = self.cpreg_ids[..self.cpreg_count].binary_search(&id).ok()?;
-        Some(self.cpreg_values[index])
+        self.coprocessor_index(id)
+            .map(|index| self.cpreg_values[index])
+    }
+
+    fn coprocessor_index(&self, id: KvmRegisterId) -> Option<usize> {
+        self.cpreg_ids[..self.cpreg_count].binary_search(&id).ok()
+    }
+
+    /// Activate a complete CPU checkpoint only when every other field can
+    /// retain the pinned destination's reset value.
+    pub(super) fn project_cortex_a57_el1_strict(
+        &self,
+        execution: ArmExecutionState,
+        clock: VmClock,
+        counter: CounterRate,
+    ) -> Result<Cpu<NoEl2>, ArmCpuFault> {
+        if counter.hz().get() != CORTEX_A57_COUNTER_HZ {
+            return Err(ArmCpuFault::HardwareCounterRate {
+                found: counter.hz(),
+            });
+        }
+        self.check_cortex_a57_template()?;
+        for &(register, encoding, shift) in NONSECURE_CP15_ALIASES {
+            let id = nonsecure_cp15_id(encoding);
+            let source = self
+                .system_register(register)
+                .ok_or(ArmCpuFault::MissingSystemRegister(register))?;
+            let alias = self
+                .coprocessor_register(id)
+                .ok_or(ArmCpuFault::MissingCoprocessorRegister(id))?;
+            if alias != u64::from((source >> shift) as u32) {
+                return Err(ArmCpuFault::InconsistentCoprocessorAlias(id));
+            }
+        }
+        for register in [SysReg::CNTP_CTL_EL0, SysReg::CNTV_CTL_EL0] {
+            if self
+                .system_register(register)
+                .is_some_and(|value| value & !7 != 0)
+            {
+                return Err(ArmCpuFault::UnavailableRegister(register));
+            }
+        }
+        let mut cpu = self.project_cortex_a57_el1(execution, clock, counter)?;
+        cpu.use_qemu_11_2_event_stream();
+        Ok(cpu)
     }
 
     /// Project the AArch64 register file, EL1 translation and exception
@@ -487,14 +639,7 @@ impl ArmCpuSection {
         clock: VmClock,
         counter: CounterRate,
     ) -> Result<Cpu<NoEl2>, ArmCpuFault> {
-        if clock.rate().get() != FIXED_ICOUNT_RATE {
-            return Err(ArmCpuFault::ClockRate {
-                found: clock.rate(),
-            });
-        }
-        if i64::try_from(clock.now().ticks()).is_err() {
-            return Err(ArmCpuFault::ClockRange { found: clock.now() });
-        }
+        check_clock(clock)?;
         if FIXED_ICOUNT_RATE % counter.hz().get() != 0 {
             return Err(ArmCpuFault::CounterRate { found: counter });
         }
@@ -549,10 +694,13 @@ impl ArmCpuSection {
                 SysReg::CNTP_CTL_EL0 | SysReg::CNTV_CTL_EL0 => 3,
                 _ => u64::MAX,
             };
-            let restored = cpu
-                .sysreg(register)
-                .map_err(|_| ArmCpuFault::UnavailableRegister(register))?;
-            if restored & mask != value & mask {
+            let stored = if register == SysReg::CSSELR_EL1 {
+                cpu.sys.csselr_el1
+            } else {
+                cpu.sysreg(register)
+                    .map_err(|_| ArmCpuFault::UnavailableRegister(register))?
+            };
+            if stored & mask != value & mask {
                 return Err(ArmCpuFault::UnavailableRegister(register));
             }
         }
@@ -562,6 +710,186 @@ impl ArmCpuSection {
             self.irq_line_state & QEMU_FIQ != 0,
         );
         Ok(cpu)
+    }
+
+    fn check_cortex_a57_template(&self) -> Result<(), ArmCpuFault> {
+        if self.cpreg_count != CORTEX_A57_CPREG_COUNT
+            || self.aarch32_regs != [0; 16]
+            || self.aarch32_spsr != 0
+            || self.banked_spsr[0] != 0
+            || self.banked_spsr[2..].iter().any(|&value| value != 0)
+            || self.banked_r13 != [0; 8]
+            || self.banked_r14 != [0; 8]
+            || self.user_regs != [0; 5]
+            || self.fiq_regs != [0; 5]
+            || self.elr_el[0] != 0
+            || self.elr_el[2..] != [0; 2]
+            || self.sp_el[2..] != [0; 2]
+            || self.vfp.aarch32_regs != CORTEX_A57_AARCH32_VFP
+            || self.timer_deadlines().wait_ns.is_some()
+        {
+            return Err(ArmCpuFault::UnsupportedCpuTemplate);
+        }
+        for register in [SysReg::ACTLR_EL1, SysReg::AMAIR_EL1] {
+            if self.system_register(register) != Some(0) {
+                return Err(ArmCpuFault::UnavailableRegister(register));
+            }
+        }
+        for register in EL1_SYSTEM_REGISTERS
+            .iter()
+            .copied()
+            .chain([SysReg::FPCR, SysReg::FPSR])
+        {
+            if self
+                .coprocessor_index(projected_register_id(register))
+                .is_none()
+            {
+                return Err(ArmCpuFault::MissingSystemRegister(register));
+            }
+        }
+        for &(id, _) in CORTEX_A57_RESET_CPREGS {
+            if self.coprocessor_index(KvmRegisterId(id)).is_none() {
+                return Err(ArmCpuFault::MissingCoprocessorRegister(KvmRegisterId(id)));
+            }
+        }
+        for (id, value) in self.coprocessor_registers() {
+            let live = EL1_SYSTEM_REGISTERS
+                .iter()
+                .copied()
+                .chain([SysReg::FPCR, SysReg::FPSR])
+                .any(|register| projected_register_id(register) == id)
+                || NONSECURE_CP15_ALIASES
+                    .iter()
+                    .any(|&(_, encoding, _)| nonsecure_cp15_id(encoding) == id);
+            if live {
+                continue;
+            }
+            let expected = CORTEX_A57_RESET_CPREGS
+                .binary_search_by_key(&id.wire(), |&(id, _)| id)
+                .map_or(0, |index| CORTEX_A57_RESET_CPREGS[index].1);
+            if value != expected {
+                return Err(ArmCpuFault::UnsupportedCoprocessorState(id));
+            }
+        }
+        Ok(())
+    }
+
+    /// Replace the projected register file with the live state of a running
+    /// Cortex-A57 from the pinned QEMU `virt-11.2` TCG/GICv2 profile. Returns
+    /// the companion `cpu_common` state for the same instruction boundary.
+    /// The caller samples the GIC outputs into `cpu` before this operation.
+    /// The CPU section supplies the destination's coprocessor table and reset
+    /// metadata. Debug, PMU and other unprojected registers must remain at
+    /// reset. The original section stays intact if capture is refused.
+    pub fn update_from_cortex_a57_el1(
+        &mut self,
+        cpu: &Cpu<NoEl2>,
+    ) -> Result<ArmExecutionState, ArmCpuFault> {
+        check_clock(cpu.clock())?;
+        if cpu.imp.counter_hz.get() != CORTEX_A57_COUNTER_HZ {
+            return Err(ArmCpuFault::HardwareCounterRate {
+                found: cpu.imp.counter_hz,
+            });
+        }
+        if cpu.imp.midr != CpuModel::CortexA57.implementation().midr
+            || cpu.imp.gic != GicCpuInterface::Absent
+        {
+            return Err(ArmCpuFault::UnsupportedCpuModel);
+        }
+        if cpu.activity() != Activity::Running {
+            return Err(ArmCpuFault::Halted);
+        }
+        if cpu.monitor.armed {
+            return Err(ArmCpuFault::ActiveExclusiveMonitor);
+        }
+        cpu.check_qemu_unprojected_state()?;
+        self.check_cortex_a57_template()?;
+        if self.system_register(SysReg::RVBAR_EL1) != Some(cpu.sys.rvbar) {
+            return Err(ArmCpuFault::ResetVectorMismatch);
+        }
+
+        let mut values = self.cpreg_values;
+        let mut replace = |id, value| {
+            let index = self
+                .coprocessor_index(id)
+                .ok_or(ArmCpuFault::MissingCoprocessorRegister(id))?;
+            values[index] = value;
+            Ok(())
+        };
+        let read = |register| {
+            if register == SysReg::CSSELR_EL1 {
+                return Ok(cpu.sys.csselr_el1);
+            }
+            cpu.sysreg(register)
+                .map_err(|_| ArmCpuFault::UnavailableRegister(register))
+        };
+        let period = FIXED_ICOUNT_RATE / CORTEX_A57_COUNTER_HZ;
+        let mut timer_deadlines = [u64::MAX; 2];
+        for &register in EL1_SYSTEM_REGISTERS {
+            let mut value = read(register)?;
+            match register {
+                SysReg::CNTP_CTL_EL0 | SysReg::CNTV_CTL_EL0 => {
+                    let (index, compare) = if register == SysReg::CNTP_CTL_EL0 {
+                        (0, SysReg::CNTP_CVAL_EL0)
+                    } else {
+                        (1, SysReg::CNTV_CVAL_EL0)
+                    };
+                    let (deadline, expired) =
+                        timer_schedule(value, read(compare)?, cpu.now(), period);
+                    timer_deadlines[index] = deadline.map_or(u64::MAX, |ns| ns as u64);
+                    value = (value & 3) | if expired { 4 } else { 0 };
+                }
+                SysReg::ACTLR_EL1 | SysReg::AMAIR_EL1 => {
+                    if value != 0 {
+                        return Err(ArmCpuFault::UnavailableRegister(register));
+                    }
+                }
+                _ => {}
+            }
+            replace(projected_register_id(register), value)?;
+        }
+        for &(register, encoding, shift) in NONSECURE_CP15_ALIASES {
+            let id = nonsecure_cp15_id(encoding);
+            replace(id, u64::from((read(register)? >> shift) as u32))?;
+        }
+        let (fpcr, fpsr) = (cpu.reg(Reg::Fpcr), cpu.reg(Reg::Fpsr));
+        // QEMU restores the coprocessor list after it reads `cpu/vfp`.
+        replace(KvmRegisterId::of_sysreg(SysReg::FPCR), fpcr)?;
+        replace(KvmRegisterId::of_sysreg(SysReg::FPSR), fpsr)?;
+
+        let split_fp =
+            fpcr & !u64::from(FPSCR_CONTROL) != 0 || fpsr & !u64::from(FPSCR_STATUS) != 0;
+        let irq_line_state =
+            if cpu.irq_line { QEMU_IRQ } else { 0 } | if cpu.fiq_line { QEMU_FIQ } else { 0 };
+        self.x[..31].copy_from_slice(&cpu.x);
+        self.x[31] = cpu.sp();
+        self.pc = cpu.pc();
+        self.cpsr = cpu.pstate().to_spsr() as u32;
+        self.pstate64 = None;
+        self.sp_el[..2].copy_from_slice(&[cpu.sp_el0, cpu.sp_el1]);
+        self.elr_el[1] = cpu.sys.elr_el1;
+        self.banked_spsr[1] = cpu.sys.spsr_el1;
+        self.cpreg_values = values;
+        self.exclusive_addr = u64::MAX;
+        self.exclusive_value = 0;
+        self.exclusive_high = 0;
+        self.syndrome = 0;
+        self.syndrome64 = None;
+        self.fault_status = 0;
+        self.fault_address = 0;
+        [self.physical_timer, self.virtual_timer] = timer_deadlines;
+        self.powered_off = false;
+        self.vfp.v = cpu.v;
+        self.vfp.fpscr = if split_fp { 0 } else { (fpcr | fpsr) as u32 };
+        self.vfp.fpcr_fpsr = split_fp.then_some((fpcr, fpsr));
+        self.irq_line_state = irq_line_state;
+        self.event = cpu.event_register().then_some(true);
+        Ok(ArmExecutionState {
+            halted: 0,
+            interrupt_request: irq_line_state,
+            exception_index: None,
+            crash_occurred: None,
+        })
     }
 
     fn check_timer_schedule(
@@ -588,15 +916,7 @@ impl ArmCpuSection {
         let compare_value = self
             .system_register(compare)
             .ok_or(ArmCpuFault::MissingSystemRegister(compare))?;
-        let enabled = control_word & 1 != 0;
-        let expired = enabled && now.ticks() / period_ns >= compare_value;
-        let deadline = if !enabled {
-            None
-        } else if expired {
-            Some(i64::MAX)
-        } else {
-            Some(i64::try_from(compare_value.saturating_mul(period_ns)).unwrap_or(i64::MAX))
-        };
+        let (deadline, expired) = timer_schedule(control_word, compare_value, now, period_ns);
         if timer(saved_deadline) != deadline || (control_word & 4 != 0) != expired {
             return Err(ArmCpuFault::TimerSchedule { timer: kind });
         }
@@ -676,6 +996,48 @@ impl ArmCpuSection {
         }
         Ok(())
     }
+}
+
+fn check_clock(clock: VmClock) -> Result<(), ArmCpuFault> {
+    if clock.rate().get() != FIXED_ICOUNT_RATE {
+        return Err(ArmCpuFault::ClockRate {
+            found: clock.rate(),
+        });
+    }
+    if i64::try_from(clock.now().ticks()).is_err() {
+        return Err(ArmCpuFault::ClockRange { found: clock.now() });
+    }
+    Ok(())
+}
+
+fn projected_register_id(register: SysReg) -> KvmRegisterId {
+    if register == SysReg::PAR_EL1 {
+        NONSECURE_AARCH32_PAR
+    } else {
+        KvmRegisterId::of_sysreg(register)
+    }
+}
+
+fn nonsecure_cp15_id(encoding: u16) -> KvmRegisterId {
+    KvmRegisterId(0x4020_0000_200F_0000 | u64::from(encoding))
+}
+
+fn timer_schedule(
+    control: u64,
+    compare: u64,
+    now: VmInstant,
+    period_ns: u64,
+) -> (Option<i64>, bool) {
+    let enabled = control & 1 != 0;
+    let expired = enabled && now.ticks() / period_ns >= compare;
+    let deadline = if !enabled {
+        None
+    } else if expired {
+        Some(i64::MAX)
+    } else {
+        Some(i64::try_from(compare.saturating_mul(period_ns)).unwrap_or(i64::MAX))
+    };
+    (deadline, expired)
 }
 
 impl Vfp {
@@ -795,4 +1157,140 @@ fn write_doublewords<W: SnapWrite>(dest: &mut W, values: &[u64]) -> StreamResult
         write_doubleword(dest, value)?;
     }
     Ok(())
+}
+
+#[cfg(all(test, feature = "std"))]
+mod tests {
+    use std::vec::Vec;
+
+    use rusty_box_core::snap::qemu::{MigrationInstanceId, MigrationSectionId, SectionFooters};
+
+    use super::*;
+
+    #[test]
+    fn exports_live_registers_and_timer_state_into_qemu_11_2_cpu_body() {
+        let bytes: Vec<_> = include_str!("../../tests/qemu_arm_anchor.hex")
+            .split_ascii_whitespace()
+            .map(|byte| u8::from_str_radix(byte, 16).unwrap())
+            .collect();
+        let section = DeviceSection::new(
+            MigrationSectionId::from_wire(6),
+            CPU,
+            MigrationInstanceId::from_wire(0),
+            MigrationSectionVersion::from_wire(CPU_VERSION),
+        )
+        .unwrap();
+        let mut state = ArmCpuSection::read(&section, &mut SectionReader::new(&bytes[..])).unwrap();
+        let counter = CounterRate::new(CORTEX_A57_COUNTER_HZ).unwrap();
+        let mut cpu = state
+            .project_cortex_a57_el1_strict(
+                ArmExecutionState {
+                    halted: 0,
+                    interrupt_request: 0,
+                    exception_index: None,
+                    crash_occurred: None,
+                },
+                VmClock::new(
+                    VmInstant::from_ticks(1024),
+                    ClockHz::new(FIXED_ICOUNT_RATE).unwrap(),
+                ),
+                counter,
+            )
+            .unwrap();
+        cpu.set_reg(Reg::X0, 0x5678);
+        cpu.set_reg(Reg::SpEl0, 0x5000);
+        cpu.set_reg(Reg::SpEl1, 0x6000);
+        cpu.set_reg(Reg::Pc, 0x80);
+        cpu.set_reg(Reg::Nzcv, 0x8000_0000);
+        cpu.set_reg(Reg::Fpcr, 0x0040_0000);
+        cpu.set_reg(Reg::Fpsr, 1);
+        cpu.write_v(4, 0x0123_4567_89AB_CDEF_FEDC_BA98_7654_3210);
+        for (reg, value) in [
+            (SysReg::ELR_EL1, 0x540),
+            (SysReg::SPSR_EL1, 4),
+            (SysReg::CPACR_EL1, 1 << 20),
+            (SysReg::PAR_EL1, 0xBEEF),
+            (SysReg::FAR_EL1, 0x8765_4321_ABC0_1234),
+            (SysReg::MAIR_EL1, 0xFF00_AA00_DD00_EE00),
+            (SysReg::TPIDR_EL1, 0x1234_BEEF_800D_0001),
+            (SysReg::CNTP_CVAL_EL0, 67),
+            (SysReg::CNTP_CTL_EL0, 3),
+            (SysReg::CNTV_CVAL_EL0, 75),
+            (SysReg::CNTV_CTL_EL0, 1),
+        ] {
+            cpu.host_sysreg_write(reg, value).unwrap();
+        }
+        cpu.wait_until(VmInstant::from_ticks(1105));
+        cpu.set_interrupt_lines(true, true);
+        cpu.restore_event_register(true);
+
+        let execution = state.update_from_cortex_a57_el1(&cpu).unwrap();
+        let mut written = Vec::new();
+        state.write(&mut written).unwrap();
+        SectionFooters::Present
+            .write(&mut written, section.id())
+            .unwrap();
+        let mut reader = SectionReader::new(written.as_slice());
+        let mut written = ArmCpuSection::read(&section, &mut reader).unwrap();
+        SectionFooters::Present
+            .read(&mut reader, section.id())
+            .unwrap();
+        let regs = written.registers().unwrap();
+        assert_eq!(
+            (regs.pc, regs.x[0], regs.pstate.nzcv()),
+            (0x80, 0x5678, 0x8000_0000)
+        );
+        assert_eq!(regs.sp_el, [0x5000, 0x6000, 0]);
+        assert_eq!((regs.elr_el1, regs.spsr_el1), (0x540, 4));
+        assert_eq!(regs.v[4], cpu.vreg(4));
+        assert_eq!((regs.fpcr, regs.fpsr), (0x0040_0000, 1));
+        assert_eq!(written.system_register(SysReg::PAR_EL1), Some(0xBEEF));
+        for (id, value) in [
+            (0x4020_0000_200F_0802, 1 << 20),
+            (0x4020_0000_200F_3000, 0xABC0_1234),
+            (0x4020_0000_200F_3002, 0x8765_4321),
+            (0x4020_0000_200F_5100, 0xDD00_EE00),
+            (0x4020_0000_200F_5101, 0xFF00_AA00),
+            (0x4020_0000_200F_6804, 0x800D_0001),
+        ] {
+            assert_eq!(written.coprocessor_register(KvmRegisterId(id)), Some(value));
+        }
+        assert_eq!(written.system_register(SysReg::CNTP_CTL_EL0), Some(7));
+        assert_eq!(written.system_register(SysReg::CNTV_CTL_EL0), Some(1));
+        assert_eq!(written.timer_deadlines().physical_ns, Some(i64::MAX));
+        assert_eq!(written.timer_deadlines().virtual_ns, Some(1200));
+        assert_eq!(written.irq_line_state(), QEMU_IRQ | QEMU_FIQ);
+        assert_eq!(execution.interrupt_request, written.irq_line_state());
+        assert!(written.event_register());
+        let restored = written
+            .project_cortex_a57_el1_strict(execution, cpu.clock(), counter)
+            .unwrap();
+        assert_eq!(restored.state(), cpu.state());
+
+        let pmcr = KvmRegisterId::of_sysreg(SysReg::PMCR_EL0);
+        let pmcr_index = written.coprocessor_index(pmcr).unwrap();
+        written.cpreg_values[pmcr_index] |= 1;
+        assert!(matches!(
+            written.project_cortex_a57_el1_strict(execution, cpu.clock(), counter),
+            Err(ArmCpuFault::UnsupportedCoprocessorState(id)) if id == pmcr
+        ));
+        assert!(
+            written
+                .project_cortex_a57_el1(execution, cpu.clock(), counter)
+                .is_ok()
+        );
+
+        cpu.monitor.armed = true;
+        assert!(matches!(
+            state.update_from_cortex_a57_el1(&cpu),
+            Err(ArmCpuFault::ActiveExclusiveMonitor)
+        ));
+        cpu.monitor.armed = false;
+        cpu.host_sysreg_write(SysReg::PMCNTENSET_EL0, 1).unwrap();
+        assert!(matches!(
+            state.update_from_cortex_a57_el1(&cpu),
+            Err(ArmCpuFault::UnsupportedPmuState)
+        ));
+        assert_eq!(state.registers().unwrap(), regs);
+    }
 }

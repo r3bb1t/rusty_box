@@ -11,6 +11,7 @@ use rusty_box_core::snap::qemu::{
 use rusty_box_core::snap::{SnapError, SnapRead, SnapWrite};
 
 use crate::bus::{AccessWidth, BusFault, PhysAddr, RegOffset, read_by_words, write_by_words};
+pub use crate::devices::virtio::block::{BlockSerial, BlockSerialFault};
 use crate::devices::virtio::queue::DrainedSplitQueue;
 pub use crate::devices::virtio::queue::{GuestRam, SplitQueueRestoreFault};
 use crate::devices::virtio::{BlockTransportRestore, Transport};
@@ -58,6 +59,7 @@ pub enum ArmVirtioBlockFault {
     FeatureState(u64),
     HostFeatures(BlockFeatures),
     DiskShape,
+    DiskGeometry(BlockGeometry),
     QueueState(SplitQueueRestoreFault),
 }
 
@@ -126,6 +128,7 @@ pub struct BlockProfile {
     pub queue_capacity: QueueCapacity,
     pub disk_capacity: GuestCapacity,
     pub geometry: BlockGeometry,
+    pub serial: BlockSerial,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -388,6 +391,10 @@ impl ArmVirtioBlockSection {
         {
             return Err(ArmVirtioBlockFault::DiskShape);
         }
+        let geometry = profile.geometry;
+        if geometry.cylinders == 0 || geometry.heads == 0 || geometry.sectors_per_track == 0 {
+            return Err(ArmVirtioBlockFault::DiskGeometry(geometry));
+        }
         let transport = Transport::restore_drained_block(
             disk,
             guest_ram,
@@ -414,11 +421,13 @@ impl ArmVirtioBlockSection {
                 status: self.status,
                 isr: self.interrupt_status,
             },
+            profile.serial,
         )
         .map_err(ArmVirtioBlockFault::QueueState)?;
         Ok(QemuVirtioBlock {
             transport,
-            geometry: profile.geometry,
+            geometry,
+            config: self.config,
         })
     }
 
@@ -467,9 +476,63 @@ impl ArmVirtioBlockSection {
 pub struct QemuVirtioBlock {
     transport: Transport,
     geometry: BlockGeometry,
+    config: [u8; CONFIG_BYTES],
 }
 
 impl QemuVirtioBlock {
+    pub(super) fn disk_mut(&mut self) -> Option<&mut Disk> {
+        self.transport.block_disk_mut()
+    }
+
+    pub(super) fn reset(&mut self) {
+        self.transport.reset();
+    }
+
+    pub(super) fn capture(
+        &self,
+        memory: &[u8],
+    ) -> Result<ArmVirtioBlockSection, ArmVirtioBlockFault> {
+        let state = self
+            .transport
+            .capture_drained_block(memory)
+            .map_err(ArmVirtioBlockFault::QueueState)?;
+        let status = state.status;
+        let started = status & 4 != 0;
+        if status & !0x0F != 0 || (started && status != 0x0F) {
+            return Err(ArmVirtioBlockFault::DriverStatus(status));
+        }
+        let queue_select = u16::try_from(state.queue_sel)
+            .map_err(|_| ArmVirtioBlockFault::QueueSelect(u16::MAX))?;
+        let ring = state.ring;
+        Ok(ArmVirtioBlockSection {
+            host_features_select: state.host_features_sel,
+            guest_features_select: state.guest_features_sel,
+            driver_features: state.latched_features,
+            negotiated_features: state.guest_features,
+            status,
+            interrupt_status: state.isr,
+            queue_select,
+            config_len: PROFILE_CONFIG_BYTES,
+            config: self.config,
+            ring_alignment: 4096,
+            ring: SavedSplitQueue {
+                capacity: QueueCapacity::from_device(ring.entries),
+                descriptor_address: PhysAddr::new(ring.desc),
+                available_address: PhysAddr::new(ring.avail),
+                used_address: PhysAddr::new(ring.used),
+                last_available: AvailableRingIndex(ring.last_avail_idx),
+            },
+            latch: MmioQueue {
+                entries: state.latched_entries,
+                ready: state.queue_ready,
+                descriptor_address: state.latched_desc,
+                available_address: state.latched_avail,
+                used_address: state.latched_used,
+            },
+            started,
+        })
+    }
+
     pub fn irq(&self) -> bool {
         self.transport.irq()
     }
@@ -482,10 +545,13 @@ impl QemuVirtioBlock {
                 .read(offset, width, VirtioVendorId::from_ascii(*b"QEMU")));
         }
         let bytes = width.bytes().min(4) as usize;
+        if (offset.get() - CONFIG_START) as usize + bytes > PROFILE_CONFIG_BYTES {
+            return Ok(width.value_mask());
+        }
         // QEMU virtio_blk_update_config fills the configuration cache from
         // the live block backend on every guest configuration read.
-        let mut config = [0; PROFILE_CONFIG_BYTES];
-        self.transport.read_device_config(&mut config);
+        let config = &mut self.config[..PROFILE_CONFIG_BYTES];
+        self.transport.read_device_config(config);
         config[16..18].copy_from_slice(&self.geometry.cylinders.to_le_bytes());
         config[18] = self.geometry.heads;
         config[19] = self.geometry.sectors_per_track;
@@ -531,6 +597,16 @@ impl QemuVirtioBlock {
                         .write(guest_ram, offset, register_width, value);
                 },
             );
+        } else {
+            // Modern MMIO updates the saved config cache even when no
+            // writable configuration field was negotiated.
+            let bytes = width.bytes().min(4) as usize;
+            write_by_words(offset, width, value, |offset, value| {
+                let at = (offset.get() - CONFIG_START) as usize;
+                if let Some(field) = self.config[..PROFILE_CONFIG_BYTES].get_mut(at..at + bytes) {
+                    field.copy_from_slice(&value.to_le_bytes()[..bytes]);
+                }
+            });
         }
         Ok(())
     }

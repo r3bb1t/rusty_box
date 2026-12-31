@@ -358,6 +358,33 @@ fn get_id_gives_qemus_empty_serial_padded() {
     assert_eq!(d.mem(id, 32), [0; 32]);
 }
 
+#[cfg(feature = "qemu-state")]
+#[test]
+fn qemu_get_id_uses_configured_serial_and_preserves_surplus_bytes() {
+    use super::{BlockSerial, BlockSerialFault};
+
+    let serial = BlockSerial::from_bytes(b"rb-checkpoint").unwrap();
+    assert!(matches!(
+        BlockSerial::from_bytes(&[b'X'; 21]),
+        Err(BlockSerialFault::TooLong(_))
+    ));
+    assert_eq!(
+        BlockSerial::from_bytes(b"rb\0checkpoint"),
+        Err(BlockSerialFault::EmbeddedNul)
+    );
+    let block = Block::new(Disk::memory(image(8))).with_qemu_serial(serial);
+    let mut driver = Driver::new(Device::Block(block));
+    driver.start_queues(LINUX_FEATURES, 1);
+    let id = fresh(&mut driver, 32);
+    let done = submit(&mut driver, T_GET_ID, 0, &[Buf::writable(id, 32)]);
+    assert_eq!(done.status, S_OK);
+    assert_eq!(done.used, [(u32::from(done.head), 33)]);
+    let bytes = driver.mem(id, 32);
+    assert_eq!(&bytes[..13], b"rb-checkpoint");
+    assert_eq!(&bytes[13..20], &[0; 7]);
+    assert_eq!(&bytes[20..], &[0xEE; 12]);
+}
+
 /// Every type virtio 1.2 does not give this device is unsupported: the
 /// legacy SCSI command, the lifetime and secure-erase commands it does not
 /// offer, and the zone commands 1.2 does not have, whatever buffers they

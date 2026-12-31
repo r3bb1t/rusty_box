@@ -11,15 +11,21 @@ use crate::snap::{ByteCount, ItemCount, SnapError, SnapRead, StreamError, Stream
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DecodeOptions {
     profile: MachineProfile,
-    description_limit: Option<ByteCount>,
+    description: Option<DescriptionPolicy>,
     require_end: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DescriptionPolicy {
+    Required(ByteCount),
+    Optional(ByteCount),
 }
 
 impl DecodeOptions {
     pub const fn new(profile: MachineProfile) -> Self {
         Self {
             profile,
-            description_limit: None,
+            description: None,
             require_end: false,
         }
     }
@@ -27,7 +33,14 @@ impl DecodeOptions {
     /// Require and consume the optional metadata record after the end marker.
     /// Only the record's declared length is used, never its contents.
     pub const fn with_description_limit(mut self, maximum: ByteCount) -> Self {
-        self.description_limit = Some(maximum);
+        self.description = Some(DescriptionPolicy::Required(maximum));
+        self
+    }
+
+    /// Accept EOF alone or consume one bounded QEMU VM description after EOF.
+    /// Pair this with `with_required_end` for a standalone checkpoint.
+    pub const fn with_optional_description_limit(mut self, maximum: ByteCount) -> Self {
+        self.description = Some(DescriptionPolicy::Optional(maximum));
         self
     }
 
@@ -203,9 +216,23 @@ pub fn decode_checkpoint<'a, R: SnapRead, H: CheckpointSink>(
         count += 1;
     }
 
-    if let Some(limit) = options.description_limit {
-        let record =
-            MigrationRecord::read(&mut source).map_err(|error| error.map_fault(framing))?;
+    let remaining_description = match options.description {
+        None => None,
+        Some(DescriptionPolicy::Required(limit)) => Some((
+            MigrationRecord::read(&mut source).map_err(|error| error.map_fault(framing))?,
+            limit,
+        )),
+        Some(DescriptionPolicy::Optional(limit)) => match source.read_u8() {
+            Ok(marker) => Some((
+                MigrationRecord::read_after_marker(&mut source, marker)
+                    .map_err(|error| error.map_fault(framing))?,
+                limit,
+            )),
+            Err(StreamError::Truncated { available, .. }) if available.bytes() == 0 => None,
+            Err(error) => return Err(error.into()),
+        },
+    };
+    if let Some((record, limit)) = remaining_description {
         let MigrationRecord::Description(declared) = record else {
             return Err(SnapError::Rejected(DecodeFault::MissingDescription {
                 record,
