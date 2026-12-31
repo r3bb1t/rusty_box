@@ -1167,8 +1167,7 @@ mod tests {
 
     use super::*;
 
-    #[test]
-    fn exports_live_registers_and_timer_state_into_qemu_11_2_cpu_body() {
+    fn cpu_fixture() -> (DeviceSection, ArmCpuSection) {
         let bytes: Vec<_> = include_str!("../../tests/qemu_arm_anchor.hex")
             .split_ascii_whitespace()
             .map(|byte| u8::from_str_radix(byte, 16).unwrap())
@@ -1180,7 +1179,94 @@ mod tests {
             MigrationSectionVersion::from_wire(CPU_VERSION),
         )
         .unwrap();
-        let mut state = ArmCpuSection::read(&section, &mut SectionReader::new(&bytes[..])).unwrap();
+        let state = ArmCpuSection::read(&section, &mut SectionReader::new(&bytes[..])).unwrap();
+        (section, state)
+    }
+
+    #[test]
+    fn qemu_guest_counter_and_tval_sample_the_current_instruction() {
+        use crate::NoInstrumentation;
+        use crate::bus::{AccessWidth, BusFault, PhysAddr, PhysBus};
+        use crate::cpu::Step;
+
+        struct CounterProgram {
+            start: u64,
+            words: [u32; 33],
+        }
+
+        impl PhysBus for CounterProgram {
+            fn read(
+                &mut self,
+                at: PhysAddr,
+                width: AccessWidth,
+                _: VmClock,
+            ) -> Result<u64, BusFault> {
+                assert_eq!(width, AccessWidth::Word);
+                let index = at.get().checked_sub(self.start).ok_or(BusFault::Unmapped)? / 4;
+                self.words
+                    .get(index as usize)
+                    .copied()
+                    .map(u64::from)
+                    .ok_or(BusFault::Unmapped)
+            }
+
+            fn write(
+                &mut self,
+                _: PhysAddr,
+                _: AccessWidth,
+                _: u64,
+                _: VmClock,
+            ) -> Result<(), BusFault> {
+                Err(BusFault::Unmapped)
+            }
+        }
+
+        let (_, state) = cpu_fixture();
+        let clock = VmClock::new(
+            VmInstant::from_ticks(0),
+            ClockHz::new(1_000_000_000).unwrap(),
+        );
+        let execution = ArmExecutionState {
+            halted: 0,
+            interrupt_request: 0,
+            exception_index: None,
+            crash_occurred: None,
+        };
+        let mut cpu = state
+            .project_cortex_a57_el1_strict(
+                execution,
+                clock,
+                CounterRate::new(CORTEX_A57_COUNTER_HZ).unwrap(),
+            )
+            .unwrap();
+        let mut program = CounterProgram {
+            start: cpu.pc(),
+            words: [0xD503_201F; 33],
+        };
+        // Pinned QEMU TCG reads CNTVCT on instructions 15, 16, and 17.
+        program.words[14..18].copy_from_slice(&[
+            0xD53B_E042,
+            0xD53B_E043,
+            0xD53B_E044,
+            0xD280_00A1,
+        ]);
+        // Write TVAL=5 on instruction 32 and read back CVAL.
+        program.words[31..].copy_from_slice(&[0xD51B_E301, 0xD53B_E347]);
+        for _ in 0..program.words.len() {
+            assert_eq!(
+                cpu.step(&mut program, &mut NoInstrumentation),
+                Step::Retired
+            );
+        }
+        assert_eq!(
+            [cpu.xreg(2), cpu.xreg(3), cpu.xreg(4), cpu.xreg(7)],
+            [0, 1, 1, 7]
+        );
+    }
+
+    #[test]
+    fn exports_live_registers_and_timer_state_into_qemu_11_2_cpu_body() {
+        let (section, mut state) = cpu_fixture();
         let counter = CounterRate::new(CORTEX_A57_COUNTER_HZ).unwrap();
         let mut cpu = state
             .project_cortex_a57_el1_strict(

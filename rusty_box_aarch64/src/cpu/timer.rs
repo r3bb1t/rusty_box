@@ -330,13 +330,6 @@ impl<L: Levels> Cpu<L> {
         PhysicalView(offset.from(self.counter_at(icount)))
     }
 
-    /// `CNTPCT_EL0` and `CNTPCTSS_EL0` as an access at `el` reads them now
-    /// ([`Cpu::physical_count_at`]).
-    #[inline]
-    pub(crate) fn physical_count_read(&self, el: El) -> PhysicalView {
-        self.physical_count_at(el, self.icount)
-    }
-
     /// The offset of `CNTVCT_EL0` from the physical count as an access at
     /// `el` reads it (Arm `VirtualCounterTimer`): `CNTVOFF_EL2`, but none in
     /// the host (`ELIsInHost(el)`, FEAT_VHE; Arm ARM D8.13.1: "the virtual
@@ -461,15 +454,15 @@ impl<L: Levels> Cpu<L> {
 
     /// The count `tval` is read and written against: the EL1 physical
     /// timer's is the physical count as the accessing level reads it
-    /// ([`Cpu::physical_count_read`]), which at EL2 is not offset though the
+    /// ([`Cpu::physical_count_at`]), which at EL2 is not offset though the
     /// timer's condition is (the `CNTP_TVAL_EL0` accessors offset it at EL0
     /// and EL1 alone); the other timers' is the timer's count.
     #[inline]
-    fn tval_count(&self, tval: Tval) -> TvalCount {
+    fn tval_count(&self, tval: Tval, tick: u64) -> TvalCount {
         TvalCount(match tval {
-            Tval::Physical(el) => self.physical_count_read(el).get(),
+            Tval::Physical(el) => self.physical_count_at(el, tick).get(),
             Tval::Virtual | Tval::Hypervisor | Tval::HypervisorVirtual => {
-                self.timer_count(tval.timer()).0
+                self.timer_count_at(tval.timer(), self.counter_at(tick)).0
             }
         })
     }
@@ -502,16 +495,16 @@ impl<L: Levels> Cpu<L> {
     /// ([`Cpu::tval_count`]), truncated to 32 bits (a signed value; the
     /// upper word reads as zero). With the timer disabled the value is
     /// ARBITRARY; this is the one it reads.
-    pub(crate) fn timer_tval_read(&self, tval: Tval) -> u64 {
-        self.tval_count(tval)
+    pub(crate) fn timer_tval_read(&self, tval: Tval, tick: u64) -> u64 {
+        self.tval_count(tval, tick)
             .tval_to(self.timer_regs(tval.timer()).cval)
     }
 
     /// The `CVAL` a write of `value` to `tval` sets: the count it is written
     /// against ([`Cpu::tval_count`]) plus the low word of `value`,
     /// sign-extended.
-    pub(crate) fn timer_cval_from_tval(&self, tval: Tval, value: u64) -> u64 {
-        self.tval_count(tval).plus_tval(value)
+    pub(crate) fn timer_cval_from_tval(&self, tval: Tval, value: u64, tick: u64) -> u64 {
+        self.tval_count(tval, tick).plus_tval(value)
     }
 
     /// Whether `timer`'s output line is high: its condition met with
@@ -656,11 +649,15 @@ mod tests {
     fn tval_round_trips_through_cval() {
         let mut c = cpu(1_000, 1_000);
         c.icount = 100;
-        let cval = c.timer_cval_from_tval(Tval::Physical(El::El1), u64::from((-10i32) as u32));
+        let cval = c.timer_cval_from_tval(
+            Tval::Physical(El::El1),
+            u64::from((-10i32) as u32),
+            c.icount,
+        );
         assert_eq!(cval, 90);
         c.sys.cntp_cval_el0 = cval;
         assert_eq!(
-            c.timer_tval_read(Tval::Physical(El::El1)),
+            c.timer_tval_read(Tval::Physical(El::El1), c.icount),
             u64::from((-10i32) as u32)
         );
     }
@@ -677,13 +674,13 @@ mod tests {
         c.sys.cntv_cval_el0 = 20;
         c.icount = 40;
         assert_eq!(c.virtual_count(), VirtualCount(10));
-        assert_eq!(c.timer_tval_read(Tval::Virtual), 10);
+        assert_eq!(c.timer_tval_read(Tval::Virtual, c.icount), 10);
         assert!(!c.timer_lines().virtual_);
         assert_eq!(c.next_timer_deadline().map(VmInstant::ticks), Some(50));
         c.icount = 50;
         assert!(c.timer_lines().virtual_);
         assert_eq!(
-            c.timer_cval_from_tval(Tval::Virtual, 5),
+            c.timer_cval_from_tval(Tval::Virtual, 5, c.icount),
             25,
             "the virtual count 20 plus 5"
         );

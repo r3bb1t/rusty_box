@@ -667,3 +667,73 @@ fn write_subsection<W: SnapWrite>(dest: &mut W, name: &[u8]) -> BlockResult<(), 
     subsection.write(dest)?;
     Ok(())
 }
+
+#[cfg(all(test, feature = "alloc"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn status_reset_preserves_qemu_feature_latches_and_restores_writeback() {
+        const STATUS: RegOffset = RegOffset::new(0x070);
+        const WRITEBACK: RegOffset = RegOffset::new(CONFIG_START + 32);
+        let mut bytes = [];
+        let mut ram = GuestRam::new(&mut bytes);
+        let transport = Transport::restore_drained_block(
+            Disk::memory(alloc::vec![0; 512]),
+            &ram,
+            BlockTransportRestore {
+                slot: 31,
+                ring: DrainedSplitQueue {
+                    entries: 256,
+                    desc: 0,
+                    avail: 0,
+                    used: 0,
+                    last_avail_idx: 0,
+                },
+                latched_entries: 0,
+                latched_desc: 0,
+                latched_avail: 0,
+                latched_used: 0,
+                queue_ready: false,
+                queue_sel: 0,
+                host_features_sel: 0,
+                guest_features_sel: 1,
+                host_features: HOST_FEATURES,
+                guest_features: VERSION_1,
+                latched_features: VERSION_1,
+                status: 0x0B, // ACKNOWLEDGE | DRIVER | FEATURES_OK
+                isr: 0,
+            },
+            BlockSerial::EMPTY,
+        )
+        .unwrap();
+        let mut block = QemuVirtioBlock {
+            transport,
+            geometry: BlockGeometry {
+                cylinders: 1,
+                heads: 1,
+                sectors_per_track: 1,
+            },
+            config: [0; CONFIG_BYTES],
+        };
+        assert_eq!(block.read(WRITEBACK, AccessWidth::Byte).unwrap(), 1);
+        block.write(&mut ram, STATUS, AccessWidth::Word, 0).unwrap();
+        let saved = block.capture(&[]).unwrap();
+        assert_eq!(saved.driver_features, VERSION_1);
+        assert_eq!(saved.negotiated_features, 0);
+        assert_eq!(saved.status, 0);
+
+        block
+            .write(&mut ram, STATUS, AccessWidth::Word, 0x0B)
+            .unwrap();
+        assert_eq!(block.read(WRITEBACK, AccessWidth::Byte).unwrap(), 1);
+        block
+            .write(&mut ram, STATUS, AccessWidth::Word, 0x0F)
+            .unwrap();
+        assert_eq!(block.read(WRITEBACK, AccessWidth::Byte).unwrap(), 0);
+        assert_eq!(block.capture(&[]).unwrap().negotiated_features, VERSION_1);
+
+        block.reset();
+        assert_eq!(block.capture(&[]).unwrap().driver_features, 0);
+    }
+}

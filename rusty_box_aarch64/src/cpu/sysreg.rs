@@ -1545,6 +1545,18 @@ impl<L: Levels> Cpu<L> {
         self.regime_sctlr(self.regime_at(El::El0))
     }
 
+    /// QEMU TCG charges the guest instruction before its counter or TVAL
+    /// helper samples time. Host reads observe the suspended boundary.
+    fn counter_access_tick(&self, accessor: Accessor) -> u64 {
+        #[cfg(feature = "qemu-state")]
+        if accessor == Accessor::Guest && self.uses_qemu_11_2_clock() {
+            return self.icount.saturating_add(1);
+        }
+        #[cfg(not(feature = "qemu-state"))]
+        let _ = accessor;
+        self.icount
+    }
+
     /// The value of the register `key` names, as `accessor` reads it. This
     /// read has no side effect; an `MRS`'s side effect is
     /// [`Cpu::sysreg_mrs`]'s.
@@ -1610,21 +1622,29 @@ impl<L: Levels> Cpu<L> {
             }
             CNTPCT_EL0 => {
                 self.physical_count_check(el)?;
-                return Ok(self.physical_count_read(el).get());
+                return Ok(self
+                    .physical_count_at(el, self.counter_access_tick(accessor))
+                    .get());
             }
             CNTVCT_EL0 => {
                 self.virtual_count_check(el)?;
-                return Ok(self.virtual_count_read(el).get());
+                return Ok(self
+                    .virtual_count_at(el, self.counter_access_tick(accessor))
+                    .get());
             }
             // The self-synchronized views of the counters (FEAT_ECV): every
             // read here is in program order already.
             CNTPCTSS_EL0 if self.implements(Feature::Ecv) => {
                 self.physical_count_check(el)?;
-                return Ok(self.physical_count_read(el).get());
+                return Ok(self
+                    .physical_count_at(el, self.counter_access_tick(accessor))
+                    .get());
             }
             CNTVCTSS_EL0 if self.implements(Feature::Ecv) => {
                 self.virtual_count_check(el)?;
-                return Ok(self.virtual_count_read(el).get());
+                return Ok(self
+                    .virtual_count_at(el, self.counter_access_tick(accessor))
+                    .get());
             }
             CNTP_CTL_EL0 | CNTP_CVAL_EL0 | CNTP_TVAL_EL0 => {
                 self.physical_timer_check(el)?;
@@ -1633,7 +1653,8 @@ impl<L: Levels> Cpu<L> {
                 return Ok(match k {
                     CNTP_CTL_EL0 => self.timer_ctl_read(timer),
                     CNTP_CVAL_EL0 => self.timer_cval(timer),
-                    _ => self.timer_tval_read(Tval::of(timer, el)),
+                    _ => self
+                        .timer_tval_read(Tval::of(timer, el), self.counter_access_tick(accessor)),
                 });
             }
             CNTV_CTL_EL0 | CNTV_CVAL_EL0 | CNTV_TVAL_EL0 => {
@@ -1643,7 +1664,8 @@ impl<L: Levels> Cpu<L> {
                 return Ok(match k {
                     CNTV_CTL_EL0 => self.timer_ctl_read(timer),
                     CNTV_CVAL_EL0 => self.timer_cval(timer),
-                    _ => self.timer_tval_read(Tval::of(timer, el)),
+                    _ => self
+                        .timer_tval_read(Tval::of(timer, el), self.counter_access_tick(accessor)),
                 });
             }
             // The Debug Communications Channel with no external debugger on
@@ -1997,12 +2019,12 @@ impl<L: Levels> Cpu<L> {
             RVBAR_EL2 => self.sys.rvbar,
             RMR_EL2 => RMR_AA64 | self.sys.rmr,
             CNTHP_CTL_EL2 => self.timer_ctl_read(GenericTimer::Hypervisor),
-            CNTHP_TVAL_EL2 => self.timer_tval_read(Tval::Hypervisor),
+            CNTHP_TVAL_EL2 => self.timer_tval_read(Tval::Hypervisor, self.icount),
             CNTHV_CTL_EL2 if self.implements(Feature::Vhe) => {
                 self.timer_ctl_read(GenericTimer::HypervisorVirtual)
             }
             CNTHV_TVAL_EL2 if self.implements(Feature::Vhe) => {
-                self.timer_tval_read(Tval::HypervisorVirtual)
+                self.timer_tval_read(Tval::HypervisorVirtual, self.icount)
             }
             // RES0, as `SMPRI_EL1` is: no streaming execution priorities.
             SMPRIMAP_EL2 if self.implements(Feature::Sme) => 0,
@@ -2145,7 +2167,11 @@ impl<L: Levels> Cpu<L> {
                     CNTP_CTL_EL0 => self.timer_ctl_write(timer, value),
                     CNTP_CVAL_EL0 => self.timer_cval_write(timer, value),
                     _ => {
-                        let cval = self.timer_cval_from_tval(Tval::of(timer, el), value);
+                        let cval = self.timer_cval_from_tval(
+                            Tval::of(timer, el),
+                            value,
+                            self.counter_access_tick(accessor),
+                        );
                         self.timer_cval_write(timer, cval);
                     }
                 }
@@ -2159,7 +2185,11 @@ impl<L: Levels> Cpu<L> {
                     CNTV_CTL_EL0 => self.timer_ctl_write(timer, value),
                     CNTV_CVAL_EL0 => self.timer_cval_write(timer, value),
                     _ => {
-                        let cval = self.timer_cval_from_tval(Tval::of(timer, el), value);
+                        let cval = self.timer_cval_from_tval(
+                            Tval::of(timer, el),
+                            value,
+                            self.counter_access_tick(accessor),
+                        );
                         self.timer_cval_write(timer, cval);
                     }
                 }
@@ -2622,7 +2652,7 @@ impl<L: Levels> Cpu<L> {
                 WriteEffect::Timer
             }
             CNTHP_TVAL_EL2 => {
-                let cval = self.timer_cval_from_tval(Tval::Hypervisor, value);
+                let cval = self.timer_cval_from_tval(Tval::Hypervisor, value, self.icount);
                 self.el2_write(El2Reg::CnthpCval, cval);
                 WriteEffect::Timer
             }
@@ -2631,7 +2661,7 @@ impl<L: Levels> Cpu<L> {
                 WriteEffect::Timer
             }
             CNTHV_TVAL_EL2 if self.implements(Feature::Vhe) => {
-                let cval = self.timer_cval_from_tval(Tval::HypervisorVirtual, value);
+                let cval = self.timer_cval_from_tval(Tval::HypervisorVirtual, value, self.icount);
                 self.el2_write(El2Reg::CnthvCval, cval);
                 WriteEffect::Timer
             }

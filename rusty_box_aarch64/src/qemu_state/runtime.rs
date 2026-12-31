@@ -59,7 +59,10 @@ const UART_IRQ: u32 = 33;
 const RTC_IRQ: u32 = 34;
 const GED_IRQ: u32 = 41;
 const BLOCK_IRQ: u32 = 79;
-const SERIAL_CAPACITY: usize = 4096;
+const SERIAL_YIELD_THRESHOLD: usize = 4096;
+// One instruction can write each of the four bytes in UARTDR separately.
+// The scheduler can only yield after the instruction completes.
+const SERIAL_CAPACITY: usize = SERIAL_YIELD_THRESHOLD + 3;
 const PAGE_SIZE: usize = 4096;
 
 pub type QemuArmMachine<'a, C> = Aarch64Machine<QemuArmBoard<'a, C>, NoEl2>;
@@ -423,7 +426,7 @@ impl<C: FirmwareCatalog> PhysBus for QemuArmBoard<'_, C> {
             Region::GicCpu => Ok(self.gic.cpu_read(offset, width)),
             Region::GicV2m => Ok(self.gic.v2m_read(offset, width)),
             Region::Uart => self.uart.read(offset, width),
-            Region::Rtc => Ok(self.rtc.read(offset, width, rtc_now(clock))),
+            Region::Rtc => Ok(self.rtc.read(offset, width, rtc_mmio_now(clock))),
             Region::Firmware => self.firmware.read(offset, width),
             Region::Ged => self.ged.read(offset, width),
             Region::Block => self.block.read(offset, width),
@@ -463,7 +466,7 @@ impl<C: FirmwareCatalog> PhysBus for QemuArmBoard<'_, C> {
             })?,
             Region::Rtc => self
                 .rtc
-                .write(offset, width, value, rtc_now(clock))
+                .write(offset, width, value, rtc_mmio_now(clock))
                 .map_err(|_| BusFault::Unmapped)?,
             Region::Firmware => {
                 let mut memory = DmaMemory {
@@ -533,7 +536,7 @@ impl<C: FirmwareCatalog> MachineBoard for QemuArmBoard<'_, C> {
                 .deadline()
                 .map(|deadline| VmInstant::from_ticks(deadline.nanos())),
             memory_changed: core::mem::take(&mut self.flash_changed) || !dma.spans().is_empty(),
-            stop: self.serial.len() == SERIAL_CAPACITY,
+            stop: self.serial.len() >= SERIAL_YIELD_THRESHOLD,
         }
     }
 
@@ -614,6 +617,11 @@ fn window(address: PhysAddr, width: AccessWidth, base: u64, len: u64) -> Option<
 
 fn rtc_now(clock: VmClock) -> QemuRtcInstant {
     QemuRtcInstant::saturating_from_nanos(clock.nanos())
+}
+
+/// TCG charges this MMIO instruction before it reads the virtual clock.
+fn rtc_mmio_now(clock: VmClock) -> QemuRtcInstant {
+    QemuRtcInstant::saturating_from_nanos(clock.nanos().saturating_add(1))
 }
 
 fn rtc_clocks(clock: VmClock) -> QemuRtcClocks {

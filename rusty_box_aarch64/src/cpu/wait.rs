@@ -159,6 +159,11 @@ impl<L: Levels> Cpu<L> {
         self.event.stream = EventStream::Qemu11_2 { deadline: None };
     }
 
+    #[cfg(feature = "qemu-state")]
+    pub(super) fn uses_qemu_11_2_clock(&self) -> bool {
+        matches!(self.event.stream, EventStream::Qemu11_2 { .. })
+    }
+
     /// Arm `SendEventLocal`: set the Event Register. With one processor,
     /// `SEV`'s `SendEvent` is this too.
     #[inline]

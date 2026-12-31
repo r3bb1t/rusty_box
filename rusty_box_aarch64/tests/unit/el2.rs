@@ -4252,7 +4252,7 @@ fn a_poll_of_the_offset_physical_count_ends_where_running_every_instruction_ends
             m.ram.0[at..at + 4].copy_from_slice(&word.to_le_bytes());
         }
         m.at(El::El1);
-        m.cpu.x[19] = target(m.cpu.physical_count_read(El::El1).get());
+        m.cpu.x[19] = target(m.cpu.physical_count_at(El::El1, m.cpu.icount).get());
         let start = m.cpu.icount;
         let mut runs = 0u64;
         while m.cpu.pc != DONE {

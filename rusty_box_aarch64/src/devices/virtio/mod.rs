@@ -550,10 +550,28 @@ impl ProxyQueue {
     }
 }
 
+#[derive(Clone, Copy)]
+enum MmioModel {
+    Native,
+    #[cfg(feature = "qemu-state")]
+    Qemu,
+}
+
+impl MmioModel {
+    const fn uses_qemu_rules(self) -> bool {
+        match self {
+            Self::Native => false,
+            #[cfg(feature = "qemu-state")]
+            Self::Qemu => true,
+        }
+    }
+}
+
 /// A non-legacy virtio-mmio transport with a device plugged in.
 pub(crate) struct Transport {
     /// Which of the board's transports this is.
     slot: u8,
+    model: MmioModel,
     pub(crate) device: Device,
     core: Core,
     queues: [Queue; QUEUES],
@@ -579,6 +597,7 @@ impl Transport {
         let [a, b] = device.queue_sizes();
         Self {
             slot,
+            model: MmioModel::Native,
             core: Core::new(device.features()),
             device,
             queues: [Queue::new(a), Queue::new(b)],
@@ -607,6 +626,7 @@ impl Transport {
             state.slot,
             Device::Block(block::Block::new(disk).with_qemu_serial(serial)),
         );
+        transport.model = MmioModel::Qemu;
         transport.core.host_features = state.host_features;
         transport.core.guest_features = state.guest_features;
         transport.core.queue_sel = state.queue_sel;
@@ -627,7 +647,9 @@ impl Transport {
             state.ring,
             transport.core.ring_features(),
         )?;
-        transport.device.features_ok(&transport.core);
+        if transport.core.driver_ok() {
+            transport.device.features_ok(&transport.core);
+        }
         Ok(transport)
     }
 
@@ -727,12 +749,13 @@ impl Transport {
         }
     }
 
-    /// QEMU `virtio_mmio_soft_reset`, and the driver's features forgotten:
-    /// `DriverFeatures` is write-only, so only the next negotiation, which
-    /// they must not refuse, could see them.
+    /// QEMU `virtio_mmio_soft_reset` preserves the MMIO feature and queue latches.
     fn soft_reset(&mut self) {
         self.reset_device();
         self.enabled = QueueReady::NONE;
+    }
+
+    fn clear_driver_features(&mut self) {
         self.guest_features = [0; FEATURE_WORDS];
         self.guest_features_beyond = false;
     }
@@ -740,6 +763,7 @@ impl Transport {
     /// QEMU `virtio_mmio_reset`: the system reset.
     pub(crate) fn reset(&mut self) {
         self.soft_reset();
+        self.clear_driver_features();
         self.host_features_sel = 0;
         self.guest_features_sel = 0;
         self.proxy = [ProxyQueue::default(); QUEUES];
@@ -991,6 +1015,9 @@ impl Transport {
     fn write_status(&mut self, ram: &mut GuestRam<'_>, status: u8) {
         if status == 0 {
             self.soft_reset();
+            if !self.model.uses_qemu_rules() {
+                self.clear_driver_features();
+            }
             return;
         }
         // A bit, once set, stays until a reset: the driver "MUST NOT clear a
@@ -1017,6 +1044,9 @@ impl Transport {
         let was_ok = self.core.driver_ok();
         self.core.status = status;
         if !was_ok && self.core.driver_ok() {
+            if self.model.uses_qemu_rules() {
+                self.device.features_ok(&self.core);
+            }
             // A device broken before DRIVER_OK says so now, as it would
             // have when it broke had DRIVER_OK been set (2.1.2).
             if status & STATUS_NEEDS_RESET != 0 {
@@ -1032,7 +1062,9 @@ impl Transport {
     /// what the device offers, then the device's hook on them.
     fn set_features(&mut self, ram: &GuestRam<'_>, features: u64) {
         self.core.guest_features = features;
-        self.device.features_ok(&self.core);
+        if !self.model.uses_qemu_rules() {
+            self.device.features_ok(&self.core);
+        }
         if self.core.has_feature(VIRTIO_RING_F_EVENT_IDX) {
             let ring = self.core.ring_features();
             for i in 0..QUEUES {

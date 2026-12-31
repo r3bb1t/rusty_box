@@ -812,6 +812,40 @@ fn qemu_arm_snapshot_runs_natively_and_loads_back_into_qemu() {
         ))
     ));
     assert!(output.is_empty());
+
+    // A single instruction can issue four byte stores to UARTDR before
+    // the machine can yield to drain the serial output.
+    let mut serial = [0; 4099];
+    let _ = native.machine_mut().read_serial(&mut serial);
+    let clock = native.machine().clock();
+    native.machine_mut().with_board_mut(|board| {
+        for _ in 0..4095 {
+            board
+                .write(
+                    PhysAddr::new(UART_BASE),
+                    AccessWidth::Byte,
+                    u64::from(b'A'),
+                    clock,
+                )
+                .unwrap();
+        }
+        for (byte, offset) in b"TAIL".iter().zip(0_u64..) {
+            board
+                .write(
+                    PhysAddr::new(UART_BASE + offset),
+                    AccessWidth::Byte,
+                    u64::from(*byte),
+                    clock,
+                )
+                .unwrap();
+        }
+    });
+    assert_eq!(
+        native.machine_mut().read_serial(&mut serial),
+        ByteCount::new(4099)
+    );
+    assert!(serial[..4095].iter().all(|&byte| byte == b'A'));
+    assert_eq!(&serial[4095..], b"TAIL");
 }
 
 #[test]
