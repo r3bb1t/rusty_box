@@ -1,0 +1,388 @@
+use core::fmt;
+
+use rusty_box_core::snap::qemu::configuration::MachineProfile;
+use rusty_box_core::snap::qemu::ram::{RamBlock, RamPage};
+use rusty_box_core::snap::qemu::{
+    CheckpointInventory, CheckpointSink, DecodeFault, DecodeOptions, DeviceSection,
+    DeviceSubsection, FramingFault, SectionReader, decode_checkpoint,
+};
+use rusty_box_core::snap::{ByteCount, SnapError, SnapRead};
+
+use super::gic::GIC;
+use super::{ArmCpuFault, ArmCpuSection, ArmGicFault, ArmGicSection};
+use crate::board::FLASH_BANK_SIZE;
+
+const TIMER: &[u8] = b"timer";
+const ICOUNT: &[u8] = b"timer/icount";
+const FLASH: &[u8] = b"pflash_cfi01";
+const FLASH_WRITE: &[u8] = b"pflash_cfi01_blk_write";
+const CPU_COMMON: &[u8] = b"cpu_common";
+const EXCEPTION_INDEX: &[u8] = b"cpu_common/exception_index";
+const CRASH_OCCURRED: &[u8] = b"cpu_common/crash_occurred";
+const CPU: &[u8] = b"cpu";
+const WRITE_BLOCK: usize = 4096;
+const FLASH_NAMES: [&[u8]; 2] = [b"virt.flash0", b"virt.flash1"];
+
+type ArmResult<T, E> = Result<T, SnapError<ArmCheckpointFault, E>>;
+
+/// Decoded early state in one QEMU 11.2 `virt` checkpoint. Read-only
+/// inspection stops at `first_unsupported`.
+pub struct ArmCheckpointInspection {
+    pub clock: ArmClockState,
+    pub flash: [FlashSection; 2],
+    pub execution: ArmExecutionState,
+    pub cpu: ArmCpuSection,
+    pub gic: ArmGicSection,
+    pub first_unsupported: DeviceSection,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ArmCheckpointFault {
+    Cpu(ArmCpuFault),
+    Gic(ArmGicFault),
+    Framing(FramingFault),
+    SectionVersionOrInstance(DeviceSection),
+    UnsupportedSection(DeviceSection),
+    Subsection(DeviceSubsection),
+    RepeatedSubsection(DeviceSubsection),
+    MissingSection { name: &'static [u8], instance: u32 },
+    FlashLength { instance: u32, length: ByteCount },
+    FlashCommandCycle { instance: u32, cycle: u8 },
+    FlashBufferRange { instance: u32, offset: u32 },
+    MissingFlashRam { instance: u32 },
+    NonzeroTimerReservedField,
+    IncompleteProfile,
+}
+
+impl fmt::Display for ArmCheckpointFault {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(out, "QEMU Arm checkpoint: {self:?}")
+    }
+}
+
+impl core::error::Error for ArmCheckpointFault {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::Cpu(source) => Some(source),
+            Self::Gic(source) => Some(source),
+            Self::Framing(source) => Some(source),
+            _ => None,
+        }
+    }
+}
+
+/// The clock offsets for `timer` VMState v2 (`system/cpu-timers.c`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ArmClockState {
+    pub cpu_ticks_offset: i64,
+    pub virtual_clock_offset_ns: i64,
+    pub icount: Option<IcountState>,
+}
+
+/// Fixed-rate `timer/icount` v1. QEMU takes the shift from machine settings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IcountState {
+    pub bias_ns: i64,
+    pub instructions: i64,
+}
+
+/// `cpu_common` v1 (`hw/core/cpu-system.c`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ArmExecutionState {
+    pub halted: u32,
+    pub interrupt_request: u32,
+    pub exception_index: Option<i32>,
+    pub crash_occurred: Option<bool>,
+}
+
+/// One `pflash_cfi01` v1 command state. Flash contents are in RAM sections.
+/// The QEMU `virt` wiring has two x16 devices per bank with a 4 KiB buffer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FlashSection {
+    pub cycle: u8,
+    pub command: u8,
+    pub status: u8,
+    pub counter: u64,
+    pub write_buffer: Option<FlashWriteBuffer>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FlashWriteBuffer {
+    pub offset: u32,
+    pub bytes: [u8; WRITE_BLOCK],
+}
+
+/// Read the QEMU Arm stream through the CPU and early board state using real
+/// section boundaries. `scratch` holds a 4 KiB migration RAM page.
+pub fn inspect_arm_checkpoint<R: SnapRead>(
+    source: R,
+    scratch: &mut [u8],
+) -> Result<ArmCheckpointInspection, SnapError<DecodeFault<ArmCheckpointFault>, R::Error>> {
+    let mut sections = [None; 7];
+    let mut sink = ArmInspectionSink::default();
+    let result = decode_checkpoint(
+        source,
+        DecodeOptions::new(MachineProfile::ArmVirtV11_2),
+        scratch,
+        &mut sections,
+        &mut sink,
+    );
+    let first_unsupported = match result {
+        Err(SnapError::Rejected(DecodeFault::Destination(
+            ArmCheckpointFault::UnsupportedSection(section),
+        ))) => section,
+        Err(error) => return Err(error),
+        Ok(_) => {
+            return Err(SnapError::Rejected(DecodeFault::Destination(
+                ArmCheckpointFault::IncompleteProfile,
+            )));
+        }
+    };
+    sink.into_inspection(first_unsupported)
+        .map_err(|error| SnapError::Rejected(DecodeFault::Destination(error)))
+}
+
+#[derive(Default)]
+struct ArmInspectionSink {
+    clock: Option<ArmClockState>,
+    flash: [Option<FlashSection>; 2],
+    flash_ram: [bool; 2],
+    execution: Option<ArmExecutionState>,
+    cpu: Option<ArmCpuSection>,
+    gic: Option<ArmGicSection>,
+}
+
+impl ArmInspectionSink {
+    fn into_inspection(
+        self,
+        first_unsupported: DeviceSection,
+    ) -> Result<ArmCheckpointInspection, ArmCheckpointFault> {
+        let [flash0, flash1] = self.flash;
+        Ok(ArmCheckpointInspection {
+            clock: self.clock.ok_or(missing(TIMER, 0))?,
+            flash: [
+                flash0.ok_or(missing(FLASH, 0))?,
+                flash1.ok_or(missing(FLASH, 1))?,
+            ],
+            execution: self.execution.ok_or(missing(CPU_COMMON, 0))?,
+            cpu: self.cpu.ok_or(missing(CPU, 0))?,
+            gic: self.gic.ok_or(missing(GIC, 0))?,
+            first_unsupported,
+        })
+    }
+}
+
+impl CheckpointSink for ArmInspectionSink {
+    type Fault = ArmCheckpointFault;
+
+    fn ram_block(&mut self, block: RamBlock) -> Result<(), Self::Fault> {
+        for (instance, name) in FLASH_NAMES.into_iter().enumerate() {
+            if block.name().as_bytes() == name {
+                if block.length().bytes() != FLASH_BANK_SIZE {
+                    return Err(ArmCheckpointFault::FlashLength {
+                        instance: instance as u32,
+                        length: block.length(),
+                    });
+                }
+                self.flash_ram[instance] = true;
+            }
+        }
+        Ok(())
+    }
+
+    fn ram_page(&mut self, _: RamPage<'_>) -> Result<(), Self::Fault> {
+        Ok(())
+    }
+
+    fn complete_section<R: SnapRead>(
+        &mut self,
+        section: &DeviceSection,
+        source: &mut SectionReader<R>,
+    ) -> ArmResult<(), R::Error> {
+        let (version, max_instance) = match section.name().as_bytes() {
+            TIMER => (2, 0),
+            FLASH => (1, 1),
+            CPU_COMMON => (1, 0),
+            CPU => {
+                self.cpu = Some(
+                    ArmCpuSection::read(section, source)
+                        .map_err(|error| error.map_fault(ArmCheckpointFault::Cpu))?,
+                );
+                return Ok(());
+            }
+            GIC => {
+                self.gic = Some(
+                    ArmGicSection::read(section, source)
+                        .map_err(|error| error.map_fault(ArmCheckpointFault::Gic))?,
+                );
+                return Ok(());
+            }
+            _ => {
+                return Err(SnapError::Rejected(ArmCheckpointFault::UnsupportedSection(
+                    *section,
+                )));
+            }
+        };
+        let instance = section.instance().wire();
+        if section.version().wire() != version || instance > max_instance {
+            return Err(SnapError::Rejected(
+                ArmCheckpointFault::SectionVersionOrInstance(*section),
+            ));
+        }
+        match section.name().as_bytes() {
+            TIMER => self.clock = Some(read_clock(source)?),
+            FLASH => {
+                if !self.flash_ram[instance as usize] {
+                    return Err(SnapError::Rejected(ArmCheckpointFault::MissingFlashRam {
+                        instance,
+                    }));
+                }
+                self.flash[instance as usize] = Some(read_flash(source, instance)?);
+            }
+            CPU_COMMON => self.execution = Some(read_execution(source)?),
+            _ => {
+                return Err(SnapError::Rejected(ArmCheckpointFault::UnsupportedSection(
+                    *section,
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self, _: &CheckpointInventory<'_>) -> Result<(), Self::Fault> {
+        Err(missing(b"pl011", 0))
+    }
+}
+
+const fn missing(name: &'static [u8], instance: u32) -> ArmCheckpointFault {
+    ArmCheckpointFault::MissingSection { name, instance }
+}
+
+fn read_clock<R: SnapRead>(source: &mut SectionReader<R>) -> ArmResult<ArmClockState, R::Error> {
+    let cpu_ticks_offset = source.read_be_u64()? as i64;
+    if source.read_be_u64()? != 0 {
+        return Err(SnapError::Rejected(
+            ArmCheckpointFault::NonzeroTimerReservedField,
+        ));
+    }
+    let virtual_clock_offset_ns = source.read_be_u64()? as i64;
+    let icount = if let Some(subsection) = read_subsection(source, TIMER)? {
+        if subsection.name().as_bytes() != ICOUNT || subsection.version().wire() != 1 {
+            return Err(SnapError::Rejected(ArmCheckpointFault::Subsection(
+                subsection,
+            )));
+        }
+        let state = IcountState {
+            bias_ns: source.read_be_u64()? as i64,
+            instructions: source.read_be_u64()? as i64,
+        };
+        if let Some(subsection) = read_subsection(source, TIMER)? {
+            let fault = if subsection.name().as_bytes() == ICOUNT {
+                ArmCheckpointFault::RepeatedSubsection(subsection)
+            } else {
+                ArmCheckpointFault::Subsection(subsection)
+            };
+            return Err(SnapError::Rejected(fault));
+        }
+        Some(state)
+    } else {
+        None
+    };
+    Ok(ArmClockState {
+        cpu_ticks_offset,
+        virtual_clock_offset_ns,
+        icount,
+    })
+}
+
+fn read_flash<R: SnapRead>(
+    source: &mut SectionReader<R>,
+    instance: u32,
+) -> ArmResult<FlashSection, R::Error> {
+    let cycle = source.read_u8()?;
+    if cycle > 3 {
+        return Err(SnapError::Rejected(ArmCheckpointFault::FlashCommandCycle {
+            instance,
+            cycle,
+        }));
+    }
+    let command = source.read_u8()?;
+    let status = source.read_u8()?;
+    let counter = source.read_be_u64()?;
+    let mut write_buffer = None;
+    while let Some(subsection) = read_subsection(source, FLASH)? {
+        if subsection.name().as_bytes() != FLASH_WRITE || subsection.version().wire() != 1 {
+            return Err(SnapError::Rejected(ArmCheckpointFault::Subsection(
+                subsection,
+            )));
+        }
+        if write_buffer.is_some() {
+            return Err(SnapError::Rejected(ArmCheckpointFault::RepeatedSubsection(
+                subsection,
+            )));
+        }
+        let mut bytes = [0; WRITE_BLOCK];
+        source.read_bytes(&mut bytes)?;
+        let offset = source.read_be_u32()?;
+        if u64::from(offset) >= FLASH_BANK_SIZE || !(offset as usize).is_multiple_of(WRITE_BLOCK) {
+            return Err(SnapError::Rejected(ArmCheckpointFault::FlashBufferRange {
+                instance,
+                offset,
+            }));
+        }
+        write_buffer = Some(FlashWriteBuffer { offset, bytes });
+    }
+    Ok(FlashSection {
+        cycle,
+        command,
+        status,
+        counter,
+        write_buffer,
+    })
+}
+
+fn read_execution<R: SnapRead>(
+    source: &mut SectionReader<R>,
+) -> ArmResult<ArmExecutionState, R::Error> {
+    let mut state = ArmExecutionState {
+        halted: source.read_be_u32()?,
+        interrupt_request: source.read_be_u32()?,
+        exception_index: None,
+        crash_occurred: None,
+    };
+    while let Some(subsection) = read_subsection(source, CPU_COMMON)? {
+        if subsection.version().wire() != 1 {
+            return Err(SnapError::Rejected(ArmCheckpointFault::Subsection(
+                subsection,
+            )));
+        }
+        match subsection.name().as_bytes() {
+            EXCEPTION_INDEX if state.exception_index.is_none() => {
+                state.exception_index = Some(source.read_be_u32()? as i32)
+            }
+            CRASH_OCCURRED if state.crash_occurred.is_none() => {
+                state.crash_occurred = Some(source.read_bool()?)
+            }
+            EXCEPTION_INDEX | CRASH_OCCURRED => {
+                return Err(SnapError::Rejected(ArmCheckpointFault::RepeatedSubsection(
+                    subsection,
+                )));
+            }
+            _ => {
+                return Err(SnapError::Rejected(ArmCheckpointFault::Subsection(
+                    subsection,
+                )));
+            }
+        }
+    }
+    Ok(state)
+}
+
+fn read_subsection<R: SnapRead>(
+    source: &mut SectionReader<R>,
+    parent: &[u8],
+) -> ArmResult<Option<DeviceSubsection>, R::Error> {
+    source
+        .read_subsection(parent)
+        .map_err(|error| error.map_fault(ArmCheckpointFault::Framing))
+}

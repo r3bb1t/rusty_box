@@ -159,6 +159,8 @@ struct AutomationGuide;
 #[cfg(feature = "alloc")]
 pub mod gui;
 pub mod iodev;
+#[cfg(feature = "qemu-state")]
+pub mod qemu_state;
 #[cfg(feature = "std")]
 pub mod snapshot;
 

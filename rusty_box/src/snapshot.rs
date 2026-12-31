@@ -17,8 +17,14 @@ pub type SnapResult<T = (), E = core::convert::Infallible> = Result<T, SnapError
 pub type PcSnapshotError = SnapError<io::Error>;
 
 #[cfg(feature = "std")]
+use rusty_box_bximage::{
+    checkpoint::{CheckpointFault, DiskBinding, DiskSlot},
+    disk::DiskAccess,
+};
+
+#[cfg(feature = "std")]
 use crate::{
-    emulator::{Emulator, SliceEngine},
+    emulator::{AtaSlot, Emulator, SliceEngine},
     memory::{BxMemC, MemorySnapshotGeometry, MemorySnapshotResidency},
     pc_system::TimerOwner,
 };
@@ -60,6 +66,22 @@ const SNAPSHOT_MAGIC: &[u8; 8] = b"RBXSNAP1";
 /// carries (Bochs vmx.cc `VMCS_LAUNCH_STATE_FIELD_ENCODING`).
 #[cfg(feature = "std")]
 pub(crate) const SNAPSHOT_V3_VERSION: u32 = 12;
+#[cfg(feature = "std")]
+const BOUND_SNAPSHOT_VERSION: u32 = 13;
+#[cfg(feature = "std")]
+const CHECKPOINT_ATA_SLOTS: [AtaSlot; 4] = [
+    AtaSlot::PRIMARY_MASTER,
+    AtaSlot::PRIMARY_SLAVE,
+    AtaSlot::SECONDARY_MASTER,
+    AtaSlot::SECONDARY_SLAVE,
+];
+
+#[cfg(feature = "std")]
+#[derive(Clone, Copy)]
+struct BoundAtaDisk {
+    binding: DiskBinding,
+    access: DiskAccess,
+}
 #[cfg(feature = "std")]
 pub(crate) const SNAPSHOT_SECTION_VERSION: u32 = 1;
 
@@ -729,12 +751,30 @@ impl<T: crate::cpu::instrumentation::Instrumentation, E: SliceEngine<T>> Emulato
     pub fn save_snapshot<W: Write>(&mut self, writer: &mut W) -> Result<(), PcSnapshotError> {
         self.check_snapshot_attachments()?;
         let mut sink = IoSink::new(writer);
+        sink.write_bytes(SNAPSHOT_MAGIC)?;
+        sink.write_u32(SNAPSHOT_V3_VERSION)?;
+        self.save_snapshot_body(&mut sink)
+    }
+
+    /// Save a native checkpoint with the verified generation of each attached image.
+    ///
+    /// Image attachments must be immutable generations or pristine writable forks.
+    pub fn save_bound_snapshot<W: Write>(&mut self, writer: &mut W) -> Result<(), PcSnapshotError> {
+        let disks = self.bound_snapshot_disks()?;
+        let mut sink = IoSink::new(writer);
+        sink.write_bytes(SNAPSHOT_MAGIC)?;
+        sink.write_u32(BOUND_SNAPSHOT_VERSION)?;
+        for disk in disks {
+            sink.write_bool(disk.is_some())?;
+            if let Some(disk) = disk {
+                sink.write_bytes(&disk.binding.encode())?;
+                sink.write_bool(disk.access == DiskAccess::ReadWrite)?;
+            }
+        }
         self.save_snapshot_body(&mut sink)
     }
 
     fn save_snapshot_body<W: SnapWrite>(&mut self, writer: &mut W) -> SnapResult<(), W::Error> {
-        writer.write_bytes(SNAPSHOT_MAGIC)?;
-        writer.write_u32(SNAPSHOT_V3_VERSION)?;
         writer.write_u32(SNAPSHOT_V3_SECTION_ORDER.len() as u32)?;
         let memory_len =
             memory_payload_len(&self.memory).map_err(crate::snapshot::SnapError::with_transport)?;
@@ -836,7 +876,57 @@ impl<T: crate::cpu::instrumentation::Instrumentation, E: SliceEngine<T>> Emulato
     pub fn restore_snapshot<R: Read>(&mut self, reader: &mut R) -> Result<(), PcSnapshotError> {
         self.check_snapshot_attachments()?;
         let mut source = IoSource::new(reader);
+        let result = Self::read_snapshot_header(&mut source, SNAPSHOT_V3_VERSION)
+            .and_then(|()| self.restore_snapshot_inner(&mut source));
+        self.complete_snapshot_restore(result)
+    }
+
+    /// Restore a native checkpoint after every attached image has been verified.
+    pub fn restore_bound_snapshot<R: Read>(
+        &mut self,
+        reader: &mut R,
+    ) -> Result<(), PcSnapshotError> {
+        let disks = self.bound_snapshot_disks()?;
+        let mut source = IoSource::new(reader);
+        Self::read_snapshot_header(&mut source, BOUND_SNAPSHOT_VERSION)?;
+        for (index, (slot, disk)) in CHECKPOINT_ATA_SLOTS.into_iter().zip(disks).enumerate() {
+            let disk_slot = DiskSlot::new(index as u16);
+            match (source.read_bool()?, disk) {
+                (true, Some(disk)) => {
+                    let mut binding = [0; DiskBinding::ENCODED_BYTES];
+                    source.read_bytes(&mut binding)?;
+                    DiskBinding::decode(binding)
+                        .require_match(disk.binding)
+                        .map_err(|fault| {
+                            SnapError::Rejected(PcSnapshotFault::DiskBinding(fault))
+                        })?;
+                    if source.read_bool()? != (disk.access == DiskAccess::ReadWrite) {
+                        return Err(SnapError::Rejected(PcSnapshotFault::DiskAccessMismatch {
+                            slot,
+                        }));
+                    }
+                }
+                (true, None) => {
+                    return Err(SnapError::Rejected(PcSnapshotFault::DiskBinding(
+                        CheckpointFault::MissingDisk { slot: disk_slot },
+                    )));
+                }
+                (false, Some(_)) => {
+                    return Err(SnapError::Rejected(PcSnapshotFault::DiskBinding(
+                        CheckpointFault::UnexpectedDisk { slot: disk_slot },
+                    )));
+                }
+                (false, None) => {}
+            }
+        }
         let result = self.restore_snapshot_inner(&mut source);
+        self.complete_snapshot_restore(result)
+    }
+
+    fn complete_snapshot_restore(
+        &mut self,
+        result: Result<(), PcSnapshotError>,
+    ) -> Result<(), PcSnapshotError> {
         if result.is_err() {
             self.mark_snapshot_restore_failed();
         } else {
@@ -847,16 +937,16 @@ impl<T: crate::cpu::instrumentation::Instrumentation, E: SliceEngine<T>> Emulato
         result
     }
 
-    fn check_snapshot_attachments(&self) -> Result<(), PcSnapshotError> {
+    fn check_snapshot_mappings(&self) -> Result<(), PcSnapshotError> {
         if !self.cpu().mmio.is_empty() {
             return Err(SnapError::Rejected(PcSnapshotFault::HostMappingsPresent));
         }
-        for slot in [
-            crate::emulator::AtaSlot::PRIMARY_MASTER,
-            crate::emulator::AtaSlot::PRIMARY_SLAVE,
-            crate::emulator::AtaSlot::SECONDARY_MASTER,
-            crate::emulator::AtaSlot::SECONDARY_SLAVE,
-        ] {
+        Ok(())
+    }
+
+    fn check_snapshot_attachments(&self) -> Result<(), PcSnapshotError> {
+        self.check_snapshot_mappings()?;
+        for slot in CHECKPOINT_ATA_SLOTS {
             if self.device_manager.ide.drives.channels[slot.channel()].drives[slot.drive()]
                 .uses_image_attachment()
             {
@@ -866,9 +956,55 @@ impl<T: crate::cpu::instrumentation::Instrumentation, E: SliceEngine<T>> Emulato
         Ok(())
     }
 
-    fn restore_snapshot_inner<R: Read>(
-        &mut self,
+    fn bound_snapshot_disks(
+        &self,
+    ) -> Result<[Option<BoundAtaDisk>; CHECKPOINT_ATA_SLOTS.len()], PcSnapshotError> {
+        self.check_snapshot_mappings()?;
+        let mut disks: [Option<BoundAtaDisk>; CHECKPOINT_ATA_SLOTS.len()] =
+            [None; CHECKPOINT_ATA_SLOTS.len()];
+        for (index, slot) in CHECKPOINT_ATA_SLOTS.into_iter().enumerate() {
+            let drive =
+                &self.device_manager.ide.drives.channels[slot.channel()].drives[slot.drive()];
+            if drive.uses_legacy_disk_file() {
+                return Err(SnapError::Rejected(PcSnapshotFault::UnboundDisk { slot }));
+            }
+            let Some(disk) = drive.image_attachment() else {
+                continue;
+            };
+            let binding = disk
+                .checkpoint_binding()
+                .ok_or(SnapError::Rejected(PcSnapshotFault::UnboundDisk { slot }))?;
+            if binding.slot() != DiskSlot::new(index as u16) {
+                return Err(SnapError::Rejected(PcSnapshotFault::DiskBinding(
+                    CheckpointFault::UnexpectedDisk {
+                        slot: binding.slot(),
+                    },
+                )));
+            }
+            if let Some(other) = disks[..index]
+                .iter()
+                .flatten()
+                .find(|other| other.binding.medium() == binding.medium())
+            {
+                return Err(SnapError::Rejected(PcSnapshotFault::DiskBinding(
+                    CheckpointFault::AliasedMedium {
+                        first: other.binding.slot(),
+                        second: binding.slot(),
+                        medium: binding.medium(),
+                    },
+                )));
+            }
+            disks[index] = Some(BoundAtaDisk {
+                binding,
+                access: disk.access(),
+            });
+        }
+        Ok(disks)
+    }
+
+    fn read_snapshot_header<R: Read>(
         reader: &mut IoSource<R>,
+        expected_version: u32,
     ) -> Result<(), PcSnapshotError> {
         let mut magic = [0u8; 8];
         reader.read_bytes(&mut magic)?;
@@ -880,7 +1016,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation, E: SliceEngine<T>> Emulato
             ));
         }
         let version = reader.read_u32()?;
-        if version != SNAPSHOT_V3_VERSION {
+        if version != expected_version {
             return Err(SnapError::Rejected(
                 crate::snapshot::PcSnapshotFault::Container(
                     ContainerSnapshotFault::UnsupportedVersion {
@@ -889,6 +1025,13 @@ impl<T: crate::cpu::instrumentation::Instrumentation, E: SliceEngine<T>> Emulato
                 ),
             ));
         }
+        Ok(())
+    }
+
+    fn restore_snapshot_inner<R: Read>(
+        &mut self,
+        reader: &mut IoSource<R>,
+    ) -> Result<(), PcSnapshotError> {
         let count = usize::try_from(reader.read_u32()?).map_err(|_| {
             SnapError::Rejected(crate::snapshot::PcSnapshotFault::Container(
                 crate::snapshot::ContainerSnapshotFault::SectionCountDoesNotFitUsize,
@@ -1357,6 +1500,100 @@ mod tests {
         emu.reset(crate::cpu::ResetReason::Hardware).unwrap();
         emu.setup_cpu_mode(CpuSetupMode::FlatProtected32).unwrap();
         emu
+    }
+
+    #[test]
+    fn bound_checkpoint_resumes_with_the_matching_ata_generation() {
+        use rusty_box_bximage::checkpoint::{BoundDisk, DiskGeneration, MediaIdentity};
+        use rusty_box_bximage::disk::{AttachableDisk, Attachment};
+        use rusty_box_bximage::raw::RawDisk;
+        use rusty_box_bximage::storage::{SliceStore, SliceStoreMut};
+        use rusty_box_core::InstructionCount;
+
+        use crate::emulator::{DiskGeometry, EncodedChs, RunBudget};
+
+        fn machine_with_disk(generation: u8, access: DiskAccess) -> Box<Emulator> {
+            let mut machine = machine();
+            let data = Box::leak(Box::new([0x42; 512]));
+            let disk = match access {
+                DiskAccess::ReadOnly => {
+                    let raw = RawDisk::open(SliceStore::new(data)).unwrap();
+                    Attachment::borrow_read_only(Box::leak(Box::new(AttachableDisk::new(raw))))
+                }
+                DiskAccess::ReadWrite => {
+                    let raw = RawDisk::open(SliceStoreMut::new(data)).unwrap();
+                    Attachment::borrow_writable(Box::leak(Box::new(AttachableDisk::new(raw))))
+                }
+            };
+            let binding = DiskBinding::new(
+                DiskSlot::new(0),
+                MediaIdentity::from_bytes([7; 32]),
+                DiskGeneration::from_bytes([generation; 32]),
+            );
+            let geometry = DiskGeometry::decode(EncodedChs {
+                cylinders: 1,
+                heads: 1,
+                sectors_per_track: 1,
+            })
+            .unwrap();
+            machine.attach_disk_image(
+                AtaSlot::PRIMARY_MASTER,
+                BoundDisk::new(binding, disk).into_attachment(),
+                geometry,
+            );
+            machine
+        }
+
+        on_large_stack(|| {
+            const CODE: u64 = 0x1000;
+            let mut source = machine_with_disk(1, DiskAccess::ReadWrite);
+            source
+                .mem_write(BxPhyAddress::new(CODE), &[0x40, 0x40, 0xF4])
+                .unwrap();
+            source.reg_write(X86Reg::Rip, CODE);
+            source.reg_write(X86Reg::Rax, 41);
+            source
+                .step(RunBudget::Instructions(InstructionCount::new(1)))
+                .unwrap();
+            assert_eq!(source.reg_read(X86Reg::Rax), 42);
+            let mut checkpoint = Vec::new();
+            assert!(matches!(
+                source.save_snapshot(&mut checkpoint),
+                Err(SnapError::Rejected(PcSnapshotFault::UnboundDisk { .. }))
+            ));
+            source.save_bound_snapshot(&mut checkpoint).unwrap();
+            drop(source);
+
+            let mut stale = machine_with_disk(2, DiskAccess::ReadWrite);
+            stale.reg_write(X86Reg::Rax, 900);
+            assert!(matches!(
+                stale.restore_bound_snapshot(&mut checkpoint.as_slice()),
+                Err(SnapError::Rejected(PcSnapshotFault::DiskBinding(
+                    CheckpointFault::GenerationMismatch { .. }
+                )))
+            ));
+            assert_eq!(stale.reg_read(X86Reg::Rax), 900);
+            drop(stale);
+
+            let mut read_only = machine_with_disk(1, DiskAccess::ReadOnly);
+            assert!(matches!(
+                read_only.restore_bound_snapshot(&mut checkpoint.as_slice()),
+                Err(SnapError::Rejected(PcSnapshotFault::DiskAccessMismatch {
+                    slot: AtaSlot::PRIMARY_MASTER
+                }))
+            ));
+            drop(read_only);
+
+            let mut restored = machine_with_disk(1, DiskAccess::ReadWrite);
+            restored
+                .restore_bound_snapshot(&mut checkpoint.as_slice())
+                .unwrap();
+            assert_eq!(restored.reg_read(X86Reg::Rip), CODE + 1);
+            restored
+                .step(RunBudget::Instructions(InstructionCount::new(1)))
+                .unwrap();
+            assert_eq!(restored.reg_read(X86Reg::Rax), 43);
+        });
     }
 
     fn smp_machine() -> Box<Emulator> {

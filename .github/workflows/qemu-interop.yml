@@ -14,12 +14,26 @@ on:
       - 'rusty_box/src/emulator/builder.rs'
       - 'rusty_box/src/iodev/harddrv.rs'
       - 'rusty_box/src/iodev/hdimage.rs'
+      - 'rusty_box/src/lib.rs'
+      - 'rusty_box/src/qemu_state/**'
+      - 'rusty_box/src/snapshot.rs'
+      - 'rusty_box/src/snapshot/**'
       - 'rusty_box/tests/qcow2_boot.rs'
+      - 'rusty_box/tests/qemu_pc_processor.rs'
+      - 'rusty_box/tests/checkpoint_runtime.rs'
       - 'rusty_box_aarch64/Cargo.toml'
       - 'rusty_box_aarch64/src/disk.rs'
       - 'rusty_box_aarch64/src/machine.rs'
+      - 'rusty_box_aarch64/src/lib.rs'
+      - 'rusty_box_aarch64/src/qemu_state.rs'
+      - 'rusty_box_aarch64/src/qemu_state/**'
+      - 'rusty_box_aarch64/src/snapshot.rs'
+      - 'rusty_box_aarch64/src/devices/gicv2.rs'
       - 'rusty_box_aarch64/src/devices/virtio/**'
+      - 'rusty_box_aarch64/tests/api.rs'
       - 'rusty_box_aarch64/tests/qcow2_boot.*'
+      - 'rusty_box_aarch64/tests/qemu_arm_*'
+      - 'rusty_box_aarch64/tests/support/qemu_arm_checkpoint.rs'
       - 'rusty_box_aarch64/tests/support/qemu_virt.rs'
       - 'rusty_box_aarch64/tests/unit/virtio_block.rs'
       - 'rusty_box_gui/**'
@@ -28,7 +42,7 @@ on:
 jobs:
   qcow2:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     env:
       QEMU_VERSION: '11.2.0'
       QEMU_ARCHIVE_SHA256: baae6eac4a6dbeffaff194e23f0fe7f72514480071bb2d0f0e9b70c3b4aaded5
@@ -65,6 +79,17 @@ jobs:
 
       - name: Validate QEMU checkpoint framing and RAM inventory
         run: cargo test --locked --release -p rusty_box_core --features qemu-state --test qemu_state
+
+      - name: Decode machine state captured from QEMU
+        run: |
+          cargo test --locked --release -p rusty_box --features qemu-interop,qemu-state --test qemu_pc_processor
+          cargo test --locked --release -p rusty_box_aarch64 --features qemu-interop,qemu-state --test qemu_arm_state
+
+      - name: Resume Rusty Box checkpoints with verified disk generations
+        run: |
+          cargo test --locked --release -p rusty_box --features qemu-interop --test checkpoint_runtime
+          cargo test --locked --release -p rusty_box --features qemu-interop --lib bound_checkpoint_resumes_with_the_matching_ata_generation
+          cargo test --locked --release -p rusty_box_aarch64 --features qemu-interop --test api native_checkpoint_resumes_with_the_matching_image_generation
 
       - name: Transfer QEMU disk sectors through PC ATA and Arm virtio-blk
         run: |

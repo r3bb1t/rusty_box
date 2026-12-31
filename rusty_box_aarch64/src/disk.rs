@@ -20,6 +20,7 @@
 #[cfg(feature = "alloc")]
 use alloc::{boxed::Box, vec::Vec};
 
+use rusty_box_bximage::checkpoint::DiskBinding;
 use rusty_box_bximage::disk::{Attachment, AttachmentError, DiskAccess, GuestOffset, ReadDisk};
 
 /// QEMU's `BDRV_SECTOR_SIZE`: the unit a disk's size and every request are
@@ -107,6 +108,14 @@ impl Disk {
 
     pub(crate) fn uses_image_attachment(&self) -> bool {
         matches!(&self.backing, Backing::Image(_))
+    }
+
+    pub(crate) fn checkpoint_binding(&self) -> Option<DiskBinding> {
+        match &self.backing {
+            Backing::Image(disk) => disk.checkpoint_binding(),
+            #[cfg(any(feature = "alloc", feature = "std"))]
+            _ => None,
+        }
     }
 
     /// Take the latest failure from an image-backed request.

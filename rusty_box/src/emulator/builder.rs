@@ -414,7 +414,7 @@ use rusty_box::emulator::{
     InstructionCount, MachineBuilder, RunBudget,
 };
 
-# fn main() -> rusty_box::Result<()> {
+# fn main() -> Result<(), Box<dyn std::error::Error>> {
 # let bios: &[u8] = &[]; let vga_bios: &[u8] = &[];
 let mut machine = MachineBuilder::new(EmulatorConfig::default())
     .bios(bios)
@@ -427,8 +427,7 @@ let mut machine = MachineBuilder::new(EmulatorConfig::default())
             cylinders: 306,
             heads: 4,
             sectors_per_track: 17,
-        })
-        .unwrap(),
+        })?,
     )
     .build()?;
 let outcome = machine.step(RunBudget::Instructions(InstructionCount::new(100_000)))?;

@@ -830,6 +830,96 @@ fn a_branch_drops_the_tag_under_top_byte_ignore() {
     assert_eq!(m.reg_read(Reg::Pc), target);
 }
 
+#[test]
+fn native_checkpoint_resumes_with_the_matching_image_generation() {
+    use rusty_box_aarch64::disk::Disk;
+    use rusty_box_aarch64::snapshot::{ArmSnapshotFault, MachineSnapshotFault};
+    use rusty_box_bximage::checkpoint::{
+        BoundDisk, CheckpointFault, DiskBinding, DiskGeneration, DiskSlot, MediaIdentity,
+    };
+    use rusty_box_bximage::disk::{AttachableDisk, Attachment};
+    use rusty_box_bximage::raw::RawDisk;
+    use rusty_box_bximage::storage::SliceStoreMut;
+
+    fn construct(
+        ram: &mut [u8],
+        generation: u8,
+        access: rusty_box_aarch64::disk::Access,
+    ) -> VirtMachine<LentStorage<'_>, NoEl2> {
+        let contents = Box::leak(Box::new([0x42; 512]));
+        let disk = RawDisk::open(SliceStoreMut::new(contents)).unwrap();
+        let disk = Attachment::borrow_writable(Box::leak(Box::new(AttachableDisk::new(disk))));
+        let binding = DiskBinding::new(
+            DiskSlot::new(0),
+            MediaIdentity::from_bytes([7; 32]),
+            DiskGeneration::from_bytes([generation; 32]),
+        );
+        let disk = Disk::from_attachment(BoundDisk::new(binding, disk).into_attachment());
+        let disk = match access {
+            rusty_box_aarch64::disk::Access::ReadOnly => disk.read_only(),
+            rusty_box_aarch64::disk::Access::ReadWrite => disk,
+        };
+        MachineBuilder::new(VirtConfig::DEFAULT)
+            .ram(ram_size())
+            .bare()
+            .virtio_disk(disk)
+            .build_in(MemoryLoan { ram, vars: &mut [] })
+            .unwrap()
+    }
+
+    let mut ram = vec![0; RAM_LEN];
+    use rusty_box_aarch64::disk::Access;
+    let mut source = construct(&mut ram, 1, Access::ReadWrite);
+    load(&mut source, RAM_BASE, &ADD);
+    let slice = source.step(RunBudget::Instructions(
+        rusty_box_core::InstructionCount::new(1),
+    ));
+    assert_eq!(slice.stop, StopReason::BudgetExhausted);
+    assert_eq!(source.reg_read(Reg::X0), 42);
+    let mut checkpoint = Vec::new();
+    assert!(matches!(
+        source.save_snapshot(&mut checkpoint),
+        Err(rusty_box_core::SnapError::Rejected(
+            ArmSnapshotFault::Machine(MachineSnapshotFault::UnboundDisk)
+        ))
+    ));
+    source.save_bound_snapshot(&mut checkpoint).unwrap();
+
+    let mut incorrect_ram = vec![0; RAM_LEN];
+    let mut incorrect = construct(&mut incorrect_ram, 2, Access::ReadWrite);
+    incorrect.reg_write(Reg::X0, 900);
+    assert!(matches!(
+        incorrect.restore_bound_snapshot(&mut checkpoint.as_slice()),
+        Err(rusty_box_core::SnapError::Rejected(
+            ArmSnapshotFault::Machine(MachineSnapshotFault::DiskBinding(
+                CheckpointFault::GenerationMismatch { .. }
+            ))
+        ))
+    ));
+    assert_eq!(incorrect.reg_read(Reg::X0), 900);
+
+    let mut read_only_ram = vec![0; RAM_LEN];
+    let mut read_only = construct(&mut read_only_ram, 1, Access::ReadOnly);
+    assert!(matches!(
+        read_only.restore_bound_snapshot(&mut checkpoint.as_slice()),
+        Err(rusty_box_core::SnapError::Rejected(
+            ArmSnapshotFault::Machine(MachineSnapshotFault::DiskAccessMismatch)
+        ))
+    ));
+
+    let mut restored_ram = vec![0; RAM_LEN];
+    let mut restored = construct(&mut restored_ram, 1, Access::ReadWrite);
+    restored
+        .restore_bound_snapshot(&mut checkpoint.as_slice())
+        .unwrap();
+    assert_eq!(restored.reg_read(Reg::Pc), RAM_BASE + 4);
+    let slice = restored.step(RunBudget::Instructions(
+        rusty_box_core::InstructionCount::new(1),
+    ));
+    assert_eq!(slice.stop, StopReason::BudgetExhausted);
+    assert_eq!(restored.reg_read(Reg::X0), 43);
+}
+
 /// A host write of SPSel while the processor is at EL0 leaves SP_EL0
 /// selected — EL0 has no other stack pointer — so the state is still one a
 /// snapshot can record and restore.

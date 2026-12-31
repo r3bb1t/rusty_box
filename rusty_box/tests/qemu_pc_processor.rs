@@ -1,0 +1,543 @@
+#![cfg(all(feature = "qemu-interop", feature = "qemu-state"))]
+
+use std::convert::Infallible;
+use std::fs::{File, OpenOptions};
+use std::io::{BufRead, BufReader, Write};
+use std::ops::Range;
+use std::path::Path;
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::mpsc::{self, Receiver};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use rusty_box::qemu_state::{
+    DmaController, PcCheckpointSections, PcStateFault, PcStateResult, VapicMode,
+};
+use rusty_box_bximage::checkpoint::{ReadCheckpointState, StateLength, StateOffset};
+use rusty_box_bximage::disk::GuestCapacity;
+use rusty_box_bximage::files;
+use rusty_box_bximage::qcow2::write::{CreateOptions, SnapshotCapture, WritableImage};
+use rusty_box_bximage::qcow2::{SnapshotId, SnapshotKey, SnapshotName, ViewSize, VmStateOffset};
+use rusty_box_bximage::storage::FileStore;
+use rusty_box_core::snap::qemu::configuration::MachineProfile;
+use rusty_box_core::snap::qemu::ram::{RamBlock, RamPage};
+use rusty_box_core::snap::qemu::{
+    CheckpointInventory, CheckpointSink, DecodeFault, DecodeOptions, DeviceSection, SectionReader,
+    decode_checkpoint,
+};
+use rusty_box_core::snap::{BoundedReader, ByteCount, SnapError, SnapRead, StreamOffset};
+
+const SNAPSHOT: &[u8] = b"checkpoint";
+const CPU_VALUE: u64 = 0x0BAD_CAEE;
+const REPLACEMENT: u64 = 0xDEAD_BEEF;
+const CONFIG_ADDRESS: u32 = 0x8000_0058;
+const REPLACEMENT_CONFIG_ADDRESS: u32 = 0x8000_0060;
+
+fn bios() -> Vec<u8> {
+    // Load nondefault registers, x87 and chipset state. Print K, then wait
+    // for a changed EBX and check the I/O registers before reporting resume.
+    const CODE: &[u8] = &[
+        0xFA, // cli
+        0x30, 0xC0, 0xE6, 0x0C, // xor al, al; clear primary DMA flip-flop
+        0xB0, 0x34, 0xE6, 0x04, 0xB0, 0x12, 0xE6, 0x04, // channel 2 address 0x1234
+        0xB0, 0x35, 0xE6, 0x05, 0xB0, 0x00, 0xE6, 0x05, // channel 2 count 0x0035
+        0xB0, 0x56, 0xE6, 0x0B, // channel 2 mode
+        0xB0, 0x78, 0xE6, 0x81, // channel 2 page 0x78
+        0xB0, 0xAF, 0xE6, 0x0F, // primary DMA mask 0xaf
+        0xE4, 0x04, // in al, 0x04 (leave primary flip-flop high)
+        0x30, 0xC0, 0xE6, 0xD8, // xor al, al; clear secondary DMA flip-flop
+        0xB0, 0x45, 0xE6, 0xC4, 0xB0, 0x23, 0xE6, 0xC4, // channel 5 word address 0x2345
+        0xB0, 0x43, 0xE6, 0xC6, 0xB0, 0x00, 0xE6, 0xC6, // channel 5 count 0x0043
+        0xB0, 0x49, 0xE6, 0xD6, // channel 5 mode
+        0xB0, 0x34, 0xE6, 0x8B, // channel 5 page 0x34
+        0xB0, 0x5F, 0xE6, 0xDE, // secondary DMA mask 0x5f
+        0xBA, 0xF8, 0x0C, // mov dx, 0xcf8
+        0x66, 0xB8, 0x58, 0x00, 0x00, 0x80, // mov eax, 0x80000058
+        0x66, 0xEF, // out dx, eax (PCI configuration address)
+        0xBA, 0x10, 0x05, // mov dx, 0x510
+        0x31, 0xC0, 0xEF, // xor ax, ax; out dx, ax (fw_cfg signature)
+        0x42, 0xEC, // inc dx; in al, dx (consume Q)
+        0x66, 0xB8, 0x44, 0x33, 0x22, 0x11, // mov eax, 0x11223344
+        0x66, 0xB9, 0x88, 0x77, 0x66, 0x55, // mov ecx, 0x55667788
+        0x66, 0xBB, 0xEE, 0xCA, 0xAD, 0x0B, // mov ebx, 0x0badcaee
+        0xB0, 0x00, 0xE6, 0x92, // clear A20 via port 0x92
+        0xB8, 0x92, 0x00, 0x8E, 0xD8, // mov ds, 0x92
+        0xDB, 0xE3, 0xD9, 0xE8, // fninit; fld1
+        0xBA, 0xF8, 0x00, // mov dx, 0xf8
+        0xB0, b'K', 0xE6, 0xE9, // write marker
+        0x66, 0x81, 0xFB, 0xEF, 0xBE, 0xAD, 0xDE, // cmp ebx, 0xdeadbeef
+        0x75, 0xF7, // jne cmp
+        0xBA, 0xF8, 0x0C, // mov dx, 0xcf8
+        0x66, 0xED, // in eax, dx
+        0x66, 0x3D, 0x60, 0x00, 0x00, 0x80, // cmp eax, 0x80000060
+        0x75, 0xEA, // jne cmp ebx
+        0xBA, 0x11, 0x05, // mov dx, 0x511
+        0xEC, 0x3C, b'M', // in al, dx; cmp al, 'M'
+        0x75, 0x10, // jne halt
+        0xE4, 0x0F, 0x3C, 0xBF, // in al, 0x0f; cmp al, 0xbf
+        0x75, 0x0A, // jne halt
+        0xE4, 0xDE, 0x3C, 0x6F, // in al, 0xde; cmp al, 0x6f
+        0x75, 0x04, // jne halt
+        0xB0, b'R', 0xE6, 0xE9, // report continuation
+        0xF4, 0xEB, 0xFD, // halt
+    ];
+    let mut bios = vec![0; 65536];
+    bios[..CODE.len()].copy_from_slice(CODE);
+    bios[0xFFF0..0xFFF5].copy_from_slice(&[0xEA, 0, 0, 0, 0xF0]);
+    bios
+}
+
+struct Qmp {
+    child: Child,
+    input: ChildStdin,
+    output: Receiver<String>,
+}
+
+impl Qmp {
+    fn launch(directory: &Path) -> Self {
+        let binary =
+            std::env::var_os("QEMU_SYSTEM_X86_64").unwrap_or_else(|| "qemu-system-x86_64".into());
+        let mut command = Command::new(binary);
+        if let Some(data) = std::env::var_os("QEMU_BIOS_DIR") {
+            command.arg("-L").arg(data);
+        }
+        let mut child = command
+            .current_dir(directory)
+            .args([
+                "-machine",
+                "pc-i440fx-11.2",
+                "-cpu",
+                "qemu64",
+                "-accel",
+                "tcg",
+                "-smp",
+                "1",
+                "-m",
+                "64M",
+                "-nodefaults",
+                "-display",
+                "none",
+                "-bios",
+                "bios.bin",
+                "-S",
+                "-blockdev",
+                "driver=file,node-name=storage,filename=pc.qcow2",
+                "-blockdev",
+                "driver=qcow2,node-name=carrier,file=storage",
+                "-device",
+                "ide-hd,drive=carrier,bus=ide.0",
+                "-debugcon",
+                "file:debug",
+                "-qmp",
+                "stdio",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let input = child.stdin.take().unwrap();
+        let pipe = child.stdout.take().unwrap();
+        let (sender, output) = mpsc::channel();
+        thread::spawn(move || {
+            for line in BufReader::new(pipe).lines().map_while(Result::ok) {
+                if sender.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        let mut qmp = Self {
+            child,
+            input,
+            output,
+        };
+        let greeting = qmp.line();
+        assert!(greeting.contains("\"QMP\""), "{greeting}");
+        qmp.command(r#"{"execute":"qmp_capabilities"}"#);
+        qmp
+    }
+
+    fn line(&self) -> String {
+        self.output.recv_timeout(Duration::from_secs(10)).unwrap()
+    }
+
+    fn command(&mut self, command: &str) -> String {
+        writeln!(self.input, "{command}").unwrap();
+        loop {
+            let line = self.line();
+            assert!(!line.contains("\"error\""), "{command}: {line}");
+            if line.contains("\"return\"") {
+                return line;
+            }
+        }
+    }
+
+    fn wait_job(&mut self) {
+        for _ in 0..100 {
+            let jobs = self.command(r#"{"execute":"query-jobs"}"#);
+            if jobs.contains("\"concluded\"") {
+                assert!(jobs.contains("\"checkpoint\""), "{jobs}");
+                self.command(r#"{"execute":"job-dismiss","arguments":{"id":"checkpoint"}}"#);
+                return;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        panic!("QEMU snapshot job did not conclude");
+    }
+
+    fn quit(mut self) {
+        self.command(r#"{"execute":"quit"}"#);
+        assert!(self.child.wait().unwrap().success());
+    }
+}
+
+impl Drop for Qmp {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn debug_marker(directory: &Path, expected: &[u8]) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let output = std::fs::read(directory.join("debug")).unwrap();
+        if !output.is_empty() {
+            assert_eq!(output, expected);
+            return;
+        }
+        assert!(Instant::now() < deadline, "no guest marker {expected:?}");
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[derive(Default)]
+struct Probe {
+    decoded: PcCheckpointSections,
+    bodies: Vec<Range<usize>>,
+}
+
+impl CheckpointSink for Probe {
+    type Fault = PcStateFault;
+
+    fn ram_block(&mut self, block: RamBlock) -> Result<(), Self::Fault> {
+        self.decoded.ram_block(block)
+    }
+
+    fn ram_page(&mut self, page: RamPage<'_>) -> Result<(), Self::Fault> {
+        self.decoded.ram_page(page)
+    }
+
+    fn complete_section<R: SnapRead>(
+        &mut self,
+        section: &DeviceSection,
+        source: &mut SectionReader<R>,
+    ) -> PcStateResult<(), R::Error> {
+        let begin = source.position().unwrap().bytes() as usize;
+        self.decoded.complete_section(section, source)?;
+        self.bodies
+            .push(begin..source.position().unwrap().bytes() as usize);
+        Ok(())
+    }
+
+    fn finish(&mut self, inventory: &CheckpointInventory<'_>) -> Result<(), Self::Fault> {
+        self.decoded.finish(inventory)
+    }
+}
+
+fn decode(bytes: &[u8], probe: &mut Probe) -> DecodeFault<PcStateFault> {
+    let reader = BoundedReader::new(
+        ByteCount::new(bytes.len() as u64),
+        |at: StreamOffset, out: &mut [u8]| {
+            let at = at.bytes() as usize;
+            out.copy_from_slice(&bytes[at..at + out.len()]);
+            Ok::<(), Infallible>(())
+        },
+    );
+    let mut sections = [None; 12];
+    let result = decode_checkpoint(
+        reader,
+        DecodeOptions::new(MachineProfile::PcI440FxV11_2),
+        &mut [0; 4096],
+        &mut sections,
+        probe,
+    );
+    match result {
+        Err(SnapError::Rejected(fault)) => fault,
+        result => panic!("expected a structured refusal: {result:?}"),
+    }
+}
+
+struct SavedBytes<'a>(&'a [u8]);
+
+impl ReadCheckpointState for SavedBytes<'_> {
+    type Error = Infallible;
+
+    fn state_length(&self) -> StateLength {
+        StateLength::from_bytes(self.0.len() as u64)
+    }
+
+    fn read_checkpoint_state(
+        &mut self,
+        offset: StateOffset,
+        out: &mut [u8],
+    ) -> Result<(), Self::Error> {
+        let start = offset.bytes() as usize;
+        out.copy_from_slice(&self.0[start..start + out.len()]);
+        Ok(())
+    }
+}
+
+#[test]
+fn qemu_pc_processor_round_trip_and_resume() {
+    let original = tempfile::tempdir().unwrap();
+    let firmware = bios();
+    let disk_capacity = GuestCapacity::from_bytes(8 * 1024 * 1024).unwrap();
+    let original_disk = original.path().join("pc.qcow2");
+    files::create(&original_disk, CreateOptions::new(disk_capacity)).unwrap();
+    std::fs::write(original.path().join("bios.bin"), &firmware).unwrap();
+
+    let mut qmp = Qmp::launch(original.path());
+    qmp.command(r#"{"execute":"cont"}"#);
+    debug_marker(original.path(), b"K");
+    qmp.command(r#"{"execute":"stop"}"#);
+    qmp.command(r#"{"execute":"snapshot-save","arguments":{"job-id":"checkpoint","tag":"checkpoint","vmstate":"carrier","devices":["carrier"]}}"#);
+    qmp.wait_job();
+    qmp.quit();
+
+    let snapshot_name = SnapshotName::new(SNAPSHOT).unwrap();
+    let mut snapshot = files::open_snapshot_reader(
+        &original_disk,
+        SnapshotKey::Name(snapshot_name),
+        ViewSize::Saved,
+    )
+    .unwrap();
+    let metadata = snapshot.metadata();
+    let mut bytes = vec![0; metadata.vm_state_length().bytes() as usize];
+    snapshot
+        .read_vm_state(VmStateOffset::ZERO, &mut bytes)
+        .unwrap();
+
+    let mut probe = Probe::default();
+    let DecodeFault::Destination(PcStateFault::UnsupportedSection { section }) =
+        decode(&bytes, &mut probe)
+    else {
+        panic!("unexpected checkpoint refusal");
+    };
+    assert_eq!(section.name().as_bytes(), b"mc146818rtc");
+    assert_eq!(section.instance().wire(), 0);
+    assert_eq!(section.version().wire(), 3);
+    assert_eq!(probe.bodies.len(), 11);
+    let apic = probe.decoded.local_apic.unwrap();
+    let timers = probe.decoded.timers.unwrap();
+    let common = probe.decoded.cpu_common.unwrap();
+    let mut cpu = probe.decoded.cpu.unwrap();
+    let vapic = probe.decoded.vapic.unwrap();
+    let northbridge = probe.decoded.i440fx.unwrap();
+    let mut pci_host = probe.decoded.pci_host.unwrap();
+    let pci_bus = probe.decoded.pci_bus.unwrap();
+    let mut fw_cfg = probe.decoded.fw_cfg.unwrap();
+    let [dma_primary, dma_secondary] = probe.decoded.dma;
+    let mut dma_primary = dma_primary.unwrap();
+    let mut dma_secondary = dma_secondary.unwrap();
+
+    assert_eq!(apic.body.base, 0xFEE0_0900);
+    assert_eq!(apic.body.timer_expiry, -1);
+    assert!(timers.virtual_clock_offset > 0);
+    assert_eq!(common.halted, 0);
+    assert!(matches!(cpu.body.instruction_pointer, 0x7C | 0x83));
+    assert_eq!(cpu.body.general[0], 0x1122_004B);
+    assert_eq!(cpu.body.general[1], 0x5566_7788);
+    assert_eq!(cpu.body.general[3], CPU_VALUE);
+    assert_eq!(cpu.body.segments.cs.base, 0x000F_0000);
+    assert_eq!(cpu.body.segments.ds.selector, 0x0092);
+    assert_eq!(cpu.body.segments.ds.base, 0x0920);
+    assert_eq!(cpu.body.a20_mask, !0x0010_0000);
+    assert_eq!(cpu.body.floating_point.status, 0x3800);
+    assert_eq!(cpu.body.floating_point.st(0).unwrap().significand, 1 << 63);
+    assert_eq!(cpu.body.floating_point.st(0).unwrap().sign_exponent, 0x3FFF);
+    assert!(cpu.body.floating_point.st(1).is_none());
+    assert_eq!(
+        cpu.x87_environment.as_ref().unwrap().instruction_pointer,
+        0x73
+    );
+    assert_eq!(cpu.poll_control, Some(0));
+    assert_eq!(vapic.mode, VapicMode::Inactive);
+    assert_eq!(vapic.rom_state_physical_address, 0);
+    assert_eq!(&northbridge.config()[..4], &[0x86, 0x80, 0x37, 0x12]);
+    assert_eq!(northbridge.interrupts, [false; 4]);
+    assert_eq!(pci_host.config_address, CONFIG_ADDRESS);
+    assert_eq!(pci_bus.interrupt_counts, [0; 4]);
+    assert_eq!((fw_cfg.entry, fw_cfg.offset), (0, 1));
+    assert_eq!(fw_cfg.dma_address, Some(0));
+    assert!(fw_cfg.acpi_memory.as_ref().unwrap().table_size > 0);
+    assert_eq!(dma_primary.controller, DmaController::EightBit);
+    assert_eq!(dma_primary.mask, 0xAF);
+    assert!(dma_primary.next_access_high);
+    assert_eq!(dma_primary.channels[2].base_address, 0x1234);
+    assert_eq!(dma_primary.channels[2].initial_byte_address, 0x1234);
+    assert_eq!(dma_primary.channels[2].base_count, 0x35);
+    assert_eq!(dma_primary.channels[2].transferred_bytes, 0);
+    assert_eq!(dma_primary.channels[2].mode, 0x56);
+    assert_eq!(dma_primary.channels[2].page, 0x78);
+    assert_eq!(dma_secondary.controller, DmaController::SixteenBit);
+    assert_eq!(dma_secondary.mask, 0x5F);
+    assert!(!dma_secondary.next_access_high);
+    assert_eq!(dma_secondary.channels[1].base_address, 0x2345);
+    assert_eq!(dma_secondary.channels[1].initial_byte_address, 0x468A);
+    assert_eq!(dma_secondary.channels[1].base_count, 0x43);
+    assert_eq!(dma_secondary.channels[1].transferred_bytes, 0);
+    assert_eq!(dma_secondary.channels[1].mode, 0x49);
+    assert_eq!(dma_secondary.channels[1].page, 0x34);
+
+    let mut reencoded: [Vec<u8>; 11] = core::array::from_fn(|_| Vec::new());
+    apic.write_body(&mut reencoded[0]).unwrap();
+    timers.write_body(&mut reencoded[1]).unwrap();
+    common.write_body(&mut reencoded[2]).unwrap();
+    cpu.write_body(&mut reencoded[3]).unwrap();
+    vapic.write_body(&mut reencoded[4]).unwrap();
+    northbridge.write_body(&mut reencoded[5]).unwrap();
+    pci_host.write_body(&mut reencoded[6]).unwrap();
+    pci_bus.write_body(&mut reencoded[7]).unwrap();
+    fw_cfg.write_body(&mut reencoded[8]).unwrap();
+    dma_primary.write_body(&mut reencoded[9]).unwrap();
+    dma_secondary.write_body(&mut reencoded[10]).unwrap();
+    for (body, span) in reencoded.iter().zip(&probe.bodies) {
+        assert_eq!(body, &bytes[span.clone()]);
+    }
+
+    let cpu_span = probe.bodies[3].clone();
+    let version_byte = cpu_span.start - 1;
+    bytes[version_byte] = 13;
+    let mut invalid = Probe::default();
+    assert!(matches!(
+        decode(&bytes, &mut invalid),
+        DecodeFault::Destination(PcStateFault::SectionVersion { section, expected })
+            if section.name().as_bytes() == b"cpu" && section.version().wire() == 13
+                && expected.wire() == 12
+    ));
+    assert!(invalid.decoded.cpu.is_none());
+    bytes[version_byte] = 12;
+
+    let x87_name = b"cpu/fpop_ip_dp";
+    let x87_name_end = cpu_span.start
+        + bytes[cpu_span.clone()]
+            .windows(x87_name.len())
+            .position(|window| window == x87_name)
+            .unwrap()
+        + x87_name.len()
+        - 1;
+    bytes[x87_name_end] = b'x';
+    let mut invalid = Probe::default();
+    assert!(matches!(
+        decode(&bytes, &mut invalid),
+        DecodeFault::Destination(PcStateFault::UnsupportedSubsection { subsection })
+            if subsection.name().as_bytes() == b"cpu/fpop_ip_dx"
+    ));
+    assert!(invalid.decoded.cpu.is_none());
+    bytes[x87_name_end] = b'p';
+
+    let vapic_mode_byte = probe.bodies[4].end - 17;
+    assert_eq!(bytes[vapic_mode_byte], 0);
+    bytes[vapic_mode_byte] = 3;
+    let mut invalid = Probe::default();
+    assert!(matches!(
+        decode(&bytes, &mut invalid),
+        DecodeFault::Destination(PcStateFault::VapicMode { found: 3 })
+    ));
+    assert!(invalid.decoded.vapic.is_none());
+    bytes[vapic_mode_byte] = 0;
+
+    let device_version_byte = probe.bodies[5].start + 3;
+    assert_eq!(bytes[device_version_byte], 2);
+    bytes[device_version_byte] = 1;
+    let mut invalid = Probe::default();
+    assert!(matches!(
+        decode(&bytes, &mut invalid),
+        DecodeFault::Destination(PcStateFault::PciDeviceVersion { found }) if found.wire() == 1
+    ));
+    assert!(invalid.decoded.i440fx.is_none());
+    bytes[device_version_byte] = 2;
+
+    for (instance, controller) in [DmaController::EightBit, DmaController::SixteenBit]
+        .into_iter()
+        .enumerate()
+    {
+        let body_start = probe.bodies[9 + instance].start;
+        let version_byte = body_start - 1;
+        bytes[version_byte] = 2;
+        let mut invalid = Probe::default();
+        assert!(matches!(
+            decode(&bytes, &mut invalid),
+            DecodeFault::Destination(PcStateFault::SectionVersion { section, expected })
+                if section.name().as_bytes() == b"dma" && section.instance().wire() == instance as u32
+                    && section.version().wire() == 2 && expected.wire() == 1
+        ));
+        assert!(invalid.decoded.dma[instance].is_none());
+        bytes[version_byte] = 1;
+
+        let shift_byte = body_start + 6;
+        let original_shift = bytes[shift_byte];
+        bytes[shift_byte] = 2;
+        let mut invalid = Probe::default();
+        assert!(matches!(
+            decode(&bytes, &mut invalid),
+            DecodeFault::Destination(PcStateFault::DmaAddressShift { controller: found, found: 2 })
+                if found == controller
+        ));
+        assert!(invalid.decoded.dma[instance].is_none());
+        bytes[shift_byte] = original_shift;
+    }
+
+    cpu.body.general[3] = REPLACEMENT;
+    pci_host.config_address = REPLACEMENT_CONFIG_ADDRESS;
+    fw_cfg.offset = 2;
+    dma_primary.mask = 0xBF;
+    dma_secondary.mask = 0x6F;
+    for changed in [3, 6, 8, 9, 10] {
+        reencoded[changed].clear();
+    }
+    cpu.write_body(&mut reencoded[3]).unwrap();
+    pci_host.write_body(&mut reencoded[6]).unwrap();
+    fw_cfg.write_body(&mut reencoded[8]).unwrap();
+    dma_primary.write_body(&mut reencoded[9]).unwrap();
+    dma_secondary.write_body(&mut reencoded[10]).unwrap();
+    for (body, span) in reencoded.iter().zip(probe.bodies) {
+        bytes[span].copy_from_slice(body);
+    }
+
+    let resumed = tempfile::tempdir().unwrap();
+    std::fs::write(resumed.path().join("bios.bin"), firmware).unwrap();
+    let resumed_disk = resumed.path().join("pc.qcow2");
+    files::create(&resumed_disk, CreateOptions::new(disk_capacity)).unwrap();
+    let file: File = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&resumed_disk)
+        .unwrap();
+    let mut image = WritableImage::open(FileStore::new(file)).unwrap();
+    let capture = SnapshotCapture::new(
+        SnapshotId::new(b"1").unwrap(),
+        snapshot_name,
+        metadata.created(),
+        metadata.vm_clock(),
+    );
+    image
+        .create_snapshot_with_state(capture, &mut SavedBytes(&bytes), &mut [0; 4096])
+        .unwrap();
+    drop(image);
+
+    let qemu_img = std::env::var_os("QEMU_IMG").unwrap_or_else(|| "qemu-img".into());
+    let check = Command::new(qemu_img)
+        .args(["check", "-f", "qcow2"])
+        .arg(&resumed_disk)
+        .output()
+        .unwrap();
+    assert!(check.status.success(), "{check:?}");
+
+    let mut qmp = Qmp::launch(resumed.path());
+    qmp.command(r#"{"execute":"snapshot-load","arguments":{"job-id":"checkpoint","tag":"checkpoint","vmstate":"carrier","devices":["carrier"]}}"#);
+    qmp.wait_job();
+    qmp.command(r#"{"execute":"cont"}"#);
+    debug_marker(resumed.path(), b"R");
+    qmp.quit();
+}

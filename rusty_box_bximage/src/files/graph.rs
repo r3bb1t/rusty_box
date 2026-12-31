@@ -829,11 +829,13 @@ mod tests {
         let paths = ImagePaths(std::vec![
             OpenedPath {
                 handle: File::open(&overlay).unwrap(),
-                path: overlay
+                path: overlay,
+                edge: None,
             },
             OpenedPath {
                 handle: File::open(&ancestor).unwrap(),
-                path: ancestor.clone()
+                path: ancestor.clone(),
+                edge: Some(GraphEdge::Backing),
             },
         ]);
         paths.verify().unwrap();

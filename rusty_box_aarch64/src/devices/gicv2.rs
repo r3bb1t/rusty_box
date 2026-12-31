@@ -568,6 +568,45 @@ pub struct GicV2 {
     msi: Option<MsiFrame>,
 }
 
+#[cfg(feature = "qemu-state")]
+pub(crate) struct PhysicalGicState {
+    pub(crate) priority_bits: PriorityBits,
+    pub(crate) dist_ctlr: u32,
+    pub(crate) cpu_ctlr: u32,
+    pub(crate) sgi_sources: [u8; NR_SGIS],
+    pub(crate) pmr: u8,
+    pub(crate) running_priority: u16,
+    pub(crate) current_pending: u16,
+    pub(crate) bpr: u8,
+    pub(crate) abpr: u8,
+    pub(crate) apr: [u32; MAX_APRS],
+    pub(crate) nsapr: [u32; MAX_APRS],
+}
+
+#[cfg(feature = "qemu-state")]
+pub(crate) struct PhysicalInterruptState {
+    pub(crate) enabled: bool,
+    pub(crate) pending: bool,
+    pub(crate) active: bool,
+    pub(crate) level: bool,
+    pub(crate) group1: bool,
+    pub(crate) edge: bool,
+    pub(crate) priority: u8,
+}
+
+#[cfg(feature = "qemu-state")]
+pub(crate) enum PhysicalGicRestoreFault {
+    Shape {
+        shape: GicShape,
+        virtual_interface: bool,
+    },
+    Invalid(SnapError<ArmSnapshotFault>),
+    PendingMismatch {
+        saved: u16,
+        derived: u32,
+    },
+}
+
 /// What the GIC's identification registers read: `GICD_IIDR`, `GICC_IIDR`
 /// and `GICV_IIDR` ([`GicIdentity`]), and the GICv2m frame's `MSI_IIDR`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -738,6 +777,55 @@ impl GicV2 {
     #[inline]
     pub fn fiq_out(&self) -> bool {
         self.fiq_out
+    }
+
+    /// Validate and restore the physical CPU interface and distributor.
+    #[cfg(feature = "qemu-state")]
+    pub(crate) fn restore_physical_state(
+        &mut self,
+        saved: PhysicalGicState,
+        interrupts: impl ExactSizeIterator<Item = PhysicalInterruptState>,
+    ) -> Result<(), PhysicalGicRestoreFault> {
+        if self.shape.spis.irq_end() != interrupts.len()
+            || self.shape.priority_bits != saved.priority_bits
+            || self.virt.is_some()
+        {
+            return Err(PhysicalGicRestoreFault::Shape {
+                shape: self.shape,
+                virtual_interface: self.virt.is_some(),
+            });
+        }
+        let mut restored =
+            Self::out_of_reset(GicExtensions::Absent, self.shape, self.names, self.msi);
+        restored.dist_ctlr = saved.dist_ctlr;
+        restored.cpu_ctlr = saved.cpu_ctlr;
+        restored.pmr = saved.pmr;
+        restored.bpr = saved.bpr;
+        restored.abpr = saved.abpr;
+        restored.running_priority = saved.running_priority;
+        restored.apr = saved.apr;
+        restored.nsapr = saved.nsapr;
+        for (index, irq) in interrupts.enumerate() {
+            restored.enabled.set(index, irq.enabled);
+            restored.pending.set(index, irq.pending);
+            restored.active.set(index, irq.active);
+            restored.level.set(index, irq.level);
+            restored.group1.set(index, irq.group1);
+            restored.edge.set(index, irq.edge);
+            restored.priority[index] = irq.priority;
+        }
+        restored
+            .check_restored(&saved.sgi_sources)
+            .map_err(PhysicalGicRestoreFault::Invalid)?;
+        restored.update();
+        if restored.current_pending != u32::from(saved.current_pending) {
+            return Err(PhysicalGicRestoreFault::PendingMismatch {
+                saved: saved.current_pending,
+                derived: restored.current_pending,
+            });
+        }
+        *self = restored;
+        Ok(())
     }
 
     pub(crate) fn save<W: SnapWrite>(&self, w: &mut W) -> SnapResult<(), W::Error> {

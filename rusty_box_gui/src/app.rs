@@ -5237,7 +5237,9 @@ impl NativeShellApp {
                 return;
             }
         };
-        let job = self.disk_move.take().expect("ready disk move");
+        let Some(job) = self.disk_move.take() else {
+            return;
+        };
         match result {
             Ok(staged) => self.save_moved_disk(&job, staged),
             Err(error) => self.notify(ShellNotice::error(disk_move_error(&error))),
@@ -5267,19 +5269,21 @@ impl NativeShellApp {
             DiskFormat::Raw => crate::config::DiskFormatName::Raw,
         };
         let source = match &mut config.machine {
-            crate::config::MachineConfig::Pc(pc) => {
-                let disk = pc.disk.as_mut().expect("moving attached PC disk");
+            crate::config::MachineConfig::Pc(pc) => pc.disk.as_mut().map(|disk| {
                 disk.path.clone_from(&destination);
                 disk.source.format = Some(format);
                 disk.creation = None;
                 disk.source.clone()
-            }
-            crate::config::MachineConfig::ArmVirt(virt) => {
-                let disk = virt.disk.as_mut().expect("moving attached Arm disk");
+            }),
+            crate::config::MachineConfig::ArmVirt(virt) => virt.disk.as_mut().map(|disk| {
                 disk.path.clone_from(&destination);
                 disk.source.format = Some(format);
                 disk.source.clone()
-            }
+            }),
+        };
+        let Some(source) = source else {
+            self.cancel_moved_disk(staged, "The VM no longer has a disk to move.".to_owned());
+            return;
         };
         let profile = &mut self.profiles[index];
         if let Err(error) = self.library.save(stem, &profile.name, &config) {

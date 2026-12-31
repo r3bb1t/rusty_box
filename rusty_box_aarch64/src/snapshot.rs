@@ -3,6 +3,7 @@
 use core::convert::Infallible;
 use core::fmt;
 
+use rusty_box_bximage::checkpoint::CheckpointFault;
 use rusty_box_core::snap::{EncodedSnapshotVersion, SnapError};
 
 pub type SnapResult<T = (), E = Infallible> = Result<T, SnapError<ArmSnapshotFault, E>>;
@@ -516,6 +517,8 @@ impl core::error::Error for InterruptMapSnapshotFault {}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MachineSnapshotFault {
     UnboundDisk,
+    DiskBinding(CheckpointFault),
+    DiskAccessMismatch,
     BadMagic { found: [u8; 8] },
     UnsupportedVersion { found: EncodedSnapshotVersion },
     MachineBuiltDifferently,
@@ -539,6 +542,8 @@ impl fmt::Display for MachineSnapshotFault {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::UnboundDisk => f.write_str("disk lacks a validated checkpoint generation"),
+            Self::DiskBinding(fault) => fault.fmt(f),
+            Self::DiskAccessMismatch => f.write_str("checkpoint disk has different write access"),
             Self::BadMagic { found } => write!(f, "invalid AArch64 snapshot magic {found:02x?}"),
             Self::UnsupportedVersion { found } => write!(
                 f,

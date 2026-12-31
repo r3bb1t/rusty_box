@@ -65,6 +65,8 @@ pub mod instrumentation;
 pub mod interrupt_map;
 pub mod layout;
 pub mod machine;
+#[cfg(feature = "qemu-state")]
+pub mod qemu_state;
 pub mod snapshot;
 mod softfloat;
 pub mod storage;

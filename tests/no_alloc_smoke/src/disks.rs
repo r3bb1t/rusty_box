@@ -72,8 +72,11 @@ pub fn exercise_qemu() {
         SnapshotId, SnapshotKey, SnapshotName, SnapshotTime, SubsecondNanos, UnixSeconds, ViewSize,
         VmClockNanos, VmStateOffset,
     };
-    use rusty_box_core::snap::qemu::{MigrationRecord, MigrationVersion};
-    use rusty_box_core::snap::{SnapWrite, StreamResult};
+    use rusty_box_core::snap::qemu::configuration::MachineProfile;
+    use rusty_box_core::snap::qemu::{
+        DecodeOptions, MigrationRecord, MigrationVersion, decode_checkpoint,
+    };
+    use rusty_box_core::snap::{SnapError, SnapWrite, StreamResult};
 
     struct Output {
         bytes: [u8; 9],
@@ -124,6 +127,25 @@ pub fn exercise_qemu() {
         MigrationRecord::read(&mut source).unwrap(),
         MigrationRecord::End
     );
+
+    let input = core::hint::black_box(&sink.bytes[..sink.len]);
+    let mut scratch = [0; 4096];
+    let mut sections = [None; 8];
+    let mut pc = rusty_box::qemu_state::PcCheckpointSections::default();
+    assert!(matches!(
+        decode_checkpoint(
+            input,
+            DecodeOptions::new(MachineProfile::PcI440FxV11_2),
+            &mut scratch,
+            &mut sections,
+            &mut pc,
+        ),
+        Err(SnapError::Rejected(_))
+    ));
+    assert!(matches!(
+        rusty_box_aarch64::qemu_state::inspect_arm_checkpoint(input, &mut scratch),
+        Err(SnapError::Rejected(_))
+    ));
 
     let mut storage = [0; 8192];
     let options = CreateOptions::v3(

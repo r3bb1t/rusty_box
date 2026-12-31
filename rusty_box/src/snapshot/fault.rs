@@ -23,6 +23,10 @@ pub enum PcSnapshotFault {
     UnboundDisk {
         slot: crate::emulator::AtaSlot,
     },
+    DiskBinding(rusty_box_bximage::checkpoint::CheckpointFault),
+    DiskAccessMismatch {
+        slot: crate::emulator::AtaSlot,
+    },
     Apply(crate::Error),
     PacingRearm(crate::pc_system::PcSystemError),
     IrqMismatch(SnapshotIrq),
@@ -96,6 +100,10 @@ impl fmt::Display for PcSnapshotFault {
             Self::UnboundDisk { slot } => {
                 write!(f, "disk {slot:?} lacks a validated checkpoint generation")
             }
+            Self::DiskBinding(source) => source.fmt(f),
+            Self::DiskAccessMismatch { slot } => {
+                write!(f, "checkpoint disk {slot:?} has different write access")
+            }
             Self::HostMappingsPresent => {
                 f.write_str("snapshots require host MMIO mappings to be removed")
             }
@@ -141,9 +149,11 @@ impl core::error::Error for PcSnapshotFault {
             Self::OverflowFile(source) | Self::Journal { source, .. } => Some(source),
             Self::Apply(source) => Some(source),
             Self::PacingRearm(source) => Some(source),
+            Self::DiskBinding(source) => Some(source),
             Self::Reservation { source, .. } => Some(source),
             Self::HostMappingsPresent
             | Self::UnboundDisk { .. }
+            | Self::DiskAccessMismatch { .. }
             | Self::IrqMismatch(_)
             | Self::LiveMappingChanged
             | Self::PicTriggerMismatch
@@ -282,6 +292,7 @@ pub enum AtaSnapshotFault {
     SeekPositionExceedsMedia,
     MediaBackingDoesNotMatchLiveMedia,
     OwnedMediaLengthDoesNotMatch,
+    BoundMediaLengthDoesNotMatch,
     StaticMediaDoesNotMatchLiveMedia,
     FileMediaDoesNotMatchLiveResource,
     VolatileJournalBelongsImageModifiedSinceItSaved,
@@ -396,6 +407,9 @@ impl core::fmt::Display for AtaSnapshotFault {
             }
             Self::OwnedMediaLengthDoesNotMatch => {
                 f.write_str("ATA snapshot owned media length does not match")
+            }
+            Self::BoundMediaLengthDoesNotMatch => {
+                f.write_str("bound disk length does not match checkpoint")
             }
             Self::StaticMediaDoesNotMatchLiveMedia => {
                 f.write_str("ATA snapshot static media does not match live media")

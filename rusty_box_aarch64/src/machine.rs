@@ -23,6 +23,7 @@ use alloc::{boxed::Box, sync::Arc, vec};
 use core::marker::PhantomData;
 use core::sync::atomic::{AtomicBool, Ordering};
 
+use rusty_box_bximage::checkpoint::{CheckpointFault, DiskBinding, DiskSlot};
 use rusty_box_core::input::pointer::{PointerButton, PointerInput, PointerPos, WheelSteps};
 use rusty_box_core::input::terminal::TerminalKeyboard;
 use rusty_box_core::input::{Key, KeyAction, KeyStroke, KeyboardInput, Typed};
@@ -53,7 +54,7 @@ use crate::cpu::{
 use crate::devices::gicv2::{GicExtensions, GicShape, PriorityBits};
 use crate::devices::pl011::TX_CAPACITY;
 use crate::devices::virtio::input::InputKind;
-use crate::disk::Disk;
+use crate::disk::{Access, Disk};
 use crate::identity::BoardIdentity;
 use crate::instrumentation::{Instrumentation, NoInstrumentation};
 use crate::interrupt_map::{InterruptMap, InterruptMapError, InterruptSource, Spi, Wiring};
@@ -2910,6 +2911,21 @@ impl<S: GuestStorage, L: Levels, I: Instrumentation> VirtMachine<S, L, I> {
         self.check_snapshot_disk()?;
         w.write_bytes(&SNAPSHOT_MAGIC)?;
         w.write_u32(SNAPSHOT_VERSION)?;
+        self.save_snapshot_payload(w)
+    }
+
+    /// Save a native checkpoint whose disk is attached at a verified
+    /// generation. The storage backend supplies the binding before attachment.
+    pub fn save_bound_snapshot<W: SnapWrite>(&self, w: &mut W) -> SnapResult<(), W::Error> {
+        let disk = self.bound_snapshot_disk()?;
+        w.write_bytes(&SNAPSHOT_MAGIC)?;
+        w.write_u32(BOUND_SNAPSHOT_VERSION)?;
+        w.write_bytes(&disk.binding.encode())?;
+        w.write_bool(disk.access == Access::ReadWrite)?;
+        self.save_snapshot_payload(w)
+    }
+
+    fn save_snapshot_payload<W: SnapWrite>(&self, w: &mut W) -> SnapResult<(), W::Error> {
         self.shape().save(w)?;
         w.write_u8(match self.power {
             PowerState::Running => 0,
@@ -2960,6 +2976,36 @@ impl<S: GuestStorage, L: Levels, I: Instrumentation> VirtMachine<S, L, I> {
     /// [`Power::reset`] starts it again.
     pub fn restore_snapshot<R: SnapRead>(&mut self, r: &mut R) -> SnapResult<(), R::Error> {
         self.check_snapshot_disk()?;
+        Self::read_snapshot_header(r, SNAPSHOT_VERSION)?;
+        self.restore_snapshot_payload(r)
+    }
+
+    /// Restore a native checkpoint only after matching the leased disk's
+    /// slot, medium and generation. A fresh copy of the disk may be writable.
+    pub fn restore_bound_snapshot<R: SnapRead>(&mut self, r: &mut R) -> SnapResult<(), R::Error> {
+        let actual = self.bound_snapshot_disk()?;
+        Self::read_snapshot_header(r, BOUND_SNAPSHOT_VERSION)?;
+        let mut bytes = [0; DiskBinding::ENCODED_BYTES];
+        r.read_bytes(&mut bytes)?;
+        DiskBinding::decode(bytes)
+            .require_match(actual.binding)
+            .map_err(|fault| {
+                SnapError::Rejected(ArmSnapshotFault::Machine(
+                    MachineSnapshotFault::DiskBinding(fault),
+                ))
+            })?;
+        if r.read_bool()? != (actual.access == Access::ReadWrite) {
+            return Err(SnapError::Rejected(ArmSnapshotFault::Machine(
+                MachineSnapshotFault::DiskAccessMismatch,
+            )));
+        }
+        self.restore_snapshot_payload(r)
+    }
+
+    fn read_snapshot_header<R: SnapRead>(
+        r: &mut R,
+        expected_version: u32,
+    ) -> SnapResult<(), R::Error> {
         let mut magic = [0u8; 8];
         r.read_bytes(&mut magic)?;
         if magic != SNAPSHOT_MAGIC {
@@ -2968,11 +3014,15 @@ impl<S: GuestStorage, L: Levels, I: Instrumentation> VirtMachine<S, L, I> {
             )));
         }
         let version = rusty_box_core::snap::EncodedSnapshotVersion::new(r.read_u32()?);
-        if version.wire() != SNAPSHOT_VERSION {
+        if version.wire() != expected_version {
             return Err(SnapError::Rejected(ArmSnapshotFault::Machine(
                 MachineSnapshotFault::UnsupportedVersion { found: version },
             )));
         }
+        Ok(())
+    }
+
+    fn restore_snapshot_payload<R: SnapRead>(&mut self, r: &mut R) -> SnapResult<(), R::Error> {
         if Shape::restore(r)? != self.shape() {
             return Err(SnapError::Rejected(ArmSnapshotFault::Machine(
                 MachineSnapshotFault::MachineBuiltDifferently,
@@ -2985,6 +3035,30 @@ impl<S: GuestStorage, L: Levels, I: Instrumentation> VirtMachine<S, L, I> {
                 Err(e)
             }
         }
+    }
+
+    fn bound_snapshot_disk<E>(&self) -> SnapResult<SnapshotDisk, E> {
+        let disk = self
+            .disk()
+            .ok_or(SnapError::Rejected(ArmSnapshotFault::Machine(
+                MachineSnapshotFault::UnboundDisk,
+            )))?;
+        let binding =
+            disk.checkpoint_binding()
+                .ok_or(SnapError::Rejected(ArmSnapshotFault::Machine(
+                    MachineSnapshotFault::UnboundDisk,
+                )))?;
+        if binding.slot() != DiskSlot::new(0) {
+            return Err(SnapError::Rejected(ArmSnapshotFault::Machine(
+                MachineSnapshotFault::DiskBinding(CheckpointFault::UnexpectedDisk {
+                    slot: binding.slot(),
+                }),
+            )));
+        }
+        Ok(SnapshotDisk {
+            binding,
+            access: disk.access(),
+        })
     }
 
     fn check_snapshot_disk<E>(&self) -> SnapResult<(), E> {
@@ -3117,6 +3191,12 @@ const SNAPSHOT_MAGIC: [u8; 8] = *b"RBA64SNP";
 /// on a GICv3 board its LPIs and its ITS, with the fourteen INTID bits of
 /// its `GICD_TYPER` and no GICv2m frame.
 const SNAPSHOT_VERSION: u32 = 42;
+const BOUND_SNAPSHOT_VERSION: u32 = 43;
+
+struct SnapshotDisk {
+    binding: DiskBinding,
+    access: Access,
+}
 
 /// Everything about how a machine was built that a snapshot depends on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

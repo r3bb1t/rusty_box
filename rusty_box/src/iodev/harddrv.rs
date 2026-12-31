@@ -1269,6 +1269,16 @@ impl AtaDrive {
             || matches!(&self.image, Some(DiskImage::Volatile(disk)) if disk.is_qcow2())
     }
 
+    #[cfg(feature = "std")]
+    pub(crate) fn image_attachment(&self) -> Option<&Attachment> {
+        self.image_attachment.as_ref()
+    }
+
+    #[cfg(feature = "std")]
+    pub(crate) fn uses_legacy_disk_file(&self) -> bool {
+        self.image.is_some()
+    }
+
     fn out_of_disk(&self) -> AtaTransferFault {
         AtaTransferFault::OutsideDisk {
             lba: Lba::new(self.current_lba()),
@@ -5552,6 +5562,8 @@ const SNAPSHOT_MEDIA_CDROM_FILE: u8 = 4;
 /// layout can be misread as this one.
 #[cfg(feature = "std")]
 const SNAPSHOT_MEDIA_VOLATILE_DISK_FILE: u8 = 5;
+#[cfg(feature = "std")]
+const SNAPSHOT_MEDIA_BOUND_IMAGE: u8 = 6;
 /// The bytes of a volatile disk's media record before its sectors: the tag,
 /// the image's identity, its modification time, and the sector count.
 #[cfg(feature = "std")]
@@ -6011,6 +6023,18 @@ impl AtaDrive {
     }
 
     fn snapshot_media_descriptor(&self) -> SnapResult<SnapshotMediaDescriptor> {
+        if let Some(disk) = self
+            .image_attachment()
+            .filter(|disk| disk.checkpoint_binding().is_some())
+        {
+            return Ok(SnapshotMediaDescriptor {
+                tag: SNAPSHOT_MEDIA_BOUND_IMAGE,
+                len: disk.capacity().bytes(),
+                identity_scheme: 0,
+                identity_a: 0,
+                identity_b: 0,
+            });
+        }
         if self.uses_image_attachment() {
             return Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Ata(
                 crate::snapshot::AtaSnapshotFault::UnboundImageAttachment,
@@ -6152,6 +6176,7 @@ impl AtaDrive {
                 checked_snapshot_len_add(9, media.len)?
             }
             SNAPSHOT_MEDIA_STATIC => 17,
+            SNAPSHOT_MEDIA_BOUND_IMAGE => 9,
             SNAPSHOT_MEDIA_DISK_FILE | SNAPSHOT_MEDIA_CDROM_FILE => 26,
             SNAPSHOT_MEDIA_VOLATILE_DISK_FILE => SNAPSHOT_VOLATILE_MEDIA_FIXED,
             _ => {
@@ -6294,6 +6319,7 @@ impl AtaDrive {
                 writer.write_u64(media.len)?;
                 Ok(writer.write_u64(media.identity_a)?)
             }
+            SNAPSHOT_MEDIA_BOUND_IMAGE => Ok(writer.write_u64(media.len)?),
             SNAPSHOT_MEDIA_DISK_FILE | SNAPSHOT_MEDIA_CDROM_FILE => {
                 writer.write_u64(media.len)?;
                 writer.write_u8(media.identity_scheme)?;
@@ -6449,6 +6475,14 @@ impl AtaDrive {
                 if saved_len != live.len || saved_hash != live.identity_a {
                     return Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Ata(
                         crate::snapshot::AtaSnapshotFault::StaticMediaDoesNotMatchLiveMedia,
+                    )));
+                }
+                Ok(())
+            }
+            SNAPSHOT_MEDIA_BOUND_IMAGE => {
+                if reader.read_u64()? != live.len {
+                    return Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Ata(
+                        crate::snapshot::AtaSnapshotFault::BoundMediaLengthDoesNotMatch,
                     )));
                 }
                 Ok(())
