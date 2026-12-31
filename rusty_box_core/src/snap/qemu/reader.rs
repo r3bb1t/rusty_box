@@ -1,5 +1,7 @@
 use super::{FramingFault, MigrationSectionVersion, SUBSECTION, SectionName, be16, be32};
-use crate::snap::{ByteCount, SnapError, SnapRead, SnapWrite, StreamOffset, StreamResult};
+use crate::snap::{
+    ByteCount, LengthFault, SnapError, SnapRead, SnapWrite, StreamError, StreamOffset, StreamResult,
+};
 
 const MAX_PREFIX: usize = 2 + u8::MAX as usize;
 
@@ -47,8 +49,11 @@ impl DeviceSubsection {
 
 /// QEMU state reader with bounded lookahead for nested device subsections.
 /// Keep using this reader for the section footer and later records.
+/// Its cursor preserves the input's absolute position when supplied and
+/// otherwise counts bytes from the reader's initial input position.
 pub struct SectionReader<R> {
     source: R,
+    fetched: u64,
     prefix: [u8; MAX_PREFIX],
     head: usize,
     tail: usize,
@@ -58,6 +63,7 @@ impl<R: SnapRead> SectionReader<R> {
     pub const fn new(source: R) -> Self {
         Self {
             source,
+            fetched: 0,
             prefix: [0; MAX_PREFIX],
             head: 0,
             tail: 0,
@@ -88,21 +94,23 @@ impl<R: SnapRead> SectionReader<R> {
             return Ok(None);
         }
         let length = usize::from(self.peek(2)?[1]);
-        if length == 0 {
+        if length == 0 && parent.is_empty() {
             return Err(SnapError::Rejected(FramingFault::EmptySubsectionName));
+        }
+        // A nested fixed body may start with the subsection marker. QEMU
+        // leaves that body alone unless a full name can belong to `parent`.
+        if length <= parent.len() {
+            return Ok(None);
         }
         let count = 2 + length;
         let name = &self.peek(count)?[2..];
-        if name.contains(&0) {
-            return Err(SnapError::Rejected(FramingFault::SubsectionNameContainsNul));
-        }
         // QEMU's vmstate_subsection_load uses a prefix match. Legacy names
         // such as apic_sipi omit the usual slash.
-        if !name
-            .strip_prefix(parent)
-            .is_some_and(|suffix| !suffix.is_empty())
-        {
+        if !name.starts_with(parent) {
             return Ok(None);
+        }
+        if name.contains(&0) {
+            return Err(SnapError::Rejected(FramingFault::SubsectionNameContainsNul));
         }
         let name = SectionName::from_checked(name);
         self.head += count;
@@ -116,7 +124,11 @@ impl<R: SnapRead> SectionReader<R> {
             self.prefix.copy_within(self.head..self.tail, 0);
             self.head = 0;
             self.tail = buffered;
-            self.source.read_bytes(&mut self.prefix[buffered..length])?;
+            read_counted(
+                &mut self.source,
+                &mut self.fetched,
+                &mut self.prefix[buffered..length],
+            )?;
             self.tail = length;
         }
         Ok(&self.prefix[self.head..self.head + length])
@@ -127,7 +139,10 @@ impl<R: SnapRead> SnapRead for SectionReader<R> {
     type Error = R::Error;
 
     fn position(&self) -> Option<StreamOffset> {
-        let offset = self.source.position()?;
+        let offset = self
+            .source
+            .position()
+            .unwrap_or_else(|| StreamOffset::new(self.fetched));
         offset
             .bytes()
             .checked_sub((self.tail - self.head) as u64)
@@ -142,6 +157,24 @@ impl<R: SnapRead> SnapRead for SectionReader<R> {
         if rest.is_empty() {
             return Ok(());
         }
-        self.source.read_bytes(rest)
+        read_counted(&mut self.source, &mut self.fetched, rest)
     }
+}
+
+fn read_counted<R: SnapRead>(
+    source: &mut R,
+    fetched: &mut u64,
+    out: &mut [u8],
+) -> StreamResult<R::Error> {
+    let addition = out.len() as u64;
+    let next =
+        fetched
+            .checked_add(addition)
+            .ok_or(StreamError::Length(LengthFault::SumOverflow {
+                base: ByteCount::new(*fetched),
+                addition: ByteCount::new(addition),
+            }))?;
+    source.read_bytes(out)?;
+    *fetched = next;
+    Ok(())
 }

@@ -13,7 +13,10 @@ use rusty_box_core::snap::qemu::ram::{
     RamBlock, RamBlockName, RamCursor, RamFault, RamPage, RamPageOffset, RamPageSize, RamRecord,
 };
 use rusty_box_core::snap::qemu::*;
-use rusty_box_core::snap::{ByteCount, SnapError, SnapRead, SnapWrite, StreamError, StreamResult};
+use rusty_box_core::snap::{
+    BoundedReader, ByteCount, SnapError, SnapRead, SnapWrite, StreamError, StreamOffset,
+    StreamResult,
+};
 
 struct Buffer(Vec<u8>);
 
@@ -145,6 +148,52 @@ fn subsection_lookahead_leaves_siblings_and_footer_in_the_stream() {
     SectionFooters::Present
         .read(&mut source, MigrationSectionId::from_wire(1))
         .unwrap();
+}
+
+#[test]
+fn a_nested_body_may_begin_with_the_subsection_marker() {
+    for selected_drive in [0, 1] {
+        let body = [0x05, selected_drive];
+        let mut source = SectionReader::new(&body[..]);
+        assert!(source.read_subsection(b"ide_bus").unwrap().is_none());
+        let mut restored = [0; 2];
+        source.read_bytes(&mut restored).unwrap();
+        assert_eq!(restored, body);
+    }
+
+    let bytes = b"\x05\x09ide_bus/\0\0\0\0\x01";
+    let mut source = SectionReader::new(&bytes[..]);
+    assert_eq!(
+        source.read_subsection(b"ide_bus"),
+        Err(SnapError::Rejected(FramingFault::SubsectionNameContainsNul))
+    );
+}
+
+#[test]
+fn subsection_reader_reports_consumption_with_and_without_an_absolute_cursor() {
+    let bytes = b"prefix\x05\0";
+    let mut relative = SectionReader::new(&bytes[6..]);
+    assert_eq!(relative.position(), Some(StreamOffset::new(0)));
+    assert!(relative.read_subsection(b"ide_bus").unwrap().is_none());
+    assert_eq!(relative.position(), Some(StreamOffset::new(0)));
+    assert_eq!(relative.read_u8().unwrap(), 0x05);
+    assert_eq!(relative.position(), Some(StreamOffset::new(1)));
+
+    let mut source = BoundedReader::new(
+        ByteCount::new(bytes.len() as u64),
+        |at: StreamOffset, out: &mut [u8]| {
+            let start = at.bytes() as usize;
+            out.copy_from_slice(&bytes[start..start + out.len()]);
+            Ok::<(), Infallible>(())
+        },
+    );
+    source.read_bytes(&mut [0; 6]).unwrap();
+    let mut absolute = SectionReader::new(source);
+    assert_eq!(absolute.position(), Some(StreamOffset::new(6)));
+    assert!(absolute.read_subsection(b"ide_bus").unwrap().is_none());
+    assert_eq!(absolute.position(), Some(StreamOffset::new(6)));
+    assert_eq!(absolute.read_u8().unwrap(), 0x05);
+    assert_eq!(absolute.position(), Some(StreamOffset::new(7)));
 }
 
 #[test]

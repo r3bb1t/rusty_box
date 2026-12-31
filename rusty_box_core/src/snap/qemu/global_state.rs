@@ -167,6 +167,7 @@ impl GlobalState {
         })
     }
 
+    /// Emit the run state with the zero padding used by QEMU 11.2.
     pub fn write<W: SnapWrite>(self, target: &mut W) -> StreamResult<W::Error> {
         let mut name = [0; RUN_STATE_BYTES];
         let wire_name = self.run_state.wire_name();
