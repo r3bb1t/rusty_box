@@ -410,7 +410,20 @@ roundtrip_write:
     dmb oshld
     ldrb w21, [x26, #0x400]
     cbnz w21, roundtrip_failure
+    mov w20, #0x200
+    str w20, [x12, #0xc04]
+    mov w20, #0x100000
+    str w20, [x12, #0x100]
+    msr daifset, #2
+    str w20, [x12, #0x200]
 roundtrip_check:
+    ldr w21, [x12, #0xc04]
+    cmp w21, #0x200
+    b.ne roundtrip_failure
+    ldr w21, [x12, #0x100]
+    tbz w21, #20, roundtrip_failure
+    ldr w21, [x12, #0x200]
+    tbz w21, #20, roundtrip_failure
     str wzr, [x29]
     str wzr, [x26, #0x200]
     mov w20, #3

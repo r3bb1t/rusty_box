@@ -62,7 +62,7 @@ const ECAM_LENGTH: u64 = 0x1000_0000;
 const PAGE_SIZE: usize = 4096;
 const GUEST_DONE_PC: u64 = 0x278;
 const GUEST_IRQ_PC: u64 = 0x280;
-const GUEST_ROUNDTRIP_PC: u64 = 0x584;
+const GUEST_ROUNDTRIP_PC: u64 = 0x59C;
 const DISK_BYTES: usize = 16 * 1024 * 1024;
 const QUEUE_FEATURES: usize = 0x10500;
 const QUEUE_AVAILABLE: usize = 0x11000;
@@ -526,19 +526,21 @@ fn bios() -> Vec<u8> {
 }
 
 fn roundtrip_bios() -> Vec<u8> {
-    // CHECKPOINT_NATIVE_ROUNDTRIP writes a sector before the exported boundary,
-    // then reads that sector back from QEMU after loading the snapshot.
+    // CHECKPOINT_NATIVE_ROUNDTRIP writes a sector and programs PPI 20 before
+    // export, then checks the controller and disk after QEMU loads the snapshot.
     let mut rom = bios();
     let branch = GUEST_DONE_PC as usize;
     rom[branch..branch + 4].copy_from_slice(&0x1400_00AF_u32.to_le_bytes());
-    let words: [u32; 46] = [
+    let words: [u32; 59] = [
         0x52800034, 0xB90003B4, 0x52800054, 0xF90007B4, 0x52800034, 0x79003B54, 0xB9006734,
         0x52801FF4, 0x39100354, 0xD50332BF, 0x52800074, 0x79000774, 0xD50332BF, 0xB900533F,
-        0x79400795, 0x6B1402BF, 0x54FFFFC1, 0xD50331BF, 0x39500355, 0x35000315, 0xB90003BF,
-        0xB902035F, 0x52800074, 0x79003B54, 0x52801FF4, 0x39100354, 0xD50332BF, 0x52800094,
-        0x79000774, 0xD50332BF, 0xB900533F, 0x79400795, 0x6B1402BF, 0x54FFFFC1, 0xD50331BF,
-        0x39500355, 0x350000F5, 0xB9420354, 0x529684D5, 0x6B15029F, 0x54000061, 0x52800FC7,
-        0x14000002, 0x528007E7, 0xB90000C7, 0x14000000,
+        0x79400795, 0x6B1402BF, 0x54FFFFC1, 0xD50331BF, 0x39500355, 0x350004B5, 0x52804014,
+        0xB90C0594, 0x52A00214, 0xB9010194, 0xD50342DF, 0xB9020194, 0xB94C0595, 0x710802BF,
+        0x54000381, 0xB9410195, 0x36A00355, 0xB9420195, 0x36A00315, 0xB90003BF, 0xB902035F,
+        0x52800074, 0x79003B54, 0x52801FF4, 0x39100354, 0xD50332BF, 0x52800094, 0x79000774,
+        0xD50332BF, 0xB900533F, 0x79400795, 0x6B1402BF, 0x54FFFFC1, 0xD50331BF, 0x39500355,
+        0x350000F5, 0xB9420354, 0x529684D5, 0x6B15029F, 0x54000061, 0x52800FC7, 0x14000002,
+        0x528007E7, 0xB90000C7, 0x14000000,
     ];
     rom.extend(words.into_iter().flat_map(u32::to_le_bytes));
     rom

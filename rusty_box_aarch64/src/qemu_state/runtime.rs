@@ -687,6 +687,7 @@ fn make_gic<E>() -> Result<GicV2, QemuArmRuntimeFault<E>> {
         msi_frame,
     };
     Ok(GicV2::new()
+        .with_qemu_distributor()
         .shaped(GicShape {
             spis,
             priority_bits: PriorityBits::Eight,

@@ -239,6 +239,7 @@ impl core::error::Error for FlashSnapshotFault {}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GicV2SnapshotFault {
+    QemuPpiModel,
     GICExtensionsTagOutRange,
     GICImageSVirtualizationExtensionsDifferFromBoardS,
     GICBinaryPointOutsideRegisterSRange,
@@ -255,6 +256,7 @@ pub enum GicV2SnapshotFault {
 impl fmt::Display for GicV2SnapshotFault {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::QemuPpiModel => f.write_str("native GIC snapshot cannot represent QEMU PPIs"),
             Self::GICExtensionsTagOutRange => f.write_str("GIC extensions tag out of range"),
             Self::GICImageSVirtualizationExtensionsDifferFromBoardS => {
                 f.write_str("GIC image's Virtualization Extensions differ from the board's")
