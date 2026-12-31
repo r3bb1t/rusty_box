@@ -26,11 +26,15 @@
 //! Ported from `cpp_orig/bochs/iodev/ioapic.cc` (370 lines) and
 //! `cpp_orig/bochs/iodev/ioapic.h` (117 lines).
 
+#[cfg(feature = "qemu-state")]
+use rusty_box_devices::api::IrqLine;
 use rusty_box_devices::api::WindowOffset;
 
 use super::irq::ServiceRequest;
 use crate::config::BxPhyAddress;
 use crate::memory::BxMemC;
+#[cfg(feature = "qemu-state")]
+use crate::qemu_state::{IoApicRestoreFault, IoApicState};
 #[cfg(feature = "std")]
 use crate::snapshot::{
     SNAPSHOT_SECTION_VERSION, SnapError, SnapRead, SnapResult, SnapWrite, bounds,
@@ -63,6 +67,7 @@ const IOAPIC_PENDING_DELIVERY_CAPACITY: usize = 256;
 /// Bochs: `const Bit32u BX_IOAPIC_VERSION_ID = (((BX_IOAPIC_NUM_PINS - 1) << 16) | 0x11)`
 /// (ioapic.h)
 const IOAPIC_VERSION_ID: u32 = ((IOAPIC_NUM_PINS as u32 - 1) << 16) | 0x11;
+const QEMU_IOAPIC_VERSION_ID: u32 = ((IOAPIC_NUM_PINS as u32 - 1) << 16) | 0x20;
 
 /// Default APIC ID assigned to the I/O APIC.
 /// Bochs: `#define BX_IOAPIC_DEFAULT_ID (BX_SMP_PROCESSORS)` (ioapic.cc)
@@ -73,6 +78,7 @@ const IOAPIC_DEFAULT_ID: u32 = 1;
 /// Rusty Box enables xAPIC-style IDs for SMP, matching Bochs
 /// `apic_id_mask = 0xff` when `simulate_xapic` is true.
 const APIC_ID_MASK: u32 = 0xFF;
+const QEMU_APIC_ID_MASK: u32 = 0xF;
 
 /// MMIO region size (4KB page).
 const IOAPIC_MMIO_SIZE: u32 = 0x1000;
@@ -170,7 +176,7 @@ impl IoApicDeliveryMode {
 /// - Bits `[31:24]` — Destination APIC ID (or logical destination)
 ///
 /// Bochs: `class bx_io_redirect_entry_t` (ioapic.h)
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub struct IoRedirectEntry {
     lo: u32,
     hi: u32,
@@ -188,6 +194,14 @@ impl Default for IoRedirectEntry {
 }
 
 impl IoRedirectEntry {
+    #[cfg(feature = "qemu-state")]
+    pub(crate) const fn from_encoded(raw: u64) -> Self {
+        Self {
+            lo: raw as u32,
+            hi: (raw >> 32) as u32,
+        }
+    }
+
     // -- Accessors matching Bochs ioapic.h --
 
     /// Destination APIC ID (bits `[31:24]` of hi word).
@@ -331,6 +345,10 @@ const EMPTY_PENDING_DELIVERY: PendingIoApicDelivery = PendingIoApicDelivery {
 
 #[derive(Debug)]
 pub struct BxIoApic {
+    /// QEMU's userspace 0x20 model, selected when activating its VMState.
+    #[cfg(feature = "qemu-state")]
+    qemu_mode: bool,
+
     /// Whether the I/O APIC MMIO is enabled.
     /// Bochs: `bool enabled` (ioapic.h)
     enabled: bool,
@@ -383,6 +401,8 @@ impl BxIoApic {
     /// Bochs: `bx_ioapic_c::bx_ioapic_c()` (ioapic.cc)
     pub fn new() -> Self {
         Self {
+            #[cfg(feature = "qemu-state")]
+            qemu_mode: false,
             enabled: false,
             base_addr: IOAPIC_BASE_ADDR,
             id: IOAPIC_DEFAULT_ID,
@@ -394,6 +414,91 @@ impl BxIoApic {
             pending_deliveries: [EMPTY_PENDING_DELIVERY; IOAPIC_PENDING_DELIVERY_CAPACITY],
             num_pending_deliveries: 0,
         }
+    }
+
+    pub(crate) const fn qemu_mode(&self) -> bool {
+        #[cfg(feature = "qemu-state")]
+        {
+            self.qemu_mode
+        }
+        #[cfg(not(feature = "qemu-state"))]
+        {
+            false
+        }
+    }
+
+    #[cfg(feature = "qemu-state")]
+    pub(crate) fn restore_qemu(&mut self, saved: &IoApicState) -> Result<(), IoApicRestoreFault> {
+        self.validate_qemu_mapping()?;
+        let (pending, routes) = saved.routing();
+        let level_pins = Self::validate_qemu_state(saved.id(), pending, routes)?;
+
+        self.id = u32::from(saved.id());
+        self.ioregsel = u32::from(saved.register_selector());
+        self.irr = pending;
+        self.intin = pending & level_pins;
+        self.ioredtbl = *routes;
+        self.qemu_mode = true;
+        Ok(())
+    }
+
+    #[cfg(feature = "qemu-state")]
+    pub(crate) fn capture_qemu(&self) -> Result<IoApicState, IoApicRestoreFault> {
+        if !self.qemu_mode {
+            return Err(IoApicRestoreFault::InactiveProfile);
+        }
+        self.validate_qemu_mapping()?;
+        let id = self.id as u8;
+        Self::validate_qemu_state(id, self.irr, &self.ioredtbl)?;
+        Ok(IoApicState::from_live(
+            id,
+            self.ioregsel as u8,
+            self.irr,
+            self.ioredtbl,
+        ))
+    }
+
+    /// Validate the state shared by capture and restore and derive its level-pin mask.
+    #[cfg(feature = "qemu-state")]
+    fn validate_qemu_state(
+        id: u8,
+        pending: u32,
+        routes: &[IoRedirectEntry; IOAPIC_NUM_PINS],
+    ) -> Result<u32, IoApicRestoreFault> {
+        if u32::from(id) > QEMU_APIC_ID_MASK {
+            return Err(IoApicRestoreFault::Id(id));
+        }
+        if pending >> IOAPIC_NUM_PINS != 0 {
+            return Err(IoApicRestoreFault::Pins(pending));
+        }
+        let mut level_pins = 0;
+        for (pin, route) in routes.iter().enumerate() {
+            let level = route.trigger_mode() != 0;
+            if route.delivery_status()
+                || (route.remote_irr() && !level)
+                || (!route.is_masked()
+                    && (route.get_hi_part() & 0x00FF_0000 != 0
+                        || matches!(route.delivery_mode(), 3 | 6)))
+            {
+                return Err(IoApicRestoreFault::Route(IrqLine(pin as u8)));
+            }
+            if level {
+                level_pins |= 1 << pin;
+            }
+        }
+
+        Ok(level_pins)
+    }
+
+    #[cfg(feature = "qemu-state")]
+    fn validate_qemu_mapping(&self) -> Result<(), IoApicRestoreFault> {
+        if !self.enabled || self.base_addr != IOAPIC_BASE_ADDR {
+            return Err(IoApicRestoreFault::Mapping);
+        }
+        if self.num_pending_deliveries != 0 {
+            return Err(IoApicRestoreFault::PendingDelivery);
+        }
+        Ok(())
     }
 
     #[inline]
@@ -422,6 +527,9 @@ impl BxIoApic {
     ///
     /// Bochs: `bx_ioapic_c::reset(unsigned type)` (ioapic.cc)
     pub fn reset(&mut self) {
+        if self.qemu_mode() {
+            self.id = 0;
+        }
         // All interrupts masked
         // Bochs: for (int i=0; i<BX_IOAPIC_NUM_PINS; i++) { ... } (ioapic.cc)
         for entry in &mut self.ioredtbl {
@@ -497,9 +605,16 @@ impl BxIoApic {
             IOREGSEL_VERSION => {
                 // Version register
                 // Bochs: data = BX_IOAPIC_VERSION_ID; (ioapic.cc)
-                IOAPIC_VERSION_ID
+                if self.qemu_mode() {
+                    QEMU_IOAPIC_VERSION_ID
+                } else {
+                    IOAPIC_VERSION_ID
+                }
             }
             IOREGSEL_ARB_ID => {
+                if self.qemu_mode() {
+                    return self.id << 24;
+                }
                 // Arbitration ID — not meaningfully implemented in Bochs
                 // Bochs: BX_INFO(("IOAPIC: arbitration ID unsupported, returned 0")); (ioapic.cc)
                 tracing::debug!("IOAPIC: arbitration ID unsupported, returned 0");
@@ -551,8 +666,16 @@ impl BxIoApic {
         if offset == 0x00 {
             // Write to IOREGSEL
             // Bochs: ioregsel = value; return; (ioapic.cc)
-            self.ioregsel = value;
+            self.ioregsel = if self.qemu_mode() {
+                value & 0xFF
+            } else {
+                value
+            };
             return ServiceRequest::NotNeeded;
+        }
+
+        if offset == 0x40 && self.qemu_mode() {
+            return self.qemu_eoi(value);
         }
 
         if offset != 0x10 {
@@ -568,7 +691,12 @@ impl BxIoApic {
             IOREGSEL_ID => {
                 // Set APIC ID from bits [27:24]
                 // Bochs: Bit8u newid = (value >> 24) & apic_id_mask; (ioapic.cc)
-                let new_id = (value >> 24) & APIC_ID_MASK;
+                let id_mask = if self.qemu_mode() {
+                    QEMU_APIC_ID_MASK
+                } else {
+                    APIC_ID_MASK
+                };
+                let new_id = (value >> 24) & id_mask;
                 tracing::debug!("IOAPIC: setting id to {:#x}", new_id);
                 self.id = new_id;
             }
@@ -586,10 +714,17 @@ impl BxIoApic {
                 // Bochs: int index = (ioregsel - 0x10) >> 1; (ioapic.cc)
                 let raw_index = self.ioregsel.wrapping_sub(IOREGSEL_REDTBL_BASE) >> 1;
                 if (raw_index as usize) < IOAPIC_NUM_PINS {
+                    let qemu_mode = self.qemu_mode();
                     let entry = &mut self.ioredtbl[raw_index as usize];
                     // Bochs: (ioapic.cc)
                     if self.ioregsel & 1 != 0 {
                         entry.set_hi_part(value);
+                    } else if qemu_mode {
+                        entry.lo =
+                            (entry.lo & !REDIRECT_LO_WRITE_MASK) | (value & REDIRECT_LO_WRITE_MASK);
+                        if entry.trigger_mode() == 0 {
+                            entry.clear_remote_irr();
+                        }
                     } else {
                         entry.set_lo_part(value);
                     }
@@ -702,6 +837,9 @@ impl BxIoApic {
         }
 
         let bit: u32 = 1 << int_in;
+        if self.qemu_mode() {
+            return self.set_qemu_pin(int_in as usize, bit, level);
+        }
         let level_bit = if level { bit } else { 0 };
         let mut service = ServiceRequest::NotNeeded;
 
@@ -737,6 +875,42 @@ impl BxIoApic {
                     }
                 } else {
                     self.intin &= !bit;
+                }
+            }
+        }
+        service
+    }
+
+    /// QEMU receives GSI notifications without a separate edge-detect latch.
+    fn set_qemu_pin(&mut self, pin: usize, bit: u32, level: bool) -> ServiceRequest {
+        let entry = &self.ioredtbl[pin];
+        if level {
+            self.intin |= bit;
+            if entry.trigger_mode() != 0 || !entry.is_masked() {
+                self.irr |= bit;
+                if !entry.remote_irr() {
+                    return ServiceRequest::Needed;
+                }
+            }
+        } else {
+            self.intin &= !bit;
+            if entry.trigger_mode() != 0 {
+                self.irr &= !bit;
+            }
+        }
+        ServiceRequest::NotNeeded
+    }
+
+    pub(crate) fn qemu_eoi(&mut self, vector: u32) -> ServiceRequest {
+        let mut service = ServiceRequest::NotNeeded;
+        for (pin, entry) in self.ioredtbl.iter_mut().enumerate() {
+            if entry.trigger_mode() != 0
+                && u32::from(entry.vector()) == vector
+                && entry.remote_irr()
+            {
+                entry.clear_remote_irr();
+                if !entry.is_masked() && self.irr & (1 << pin) != 0 {
+                    service = ServiceRequest::Needed;
                 }
             }
         }
@@ -795,6 +969,7 @@ impl BxIoApic {
     /// applies exactly that bookkeeping once the answer is known.
     pub(crate) fn service<E: super::irq::ExtIntVector>(&mut self, extint: &mut E) {
         tracing::trace!("IOAPIC: servicing (irr={:#010x})", self.irr);
+        let qemu_mode = self.qemu_mode();
 
         for pin in 0..IOAPIC_NUM_PINS {
             let mask: u32 = 1 << pin;
@@ -803,16 +978,23 @@ impl BxIoApic {
             }
 
             let entry = &self.ioredtbl[pin];
+            let is_extint = entry.delivery_mode() == IoApicDeliveryMode::ExtInt as u8;
+            // QEMU reads the PIC while parsing a pending ExtINT entry, before
+            // testing its mask and deciding whether to coalesce a level IRQ.
+            let qemu_vector = (qemu_mode && is_extint).then(|| extint.acknowledge());
             if entry.is_masked() {
                 tracing::trace!("IOAPIC: service_ioapic(): INTIN{} is masked", pin);
+                continue;
+            }
+            if qemu_mode && entry.remote_irr() {
                 continue;
             }
 
             // Determine vector
             // Bochs: if (entry->delivery_mode() == 7) vector = DEV_pic_iac();
             // else vector = entry->vector(); (ioapic.cc)
-            let vector = if entry.delivery_mode() == IoApicDeliveryMode::ExtInt as u8 {
-                let v = extint.acknowledge();
+            let vector = if is_extint {
+                let v = qemu_vector.unwrap_or_else(|| extint.acknowledge());
                 tracing::trace!(
                     "IOAPIC: ExtINT mode on pin {} — PIC IAC vector {:#04x}",
                     pin,
@@ -828,7 +1010,11 @@ impl BxIoApic {
             // physical destination mode; anything else is queued for the
             // machine to route.
             let trigger = entry.trigger_mode();
-            let delivery_mode = entry.delivery_mode();
+            let mut delivery_mode = entry.delivery_mode();
+            if qemu_mode && delivery_mode == IoApicDeliveryMode::LowPriority as u8 {
+                // QEMU chooses the first matching LAPIC. This profile has only one.
+                delivery_mode = IoApicDeliveryMode::Fixed as u8;
+            }
             let dest = entry.destination() as u32;
             let dest_mode = entry.destination_mode();
             let queued = !(delivery_mode == IoApicDeliveryMode::LowPriority as u8
@@ -841,6 +1027,17 @@ impl BxIoApic {
                     dest,
                     dest_mode,
                 );
+
+            if qemu_mode {
+                if queued {
+                    if trigger == 0 {
+                        self.irr &= !mask;
+                    } else {
+                        self.ioredtbl[pin].set_remote_irr();
+                    }
+                }
+                continue;
+            }
 
             // Bochs sets the delivery-status bit on both paths: the message is
             // either in flight or stuck. `complete_deferred_delivery` clears it
@@ -914,6 +1111,9 @@ impl BxIoApic {
         delivery: PendingIoApicDelivery,
         done: bool,
     ) {
+        if self.qemu_mode() {
+            return;
+        }
         let pin = delivery.pin as usize;
         if pin >= IOAPIC_NUM_PINS {
             return;
@@ -999,6 +1199,13 @@ impl crate::snapshot::SnapshotSection for BxIoApic {
         rusty_box_core::snap::SectionTag::new(crate::snapshot::SEC_IOAPIC);
 
     fn snapshot_len(&self) -> SnapResult<rusty_box_core::snap::SectionLength> {
+        if self.qemu_mode() {
+            return Err(SnapError::Rejected(
+                crate::snapshot::PcSnapshotFault::IoApic(
+                    crate::snapshot::IoApicSnapshotFault::QemuProfile,
+                ),
+            ));
+        }
         let len = (|| -> SnapResult<u64> {
             validate_ioapic_snapshot_state(self)?;
             let routes = checked_snapshot_len_mul(24, 8)?;
@@ -1051,6 +1258,13 @@ impl crate::snapshot::SnapshotSection for BxIoApic {
     }
 
     fn restore<R: SnapRead>(&mut self, reader: &mut R) -> SnapResult<(), R::Error> {
+        if self.qemu_mode() {
+            return Err(SnapError::Rejected(
+                crate::snapshot::PcSnapshotFault::IoApic(
+                    crate::snapshot::IoApicSnapshotFault::QemuProfile,
+                ),
+            ));
+        }
         if reader.read_u32()? != SNAPSHOT_SECTION_VERSION {
             return Err(SnapError::Rejected(
                 crate::snapshot::PcSnapshotFault::IoApic(
@@ -1531,6 +1745,77 @@ mod tests {
         assert_eq!(ioapic.intin, 0);
         assert_eq!(ioapic.irr, 0);
         assert!(ioapic.ioredtbl[0].is_masked());
+    }
+
+    #[cfg(feature = "qemu-state")]
+    #[test]
+    fn qemu_extint_acknowledges_masked_and_coalesced_requests() {
+        struct Pic(u8);
+
+        impl super::super::irq::ExtIntVector for Pic {
+            fn acknowledge(&mut self) -> u8 {
+                self.0 += 1;
+                0x40 + self.0
+            }
+        }
+
+        let mut ioapic = BxIoApic::new();
+        ioapic.enabled = true;
+        let mut routes = ioapic.ioredtbl;
+        routes[3].set_lo_part(0x0001_8700); // Masked level ExtINT.
+        routes[4].set_lo_part(0x0000_8700); // Coalesced level ExtINT.
+        routes[4].set_remote_irr();
+        routes[5].set_lo_part(0x0000_0700); // Unmasked edge ExtINT.
+        let pending = (1 << 3) | (1 << 4) | (1 << 5);
+        let saved = IoApicState::from_live(0, 0, pending, routes);
+
+        ioapic.ioredtbl = routes;
+        ioapic.irr = 1 << 3;
+        let mut pic = Pic(0);
+        ioapic.service(&mut pic);
+        assert_eq!(pic.0, 0);
+
+        ioapic.restore_qemu(&saved).unwrap();
+        ioapic.service(&mut pic);
+        assert_eq!(pic.0, 3);
+        let (deliveries, count) = ioapic.take_pending_deliveries();
+        assert_eq!(count, 1);
+        assert_eq!((deliveries[0].pin, deliveries[0].vector), (5, 0x43));
+        assert_eq!(ioapic.irr, pending & !(1 << 5));
+    }
+
+    #[cfg(feature = "qemu-state")]
+    #[test]
+    fn qemu_capture_refuses_routes_that_cannot_be_restored() {
+        let mut ioapic = BxIoApic::new();
+        ioapic.enabled = true;
+        let reset = IoApicState::from_live(0, 0, 0, ioapic.ioredtbl);
+        ioapic.restore_qemu(&reset).unwrap();
+        assert_eq!(ioapic.capture_qemu(), Ok(reset));
+
+        let pin = IrqLine(5);
+        assert_eq!(
+            ioapic.write_aligned(WindowOffset(0), IOREGSEL_REDTBL_BASE + 2 * u32::from(pin.0)),
+            ServiceRequest::NotNeeded
+        );
+        assert_eq!(
+            ioapic.write_aligned(WindowOffset(0x10), 0x0000_0342), // Unmasked reserved mode.
+            ServiceRequest::Needed
+        );
+        assert_eq!(ioapic.capture_qemu(), Err(IoApicRestoreFault::Route(pin)));
+        let invalid = IoApicState::from_live(0, 0, 0, ioapic.ioredtbl);
+        assert_eq!(
+            ioapic.restore_qemu(&invalid),
+            Err(IoApicRestoreFault::Route(pin))
+        );
+
+        assert_eq!(
+            ioapic.write_aligned(WindowOffset(0x10), 0x0001_0342), // Masked reserved mode.
+            ServiceRequest::Needed
+        );
+        let masked = ioapic.capture_qemu().unwrap();
+        ioapic.restore_qemu(&masked).unwrap();
+        assert_eq!(ioapic.capture_qemu(), Ok(masked));
     }
 
     #[test]

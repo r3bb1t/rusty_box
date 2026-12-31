@@ -246,6 +246,7 @@ impl core::error::Error for AcpiSnapshotFault {}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AtaSnapshotFault {
+    QemuProfile,
     LengthDoesNotFitU64,
     IndexDoesNotFitUsize,
     IndexExceedsFixedBuffer,
@@ -312,6 +313,9 @@ pub enum AtaSnapshotFault {
 impl core::fmt::Display for AtaSnapshotFault {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
+            Self::QemuProfile => {
+                f.write_str("native snapshot format does not encode QEMU IDE mode")
+            }
             Self::LengthDoesNotFitU64 => f.write_str("ATA snapshot length does not fit u64"),
             Self::IndexDoesNotFitUsize => f.write_str("ATA snapshot index does not fit usize"),
             Self::IndexExceedsFixedBuffer => f.write_str("ATA snapshot index exceeds fixed buffer"),
@@ -1081,6 +1085,7 @@ impl core::error::Error for HpetSnapshotFault {}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IoApicSnapshotFault {
+    QemuProfile,
     PendingQueueCountTooLarge,
     PendingQueueExceedsCapacity,
     UnsupportedIOAPICSectionVersion,
@@ -1102,6 +1107,9 @@ pub enum IoApicSnapshotFault {
 impl core::fmt::Display for IoApicSnapshotFault {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
+            Self::QemuProfile => {
+                f.write_str("native snapshot format does not encode QEMU IOAPIC mode")
+            }
             Self::PendingQueueCountTooLarge => {
                 f.write_str("IOAPIC pending queue count is too large")
             }

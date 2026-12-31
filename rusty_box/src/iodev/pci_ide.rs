@@ -152,6 +152,8 @@ impl BmDmaChannel {
 /// Bochs: bx_pci_ide_c (pci_ide.h, pci_ide.cc)
 #[derive(Debug)]
 pub struct BxPciIde {
+    #[cfg(feature = "qemu-state")]
+    qemu_mode: bool,
     /// PCI configuration space (256 bytes)
     pub pci_conf: [u8; PCI_CONF_SIZE],
 
@@ -366,6 +368,8 @@ impl BxPciIde {
             pci_conf: [0; PCI_CONF_SIZE],
             bmdma: [BmDmaChannel::new(), BmDmaChannel::new()],
             bmdma_base: 0,
+            #[cfg(feature = "qemu-state")]
+            qemu_mode: false,
             pending_timer_arm: [None; 2],
         };
         ide.init_pci_conf();
@@ -393,6 +397,33 @@ impl BxPciIde {
         self.pci_conf[0x0E] = 0x00;
     }
 
+    #[cfg(feature = "qemu-state")]
+    pub(crate) fn activate_qemu_config(&mut self, config: &[u8; PCI_CONF_SIZE]) {
+        self.qemu_mode = true;
+        self.pci_conf = *config;
+    }
+
+    const fn qemu_mode(&self) -> bool {
+        #[cfg(feature = "qemu-state")]
+        {
+            self.qemu_mode
+        }
+        #[cfg(not(feature = "qemu-state"))]
+        {
+            false
+        }
+    }
+
+    pub(crate) fn qemu_bmdma_base(config: &[u8; PCI_CONF_SIZE]) -> Option<IoPort> {
+        let base = Self::encoded_bmdma_base(config);
+        let base = u16::try_from(base).ok()?;
+        (base != 0 && config[4] & 1 != 0).then(|| IoPort::new(base))
+    }
+
+    fn encoded_bmdma_base(config: &[u8; PCI_CONF_SIZE]) -> u32 {
+        u32::from_le_bytes([config[0x20], config[0x21], config[0x22], config[0x23]]) & !0xF
+    }
+
     /// Reset the PCI IDE controller.
     /// Bochs: bx_pci_ide_c::reset() (pci_ide.cc)
     pub fn reset(&mut self) {
@@ -409,6 +440,11 @@ impl BxPciIde {
         // BAR4 (pci_conf[0x20..0x24]) and bmdma_base are NOT reset: BAR
         // assignments persist across reset, matching Bochs where reset()
         // leaves pci_bar[] untouched (pci_ide.cc reset).
+        if self.qemu_mode() {
+            self.pci_conf[0x04] = 0;
+            self.pci_conf[0x20..0x24].copy_from_slice(&1_u32.to_le_bytes());
+            self.bmdma_base = 0;
+        }
 
         // Reset BM-DMA state
         for ch in self.bmdma.iter_mut() {
@@ -631,6 +667,7 @@ impl rusty_box_devices::pci::PciDevice for BxPciIde {
         }
 
         let mut bar4_written = false;
+        let mut command_written = false;
         for i in 0..io_len as usize {
             let addr = address as usize + i;
             if addr >= PCI_CONF_SIZE {
@@ -645,6 +682,7 @@ impl rusty_box_devices::pci::PciDevice for BxPciIde {
                 // Command register (pci_ide.cc): I/O enable + bus master only
                 0x04 => {
                     self.pci_conf[addr] = value8 & 0x05;
+                    command_written = self.pci_conf[addr] != oldval;
                 }
                 // BAR4 low byte: keep the I/O-space type bit (Bochs
                 // devices.cc pci_write_handler_common BAR type preservation).
@@ -669,25 +707,24 @@ impl rusty_box_devices::pci::PciDevice for BxPciIde {
             }
         }
 
-        // Commit the new BM-DMA base — never on a size probe (the probe value
-        // is transient; the BIOS writes the real base right after).
-        let mut bar4_changed = false;
-        if bar4_written && !probe {
-            let new_base = u32::from_le_bytes([
-                self.pci_conf[0x20],
-                self.pci_conf[0x21],
-                self.pci_conf[0x22],
-                self.pci_conf[0x23],
-            ]) & !(BAR4_SIZE - 1);
-            if new_base != self.bmdma_base {
-                self.bmdma_base = new_base;
-                bar4_changed = true;
-                tracing::debug!("PCI IDE: new BM-DMA base address: {:#06x}", self.bmdma_base);
-            }
+        let desired_base = if self.qemu_mode() && (bar4_written || command_written) {
+            // QEMU recomputes I/O decode after either PCI_COMMAND or BAR4
+            // changes. A sizing probe cannot map outside the x86 port space.
+            Some(Self::qemu_bmdma_base(&self.pci_conf).map_or(0, |base| u32::from(base.get())))
+        } else if bar4_written && !probe {
+            // Default Bochs behavior leaves the live mapping on a size probe.
+            Some(Self::encoded_bmdma_base(&self.pci_conf))
+        } else {
+            None
+        };
+        let changed = desired_base.filter(|base| *base != self.bmdma_base);
+        if let Some(base) = changed {
+            self.bmdma_base = base;
+            tracing::debug!("PCI IDE: new BM-DMA base address: {base:#06x}");
         }
 
         PciIdeWriteEffects {
-            bmdma_base_changed: bar4_changed,
+            bmdma_base_changed: changed.is_some(),
         }
     }
 

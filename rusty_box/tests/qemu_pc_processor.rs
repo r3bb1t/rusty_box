@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use rusty_box::config::BxPhyAddress;
 use rusty_box::cpu::builder::BxCpuBuilder;
+use rusty_box::cpu::instrumentation::CpuSetupMode;
 use rusty_box::cpu::memory_session::{MemorySession, SessionStop};
 use rusty_box::cpu::{CpuError, MsrRefusal, ResetReason, X86Reg};
 use rusty_box::emulator::{
@@ -22,10 +23,12 @@ use rusty_box::iodev::IoPort;
 use rusty_box::iodev::acpi::{PmControl, PmEnable};
 use rusty_box::memory::flat::FlatMemory;
 use rusty_box::qemu_state::{
-    DmaController, I2cSelection, IdeBusError, IdeChannel, IdeFault, IdeRecovery, IdeUnit,
-    PcCheckpointSections, PcStateFault, PcStateResult, PmSubsection, RegisterImageFault,
-    RtcClockInstant, VapicMode, qemu64_cpu_model,
+    DmaController, HpetState, I2cSelection, IdeBusError, IdeChannel, IdeFault, IdeRecovery,
+    IdeUnit, IoApicState, PcCheckpointSections, PcStateFault, PcStateResult, PicController,
+    PicState, PiixIdeState, PmSubsection, RegisterImageFault, RtcClockInstant, VapicMode,
+    qemu64_cpu_model,
 };
+use rusty_box::snapshot::{AtaSnapshotFault, IoApicSnapshotFault, PcSnapshotFault};
 use rusty_box_bximage::checkpoint::{ReadCheckpointState, StateLength, StateOffset};
 use rusty_box_bximage::disk::{DiskAccess, GuestCapacity, GuestOffset};
 use rusty_box_bximage::files::{self, FileImage};
@@ -38,7 +41,8 @@ use rusty_box_core::snap::qemu::{
     CheckpointInventory, CheckpointSink, DecodeFault, DecodeOptions, DeviceSection,
     DeviceSubsection, MigrationSectionVersion, SectionReader, decode_checkpoint,
 };
-use rusty_box_core::snap::{SnapError, SnapRead, StreamOffset, StreamResult};
+use rusty_box_core::snap::{SnapError, SnapRead, StreamError, StreamOffset, StreamResult};
+use rusty_box_devices::api::IrqLine;
 use rusty_box_devices::pci::PciDeviceNumber;
 
 const SNAPSHOT: &[u8] = b"checkpoint";
@@ -50,7 +54,10 @@ const NONCE: u32 = 0x5C27_9E91;
 const RTC_INITIAL_SECONDS: i64 = 1_704_164_645;
 const ATA_FIRST: u16 = 0x129E;
 const ATA_SECOND: u16 = 0xB4C7;
+const ATA_THIRD: u16 = 0xC75B;
 const ATA_REPLACEMENT: u16 = 0x5936;
+const ATA_HOB: [u8; 5] = [0xB6, 0xA4, 0xC2, 0x37, 0x6E];
+const ATA_NEXT_SECTOR: u16 = 0xA682;
 const ATA_RESULT_ADDRESS: u64 = 0x4100;
 
 const ATA_START: &[u8] = &[
@@ -67,15 +74,113 @@ const ATA_START: &[u8] = &[
     0x42, 0xB0, 0xEC, 0xEE, // IDENTIFY DEVICE
     0xEC, 0x24, 0x88, 0x3C, 0x08, 0x75, 0xF9, // wait for DRQ with BSY clear
     0xBA, 0xF0, 0x01, 0xBF, 0x00, 0x50, 0xB9, 0x00, 0x01, 0xF3, 0x6D, // drain IDENTIFY data
-    0xBA, 0xF2, 0x01, 0xB0, 0x01, 0xEE, 0x42, 0xEE, // one sector at LBA 1
-    0x42, 0x30, 0xC0, 0xEE, 0x42, 0xEE, // high LBA bytes zero
+    0xBA, 0xF1, 0x01, 0xB0, 0xB6, 0xEE, 0x30, 0xC0, 0xEE, // HOB feature 0xb6, low 0
+    0x42, 0xB0, 0xA4, 0xEE, 0xB0, 0x02, 0xEE, // HOB count 0xa4, low 2 sectors
+    0x42, 0xB0, 0xC2, 0xEE, 0xB0, 0x01, 0xEE, // HOB sector 0xc2, low LBA byte 1
+    0x42, 0xB0, 0x37, 0xEE, 0x30, 0xC0, 0xEE, // HOB cylinder low 0x37, low 0
+    0x42, 0xB0, 0x6E, 0xEE, 0x30, 0xC0, 0xEE, // HOB cylinder high 0x6e, low 0
     0xBA, 0xF7, 0x01, 0xB0, 0x20, 0xEE, // READ SECTORS
     0xEC, 0x24, 0x88, 0x3C, 0x08, 0x75, 0xF9, // wait for DRQ with BSY clear
     0xBA, 0xF0, 0x01, 0xED, 0xA3, 0x00, 0x41, // consume the first word only
     0xBA, 0xF6, 0x03, 0xEC, 0xA2, 0x05, 0x41, // alternate status at 0x4105
+    0xBA, 0xF7, 0x01, 0xEC, // clear INTRQ through the regular status port
 ];
 
-const ATA_READ_NEXT: &[u8] = &[0xBA, 0xF0, 0x01, 0xED, 0x26, 0xA3, 0x02, 0x41];
+const ATA_HOB_READBACK: &[u8] = &[
+    0xFC, 0xBA, 0xF6, 0x03, 0xB0, 0x80, 0xEE, // set HOB
+    0xBA, 0xF1, 0x01, 0xBF, 0x30, 0x41, // read task bytes to ES:0x4130
+    0xEC, 0xAA, 0x42, 0xEC, 0xAA, 0x42, 0xEC, 0xAA, 0x42, 0xEC, 0xAA, 0x42, 0xEC, 0xAA, 0xBA, 0xF6,
+    0x03, 0x30, 0xC0, 0xEE, // clear HOB
+];
+
+const ATA_READ_NEXT: &[u8] = &[
+    0xBA, 0xF0, 0x01, 0xEC, 0x26, 0xA2, 0x02, 0x41, // INB consumes a full word
+    0xED, 0x26, 0xA3, 0x06, 0x41, // INW reads the following word
+];
+
+const RESUME_READBACK_EXTRA: u8 =
+    (ATA_HOB_READBACK.len() + ATA_READ_NEXT.len() + PM_READBACK.len() - 8) as u8;
+
+const NATIVE_ATA_READ: &[u8] = &[
+    0xFA, // cli
+    0xBA, 0x02, 0xC0, 0xEC, 0xA2, 0x04, 0x41, // restored bus-master status
+    0xBA, 0x04, 0xC0, 0x66, 0xED, 0x66, 0xA3, 0x08, 0x41, // restored PRD base
+    0xBA, 0xF6, 0x03, 0xEC, 0xA2, 0x05, 0x41, // restored ATA alternate status
+    0xBA, 0xF0, 0x01, 0xEC, 0xA2, 0x02, 0x41, // INB from the saved PIO buffer
+    0xED, 0xA3, 0x06, 0x41, // INW from the following word
+    0xBF, 0x00, 0x50, 0xB9, 0xFD, 0x00, 0xF3, 0x6D, // drain rest of buffered sector
+    0xED, 0xA3, 0x0C, 0x41, // first word from the next on-disk sector
+    0xBF, 0x00, 0x52, 0xB9, 0xFF, 0x00, 0xF3, 0x6D, // complete the resumed request
+    0xBA, 0xF7, 0x01, 0xEC, 0xA2, 0x0E, 0x41, // final ATA status (clears IRQ)
+    0xBA, 0xF2, 0x01, 0xEC, 0xA2, 0x0F, 0x41, // final task-file sector count
+    0x42, 0xEC, 0xA2, 0x10, 0x41, // final LBA low byte
+];
+
+const IDE_BAR_READBACK: &[u8] = &[
+    0xBA, 0xF8, 0x0C, 0x66, 0xB8, 0x04, 0x09, 0x00, 0x80, 0x66, 0xEF, // select PCI command
+    0xBA, 0xFC, 0x0C, 0x30, 0xC0, 0xEE, // disable PCI I/O decode
+    0xBA, 0x04, 0xC0, 0x66, 0xED, 0x66, 0xA3, 0x40, 0x41, // current BAR is unclaimed
+    0xBA, 0xF8, 0x0C, 0x66, 0xB8, 0x20, 0x09, 0x00, 0x80, 0x66, 0xEF, // select BAR4
+    0xBA, 0xFC, 0x0C, 0x66, 0xB8, 0x01, 0xC1, 0x00, 0x00, 0x66,
+    0xEF, // move BAR4 while disabled
+    0xBA, 0x04, 0xC1, 0x66, 0xED, 0x66, 0xA3, 0x44, 0x41, // new BAR still unclaimed
+    0xBA, 0xF8, 0x0C, 0x66, 0xB8, 0x04, 0x09, 0x00, 0x80, 0x66, 0xEF, // select PCI command
+    0xBA, 0xFC, 0x0C, 0xB0, 0x01, 0xEE, // enable PCI I/O decode
+    0xBA, 0x04, 0xC1, 0x66, 0xED, 0x66, 0xA3, 0x48, 0x41, // relocated PRD base
+    0xBA, 0x04, 0xC0, 0x66, 0xED, 0x66, 0xA3, 0x4C, 0x41, // old BAR stays unclaimed
+    0xF4, 0xEB, 0xFD, // halt
+];
+
+const PIIX3_START: &[u8] = &[0xBA, 0xF9, 0x0C, 0xB0, 0x02, 0xEE]; // select reset type without resetting
+
+const SCI_PIN: IrqLine = IrqLine(9);
+const SCI_VECTOR: usize = 0x51;
+const SCI_ROUTE: u32 = 0x0001_8051;
+const HPET_COUNTER: u32 = 0x0045_6789;
+const HPET_COMPARATOR: u32 = 0x0053_0000;
+
+// Set up an FS cache that can reach the I/O APIC, then return to real mode.
+// Leave IOREGSEL on the SCI route, masked and level-triggered.
+const IOAPIC_START: &[u8] = &[
+    0xFA, 0x2E, 0x0F, 0x01, 0x16, 0xC0, 0xFF, // cli; lgdt cs:[0xffc0]
+    0x0F, 0x20, 0xC0, 0x0C, 0x01, 0x0F, 0x22, 0xC0, // set CR0.PE
+    0xEA, 0x14, 0x00, 0x08, 0x00, // enter the 16-bit code descriptor
+    0xB8, 0x10, 0x00, 0x8E, 0xE0, // load flat FS
+    0x0F, 0x20, 0xC0, 0x24, 0xFE, 0x0F, 0x22, 0xC0, // clear CR0.PE
+    0xEA, 0x26, 0x00, 0x00, 0xF0, // return to real-mode CS
+    0x66, 0xBB, 0x00, 0x00, 0xC0, 0xFE, // mov ebx, 0xfec00000
+    0x64, 0x67, 0x66, 0xC7, 0x03, 0x00, 0x00, 0x00, 0x00, // IOREGSEL = ID
+    0x64, 0x67, 0x66, 0xC7, 0x43, 0x10, 0x00, 0x00, 0x00, 0x03, // ID = 3
+    0x64, 0x67, 0x66, 0xC7, 0x03, 0x22, 0x00, 0x00, 0x00, // IOREGSEL = pin 9 low
+    0x64, 0x67, 0x66, 0xC7, 0x43, 0x10, 0x51, 0x80, 0x01, 0x00, // masked, level, vector 0x51
+    0x31, 0xC0, 0x8E, 0xE0, // restore FS
+];
+
+const NATIVE_IOAPIC_READ: &[u8] = &[
+    0xFA, 0x0F, 0x01, 0x1D, 0x00, 0x41, 0x00, 0x00, // cli; lidt [0x4100]
+    0xBC, 0x00, 0x90, 0x00, 0x00, // mov esp, 0x9000
+    0xC7, 0x05, 0xF0, 0x00, 0xE0, 0xFE, 0xFF, 0x01, 0x00, 0x00, // LAPIC SVR = 0x1ff
+    0xBB, 0x00, 0x00, 0xC0, 0xFE, // mov ebx, 0xfec00000
+    0x8B, 0x03, 0xA3, 0x00, 0x42, 0x00, 0x00, // read saved IOREGSEL
+    0x8B, 0x43, 0x10, 0xA3, 0x04, 0x42, 0x00, 0x00, // read saved route
+    0x25, 0xFF, 0xFF, 0xFE, 0xFF, 0x89, 0x43, 0x10, // unmask saved route
+    0xFB, 0xF4, 0xFA, // allow the first interrupt, then mask CPU interrupts
+    0x8B, 0x43, 0x10, 0xA3, 0x08, 0x42, 0x00, 0x00, // capture remote IRR
+    0xC7, 0x05, 0xB0, 0x00, 0xE0, 0xFE, 0x00, 0x00, 0x00, 0x00, // LAPIC EOI
+    0xFB, 0xF4, 0xFA, // allow the still-high SCI to be delivered again
+    0x8B, 0x43, 0x10, 0xA3, 0x0C, 0x42, 0x00, 0x00, // capture the renewed remote IRR
+    0x0D, 0x00, 0x00, 0x01, 0x00, 0x89, 0x43, 0x10, // mask route
+    0xC7, 0x05, 0xB0, 0x00, 0xE0, 0xFE, 0x00, 0x00, 0x00, 0x00, // LAPIC EOI
+    0x8B, 0x43, 0x10, 0xA3, 0x10, 0x42, 0x00, 0x00, // capture cleared remote IRR
+    0xC7, 0x03, 0x01, 0x00, 0x00, 0x00, // IOREGSEL = VERSION
+    0x8B, 0x43, 0x10, 0xA3, 0x14, 0x42, 0x00, 0x00, // capture version
+    0xA1, 0xF0, 0x00, 0xD0, 0xFE, 0xA3, 0x18, 0x42, 0, 0, // read restored HPET counter
+    0xA1, 0x08, 0x01, 0xD0, 0xFE, 0xA3, 0x1C, 0x42, 0, 0, // read restored comparator
+    0xF4, 0xEB, 0xFD, // halt
+];
+
+const QEMU_INITIAL_CODE_SIZE: u64 =
+    (IOAPIC_START.len() + ATA_START.len() + PM_START.len() + PIIX3_START.len()) as u64;
 
 const PM_START: &[u8] = &[
     0xBA, 0xF8, 0x0C, 0x66, 0xB8, 0x40, 0x0B, 0x00, 0x80, 0x66, 0xEF, // select PMBA
@@ -110,6 +215,13 @@ fn ata_sector() -> [u8; 512] {
     let mut sector = [0x37; 512];
     sector[..2].copy_from_slice(&ATA_FIRST.to_le_bytes());
     sector[2..4].copy_from_slice(&ATA_SECOND.to_le_bytes());
+    sector[4..6].copy_from_slice(&ATA_THIRD.to_le_bytes());
+    sector
+}
+
+fn ata_next_sector() -> [u8; 512] {
+    let mut sector = [0xE2; 512];
+    sector[..2].copy_from_slice(&ATA_NEXT_SECTOR.to_le_bytes());
     sector
 }
 
@@ -120,45 +232,185 @@ fn ata_disk_fixture(path: &Path, capacity: GuestCapacity) {
     };
     disk.write(GuestOffset::from_bytes(512), &ata_sector())
         .unwrap();
+    disk.write(GuestOffset::from_bytes(1024), &ata_next_sector())
+        .unwrap();
     disk.flush().unwrap();
 }
 
-fn native_ata_readback(capacity: GuestCapacity) -> [u8; 12] {
-    thread::Builder::new()
-        .stack_size(64 * 1024 * 1024)
-        .spawn(move || {
-            let mut firmware = vec![0; 65536];
-            firmware[..ATA_START.len()].copy_from_slice(ATA_START);
-            let end = ATA_START.len() + ATA_READ_NEXT.len();
-            firmware[ATA_START.len()..end].copy_from_slice(ATA_READ_NEXT);
-            firmware[end..end + 3].copy_from_slice(&[0xF4, 0xEB, 0xFD]);
-            firmware[0xFFF0..0xFFF5].copy_from_slice(&[0xEA, 0, 0, 0, 0xF0]);
-            let mut disk = vec![0; capacity.bytes() as usize];
-            disk[512..1024].copy_from_slice(&ata_sector());
-            let geometry = DiskGeometry::decode(EncodedChs {
-                cylinders: 16,
-                heads: 16,
-                sectors_per_track: 63,
+fn native_ata_readback(
+    capacity: GuestCapacity,
+    ide: &PiixIdeState,
+    pic: &PicState,
+    bytes: &[u8],
+) -> [u8; 17] {
+    thread::scope(|scope| {
+        thread::Builder::new()
+            .stack_size(64 * 1024 * 1024)
+            .spawn_scoped(scope, move || {
+                let mut firmware = vec![0; 65536];
+                let guest = [ATA_HOB_READBACK, NATIVE_ATA_READ, IDE_BAR_READBACK].concat();
+                firmware[..guest.len()].copy_from_slice(&guest);
+                firmware[0xFFF0..0xFFF5].copy_from_slice(&[0xEA, 0, 0, 0, 0xF0]);
+                let mut disk = vec![0; capacity.bytes() as usize];
+                disk[512..1024].copy_from_slice(&ata_sector());
+                disk[1024..1536].copy_from_slice(&ata_next_sector());
+                let geometry = DiskGeometry::decode(EncodedChs {
+                    cylinders: 16,
+                    heads: 16,
+                    sectors_per_track: 63,
+                })
+                .unwrap();
+                let mut machine = MachineBuilder::new(EmulatorConfig::default())
+                    .cpu_model(qemu64_cpu_model)
+                    .bios(&firmware)
+                    .disk_bytes(AtaSlot::PRIMARY_MASTER, disk, geometry)
+                    .build()
+                    .unwrap();
+                let interrupted = machine.restore_qemu_ide(ide, pic, |at, buffer| {
+                    buffer.fill(0xDC);
+                    Err(StreamError::Read {
+                        at: Some(at),
+                        source: (),
+                    })
+                });
+                assert!(matches!(
+                    interrupted,
+                    Err(SnapError::Stream(StreamError::Read { .. }))
+                ));
+                machine
+                    .restore_qemu_ide(ide, pic, |at, buffer| -> StreamResult<Infallible> {
+                        let start = at.bytes() as usize;
+                        buffer.copy_from_slice(&bytes[start..start + buffer.len()]);
+                        Ok(())
+                    })
+                    .unwrap();
+                let mut native_checkpoint = Vec::new();
+                assert!(matches!(
+                    machine.save_snapshot(&mut native_checkpoint),
+                    Err(SnapError::Rejected(PcSnapshotFault::Ata(
+                        AtaSnapshotFault::QemuProfile
+                    )))
+                ));
+                assert!(native_checkpoint.is_empty());
+                let outcome = machine
+                    .step(RunBudget::Instructions(InstructionCount::new(500_000)))
+                    .unwrap();
+                assert!(!outcome.is_terminal(), "{outcome:?}");
+                let mut results = [0; 17];
+                machine
+                    .mem_read(BxPhyAddress::new(ATA_RESULT_ADDRESS), &mut results)
+                    .unwrap();
+                let mut rest = [0; 506];
+                machine
+                    .mem_read(BxPhyAddress::new(0x5000), &mut rest)
+                    .unwrap();
+                assert_eq!(rest, [0x37; 506]);
+                let mut hob = [0; 5];
+                machine
+                    .mem_read(BxPhyAddress::new(0x4130), &mut hob)
+                    .unwrap();
+                assert_eq!(hob, ATA_HOB);
+                let windows: [u32; 4] = std::array::from_fn(|i| {
+                    machine
+                        .mem_read_u32_le(BxPhyAddress::new(0x4140 + i as u64 * 4))
+                        .unwrap()
+                });
+                assert_eq!(windows, [u32::MAX, u32::MAX, 0x3400, u32::MAX]);
+                results
             })
+            .unwrap()
+            .join()
+            .unwrap()
+    })
+}
+
+fn native_ioapic_resume(saved: &IoApicState, hpet: &HpetState) {
+    thread::scope(|scope| {
+        thread::Builder::new()
+            .stack_size(64 * 1024 * 1024)
+            .spawn_scoped(scope, || {
+                let mut machine = MachineBuilder::new(EmulatorConfig::default())
+                    .cpu_model(qemu64_cpu_model)
+                    .build()
+                    .unwrap();
+                machine
+                    .setup_cpu_mode(CpuSetupMode::FlatProtected32)
+                    .unwrap();
+                machine.restore_qemu_ioapic(saved).unwrap();
+                machine.restore_qemu_hpet_quiescent(hpet).unwrap();
+                assert_eq!(&machine.capture_qemu_ioapic().unwrap(), saved);
+                let mut native_checkpoint = Vec::new();
+                assert!(matches!(
+                    machine.save_snapshot(&mut native_checkpoint),
+                    Err(SnapError::Rejected(PcSnapshotFault::IoApic(
+                        IoApicSnapshotFault::QemuProfile
+                    )))
+                ));
+                assert!(native_checkpoint.is_empty());
+
+                let code = BxPhyAddress::new(0x3000);
+                let isr = BxPhyAddress::new(0x3600);
+                let idt = BxPhyAddress::new(0x5000);
+                let selector = (machine.reg_read(X86Reg::Cs) as u16).to_le_bytes();
+                let offset = (isr.get() as u32).to_le_bytes();
+                let gate = [
+                    offset[0],
+                    offset[1],
+                    selector[0],
+                    selector[1],
+                    0,
+                    0x8E,
+                    offset[2],
+                    offset[3],
+                ];
+                machine
+                    .mem_write(idt + (SCI_VECTOR * 8) as u64, &gate)
+                    .unwrap();
+                machine
+                    .mem_write(BxPhyAddress::new(0x4100), &[0xFF, 0x07, 0x00, 0x50, 0, 0])
+                    .unwrap();
+                machine
+                    .mem_write(isr, &[0xFE, 0x05, 0x00, 0x43, 0, 0, 0xCF])
+                    .unwrap(); // inc byte [0x4300]; iretd
+                machine.mem_write(code, NATIVE_IOAPIC_READ).unwrap();
+                machine.reg_write(X86Reg::Rflags, 2);
+                machine.reg_write(X86Reg::Rip, code.get());
+                for _ in 0..8 {
+                    let outcome = machine
+                        .step(RunBudget::Instructions(InstructionCount::new(20_000)))
+                        .unwrap();
+                    assert!(!outcome.is_terminal(), "{outcome:?}");
+                    if machine.mem_read_u32_le(BxPhyAddress::new(0x421C)).unwrap() != 0 {
+                        break;
+                    }
+                }
+                let readback: [u32; 8] = std::array::from_fn(|i| {
+                    machine
+                        .mem_read_u32_le(BxPhyAddress::new(0x4200 + i as u64 * 4))
+                        .unwrap()
+                });
+                assert_eq!(
+                    readback,
+                    [
+                        0x22,
+                        SCI_ROUTE,
+                        0xC051,
+                        0xC051,
+                        SCI_ROUTE,
+                        0x0017_0020,
+                        HPET_COUNTER,
+                        HPET_COMPARATOR
+                    ]
+                );
+                assert_eq!(machine.mem_read_u8(BxPhyAddress::new(0x4300)).unwrap(), 2);
+                let after = machine.capture_qemu_ioapic().unwrap();
+                assert_eq!(after.pending(SCI_PIN), Some(true));
+                assert!(!after.route(SCI_PIN).unwrap().remote_irr());
+            })
+            .unwrap()
+            .join()
             .unwrap();
-            let mut machine = MachineBuilder::new(EmulatorConfig::default())
-                .bios(&firmware)
-                .disk_bytes(AtaSlot::PRIMARY_MASTER, disk, geometry)
-                .build()
-                .unwrap();
-            let outcome = machine
-                .step(RunBudget::Instructions(InstructionCount::new(500_000)))
-                .unwrap();
-            assert!(!outcome.is_terminal(), "{outcome:?}");
-            let mut results = [0; 12];
-            machine
-                .mem_read(BxPhyAddress::new(ATA_RESULT_ADDRESS), &mut results)
-                .unwrap();
-            results
-        })
-        .unwrap()
-        .join()
-        .unwrap()
+    });
 }
 
 fn bios() -> Vec<u8> {
@@ -207,23 +459,29 @@ fn bios() -> Vec<u8> {
         0x75, 0xD9, // jne cmp ebx
         0xBA, 0x11, 0x05, // mov dx, 0x511
         0xEC, 0x3C, b'M', // in al, dx; cmp al, 'M'
-        0x75, 0x1E + PM_READBACK.len() as u8, // jne halt
+        0x75, 0x1E + RESUME_READBACK_EXTRA, // jne halt
         0xE4, 0x0F, 0x3C, 0xBF, // in al, 0x0f; cmp al, 0xbf
-        0x75, 0x18 + PM_READBACK.len() as u8, // jne halt
+        0x75, 0x18 + RESUME_READBACK_EXTRA, // jne halt
         0xE4, 0xDE, 0x3C, 0x6F, // in al, 0xde; cmp al, 0x6f
-        0x75, 0x12 + PM_READBACK.len() as u8, // jne halt
+        0x75, 0x12 + RESUME_READBACK_EXTRA, // jne halt
         0xE4, 0x71, 0x3C, 0xA5, // in al, 0x71; cmp al, 0xa5
-        0x75, 0x0C + PM_READBACK.len() as u8, // jne halt
+        0x75, 0x0C + RESUME_READBACK_EXTRA, // jne halt
     ];
     let mut bios = vec![0; 65536];
     let mut guest = Vec::new();
+    guest.extend_from_slice(IOAPIC_START);
     guest.extend_from_slice(ATA_START);
     guest.extend_from_slice(PM_START);
+    guest.extend_from_slice(PIIX3_START);
     guest.extend_from_slice(CODE);
+    guest.extend_from_slice(ATA_HOB_READBACK);
     guest.extend_from_slice(ATA_READ_NEXT);
     guest.extend_from_slice(PM_READBACK);
     guest.extend_from_slice(&[0xB0, b'R', 0xE6, 0xE9, 0xF4, 0xEB, 0xFD]);
     bios[..guest.len()].copy_from_slice(&guest);
+    bios[0xFFC0..0xFFC6].copy_from_slice(&[0x17, 0, 0xD0, 0xFF, 0x0F, 0]);
+    bios[0xFFD8..0xFFE0].copy_from_slice(&[0xFF, 0xFF, 0, 0, 0x0F, 0x9A, 0, 0]);
+    bios[0xFFE0..0xFFE8].copy_from_slice(&[0xFF, 0xFF, 0, 0, 0, 0x92, 0xCF, 0]);
     bios[0xFFF0..0xFFF5].copy_from_slice(&[0xEA, 0, 0, 0, 0xF0]);
     bios
 }
@@ -325,6 +583,18 @@ impl Qmp {
             thread::sleep(Duration::from_millis(20));
         }
         panic!("QEMU snapshot job did not conclude");
+    }
+
+    fn powerdown(&mut self) {
+        writeln!(self.input, r#"{{"execute":"system_powerdown"}}"#).unwrap();
+        let mut reply = false;
+        let mut event = false;
+        while !reply || !event {
+            let line = self.line();
+            assert!(!line.contains("\"error\""), "{line}");
+            reply |= line.contains("\"return\"");
+            event |= line.contains("\"POWERDOWN\"");
+        }
     }
 
     fn quit(mut self) {
@@ -489,7 +759,7 @@ impl CheckpointSink for Probe {
 }
 
 fn decode(bytes: &[u8], probe: &mut Probe) -> DecodeFault<PcStateFault> {
-    let mut sections = [None; 16];
+    let mut sections = [None; 21];
     let result = decode_checkpoint(
         bytes,
         DecodeOptions::new(MachineProfile::PcI440FxV11_2),
@@ -535,6 +805,7 @@ fn qemu_pc_processor_round_trip_and_resume() {
     let mut qmp = Qmp::launch(original.path());
     qmp.command(r#"{"execute":"cont"}"#);
     debug_marker(original.path(), b"K");
+    qmp.powerdown();
     qmp.command(r#"{"execute":"stop"}"#);
     qmp.command(r#"{"execute":"snapshot-save","arguments":{"job-id":"checkpoint","tag":"checkpoint","vmstate":"carrier","devices":["carrier"]}}"#);
     qmp.wait_job();
@@ -559,10 +830,10 @@ fn qemu_pc_processor_round_trip_and_resume() {
     else {
         panic!("unexpected checkpoint refusal");
     };
-    assert_eq!(section.name().as_bytes(), b"0000:00:01.0/PIIX3");
+    assert_eq!(section.name().as_bytes(), b"i8254");
     assert_eq!(section.instance().wire(), 0);
     assert_eq!(section.version().wire(), 3);
-    assert_eq!(probe.bodies.len(), 15);
+    assert_eq!(probe.bodies.len(), 20);
     let apic = probe.decoded.local_apic.unwrap();
     let timers = probe.decoded.timers.unwrap();
     let common = probe.decoded.cpu_common.unwrap();
@@ -579,13 +850,17 @@ fn qemu_pc_processor_round_trip_and_resume() {
     let mut ide = probe.decoded.ide.unwrap();
     let i2c = probe.decoded.i2c.unwrap();
     let mut pm = probe.decoded.pm.unwrap();
+    let piix3 = probe.decoded.piix3.unwrap();
+    let [pic_master, pic_slave] = probe.decoded.pic.map(Option::unwrap);
+    let ioapic = probe.decoded.ioapic.unwrap();
+    let hpet = probe.decoded.hpet.unwrap();
 
     assert_eq!(apic.body.base, 0xFEE0_0900);
     assert_eq!(apic.body.timer_expiry, -1);
     assert!(timers.virtual_clock_offset > 0);
     assert_eq!(common.halted, 0);
     assert!(matches!(
-        cpu.body.instruction_pointer - (ATA_START.len() + PM_START.len()) as u64,
+        cpu.body.instruction_pointer - QEMU_INITIAL_CODE_SIZE,
         0x8E | 0x95
     ));
     assert_eq!(cpu.body.general[0], 0x1122_004B);
@@ -601,7 +876,7 @@ fn qemu_pc_processor_round_trip_and_resume() {
     assert!(cpu.body.floating_point.st(1).is_none());
     assert_eq!(
         cpu.x87_environment.as_ref().unwrap().instruction_pointer,
-        0x73 + (ATA_START.len() + PM_START.len()) as u64
+        0x73 + QEMU_INITIAL_CODE_SIZE
     );
     assert_eq!(cpu.poll_control, Some(0));
     assert_eq!(vapic.mode, VapicMode::Inactive);
@@ -674,6 +949,9 @@ fn qemu_pc_processor_round_trip_and_resume() {
     ide.bus[0].error = original_error;
     assert_eq!(ide.bus[1].control, 0);
     assert_eq!(ide.bus[1].selected_drive, IdeUnit::Master);
+    assert_eq!(ide.drives[0][0].task.sector_count, 1);
+    assert_eq!(ide.drives[0][0].task.sector, 2);
+    assert_eq!(ide.drives[0][0].task.lba48, 0);
     assert_eq!(&ide.drives[0][0].identify_data().unwrap()[..2], &[0x40, 0]);
     let pio = ide.drives[0][0].pio.as_ref().unwrap();
     assert_eq!(pio.buffer_offset().bytes(), 2);
@@ -714,6 +992,40 @@ fn qemu_pc_processor_round_trip_and_resume() {
     assert_eq!(pm.smbus.status, 1);
     assert!(pm.smbus.start_on_status_read());
     assert!(!pm.smbus.reading_i2c_block());
+    assert_eq!(&piix3.config()[..4], &[0x86, 0x80, 0, 0x70]);
+    assert_eq!(piix3.legacy_pirq_levels, [false; 4]);
+    assert!(piix3.reset_type_selected());
+    assert_eq!(pic_master.controller(), PicController::Master);
+    assert_eq!(pic_slave.controller(), PicController::Slave);
+    assert_eq!(pic_slave.input_level(IrqLine(14)), Some(false));
+    assert_eq!(pic_slave.input_level(IrqLine(15)), Some(false));
+    assert_eq!(pic_slave.input_level(SCI_PIN), Some(true));
+    assert_eq!(ioapic.id(), 3);
+    assert_eq!(ioapic.register_selector(), 0x22);
+    assert_eq!(ioapic.pending(SCI_PIN), Some(true));
+    let route = ioapic.route(SCI_PIN).unwrap();
+    assert_eq!(route.get_lo_part(), SCI_ROUTE);
+    assert!(!route.remote_irr());
+    assert!(!hpet.enabled());
+    assert_eq!(hpet.counter.ticks(), 0);
+    assert_eq!(hpet.comparators[0].compare.ticks(), u64::MAX);
+    assert_eq!(hpet.comparators[0].deadline(), None);
+
+    // Change the stopped counter and timer 0 comparator in the real body.
+    // QEMU and the native guest below must read those values after restore.
+    let hpet_start = probe.bodies[19].start;
+    let counter = hpet_start + 16;
+    let comparator = hpet_start + 34;
+    let mut with_hpet = bytes.clone();
+    with_hpet[counter..counter + 8].copy_from_slice(&u64::from(HPET_COUNTER).to_be_bytes());
+    with_hpet[comparator..comparator + 8]
+        .copy_from_slice(&u64::from(HPET_COMPARATOR).to_be_bytes());
+    let mut edited = Probe::default();
+    assert!(matches!(decode(&with_hpet, &mut edited),
+        DecodeFault::Destination(PcStateFault::UnsupportedSection { section })
+            if section.name().as_bytes() == b"i8254"));
+    let edited_hpet = edited.decoded.hpet.unwrap();
+    native_ioapic_resume(&ioapic, &edited_hpet);
 
     let restored_page = probe.marker_page.as_ref().unwrap();
     assert_eq!(&restored_page[..4], &NONCE.to_le_bytes());
@@ -726,12 +1038,6 @@ fn qemu_pc_processor_round_trip_and_resume() {
         ide.drives[0][0].task.status & 0x88
     );
     assert_eq!(&restored_page[0x108..0x10C], &0x3400_u32.to_le_bytes());
-    let native_ata = native_ata_readback(disk_capacity);
-    assert_eq!(&native_ata[..2], &restored_page[0x100..0x102]);
-    assert_eq!(&native_ata[2..4], &ATA_SECOND.to_le_bytes());
-    assert_eq!(native_ata[4] & 0x60, ide.dma[0].status() & 0x60);
-    assert_eq!(native_ata[5] & 0x88, ide.drives[0][0].task.status & 0x88);
-    assert_eq!(&native_ata[8..12], &restored_page[0x108..0x10C]);
     let mut interpreter = BxCpuBuilder::new_with_model(qemu64_cpu_model())
         .build()
         .unwrap();
@@ -787,7 +1093,7 @@ fn qemu_pc_processor_round_trip_and_resume() {
     assert_eq!(&native_marker[4..6], &1_u16.to_le_bytes());
     assert_eq!(&native_marker[8..], &NONCE.to_le_bytes());
 
-    let mut reencoded: [Vec<u8>; 15] = core::array::from_fn(|_| Vec::new());
+    let mut reencoded: [Vec<u8>; 20] = core::array::from_fn(|_| Vec::new());
     apic.write_body(&mut reencoded[0]).unwrap();
     timers.write_body(&mut reencoded[1]).unwrap();
     common.write_body(&mut reencoded[2]).unwrap();
@@ -809,6 +1115,11 @@ fn qemu_pc_processor_round_trip_and_resume() {
         .unwrap();
     i2c.write_body(&mut reencoded[13]).unwrap();
     pm.write_body(&mut reencoded[14]).unwrap();
+    piix3.write_body(&mut reencoded[15]).unwrap();
+    pic_master.write_body(&mut reencoded[16]).unwrap();
+    pic_slave.write_body(&mut reencoded[17]).unwrap();
+    ioapic.write_body(&mut reencoded[18]).unwrap();
+    hpet.write_body(&mut reencoded[19]).unwrap();
     for (body, span) in reencoded.iter().zip(&probe.bodies) {
         assert_eq!(body, &bytes[span.clone()]);
     }
@@ -839,7 +1150,7 @@ fn qemu_pc_processor_round_trip_and_resume() {
     assert!(matches!(
         decode(&with_reinjection, &mut extra_probe),
         DecodeFault::Destination(PcStateFault::UnsupportedSection { section })
-            if section.name().as_bytes() == b"0000:00:01.0/PIIX3"
+            if section.name().as_bytes() == b"i8254"
     ));
     let extra_rtc = extra_probe.decoded.rtc.unwrap();
     assert_eq!(extra_rtc.irq_reinject_on_ack_count(), Some(7));
@@ -886,7 +1197,7 @@ fn qemu_pc_processor_round_trip_and_resume() {
     assert!(matches!(
         decode(&bytes, &mut armed),
         DecodeFault::Destination(PcStateFault::UnsupportedSection { section })
-            if section.name().as_bytes() == b"0000:00:01.0/PIIX3"
+            if section.name().as_bytes() == b"i8254"
     ));
     let armed_timer = armed.decoded.pm.unwrap().timer;
     assert_eq!(
@@ -1027,8 +1338,18 @@ fn qemu_pc_processor_round_trip_and_resume() {
     rtc.write_body(&mut reencoded[11]).unwrap();
     // SRST in the second bus body shares its first byte with QEMU's
     // subsection marker. The following byte is the master selector.
-    ide.bus[1].control = 0x05;
     bytes[saved_buffer + 2..saved_buffer + 4].copy_from_slice(&ATA_REPLACEMENT.to_le_bytes());
+    let native_ata = native_ata_readback(disk_capacity, &ide, &pic_slave, &bytes);
+    assert_eq!(&native_ata[..2], &[0; 2]);
+    assert_eq!(&native_ata[2..4], &[ATA_REPLACEMENT as u8, 0]);
+    assert_eq!(&native_ata[6..8], &ATA_THIRD.to_le_bytes());
+    assert_eq!(native_ata[4] & 0x60, ide.dma[0].status() & 0x60);
+    assert_eq!(native_ata[5] & 0x88, ide.drives[0][0].task.status & 0x88);
+    assert_eq!(&native_ata[8..12], &0x3400_u32.to_le_bytes());
+    assert_eq!(&native_ata[12..14], &ATA_NEXT_SECTOR.to_le_bytes());
+    assert_eq!(native_ata[14] & 0x89, 0);
+    assert_eq!(&native_ata[15..], &[0, 3]);
+    ide.bus[1].control = 0x05;
     reencoded[12].clear();
     ide.write_body(&mut reencoded[12], |at, out| read_pio(&bytes, at, out))
         .unwrap();
@@ -1037,6 +1358,8 @@ fn qemu_pc_processor_round_trip_and_resume() {
     pm.smbus.command = 0x2D;
     reencoded[14].clear();
     pm.write_body(&mut reencoded[14]).unwrap();
+    reencoded[19].clear();
+    edited_hpet.write_body(&mut reencoded[19]).unwrap();
     for (body, span) in reencoded.iter().zip(probe.bodies) {
         bytes[span].copy_from_slice(body);
     }
@@ -1044,7 +1367,7 @@ fn qemu_pc_processor_round_trip_and_resume() {
     assert!(matches!(
         decode(&bytes, &mut held_reset),
         DecodeFault::Destination(PcStateFault::UnsupportedSection { section })
-            if section.name().as_bytes() == b"0000:00:01.0/PIIX3"
+            if section.name().as_bytes() == b"i8254"
     ));
     let held_ide = held_reset.decoded.ide.unwrap();
     assert_eq!(held_ide.bus[1].control, 0x05);
@@ -1082,6 +1405,16 @@ fn qemu_pc_processor_round_trip_and_resume() {
     let mut qmp = Qmp::launch(resumed.path());
     qmp.command(r#"{"execute":"snapshot-load","arguments":{"job-id":"checkpoint","tag":"checkpoint","vmstate":"carrier","devices":["carrier"]}}"#);
     qmp.wait_job();
+    qmp.command(r#"{"execute":"pmemsave","arguments":{"val":4275044592,"size":8,"filename":"hpet-counter.bin"}}"#);
+    qmp.command(r#"{"execute":"pmemsave","arguments":{"val":4275044616,"size":8,"filename":"hpet-compare.bin"}}"#);
+    assert_eq!(
+        std::fs::read(resumed.path().join("hpet-counter.bin")).unwrap(),
+        u64::from(HPET_COUNTER).to_le_bytes()
+    );
+    assert_eq!(
+        std::fs::read(resumed.path().join("hpet-compare.bin")).unwrap(),
+        u64::from(HPET_COMPARATOR).to_le_bytes()
+    );
     qmp.command(r#"{"execute":"cont"}"#);
     debug_marker(resumed.path(), b"R");
     qmp.command(r#"{"execute":"stop"}"#);
@@ -1089,7 +1422,10 @@ fn qemu_pc_processor_round_trip_and_resume() {
         r#"{"execute":"pmemsave","arguments":{"val":16384,"size":12,"filename":"continued.bin"}}"#,
     );
     qmp.command(
-        r#"{"execute":"pmemsave","arguments":{"val":16640,"size":4,"filename":"ata.bin"}}"#,
+        r#"{"execute":"pmemsave","arguments":{"val":16640,"size":8,"filename":"ata.bin"}}"#,
+    );
+    qmp.command(
+        r#"{"execute":"pmemsave","arguments":{"val":16688,"size":5,"filename":"ata-hob.bin"}}"#,
     );
     qmp.command(r#"{"execute":"pmemsave","arguments":{"val":16672,"size":8,"filename":"pm.bin"}}"#);
     qmp.quit();
@@ -1099,7 +1435,12 @@ fn qemu_pc_processor_round_trip_and_resume() {
     );
     let ata_result = std::fs::read(resumed.path().join("ata.bin")).unwrap();
     assert_eq!(&ata_result[..2], &ATA_FIRST.to_le_bytes());
-    assert_eq!(&ata_result[2..], &ATA_REPLACEMENT.to_le_bytes());
+    assert_eq!(&ata_result[2..4], &[ATA_REPLACEMENT as u8, 0]);
+    assert_eq!(&ata_result[6..8], &ATA_THIRD.to_le_bytes());
+    assert_eq!(
+        std::fs::read(resumed.path().join("ata-hob.bin")).unwrap(),
+        ATA_HOB
+    );
     let pm_result = std::fs::read(resumed.path().join("pm.bin")).unwrap();
     assert_eq!(pm_result, [0, 4, 1, 0, 0x6A, 0x2D, 1, 2]);
 }

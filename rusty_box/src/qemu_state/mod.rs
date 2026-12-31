@@ -9,7 +9,10 @@ mod wire;
 mod chipset;
 mod cpu;
 mod dma;
+mod hpet;
 mod ide;
+mod ioapic;
+mod pic;
 mod platform;
 mod pm;
 mod registers;
@@ -18,8 +21,8 @@ mod rtc;
 use core::fmt;
 
 pub use chipset::{
-    FwCfgAcpiMemory, FwCfgState, I440FxState, PciBusState, PciHostState, VapicHandlers, VapicMode,
-    VapicRomState, VapicState,
+    FwCfgAcpiMemory, FwCfgState, I440FxState, PciBusState, PciHostState, Piix3State, VapicHandlers,
+    VapicMode, VapicRomState, VapicState,
 };
 pub use cpu::{
     ControlState, ExtendedState, FloatingPointState, InterruptState, MachineCheckState, MtrrPair,
@@ -27,11 +30,14 @@ pub use cpu::{
     X86CpuState, X87Environment, X87Register,
 };
 pub use dma::{DmaChannelState, DmaController, DmaState};
+pub use hpet::{HpetComparatorState, HpetRestoreFault, HpetState, HpetTicks};
 pub use ide::{
     IdeBusError, IdeBusState, IdeChannel, IdeChs, IdeDmaProgress, IdeDmaState, IdeDriveState,
-    IdeFault, IdeMediaEvents, IdePioState, IdeRecovery, IdeRetryRange, IdeTaskFile, IdeTransferEnd,
-    IdeTrayState, IdeUnit, PiixIdeState,
+    IdeFault, IdeMediaEvents, IdePioState, IdeRecovery, IdeRestoreFault, IdeRetryRange,
+    IdeTaskFile, IdeTransferEnd, IdeTrayState, IdeUnit, PiixIdeState,
 };
+pub use ioapic::{IoApicRestoreFault, IoApicState};
+pub use pic::{PicController, PicState};
 pub use platform::{ApicSipi, CpuCommonState, LocalApicBody, LocalApicState, TimerState};
 pub use pm::{
     AcpiCpuHotplug, AcpiCpuSelector, AcpiGpeState, AcpiMemorySlotSelector, AcpiPciBusSelector,
@@ -122,6 +128,17 @@ pub enum PcStateFault {
     PmTimerDeadline {
         found: i64,
     },
+    HpetComparatorCount {
+        found: u8,
+    },
+    HpetComparatorNumber {
+        expected: u8,
+        found: u8,
+    },
+    HpetDeadline {
+        comparator: u8,
+        found: i64,
+    },
 }
 
 impl fmt::Display for PcStateFault {
@@ -160,6 +177,10 @@ pub struct PcCheckpointSections {
     pub ide: Option<PiixIdeState>,
     pub i2c: Option<I2cBusState>,
     pub pm: Option<PiixPmState>,
+    pub piix3: Option<Piix3State>,
+    pub pic: [Option<PicState>; 2],
+    pub ioapic: Option<IoApicState>,
+    pub hpet: Option<HpetState>,
 }
 
 impl PcCheckpointSections {
@@ -244,6 +265,31 @@ impl PcCheckpointSections {
             b"0000:00:01.3/piix4_pm" => {
                 check_section(section, 3, self.pm.is_some())?;
                 self.pm = Some(PiixPmState::read(source)?);
+            }
+            b"0000:00:01.0/PIIX3" => {
+                check_section(section, 3, self.piix3.is_some())?;
+                self.piix3 = Some(Piix3State::read(source)?);
+            }
+            b"i8259" => {
+                let (controller, slot) = match section.instance().wire() {
+                    0 => (PicController::Master, &mut self.pic[0]),
+                    1 => (PicController::Slave, &mut self.pic[1]),
+                    _ => {
+                        return Err(SnapError::Rejected(PcStateFault::SectionInstance {
+                            section: *section,
+                        }));
+                    }
+                };
+                check_version(section, 1, slot.is_some())?;
+                *slot = Some(PicState::read(source, controller)?);
+            }
+            b"ioapic" => {
+                check_section(section, 3, self.ioapic.is_some())?;
+                self.ioapic = Some(IoApicState::read(source)?);
+            }
+            b"hpet" => {
+                check_section(section, 2, self.hpet.is_some())?;
+                self.hpet = Some(HpetState::read(source)?);
             }
             _ => {
                 return Err(SnapError::Rejected(PcStateFault::UnsupportedSection {

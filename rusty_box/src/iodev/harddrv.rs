@@ -1971,6 +1971,8 @@ impl AtaChannel {
 /// ATA/IDE Hard Drive Controller
 #[derive(Debug)]
 pub struct BxHardDriveC {
+    #[cfg(feature = "qemu-state")]
+    pub(crate) qemu_mode: bool,
     /// ATA channels
     pub(crate) channels: [AtaChannel; 2],
     /// Seek-timer arm requests, `[channel][device]` — microseconds until the
@@ -1997,6 +1999,8 @@ impl BxHardDriveC {
     /// Create a new hard drive controller
     pub fn new() -> Self {
         Self {
+            #[cfg(feature = "qemu-state")]
+            qemu_mode: false,
             channels: [
                 AtaChannel::new(ATA_PRIMARY_DATA_PORT, IoPort::new(0x3F0), 14), // Primary
                 AtaChannel::new(ATA_SECONDARY_DATA_PORT, IoPort::new(0x370), 15), // Secondary
@@ -2004,6 +2008,17 @@ impl BxHardDriveC {
             cmd_history: RingBuffer::new(),
             pending_seek_arm_usec: [[None; 2]; 2],
             seek_timer_handles: [[None; 2]; 2],
+        }
+    }
+
+    pub(crate) const fn qemu_mode(&self) -> bool {
+        #[cfg(feature = "qemu-state")]
+        {
+            self.qemu_mode
+        }
+        #[cfg(not(feature = "qemu-state"))]
+        {
+            false
         }
     }
 
@@ -2729,6 +2744,7 @@ impl BxHardDriveC {
             Some(c) => c,
             None => return 0xFF,
         };
+        let qemu_mode = self.qemu_mode();
         let channel = &mut self.channels[channel_num];
         let base = channel.ioaddr1;
         let drive_select = channel.drive_select;
@@ -2747,6 +2763,8 @@ impl BxHardDriveC {
             && channel.drives[1].device_type == DeviceType::None;
 
         let drive = channel.selected_drive_mut();
+        let read_hob =
+            (qemu_mode || drive.controller.lba48) && drive.controller.control & 0x80 != 0;
 
         if drive.device_type == DeviceType::None {
             match offset {
@@ -2792,7 +2810,13 @@ impl BxHardDriveC {
                     return 0;
                 }
                 let current_command = drive.controller.current_command;
-                let bytes = io_len as usize;
+                // QEMU consumes one word for an INB, as required by the
+                // pre-GRUB Solaris bootloader. Only its low byte is returned.
+                let bytes = if qemu_mode && io_len == 1 {
+                    2
+                } else {
+                    io_len as usize
+                };
 
                 // Bochs harddrv.cc — ATAPI lazy-load: when buffer_index >= buffer_size,
                 // load the next CD block BEFORE reading data. Loads ONE block at a time,
@@ -2842,7 +2866,7 @@ impl BxHardDriveC {
 
                 // Read bytes from buffer (little-endian)
                 let mut value: u32 = 0;
-                for b in 0..bytes {
+                for b in 0..usize::from(io_len) {
                     value |= (drive.controller.buffer[idx + b] as u32) << (b * 8);
                 }
                 drive.controller.buffer_index += bytes;
@@ -2959,35 +2983,35 @@ impl BxHardDriveC {
             }
             ATA_ERROR => {
                 // Bochs harddrv.cc: HOB read-back for LBA48
-                if drive.controller.lba48 && (drive.controller.control & 0x80) != 0 {
+                if read_hob {
                     drive.controller.hob.feature as u32
                 } else {
                     drive.controller.error.bits() as u32
                 }
             }
             ATA_SECTOR_COUNT => {
-                if drive.controller.lba48 && (drive.controller.control & 0x80) != 0 {
+                if read_hob {
                     drive.controller.hob.nsector as u32
                 } else {
                     drive.controller.sector_count as u32
                 }
             }
             ATA_SECTOR_NUM => {
-                if drive.controller.lba48 && (drive.controller.control & 0x80) != 0 {
+                if read_hob {
                     drive.controller.hob.sector as u32
                 } else {
                     drive.controller.sector_no as u32
                 }
             }
             ATA_CYL_LOW => {
-                if drive.controller.lba48 && (drive.controller.control & 0x80) != 0 {
+                if read_hob {
                     drive.controller.hob.lcyl as u32
                 } else {
                     (drive.controller.cylinder_no & 0xFF) as u32
                 }
             }
             ATA_CYL_HIGH => {
-                if drive.controller.lba48 && (drive.controller.control & 0x80) != 0 {
+                if read_hob {
                     drive.controller.hob.hcyl as u32
                 } else {
                     (drive.controller.cylinder_no >> 8) as u32

@@ -1108,6 +1108,41 @@ impl DeviceManager {
         );
     }
 
+    #[cfg(feature = "qemu-state")]
+    pub(crate) fn validate_qemu_ide_bar(
+        &self,
+        io: &BxDevicesC,
+        base: Option<IoPort>,
+    ) -> core::result::Result<(), crate::qemu_state::IdeRestoreFault> {
+        use crate::qemu_state::IdeRestoreFault;
+
+        if self.pending.contains(PendingPlatformWork::PCI_IDE_BAR4) {
+            return Err(IdeRestoreFault::DestinationBusy);
+        }
+        if let Some(base) = base {
+            for offset in 0..BMDMA_PORT_COUNT {
+                let port = base
+                    .checked_add(offset)
+                    .expect("aligned BAR4 fits I/O space");
+                let index = usize::from(port.get());
+                let owned = self.bmdma_ports_base == Some(base)
+                    && self.ide.bus_master.bmdma_io_mask(offset as u8) != 0;
+                for slot in [io.read_handlers[index].slot, io.write_handlers[index].slot] {
+                    if slot != DevSlot::NONE && !(owned && slot == DevSlot::PCI) {
+                        return Err(IdeRestoreFault::BarPortOccupied(port));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "qemu-state")]
+    pub(crate) fn commit_qemu_ide_bar(&mut self, io: &mut BxDevicesC, base: Option<IoPort>) {
+        self.ide.bus_master.bmdma_base = base.map_or(0, |port| u32::from(port.get()));
+        self.register_pci_ide_bmdma_ports(io);
+    }
+
     fn relocate_acpi_pm_ports(&mut self, io: &mut BxDevicesC) {
         let old_base = self.pm_ports_base;
         let new_base = bar_ports(self.acpi.pm_base);

@@ -1,5 +1,7 @@
 //! `vmstate_ide_pci`, QEMU 11.2 `hw/ide/{pci,core}.c`.
 
+mod native;
+pub use native::IdeRestoreFault;
 use rusty_box_core::snap::qemu::SectionReader;
 use rusty_box_core::snap::{ByteCount, SnapError, SnapRead, SnapWrite, StreamOffset, StreamResult};
 

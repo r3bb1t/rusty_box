@@ -149,21 +149,28 @@ impl ConventionalPciState {
                 device,
             }));
         }
-        let mut interrupts = [false; 4];
-        for (pin, level) in interrupts.iter_mut().enumerate() {
-            *level = match source.read_be_u32()? {
-                0 => false,
-                1 => true,
-                found => {
-                    return Err(SnapError::Rejected(PcStateFault::PciInterruptLevel {
-                        pin: pin as u8,
-                        found,
-                    }));
-                }
-            };
-        }
+        let interrupts = read_interrupt_levels(source)?;
         Ok(Self { config, interrupts })
     }
+}
+
+fn read_interrupt_levels<R: SnapRead>(
+    source: &mut SectionReader<R>,
+) -> PcStateResult<[bool; 4], R::Error> {
+    let mut interrupts = [false; 4];
+    for (pin, level) in interrupts.iter_mut().enumerate() {
+        *level = match source.read_be_u32()? {
+            0 => false,
+            1 => true,
+            found => {
+                return Err(SnapError::Rejected(PcStateFault::PciInterruptLevel {
+                    pin: pin as u8,
+                    found,
+                }));
+            }
+        };
+    }
+    Ok(interrupts)
 }
 
 pub(super) fn write_conventional_pci<W: SnapWrite>(
@@ -177,6 +184,76 @@ pub(super) fn write_conventional_pci<W: SnapWrite>(
         u32::from(level).write(target)?;
     }
     Ok(())
+}
+
+const PIIX3: &[u8] = b"PIIX3";
+const PIIX3_RESET_CONTROL: &[u8] = b"PIIX3/rcr";
+
+/// QEMU 11.2 `hw/isa/piix.c` PIIX3 PCI-ISA bridge. The legacy PIRQ
+/// levels are a wire copy. QEMU rebuilds routing from the PCI bus state.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Piix3State {
+    pci: ConventionalPciState,
+    pub legacy_pirq_levels: [bool; 4],
+    reset_control: Option<u8>,
+}
+
+impl Piix3State {
+    pub const fn config(&self) -> &[u8; 256] {
+        &self.pci.config
+    }
+
+    pub const fn interrupts(&self) -> [bool; 4] {
+        self.pci.interrupts
+    }
+
+    pub fn reset_type_selected(&self) -> bool {
+        self.reset_control.is_some_and(|control| control & 2 != 0)
+    }
+
+    pub(super) fn read<R: SnapRead>(
+        source: &mut SectionReader<R>,
+    ) -> PcStateResult<Self, R::Error> {
+        let pci = ConventionalPciState::read(
+            source,
+            PciIdentity {
+                vendor: 0x8086,
+                device: 0x7000,
+            },
+        )?;
+        let legacy_pirq_levels = read_interrupt_levels(source)?;
+        let mut reset_control = None;
+        while let Some(subsection) = read_subsection(source, PIIX3)? {
+            if subsection.name().as_bytes() != PIIX3_RESET_CONTROL {
+                return Err(SnapError::Rejected(PcStateFault::UnsupportedSubsection {
+                    subsection,
+                }));
+            }
+            check_subsection(subsection, 1)?;
+            if reset_control.is_some() {
+                return Err(SnapError::Rejected(PcStateFault::DuplicateSubsection {
+                    subsection,
+                }));
+            }
+            reset_control = Some(u8::read(source)?);
+        }
+        Ok(Self {
+            pci,
+            legacy_pirq_levels,
+            reset_control,
+        })
+    }
+
+    pub fn write_body<W: SnapWrite>(&self, target: &mut W) -> PcStateResult<(), W::Error> {
+        write_conventional_pci(target, self.config(), self.interrupts())?;
+        for level in self.legacy_pirq_levels {
+            u32::from(level).write(target)?;
+        }
+        if let Some(control) = &self.reset_control {
+            write_subsection(target, PIIX3_RESET_CONTROL, 1, control)?;
+        }
+        Ok(())
+    }
 }
 
 wire_state! {

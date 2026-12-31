@@ -269,6 +269,9 @@ impl IrqFabric {
 
     fn drive_isa_level(&mut self, line: IrqLine, level: bool) {
         match self.pic.set_irq_level(line.0, level) {
+            IoApicEdge::NotCrossed if self.ioapic.qemu_mode() && line.0 != 2 => {
+                self.set_ioapic_pin(line.0, level);
+            }
             IoApicEdge::NotCrossed => {}
             IoApicEdge::Crossed => self.set_ioapic_pin(line.0, level),
         }
@@ -425,6 +428,11 @@ impl IrqFabric {
     /// End of interrupt for `vector` — Bochs ioapic.cc `receive_eoi`.
     #[inline]
     pub(crate) fn receive_eoi(&mut self, vector: u8) {
+        if self.ioapic.qemu_mode()
+            && self.ioapic.qemu_eoi(u32::from(vector)) == ServiceRequest::Needed
+        {
+            self.service_ioapic();
+        }
         self.ioapic.receive_eoi(vector);
     }
 

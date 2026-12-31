@@ -198,6 +198,10 @@ pm_scalar!(
 pub struct QemuVirtualClockDeadline(u64);
 
 impl QemuVirtualClockDeadline {
+    pub(super) const fn from_nanoseconds(nanoseconds: u64) -> Self {
+        Self(nanoseconds)
+    }
+
     pub const fn nanoseconds(self) -> u64 {
         self.0
     }

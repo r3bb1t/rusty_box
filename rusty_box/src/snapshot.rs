@@ -947,6 +947,16 @@ impl<T: crate::cpu::instrumentation::Instrumentation, E: SliceEngine<T>> Emulato
     }
 
     fn check_snapshot_mappings(&self) -> Result<(), PcSnapshotError> {
+        if self.device_manager.ide.drives.qemu_mode() {
+            return Err(SnapError::Rejected(PcSnapshotFault::Ata(
+                AtaSnapshotFault::QemuProfile,
+            )));
+        }
+        if self.device_manager.irq.ioapic().qemu_mode() {
+            return Err(SnapError::Rejected(PcSnapshotFault::IoApic(
+                IoApicSnapshotFault::QemuProfile,
+            )));
+        }
         if !self.cpu().mmio.is_empty() {
             return Err(SnapError::Rejected(PcSnapshotFault::HostMappingsPresent));
         }
