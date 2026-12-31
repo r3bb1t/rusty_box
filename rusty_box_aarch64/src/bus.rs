@@ -250,12 +250,22 @@ impl core::error::Error for BusFault {}
 
 /// Guest-physical bytes `start..end`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct PhysSpan {
+pub struct PhysSpan {
     pub(crate) start: PhysAddr,
     pub(crate) end: PhysAddr,
 }
 
 impl PhysSpan {
+    /// The first byte in this span.
+    pub const fn start(self) -> PhysAddr {
+        self.start
+    }
+
+    /// The first byte after this span.
+    pub const fn end(self) -> PhysAddr {
+        self.end
+    }
+
     /// The `len` bytes at `start`; `None` for none, or for a span past the
     /// end of the address space.
     #[inline]
@@ -287,13 +297,13 @@ const WRITE_SPANS: usize = 4;
 /// stores once the walks return. Spans beyond what it keeps apart merge
 /// into their hull, which only ever covers more.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Writes {
+pub struct Writes {
     spans: [PhysSpan; WRITE_SPANS],
     len: usize,
 }
 
 impl Writes {
-    pub(crate) const NONE: Self = Self {
+    pub const NONE: Self = Self {
         spans: [PhysSpan {
             start: PhysAddr::new(0),
             end: PhysAddr::new(0),
@@ -327,18 +337,18 @@ impl Writes {
     }
 
     /// Note everything `other` noted.
-    pub(crate) fn merge(&mut self, other: &Self) {
+    pub fn merge(&mut self, other: &Self) {
         for &span in other.spans() {
             self.add_span(span);
         }
     }
 
-    pub(crate) fn spans(&self) -> &[PhysSpan] {
+    pub fn spans(&self) -> &[PhysSpan] {
         &self.spans[..self.len]
     }
 
     /// The spans noted, leaving none.
-    pub(crate) fn take(&mut self) -> Self {
+    pub fn take(&mut self) -> Self {
         core::mem::replace(self, Self::NONE)
     }
 }

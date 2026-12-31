@@ -1,6 +1,8 @@
 use core::fmt;
 
 use rusty_box_core::snap::qemu::configuration::MachineProfile;
+use rusty_box_core::snap::qemu::firmware::{FirmwareConfiguration, FirmwareStateFault};
+use rusty_box_core::snap::qemu::global_state::{GlobalState, GlobalStateFault};
 use rusty_box_core::snap::qemu::ram::{RamBlock, RamPage};
 use rusty_box_core::snap::qemu::{
     CheckpointInventory, CheckpointSink, DecodeFault, DecodeOptions, DeviceSection,
@@ -13,10 +15,12 @@ use super::gic::GIC;
 use super::gpex::{BUS, HOST, ROOT};
 use super::pl011::PL011;
 use super::pl031::PL031;
+use super::virtio_blk::BLOCK;
 use super::{
-    ArmCpuFault, ArmCpuSection, ArmGedFault, ArmGedSection, ArmGicFault, ArmGicSection,
-    ArmPciBusSection, ArmPciFault, ArmPciHostSection, ArmPciRootSection, ArmRtcFault,
-    ArmRtcSection, ArmUartFault, ArmUartSection,
+    ArmAcpiBuildFault, ArmAcpiBuildState, ArmCpuFault, ArmCpuSection, ArmGedFault, ArmGedSection,
+    ArmGicFault, ArmGicSection, ArmPciBusSection, ArmPciFault, ArmPciHostSection,
+    ArmPciRootSection, ArmRtcFault, ArmRtcSection, ArmUartFault, ArmUartSection,
+    ArmVirtioBlockFault, ArmVirtioBlockSection,
 };
 use crate::board::FLASH_BANK_SIZE;
 
@@ -33,8 +37,8 @@ const FLASH_NAMES: [&[u8]; 2] = [b"virt.flash0", b"virt.flash1"];
 
 type ArmResult<T, E> = Result<T, SnapError<ArmCheckpointFault, E>>;
 
-/// Decoded early state in one QEMU 11.2 `virt` checkpoint. Read-only
-/// inspection stops at `first_unsupported`.
+/// Decoded device state in one QEMU 11.2 `virt` checkpoint. The end marker
+/// closes the device inventory independently of native restore eligibility.
 pub struct ArmCheckpointInspection {
     pub clock: ArmClockState,
     pub flash: [FlashSection; 2],
@@ -47,7 +51,11 @@ pub struct ArmCheckpointInspection {
     pub pci_host: ArmPciHostSection,
     pub pci_bus: ArmPciBusSection,
     pub ged: ArmGedSection,
-    pub first_unsupported: DeviceSection,
+    pub firmware: FirmwareConfiguration,
+    pub block: ArmVirtioBlockSection,
+    pub acpi_build: ArmAcpiBuildState,
+    pub global: GlobalState,
+    pub first_unsupported: Option<DeviceSection>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -58,6 +66,10 @@ pub enum ArmCheckpointFault {
     Rtc(ArmRtcFault),
     Pci(ArmPciFault),
     Ged(ArmGedFault),
+    Firmware(FirmwareStateFault),
+    VirtioBlock(ArmVirtioBlockFault),
+    AcpiBuild(ArmAcpiBuildFault),
+    Global(GlobalStateFault),
     Framing(FramingFault),
     SectionVersionOrInstance(DeviceSection),
     UnsupportedSection(DeviceSection),
@@ -69,7 +81,6 @@ pub enum ArmCheckpointFault {
     FlashBufferRange { instance: u32, offset: u32 },
     MissingFlashRam { instance: u32 },
     NonzeroTimerReservedField,
-    IncompleteProfile,
 }
 
 impl fmt::Display for ArmCheckpointFault {
@@ -87,6 +98,10 @@ impl core::error::Error for ArmCheckpointFault {
             Self::Rtc(source) => Some(source),
             Self::Pci(source) => Some(source),
             Self::Ged(source) => Some(source),
+            Self::Firmware(source) => Some(source),
+            Self::VirtioBlock(source) => Some(source),
+            Self::AcpiBuild(source) => Some(source),
+            Self::Global(source) => Some(source),
             Self::Framing(source) => Some(source),
             _ => None,
         }
@@ -152,7 +167,7 @@ pub fn inspect_arm_checkpoint_with_ram<R: SnapRead, F: FnMut(RamPage<'_>)>(
     scratch: &mut [u8],
     ram_page: F,
 ) -> Result<ArmCheckpointInspection, SnapError<DecodeFault<ArmCheckpointFault>, R::Error>> {
-    let mut sections = [None; 13];
+    let mut sections = [None; 17];
     let mut sink = ArmInspectionSink {
         ram_page,
         clock: None,
@@ -167,6 +182,10 @@ pub fn inspect_arm_checkpoint_with_ram<R: SnapRead, F: FnMut(RamPage<'_>)>(
         pci_host: None,
         pci_bus: None,
         ged: None,
+        firmware: None,
+        block: None,
+        acpi_build: None,
+        global: None,
     };
     let result = decode_checkpoint(
         source,
@@ -178,13 +197,9 @@ pub fn inspect_arm_checkpoint_with_ram<R: SnapRead, F: FnMut(RamPage<'_>)>(
     let first_unsupported = match result {
         Err(SnapError::Rejected(DecodeFault::Destination(
             ArmCheckpointFault::UnsupportedSection(section),
-        ))) => section,
+        ))) => Some(section),
         Err(error) => return Err(error),
-        Ok(_) => {
-            return Err(SnapError::Rejected(DecodeFault::Destination(
-                ArmCheckpointFault::IncompleteProfile,
-            )));
-        }
+        Ok(_) => None,
     };
     sink.into_inspection(first_unsupported)
         .map_err(|error| SnapError::Rejected(DecodeFault::Destination(error)))
@@ -204,12 +219,16 @@ struct ArmInspectionSink<F> {
     pci_host: Option<ArmPciHostSection>,
     pci_bus: Option<ArmPciBusSection>,
     ged: Option<ArmGedSection>,
+    firmware: Option<FirmwareConfiguration>,
+    block: Option<ArmVirtioBlockSection>,
+    acpi_build: Option<ArmAcpiBuildState>,
+    global: Option<GlobalState>,
 }
 
 impl<F> ArmInspectionSink<F> {
     fn into_inspection(
         self,
-        first_unsupported: DeviceSection,
+        first_unsupported: Option<DeviceSection>,
     ) -> Result<ArmCheckpointInspection, ArmCheckpointFault> {
         let [flash0, flash1] = self.flash;
         Ok(ArmCheckpointInspection {
@@ -227,6 +246,10 @@ impl<F> ArmInspectionSink<F> {
             pci_host: self.pci_host.ok_or(missing(HOST, 0))?,
             pci_bus: self.pci_bus.ok_or(missing(BUS, 0))?,
             ged: self.ged.ok_or(missing(GED, 0))?,
+            firmware: self.firmware.ok_or(missing(b"fw_cfg", 0))?,
+            block: self.block.ok_or(missing(BLOCK, 0))?,
+            acpi_build: self.acpi_build.ok_or(missing(b"virt_acpi_build", 0))?,
+            global: self.global.ok_or(missing(b"globalstate", 0))?,
             first_unsupported,
         })
     }
@@ -320,6 +343,34 @@ impl<F: FnMut(RamPage<'_>)> CheckpointSink for ArmInspectionSink<F> {
                 );
                 return Ok(());
             }
+            b"fw_cfg" => {
+                self.firmware = Some(
+                    FirmwareConfiguration::read(section, source)
+                        .map_err(|error| error.map_fault(ArmCheckpointFault::Firmware))?,
+                );
+                return Ok(());
+            }
+            BLOCK => {
+                self.block = Some(
+                    ArmVirtioBlockSection::read(section, source)
+                        .map_err(|error| error.map_fault(ArmCheckpointFault::VirtioBlock))?,
+                );
+                return Ok(());
+            }
+            b"virt_acpi_build" => {
+                self.acpi_build = Some(
+                    ArmAcpiBuildState::read(section, source)
+                        .map_err(|error| error.map_fault(ArmCheckpointFault::AcpiBuild))?,
+                );
+                return Ok(());
+            }
+            b"globalstate" => {
+                self.global = Some(
+                    GlobalState::read(section, source)
+                        .map_err(|error| error.map_fault(ArmCheckpointFault::Global))?,
+                );
+                return Ok(());
+            }
             _ => {
                 return Err(SnapError::Rejected(ArmCheckpointFault::UnsupportedSection(
                     *section,
@@ -353,7 +404,7 @@ impl<F: FnMut(RamPage<'_>)> CheckpointSink for ArmInspectionSink<F> {
     }
 
     fn finish(&mut self, _: &CheckpointInventory<'_>) -> Result<(), Self::Fault> {
-        Err(missing(b"fw_cfg", 0))
+        Ok(())
     }
 }
 

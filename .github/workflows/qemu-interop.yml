@@ -43,6 +43,7 @@ on:
       - 'rusty_box_aarch64/tests/qcow2_boot.*'
       - 'rusty_box_aarch64/tests/qemu_arm_*'
       - 'rusty_box_aarch64/tests/support/qemu_arm_checkpoint.rs'
+      - 'rusty_box_aarch64/tests/support/qemu_arm_firmware.rs'
       - 'rusty_box_aarch64/tests/support/qemu_virt.rs'
       - 'rusty_box_aarch64/tests/unit/virtio_block.rs'
       - 'rusty_box_gui/**'

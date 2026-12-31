@@ -67,7 +67,7 @@ use super::id::MAX_PA_BITS;
 use super::op::{Op, OpSource, predecode};
 use super::poll::PollStep;
 use super::{Btype, Cpu, Levels};
-use crate::bus::{CodeEpoch, FetchSource, PhysAddr, PhysBus, PhysSpan};
+use crate::bus::{CodeEpoch, FetchSource, PhysAddr, PhysBus, PhysSpan, Writes};
 use crate::instrumentation::{Execution, Instrumentation};
 
 #[cfg(all(test, feature = "alloc"))]
@@ -897,6 +897,14 @@ impl<L: Levels> Cpu<L> {
         let index = self.traces.stamp_index(pa);
         self.traces.stamps[index] |= entry.lines();
         Some(Trace { start, len })
+    }
+
+    /// Account for memory written by devices between instructions. An
+    /// external bus calls this before the next instruction can fetch code.
+    pub fn account_for_device_writes(&mut self, writes: Writes) {
+        for &span in writes.spans() {
+            self.forget_code(span);
+        }
     }
 
     /// Forget every trace holding an instruction in `span`, which something

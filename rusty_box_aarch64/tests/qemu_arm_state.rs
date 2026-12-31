@@ -109,3 +109,6 @@ fn refuses_unrepresentable_current_processor_state() {
 #[cfg(feature = "qemu-interop")]
 #[path = "support/qemu_arm_checkpoint.rs"]
 mod interop;
+
+#[path = "support/qemu_arm_firmware.rs"]
+mod firmware;

@@ -6,19 +6,21 @@ use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant, SystemTime};
 use std::{fs, thread};
 
-use rusty_box_aarch64::bus::{BusFault, PhysAddr, PhysBus, RegOffset};
+use rusty_box_aarch64::bus::{BusFault, PhysAddr, PhysBus, RegOffset, Writes};
 use rusty_box_aarch64::cpu::Step;
 use rusty_box_aarch64::devices::gicv2::GicV2;
 use rusty_box_aarch64::qemu_state::{
     ArmGedFault, ArmGedSection, ArmGicFault, ArmGicSection, ArmPciBusSection, ArmPciFault,
     ArmPciHostSection, ArmPciRootSection, ArmRtcFault, ArmRtcSection, ArmUartFault, ArmUartSection,
-    GedEvent, GicCpuField, QemuRtcClocks, QemuRtcInstant, QemuVirtGed, QemuVirtPci, QemuVirtRtc,
-    QemuVirtUart, inspect_arm_checkpoint_with_ram,
+    ArmVirtioBlockFault, BlockFeatures, BlockGeometry, BlockProfile, GedEvent, GicCpuField,
+    GuestRam, QemuRtcClocks, QemuRtcInstant, QemuVirtGed, QemuVirtPci, QemuVirtRtc, QemuVirtUart,
+    QemuVirtioBlock, SplitQueueRestoreFault, inspect_arm_checkpoint_with_ram,
 };
+use rusty_box_aarch64::snapshot::QueueCapacity;
 use rusty_box_aarch64::{
-    AccessWidth, El, GicShape, NoInstrumentation, PriorityBits, SpiCount, SysReg,
+    AccessWidth, Disk, El, GicShape, NoInstrumentation, PriorityBits, SpiCount, SysReg,
 };
-use rusty_box_bximage::disk::GuestCapacity;
+use rusty_box_bximage::disk::{GuestCapacity, GuestOffset, ReadDisk, WriteDisk};
 use rusty_box_bximage::files;
 use rusty_box_bximage::qcow2::write::CreateOptions;
 use rusty_box_bximage::qcow2::{SnapshotKey, SnapshotName, ViewSize, VmStateOffset};
@@ -36,22 +38,33 @@ const GIC_CPU_BASE: u64 = 0x0801_0000;
 const UART_BASE: u64 = 0x0900_0000;
 const RTC_BASE: u64 = 0x0901_0000;
 const GED_BASE: u64 = 0x0908_0000;
+const BLOCK_BASE: u64 = 0x0A00_3E00;
 const RAM_BASE: u64 = 0x4000_0000;
 const ECAM_BASE: u64 = 0x40_1000_0000;
 const ECAM_LENGTH: u64 = 0x1000_0000;
 const PAGE_SIZE: usize = 4096;
-const GUEST_DONE_PC: u64 = 0x270;
+const GUEST_DONE_PC: u64 = 0x278;
 const GUEST_IRQ_PC: u64 = 0x280;
+const DISK_BYTES: usize = 16 * 1024 * 1024;
+const QUEUE_FEATURES: usize = 0x10500;
+const QUEUE_AVAILABLE: usize = 0x11000;
+const QUEUE_USED: usize = 0x12000;
+const RAM_SAMPLE: usize = QUEUE_USED + PAGE_SIZE;
+const SECTOR_SIZE: usize = 512;
+const FIRST_DATA: u32 = 0x5413;
+const SECOND_DATA: u32 = 0xB426;
 
 struct AnchorBus {
     flash: [u8; PAGE_SIZE],
-    ram: [u8; PAGE_SIZE],
+    ram: Vec<u8>,
     uart: QemuVirtUart,
     rtc: QemuVirtRtc,
     rtc_origin: QemuRtcInstant,
     pci: QemuVirtPci,
     gic: GicV2,
     ged: QemuVirtGed,
+    block: QemuVirtioBlock,
+    dma: Writes,
     transmitted: Vec<u8>,
 }
 
@@ -64,6 +77,7 @@ impl AnchorBus {
         self.rtc.advance_to(self.rtc_now(clock));
         self.gic.set_line(33, self.uart.irq());
         self.gic.set_line(34, self.rtc.irq());
+        self.gic.set_line(79, self.block.irq());
     }
 }
 
@@ -90,6 +104,12 @@ impl PhysBus for AnchorBus {
             return self.ged.read(RegOffset::new(offset), width);
         }
         if let Some(offset) = addr
+            .checked_sub(BLOCK_BASE)
+            .filter(|&offset| offset < 0x200)
+        {
+            return self.block.read(RegOffset::new(offset), width);
+        }
+        if let Some(offset) = addr
             .checked_sub(GIC_DIST_BASE)
             .filter(|&offset| offset < 0x1000)
         {
@@ -108,9 +128,9 @@ impl PhysBus for AnchorBus {
             return Ok(self.pci.read_ecam(RegOffset::new(offset), width));
         }
         let (page, offset) = if addr >= RAM_BASE {
-            (&self.ram, addr - RAM_BASE)
+            (self.ram.as_slice(), addr - RAM_BASE)
         } else {
-            (&self.flash, addr)
+            (self.flash.as_slice(), addr)
         };
         let start = usize::try_from(offset).map_err(|_| BusFault::Unmapped)?;
         let output = page
@@ -167,6 +187,27 @@ impl PhysBus for AnchorBus {
         }
         if let Some(offset) = addr.checked_sub(GED_BASE).filter(|&offset| offset < 4) {
             return self.ged.write(RegOffset::new(offset), width, value);
+        }
+        if let Some(offset) = addr
+            .checked_sub(BLOCK_BASE)
+            .filter(|&offset| offset < 0x200)
+        {
+            let mut ram = GuestRam::new(&mut self.ram);
+            self.block
+                .write(&mut ram, RegOffset::new(offset), width, value)?;
+            self.dma.merge(&ram.written());
+            return Ok(());
+        }
+        if let Some(offset) = addr
+            .checked_sub(RAM_BASE)
+            .and_then(|offset| usize::try_from(offset).ok())
+        {
+            let end = offset
+                .checked_add(width.bytes() as usize)
+                .ok_or(BusFault::Unmapped)?;
+            let dst = self.ram.get_mut(offset..end).ok_or(BusFault::Unmapped)?;
+            dst.copy_from_slice(&value.to_le_bytes()[..dst.len()]);
+            return Ok(());
         }
         let offset = addr
             .checked_sub(RTC_BASE)
@@ -246,8 +287,10 @@ impl Qmp {
                 "driver=file,node-name=storage,filename=arm.qcow2",
                 "-blockdev",
                 "driver=qcow2,node-name=carrier,file=storage",
+                "-global",
+                "virtio-mmio.force-legacy=false",
                 "-device",
-                "virtio-blk-device,drive=carrier",
+                "virtio-blk-device,drive=carrier,num-queues=1,queue-size=256,fua=off,config-wce=off,discard=off,write-zeroes=off,cyls=32,heads=16,secs=63",
                 "-S",
                 "-qmp",
                 "stdio",
@@ -362,8 +405,9 @@ impl Drop for Qmp {
 
 fn bios() -> Vec<u8> {
     // qemu_arm_anchor.S with CHECKPOINT_ACTIVE_FLASH, CHECKPOINT_ACTIVE_GIC,
-    // CHECKPOINT_ACTIVE_UART, CHECKPOINT_ACTIVE_GPEX and CHECKPOINT_ACTIVE_GED.
-    let words: [u32; 170] = [
+    // CHECKPOINT_ACTIVE_UART, CHECKPOINT_ACTIVE_GPEX, CHECKPOINT_ACTIVE_GED
+    // and CHECKPOINT_ACTIVE_BLOCK.
+    let words: [u32; 295] = [
         0xD288A540, 0xF2A14AE0, 0xD284C6E1, 0xD2A80002, 0x91100042, 0x9100005F, 0xD5184101,
         0xD2A00603, 0xD5181043, 0xD5033FDF, 0x4E080C04, 0xD2A02005, 0xD51B4405, 0xD2A10005,
         0xD51B4425, 0xD2824685, 0xD518D085, 0xD28007E5, 0xD518E105, 0xD2800025, 0xD3440CA5,
@@ -373,22 +417,40 @@ fn bios() -> Vec<u8> {
         0x5280060E, 0xB901058E, 0x5280020E, 0xB902058E, 0xB9400DAF, 0x5280040E, 0xB902058E,
         0x52A0010E, 0xB90C098E, 0xD2A12006, 0xD2A1202B, 0x52848D10, 0x72A26AF0, 0xB9000970,
         0xB9000570, 0x52800031, 0xB9001171, 0xD2A20013, 0xF2C00813, 0x529FFFF4, 0x79000A74,
-        0x528014B4, 0x39003274, 0x52800B54, 0x39010274, 0x52800E07, 0xB9002CC7, 0x52800207,
-        0xB90038C7, 0x52801007, 0xB90030C7, 0x52800927, 0xB90000C7, 0x110004E7, 0x710164FF,
-        0x54FFFFA1, 0xB94018C7, 0x3737FFE7, 0xB940004A, 0x6B00015F, 0x54000060, 0x528007E7,
-        0xB90000C7, 0x52806027, 0xB90030C7, 0xB94040C7, 0x36200087, 0xB94000C7, 0xB90000C7,
-        0x17FFFFFC, 0xB94018C7, 0xB90000C7, 0xB94040C7, 0xB90000C7, 0xB9401972, 0x340002D2,
-        0xB9000D7F, 0xB9400172, 0x6B10025F, 0x54000241, 0x52800414, 0xB9028594, 0x52800494,
-        0xB90011B4, 0x52800094, 0xB9010594, 0x52800017, 0xD518C01F, 0xD50342FF, 0xD5033FDF,
-        0x34000017, 0x71008AFF, 0x540000A1, 0xB9401572, 0x35000072, 0x52800A47, 0x14000002,
-        0x528007E7, 0xB90000C7, 0x528366D6, 0x72A00116, 0xB9400274, 0x6B16029F, 0x54000341,
-        0x79400A74, 0x71141E9F, 0x540002E1, 0x39403274, 0x7102969F, 0x54000281, 0x39410274,
-        0x71016A9F, 0x54000221, 0xB9410274, 0x3100069F, 0x540001C1, 0x91402275, 0xB94002B4,
-        0x3100069F, 0x54000141, 0xB900027F, 0xB9400274, 0x6B16029F, 0x540000C1, 0x79000A7F,
-        0x79400A74, 0x35000074, 0x52800A07, 0x14000002, 0x528007E7, 0xB90000C7, 0x9400000B,
-        0x52800427, 0xB90000C7, 0x14000000, 0x00000000, 0x00000000, 0x00000000, 0xB9400DB7,
+        0x528014B4, 0x39003274, 0x52800B54, 0x39010274, 0x94000067, 0x52800E07, 0xB9002CC7,
+        0x52800207, 0xB90038C7, 0x52801007, 0xB90030C7, 0x52800927, 0xB90000C7, 0x110004E7,
+        0x710164FF, 0x54FFFFA1, 0xB94018C7, 0x3737FFE7, 0xB940004A, 0x6B00015F, 0x54000060,
+        0x528007E7, 0xB90000C7, 0x52806027, 0xB90030C7, 0xB94040C7, 0x36200087, 0xB94000C7,
+        0xB90000C7, 0x17FFFFFC, 0xB94018C7, 0xB90000C7, 0xB94040C7, 0xB90000C7, 0xB9401972,
+        0x340002D2, 0xB9000D7F, 0xB9400172, 0x6B10025F, 0x54000241, 0x52800414, 0xB9028594,
+        0x52800494, 0xB90011B4, 0x52800094, 0xB9010594, 0x52800017, 0xD518C01F, 0xD50342FF,
+        0xD5033FDF, 0x34000017, 0x71008AFF, 0x540000A1, 0xB9401572, 0x35000072, 0x52800A47,
+        0x14000002, 0x528007E7, 0xB90000C7, 0x528366D6, 0x72A00116, 0xB9400274, 0x6B16029F,
+        0x54000341, 0x79400A74, 0x71141E9F, 0x540002E1, 0x39403274, 0x7102969F, 0x54000281,
+        0x39410274, 0x71016A9F, 0x54000221, 0xB9410274, 0x3100069F, 0x540001C1, 0x91402275,
+        0xB94002B4, 0x3100069F, 0x54000141, 0xB900027F, 0xB9400274, 0x6B16029F, 0x540000C1,
+        0x79000A7F, 0x79400A74, 0x35000074, 0x52800A07, 0x14000002, 0x528007E7, 0xB90000C7,
+        0x9400000A, 0x94000049, 0x52800427, 0xB90000C7, 0x14000000, 0x00000000, 0xB9400DB7,
         0xB9001D71, 0xB90011B7, 0xD69F03E0, 0xD2A12118, 0xB9400307, 0xB90000C7, 0xB9400307,
-        0xB90000C7, 0xD65F03C0,
+        0xB90000C7, 0xD65F03C0, 0xD2A14019, 0x91400F39, 0x91380339, 0xD2A8001A, 0x9140435A,
+        0x9140075B, 0x9140077C, 0x9104035D, 0xB900733F, 0x52800034, 0xB9007334, 0x52800074,
+        0xB9007334, 0xB900173F, 0xB9401334, 0xB9050354, 0x52800034, 0xB9001734, 0xB9401334,
+        0xB9050754, 0x52800034, 0xB9002734, 0xB9002334, 0x52800174, 0xB9007334, 0xB900333F,
+        0xB9403734, 0xB9050B54, 0x52800114, 0xB9003B34, 0xB900833A, 0xB900933B, 0xB900A33C,
+        0x52800034, 0xB9004734, 0x91080358, 0x91100354, 0xF900035D, 0xF9000B58, 0xF9001354,
+        0x52800214, 0xB9000B54, 0x52800034, 0x79001B54, 0x79001F54, 0x52804014, 0xB9001B54,
+        0x52800074, 0x79003B54, 0x52800054, 0x79003F54, 0x79005B54, 0x52800034, 0xB9002B54,
+        0x528001F4, 0xB9007334, 0x52800034, 0x1400001E, 0x528000F4, 0xB9001734, 0xB9401334,
+        0xB9450755, 0x6B15029F, 0x54000761, 0x52808014, 0xB9003334, 0xB9403734, 0xB9450B55,
+        0x6B15029F, 0x540006A1, 0xB9410334, 0x7140229F, 0x54000641, 0xB9411334, 0x52800415,
+        0x72A7E215, 0x6B15029F, 0x540005A1, 0xB9411734, 0x7108029F, 0x54000541, 0xB9406334,
+        0x36000514, 0x52800034, 0xB9006734, 0x52800054, 0x14000007, 0x52801FF5, 0x39100355,
+        0xB9020355, 0xD50332BF, 0x79000774, 0xD50332BF, 0xB900533F, 0x79400795, 0x6B1402BF,
+        0x54FFFFC1, 0xD50331BF, 0x39500355, 0x350002F5, 0xB9420355, 0x7100069F, 0x540000E0,
+        0x529684D4, 0x6B1402BF, 0x54000221, 0x52800887, 0xB90000C7, 0xD65F03C0, 0x528A8274,
+        0x6B1402BF, 0x54000161, 0x52800034, 0xF90007B4, 0x52801FF5, 0x39100355, 0xB9020355,
+        0xD50332BF, 0x52800054, 0x79000774, 0xD50332BF, 0xD65F03C0, 0x528007E7, 0xB90000C7,
+        0xD65F03C0,
     ];
     words.into_iter().flat_map(u32::to_le_bytes).collect()
 }
@@ -420,9 +482,22 @@ fn arm_checkpoint_from_qmp() {
     let disk = directory.join("arm.qcow2");
     files::create(
         &disk,
-        CreateOptions::new(GuestCapacity::from_bytes(16 * 1024 * 1024).unwrap()),
+        CreateOptions::new(GuestCapacity::from_bytes(DISK_BYTES as u64).unwrap()),
     )
     .unwrap();
+    let mut first_sector = [0xA3; SECTOR_SIZE];
+    first_sector[..4].copy_from_slice(&FIRST_DATA.to_le_bytes());
+    let mut second_sector = [0xB7; SECTOR_SIZE];
+    second_sector[..4].copy_from_slice(&SECOND_DATA.to_le_bytes());
+    let mut writer = files::open_writable_qcow2(&disk).unwrap();
+    writer
+        .write(GuestOffset::from_bytes(0), &first_sector)
+        .unwrap();
+    writer
+        .write(GuestOffset::from_bytes(SECTOR_SIZE as u64), &second_sector)
+        .unwrap();
+    writer.flush().unwrap();
+    drop(writer);
     fs::write(directory.join("bios.bin"), bios()).unwrap();
     let mut qmp = Qmp::launch(directory);
     qmp.command(json!({"execute":"cont"}));
@@ -444,12 +519,17 @@ fn arm_checkpoint_from_qmp() {
         end.set(offset.bytes() + out.len() as u64);
         snapshot.read_vm_state(VmStateOffset::from_bytes(offset.bytes()), out)
     });
-    let mut ram = None;
+    let mut ram = vec![0; RAM_SAMPLE];
+    let mut ram_pages = [false; RAM_SAMPLE / PAGE_SIZE];
     let mut firmware = None;
     let inspection = inspect_arm_checkpoint_with_ram(source, &mut [0; PAGE_SIZE], |page| {
+        if page.name().as_bytes() == b"mach-virt.ram" && page.offset().bytes() < RAM_SAMPLE as u64 {
+            let start = page.offset().bytes() as usize;
+            ram[start..start + PAGE_SIZE].copy_from_slice(page.data());
+            ram_pages[start / PAGE_SIZE] = true;
+        }
         if page.offset().bytes() == 0 {
             match page.name().as_bytes() {
-                b"mach-virt.ram" => ram = Some(<[u8; PAGE_SIZE]>::try_from(page.data()).unwrap()),
                 b"virt.flash0" => {
                     firmware = Some(<[u8; PAGE_SIZE]>::try_from(page.data()).unwrap())
                 }
@@ -458,8 +538,20 @@ fn arm_checkpoint_from_qmp() {
         }
     })
     .unwrap();
-    assert_eq!(inspection.first_unsupported.name().as_bytes(), b"fw_cfg");
-    assert_eq!(inspection.first_unsupported.version().wire(), 2);
+    assert_eq!(inspection.first_unsupported, None);
+    assert!(ram_pages[0] && ram_pages[0x10] && ram_pages[0x11] && ram_pages[0x12]);
+    assert_eq!(inspection.block.queue().last_available.index(), 1);
+    assert_eq!(inspection.block.queue().capacity.entries(), 8);
+    assert_eq!(
+        inspection.block.queue().used_address,
+        PhysAddr::new(RAM_BASE + QUEUE_USED as u64)
+    );
+    assert_eq!(inspection.block.interrupt_status().bits(), 1);
+    assert_eq!(
+        &ram[QUEUE_AVAILABLE + 2..QUEUE_AVAILABLE + 4],
+        &2_u16.to_le_bytes()
+    );
+    assert_eq!(&ram[QUEUE_USED + 2..QUEUE_USED + 4], &1_u16.to_le_bytes());
     let icount = inspection.clock.icount.unwrap();
     assert_eq!(icount.bias_ns, 0);
     assert!(icount.instructions > 0);
@@ -477,7 +569,7 @@ fn arm_checkpoint_from_qmp() {
     assert_eq!(inspection.execution.interrupt_request, 2);
     let registers = inspection.cpu.registers().unwrap();
     assert!(
-        (0x12C..=0x13C).contains(&registers.pc),
+        (0x130..=0x140).contains(&registers.pc),
         "{:#x}",
         registers.pc
     );
@@ -578,9 +670,34 @@ fn arm_checkpoint_from_qmp() {
             .write(&mut next_record, section.id())
             .unwrap();
     }
-    MigrationRecord::Full(inspection.first_unsupported)
-        .write(&mut next_record)
-        .unwrap();
+    let firmware_section = vm_device_section(14, b"fw_cfg", 2);
+    let block_section = vm_device_section(15, b"virtio-mmio@000000000a003e00/virtio-blk", 2);
+    let acpi_section = section_v1(16, b"virt_acpi_build");
+    let global_section = section_v1(17, b"globalstate");
+    let mut firmware_body = Vec::new();
+    let mut block_body = Vec::new();
+    let mut acpi_body = Vec::new();
+    let mut global_body = Vec::new();
+    inspection.firmware.write(&mut firmware_body).unwrap();
+    inspection.block.write_body(&mut block_body).unwrap();
+    assert_eq!(&block_body[24..60], &[0; 36]);
+    inspection.acpi_build.write(&mut acpi_body).unwrap();
+    inspection.global.write(&mut global_body).unwrap();
+    for (section, body) in [
+        (firmware_section, &firmware_body),
+        (block_section, &block_body),
+        (acpi_section, &acpi_body),
+        (global_section, &global_body),
+    ] {
+        MigrationRecord::Full(section)
+            .write(&mut next_record)
+            .unwrap();
+        next_record.extend_from_slice(body);
+        SectionFooters::Present
+            .write(&mut next_record, section.id())
+            .unwrap();
+    }
+    MigrationRecord::End.write(&mut next_record).unwrap();
     let start = end.get() - (next_record.len() + gic_body.len()) as u64;
     let mut original_body = vec![0; gic_body.len() + next_record.len()];
     snapshot
@@ -616,6 +733,16 @@ fn arm_checkpoint_from_qmp() {
         Err(SnapError::Rejected(ArmGedFault::EventSelector(1)))
     ));
     drop(snapshot);
+    let mut saved_disk = files::open_snapshot(
+        &disk,
+        SnapshotKey::Name(SnapshotName::new(b"anchor").unwrap()),
+    )
+    .unwrap();
+    let mut disk_generation = vec![0; DISK_BYTES];
+    saved_disk
+        .read(GuestOffset::from_bytes(0), &mut disk_generation)
+        .unwrap();
+    drop(saved_disk);
 
     let check = Command::new(std::env::var_os("QEMU_IMG").unwrap_or_else(|| "qemu-img".into()))
         .args(["check", "-f", "qcow2"])
@@ -631,7 +758,7 @@ fn arm_checkpoint_from_qmp() {
         [anchor[0], 0, 0, 0]
     );
     reload.command(json!({"execute":"cont"}));
-    let continued = wait_for_serial(directory, b"JKLMNOPQRSTUVWX\x90\x00RP\x02\x00!");
+    let continued = wait_for_serial(directory, b"JKLMNOPQRSTUVWX\x90\x00RP\x02\x00D!");
     reload.quit();
 
     let rtc_origin =
@@ -641,9 +768,61 @@ fn arm_checkpoint_from_qmp() {
         rtc: rtc_origin,
         virtual_machine: rtc_origin,
     };
+    let host_features = BlockFeatures::from_bits(u64::from_le_bytes(
+        ram[QUEUE_FEATURES..QUEUE_FEATURES + 8].try_into().unwrap(),
+    ));
+    let configured_queue = u32::from_le_bytes(
+        ram[QUEUE_FEATURES + 8..QUEUE_FEATURES + 12]
+            .try_into()
+            .unwrap(),
+    );
+    let profile = BlockProfile {
+        host_features,
+        queue_capacity: QueueCapacity::Present(
+            u16::try_from(configured_queue).unwrap().try_into().unwrap(),
+        ),
+        disk_capacity: GuestCapacity::from_bytes(DISK_BYTES as u64).unwrap(),
+        geometry: BlockGeometry {
+            cylinders: 32,
+            heads: 16,
+            sectors_per_track: 63,
+        },
+    };
+    let mut in_flight = ram.clone();
+    in_flight[QUEUE_USED + 2..QUEUE_USED + 4].copy_from_slice(&0_u16.to_le_bytes());
+    assert!(matches!(
+        inspection.block.restore(
+            Disk::memory(disk_generation.clone()),
+            &GuestRam::new(&mut in_flight),
+            profile
+        ),
+        Err(ArmVirtioBlockFault::QueueState(
+            SplitQueueRestoreFault::InFlight {
+                available: 1,
+                used: 0
+            }
+        ))
+    ));
+    let smaller_queue = QueueCapacity::Present(128_u16.try_into().unwrap());
+    assert!(matches!(
+        inspection.block.restore(
+            Disk::memory(disk_generation.clone()),
+            &GuestRam::new(&mut ram),
+            BlockProfile { queue_capacity: smaller_queue, ..profile }
+        ),
+        Err(ArmVirtioBlockFault::QueueTopology(found)) if found == smaller_queue
+    ));
+    let block = inspection
+        .block
+        .restore(
+            Disk::memory(disk_generation),
+            &GuestRam::new(&mut ram),
+            profile,
+        )
+        .unwrap();
     let mut bus = AnchorBus {
         flash: firmware.unwrap(),
-        ram: ram.unwrap(),
+        ram,
         uart: inspection.uart.restore(),
         rtc: inspection.rtc.restore(rtc_clocks).unwrap(),
         rtc_origin,
@@ -652,6 +831,8 @@ fn arm_checkpoint_from_qmp() {
             .restore(inspection.pci_host, inspection.pci_bus),
         gic: native,
         ged: inspection.ged.restore(),
+        block,
+        dma: Writes::NONE,
         transmitted: Vec::new(),
     };
     let mut cpu = registers
@@ -680,7 +861,8 @@ fn arm_checkpoint_from_qmp() {
         Ok(u64::from(anchor[0]))
     );
     let mut interrupts = 0;
-    for _ in 0..192 {
+    let mut dma_observed = Writes::NONE;
+    for _ in 0..256 {
         bus.synchronize(cpu.clock());
         cpu.set_interrupt_lines(bus.gic.irq_out(), bus.gic.fiq_out());
         if cpu.deliver_interrupt().is_some() {
@@ -689,6 +871,9 @@ fn arm_checkpoint_from_qmp() {
         }
         let outcome = cpu.step(&mut bus, &mut NoInstrumentation);
         assert_eq!(outcome, Step::Retired);
+        let writes = bus.dma.take();
+        dma_observed.merge(&writes);
+        cpu.account_for_device_writes(writes);
         if cpu.pc() == GUEST_DONE_PC {
             break;
         }
@@ -702,6 +887,22 @@ fn arm_checkpoint_from_qmp() {
     assert_ne!(bus.pci.capture_root(), inspection.pci_root);
     assert_ne!(bus.ged.capture(), inspection.ged);
     assert_eq!(bus.transmitted, continued);
+    assert_eq!(
+        &bus.ram[QUEUE_USED + 2..QUEUE_USED + 4],
+        &2_u16.to_le_bytes()
+    );
+    assert!(bus.block.irq());
+    let data = 0x10200;
+    assert_eq!(&bus.ram[data..data + SECTOR_SIZE], &second_sector);
+    let covers = |start, len| {
+        let start = RAM_BASE + start;
+        dma_observed
+            .spans()
+            .iter()
+            .any(|span| span.start().get() <= start && span.end().get() >= start + len)
+    };
+    assert!(covers(data as u64, SECTOR_SIZE as u64));
+    assert!(covers(QUEUE_USED as u64 + 2, 2));
     rtc_alarm_uses_the_fractional_clock_phase(bus.rtc);
     let mut pulses = 0;
     bus.ged.post(GedEvent::PowerButton, || pulses += 1);
@@ -715,11 +916,15 @@ fn arm_checkpoint_from_qmp() {
 }
 
 fn section_v1(id: u32, name: &[u8]) -> DeviceSection {
+    vm_device_section(id, name, 1)
+}
+
+fn vm_device_section(id: u32, name: &[u8], version: u32) -> DeviceSection {
     DeviceSection::new(
         MigrationSectionId::from_wire(id),
         name,
         MigrationInstanceId::from_wire(0),
-        MigrationSectionVersion::from_wire(1),
+        MigrationSectionVersion::from_wire(version),
     )
     .unwrap()
 }

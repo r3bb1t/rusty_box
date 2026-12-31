@@ -77,6 +77,9 @@ _start:
     mov w20, #0x5a
     strb w20, [x19, #0x40]
 .endif
+.ifdef CHECKPOINT_ACTIVE_BLOCK
+    bl 12f
+.endif
     mov w7, #0x70
     str w7, [x6, #0x2c]
     mov w7, #0x10
@@ -179,6 +182,9 @@ _start:
 .ifdef CHECKPOINT_ACTIVE_GED
     bl 11f
 .endif
+.ifdef CHECKPOINT_ACTIVE_BLOCK
+    bl 13f
+.endif
     mov w7, #'!'
     str w7, [x6]
 .else
@@ -201,6 +207,140 @@ _start:
     ldr w7, [x24]
     str w7, [x6]
     ldr w7, [x24]
+    str w7, [x6]
+    ret
+.endif
+.ifdef CHECKPOINT_ACTIVE_BLOCK
+12:
+    mov x25, #0xa000000
+    add x25, x25, #3, lsl #12
+    add x25, x25, #0xe00
+    mov x26, #0x40000000
+    add x26, x26, #0x10, lsl #12
+    add x27, x26, #1, lsl #12
+    add x28, x27, #1, lsl #12
+    add x29, x26, #0x100
+    str wzr, [x25, #0x70]
+    mov w20, #1
+    str w20, [x25, #0x70]
+    mov w20, #3
+    str w20, [x25, #0x70]
+    str wzr, [x25, #0x14]
+    ldr w20, [x25, #0x10]
+    str w20, [x26, #0x500]
+    mov w20, #1
+    str w20, [x25, #0x14]
+    ldr w20, [x25, #0x10]
+    str w20, [x26, #0x504]
+    mov w20, #1
+    str w20, [x25, #0x24]
+    str w20, [x25, #0x20]
+    mov w20, #0xb
+    str w20, [x25, #0x70]
+    str wzr, [x25, #0x30]
+    ldr w20, [x25, #0x34]
+    str w20, [x26, #0x508]
+    mov w20, #8
+    str w20, [x25, #0x38]
+    str w26, [x25, #0x80]
+    str w27, [x25, #0x90]
+    str w28, [x25, #0xa0]
+    mov w20, #1
+    str w20, [x25, #0x44]
+    add x24, x26, #0x200
+    add x20, x26, #0x400
+    str x29, [x26]
+    str x24, [x26, #0x10]
+    str x20, [x26, #0x20]
+    mov w20, #16
+    str w20, [x26, #0x8]
+    mov w20, #1
+    strh w20, [x26, #0xc]
+    strh w20, [x26, #0xe]
+    mov w20, #512
+    str w20, [x26, #0x18]
+    mov w20, #3
+    strh w20, [x26, #0x1c]
+    mov w20, #2
+    strh w20, [x26, #0x1e]
+    strh w20, [x26, #0x2c]
+    mov w20, #1
+    str w20, [x26, #0x28]
+    mov w20, #0xf
+    str w20, [x25, #0x70]
+    mov w20, #1
+    b 14f
+13:
+    mov w20, #7
+    str w20, [x25, #0x14]
+    ldr w20, [x25, #0x10]
+    ldr w21, [x26, #0x504]
+    cmp w20, w21
+    b.ne 16f
+    mov w20, #0x400
+    str w20, [x25, #0x30]
+    ldr w20, [x25, #0x34]
+    ldr w21, [x26, #0x508]
+    cmp w20, w21
+    b.ne 16f
+    ldr w20, [x25, #0x100]
+    cmp w20, #0x8, lsl #12
+    b.ne 16f
+    ldr w20, [x25, #0x110]
+    mov w21, #32
+    movk w21, #0x3f10, lsl #16
+    cmp w20, w21
+    b.ne 16f
+    ldr w20, [x25, #0x114]
+    cmp w20, #512
+    b.ne 16f
+    ldr w20, [x25, #0x60]
+    tbz w20, #0, 16f
+    mov w20, #1
+    str w20, [x25, #0x64]
+    mov w20, #2
+    b 18f
+14:
+    mov w21, #0xff
+    strb w21, [x26, #0x400]
+    str w21, [x26, #0x200]
+    dmb oshst
+    strh w20, [x27, #2]
+    dmb oshst
+18:
+    str wzr, [x25, #0x50]
+15:
+    ldrh w21, [x28, #2]
+    cmp w21, w20
+    b.ne 15b
+    dmb oshld
+    ldrb w21, [x26, #0x400]
+    cbnz w21, 16f
+    ldr w21, [x26, #0x200]
+    cmp w20, #1
+    b.eq 17f
+    mov w20, #0xb426
+    cmp w21, w20
+    b.ne 16f
+    mov w7, #'D'
+    str w7, [x6]
+    ret
+17:
+    mov w20, #0x5413
+    cmp w21, w20
+    b.ne 16f
+    mov w20, #1
+    str x20, [x29, #8]
+    mov w21, #0xff
+    strb w21, [x26, #0x400]
+    str w21, [x26, #0x200]
+    dmb oshst
+    mov w20, #2
+    strh w20, [x27, #2]
+    dmb oshst
+    ret
+16:
+    mov w7, #'?'
     str w7, [x6]
     ret
 .endif

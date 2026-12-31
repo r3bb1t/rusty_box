@@ -161,8 +161,9 @@ impl<'a> GuestRam<'a> {
         }
     }
 
-    /// The memory the device wrote, or took to write in place.
-    pub(crate) fn written(&self) -> Writes {
+    /// The physical spans written or taken for in-place device writes.
+    /// Account for them before the processor next fetches decoded code.
+    pub fn written(&self) -> Writes {
         self.written
     }
 
@@ -608,6 +609,25 @@ pub struct Queue {
     notification: bool,
 }
 
+/// Saved device-side state of a split queue after all taken chains complete.
+#[cfg(feature = "qemu-state")]
+pub(crate) struct DrainedSplitQueue {
+    pub entries: u16,
+    pub desc: u64,
+    pub avail: u64,
+    pub used: u64,
+    pub last_avail_idx: u16,
+}
+
+#[cfg(feature = "qemu-state")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SplitQueueRestoreFault {
+    Size,
+    Addresses,
+    AvailableIndex { guest: u16, device: u16 },
+    InFlight { available: u16, used: u16 },
+}
+
 impl Queue {
     /// A queue of `size` entries, as QEMU's `virtio_add_queue` makes it; a
     /// size of 0 is a queue the device does not have.
@@ -703,6 +723,53 @@ impl Queue {
             return Err(QueueFault::UnmappableRing);
         }
         self.mapped = true;
+        Ok(())
+    }
+
+    /// Rebuild the DMA mappings and the two indices anchored in guest RAM.
+    #[cfg(feature = "qemu-state")]
+    pub(crate) fn restore_drained_split(
+        &mut self,
+        ram: &GuestRam<'_>,
+        state: DrainedSplitQueue,
+        features: RingFeatures,
+    ) -> Result<(), SplitQueueRestoreFault> {
+        if !state.entries.is_power_of_two() || state.entries > self.num_default {
+            return Err(SplitQueueRestoreFault::Size);
+        }
+        let mut next = Self::new(self.num_default);
+        next.num = state.entries;
+        if state.desc == 0 {
+            if state.avail != 0 || state.used != 0 || state.last_avail_idx != 0 {
+                return Err(SplitQueueRestoreFault::Addresses);
+            }
+        } else {
+            if state.desc % 16 != 0 || state.avail % 2 != 0 || state.used % 4 != 0 {
+                return Err(SplitQueueRestoreFault::Addresses);
+            }
+            next.set_rings(ram, state.desc, state.avail, state.used, features)
+                .map_err(|_| SplitQueueRestoreFault::Addresses)?;
+            let avail = next.avail_u16(ram, 2);
+            if avail.wrapping_sub(state.last_avail_idx) > state.entries {
+                return Err(SplitQueueRestoreFault::AvailableIndex {
+                    guest: avail,
+                    device: state.last_avail_idx,
+                });
+            }
+            let used = ram
+                .read_u16(state.used + 2)
+                .ok_or(SplitQueueRestoreFault::Addresses)?;
+            if used != state.last_avail_idx {
+                return Err(SplitQueueRestoreFault::InFlight {
+                    available: state.last_avail_idx,
+                    used,
+                });
+            }
+            next.last_avail_idx = state.last_avail_idx;
+            next.shadow_avail_idx = avail;
+            next.used_idx = used;
+        }
+        *self = next;
         Ok(())
     }
 
@@ -1037,6 +1104,36 @@ fn vring_need_event(event_idx: u16, new: u16, old: u16) -> bool {
 #[cfg(test)]
 mod snapshot_tests {
     use super::*;
+
+    #[cfg(feature = "qemu-state")]
+    #[test]
+    fn drained_split_restore_keeps_wrapping_available_heads() {
+        let mut bytes = [0; 0x300];
+        bytes[0x202..0x204].copy_from_slice(&u16::MAX.to_le_bytes());
+        let mut memory = GuestRam::new(&mut bytes);
+        let mut queue = Queue::new(8);
+        let state = || DrainedSplitQueue {
+            entries: 8,
+            desc: RAM_BASE,
+            avail: RAM_BASE + 0x100,
+            used: RAM_BASE + 0x200,
+            last_avail_idx: u16::MAX,
+        };
+        let ring = RingFeatures { event_idx: false };
+        queue.restore_drained_split(&memory, state(), ring).unwrap();
+        assert_eq!(queue.shadow_avail_idx.wrapping_sub(queue.last_avail_idx), 1);
+        assert_eq!(queue.used_idx, u16::MAX);
+
+        memory.store(RAM_BASE + 0x102, &8_u16.to_le_bytes());
+        assert_eq!(
+            queue.restore_drained_split(&memory, state(), ring),
+            Err(SplitQueueRestoreFault::AvailableIndex {
+                guest: 8,
+                device: u16::MAX
+            })
+        );
+        assert_eq!(queue.shadow_avail_idx, 0);
+    }
 
     #[test]
     fn rejected_restore_does_not_change_live_queue() {

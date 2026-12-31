@@ -523,6 +523,27 @@ struct ProxyQueue {
     used: [u32; 2],
 }
 
+/// Driver-visible and device-side values for a drained single-queue block
+/// transport. The caller binds the disk, board slot and offered features.
+#[cfg(feature = "qemu-state")]
+pub(crate) struct BlockTransportRestore {
+    pub slot: u8,
+    pub ring: queue::DrainedSplitQueue,
+    pub latched_entries: u16,
+    pub latched_desc: u64,
+    pub latched_avail: u64,
+    pub latched_used: u64,
+    pub queue_ready: bool,
+    pub queue_sel: u32,
+    pub host_features_sel: u32,
+    pub guest_features_sel: u32,
+    pub host_features: u64,
+    pub guest_features: u64,
+    pub latched_features: u64,
+    pub status: u8,
+    pub isr: u8,
+}
+
 impl ProxyQueue {
     fn address(halves: [u32; 2]) -> u64 {
         (u64::from(halves[1]) << 32) | u64::from(halves[0])
@@ -571,8 +592,48 @@ impl Transport {
         }
     }
 
+    #[cfg(feature = "qemu-state")]
+    pub(crate) fn restore_drained_block(
+        disk: crate::Disk,
+        ram: &GuestRam<'_>,
+        state: BlockTransportRestore,
+    ) -> Result<Self, queue::SplitQueueRestoreFault> {
+        fn split(address: u64) -> [u32; 2] {
+            [address as u32, (address >> 32) as u32]
+        }
+
+        let mut transport = Self::new(state.slot, Device::Block(block::Block::new(disk)));
+        transport.core.host_features = state.host_features;
+        transport.core.guest_features = state.guest_features;
+        transport.core.queue_sel = state.queue_sel;
+        transport.core.status = state.status;
+        transport.core.isr = state.isr;
+        transport.host_features_sel = state.host_features_sel;
+        transport.guest_features_sel = state.guest_features_sel;
+        transport.guest_features[..2].copy_from_slice(&split(state.latched_features));
+        transport.proxy[0] = ProxyQueue {
+            num: state.latched_entries,
+            desc: split(state.latched_desc),
+            avail: split(state.latched_avail),
+            used: split(state.latched_used),
+        };
+        transport.enabled.set(0, state.queue_ready);
+        transport.queues[0].restore_drained_split(
+            ram,
+            state.ring,
+            transport.core.ring_features(),
+        )?;
+        transport.device.features_ok(&transport.core);
+        Ok(transport)
+    }
+
     pub(crate) fn slot(&self) -> u8 {
         self.slot
+    }
+
+    #[cfg(feature = "qemu-state")]
+    pub(crate) fn read_device_config(&self, out: &mut [u8]) {
+        self.device.get_config(out);
     }
 
     /// Which input device this is, if it is one.
