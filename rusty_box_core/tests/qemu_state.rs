@@ -2,6 +2,13 @@
 
 use std::convert::Infallible;
 
+use rusty_box_core::snap::qemu::firmware::{
+    FirmwareAcpiRegions, FirmwareConfiguration, FirmwareCursor, FirmwareDmaAddress,
+    FirmwareSelector, FirmwareStateFault, FirmwareStateVersion,
+};
+use rusty_box_core::snap::qemu::global_state::{
+    GlobalState, GlobalStateFault, RunState, Suspension,
+};
 use rusty_box_core::snap::qemu::ram::{
     RamBlock, RamBlockName, RamCursor, RamFault, RamPage, RamPageOffset, RamPageSize, RamRecord,
 };
@@ -17,6 +24,77 @@ impl SnapWrite for Buffer {
         self.0.extend_from_slice(data);
         Ok(())
     }
+}
+
+#[test]
+fn global_run_state_preserves_suspension_and_rejects_bad_names() {
+    let id = MigrationSectionId::from_wire(2);
+    let section = DeviceSection::new(
+        id,
+        b"globalstate",
+        MigrationInstanceId::from_wire(0),
+        MigrationSectionVersion::from_wire(1),
+    )
+    .unwrap();
+    let state = GlobalState {
+        run_state: RunState::Suspended,
+        suspension: Suspension::Awake,
+    };
+    assert!(state.restore_suspended());
+    let mut body = Buffer(Vec::new());
+    state.write(&mut body).unwrap();
+    SectionFooters::Present.write(&mut body, id).unwrap();
+    let mut source = body.0.as_slice();
+    assert_eq!(GlobalState::read(&section, &mut source).unwrap(), state);
+    SectionFooters::Present.read(&mut source, id).unwrap();
+    body.0[3] = 4;
+    assert!(matches!(
+        GlobalState::read(&section, &mut body.0.as_slice()),
+        Err(SnapError::Rejected(GlobalStateFault::NameLength { declared })) if declared.bytes() == 4
+    ));
+}
+
+#[test]
+fn firmware_state_binds_cursor_and_optional_regions_to_the_version() {
+    let id = MigrationSectionId::from_wire(3);
+    let v2 = DeviceSection::new(
+        id,
+        b"fw_cfg",
+        MigrationInstanceId::from_wire(0),
+        MigrationSectionVersion::from_wire(2),
+    )
+    .unwrap();
+    let state = FirmwareConfiguration {
+        version: FirmwareStateVersion::V2,
+        selector: FirmwareSelector::from_wire(0x23),
+        cursor: FirmwareCursor::from_wire(0x10800),
+        dma: Some(FirmwareDmaAddress::from_wire(0x100000000)),
+        acpi: Some(FirmwareAcpiRegions {
+            tables: ByteCount::new(0x20000),
+            linker: ByteCount::new(0x1000),
+            rsdp: ByteCount::new(36),
+        }),
+    };
+    let mut body = Buffer(Vec::new());
+    state.write(&mut body).unwrap();
+    SectionFooters::Present.write(&mut body, id).unwrap();
+    let mut source = SectionReader::new(body.0.as_slice());
+    assert_eq!(
+        FirmwareConfiguration::read(&v2, &mut source).unwrap(),
+        state
+    );
+    SectionFooters::Present.read(&mut source, id).unwrap();
+
+    let legacy = FirmwareConfiguration {
+        version: FirmwareStateVersion::V1,
+        ..state
+    };
+    let mut target = Buffer(Vec::new());
+    assert!(matches!(
+        legacy.write(&mut target),
+        Err(SnapError::Rejected(FirmwareStateFault::LegacyCursor { found })) if found == state.cursor
+    ));
+    assert!(target.0.is_empty());
 }
 
 #[test]

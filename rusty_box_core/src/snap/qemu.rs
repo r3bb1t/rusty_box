@@ -5,6 +5,7 @@ use super::{ByteCount, SnapError, SnapRead, SnapWrite, StreamResult};
 pub mod configuration;
 mod decode;
 mod encode;
+pub mod global_state;
 pub mod ram;
 mod reader;
 
@@ -47,6 +48,8 @@ macro_rules! wire_unit {
         }
     };
 }
+
+pub mod firmware;
 
 wire_unit!(EncodedMigrationVersion, u32, wire);
 wire_unit!(EncodedMarker, u8, byte);

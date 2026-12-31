@@ -4,11 +4,13 @@ use std::io;
 
 use rusty_box_bximage::checkpoint::{ReadCheckpointState, StateLength, StateOffset};
 use rusty_box_core::snap::qemu::configuration::{CheckpointPrefix, MachineProfile};
+use rusty_box_core::snap::qemu::firmware::{FirmwareConfiguration, FirmwareStateVersion};
+use rusty_box_core::snap::qemu::global_state::{GlobalState, RunState, Suspension};
 use rusty_box_core::snap::qemu::ram::{RamBlock, RamPage, RamPageOffset};
 use rusty_box_core::snap::qemu::{
     CheckpointInventory, CheckpointLayout, CheckpointSink, CheckpointSource, DecodeFault,
-    DecodeOptions, DeviceSection, EncodeOptions, SectionReader, decode_checkpoint,
-    encode_checkpoint,
+    DecodeOptions, DeviceSection, EncodeOptions, MigrationRecord, SectionFooters, SectionReader,
+    decode_checkpoint, encode_checkpoint,
 };
 use rusty_box_core::snap::{
     BoundedReader, ByteCount, SnapError, SnapRead, SnapWrite, StreamOffset, StreamResult,
@@ -94,9 +96,9 @@ impl CheckpointSource for CapturedRam {
     }
 }
 
-/// Rebuild the RAM records with the production writer. Keep the fixture's
-/// device tail so QEMU can check the encoded RAM against its actual machine.
-pub fn reencode_ram(profile: MachineProfile, saved: &[u8]) -> Vec<u8> {
+/// Rebuild the RAM, firmware and run-state records around the fixture's remaining
+/// device bodies so QEMU can check the encoders against its actual machine.
+pub fn reencode_checkpoint_records(profile: MachineProfile, saved: &[u8]) -> Vec<u8> {
     let prefix = CheckpointPrefix::read(&mut &*saved, profile).unwrap();
     let mut source = BoundedReader::new(
         ByteCount::new(saved.len() as u64),
@@ -145,8 +147,82 @@ pub fn reencode_ram(profile: MachineProfile, saved: &[u8]) -> Vec<u8> {
     )
     .unwrap();
     assert_eq!(rebuilt.0.pop(), Some(0));
-    rebuilt.0.extend_from_slice(&saved[tail..]);
+    let devices = &saved[tail..];
+    let firmware = fixture_section_offset(devices, b"\x06fw_cfg\0\0\0\0\0\0\0\x02");
+    let global = fixture_section_offset(devices, b"\x0bglobalstate\0\0\0\0\0\0\0\x01");
+    assert!(firmware < global);
+    let mut before_global = &devices[..global];
+    reencode_firmware(&mut before_global, firmware, &mut rebuilt);
+    rebuilt.0.extend_from_slice(before_global);
+    reencode_global_state(&devices[global..], &mut rebuilt);
     rebuilt.0
+}
+
+fn fixture_section_offset(devices: &[u8], signature: &[u8]) -> usize {
+    // This fixture retains QEMU's other device bodies. Locate the one section
+    // produced by the serializer under test and validate both of its boundaries.
+    let mut matching =
+        devices
+            .windows(signature.len())
+            .enumerate()
+            .filter_map(|(index, window)| {
+                let header = index.checked_sub(5)?;
+                (window == signature && devices[header] == 4).then_some(header)
+            });
+    let at = matching.next().expect("expected section in QEMU fixture");
+    assert!(matching.next().is_none());
+    at
+}
+
+fn reencode_firmware(devices: &mut &[u8], at: usize, rebuilt: &mut ExportBuffer) {
+    let mut source = SectionReader::new(&devices[at..]);
+    let MigrationRecord::Full(section) = MigrationRecord::read(&mut source).unwrap() else {
+        panic!("expected a complete fw_cfg section");
+    };
+    let state = FirmwareConfiguration::read(&section, &mut source).unwrap();
+    assert_eq!(state.version, FirmwareStateVersion::V2);
+    assert!(state.dma.is_some());
+    rebuilt.0.extend_from_slice(&devices[..at]);
+    let encoded = rebuilt.0.len();
+    MigrationRecord::Full(section).write(rebuilt).unwrap();
+    state.write(rebuilt).unwrap();
+    SectionFooters::Present
+        .write(rebuilt, section.id())
+        .unwrap();
+    let end = at + rebuilt.0.len() - encoded;
+    SectionFooters::Present
+        .read(&mut source, section.id())
+        .unwrap();
+    assert_eq!(&rebuilt.0[encoded..], &devices[at..end]);
+    *devices = &devices[end..];
+}
+
+fn reencode_global_state(devices: &[u8], rebuilt: &mut ExportBuffer) {
+    let mut source = devices;
+    let MigrationRecord::Full(section) = MigrationRecord::read(&mut source).unwrap() else {
+        panic!("expected a complete globalstate section");
+    };
+    let state = GlobalState::read(&section, &mut source).unwrap();
+    assert!(matches!(
+        state.run_state,
+        RunState::Paused | RunState::Prelaunch
+    ));
+    assert_eq!(state.suspension, Suspension::Awake);
+    SectionFooters::Present
+        .read(&mut source, section.id())
+        .unwrap();
+
+    let encoded = rebuilt.0.len();
+    MigrationRecord::Full(section).write(rebuilt).unwrap();
+    state.write(rebuilt).unwrap();
+    SectionFooters::Present
+        .write(rebuilt, section.id())
+        .unwrap();
+    assert_eq!(
+        &rebuilt.0[encoded..],
+        &devices[..devices.len() - source.len()]
+    );
+    rebuilt.0.extend_from_slice(source);
 }
 
 struct ExportBuffer(Vec<u8>);

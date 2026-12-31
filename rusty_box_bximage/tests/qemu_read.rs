@@ -1068,7 +1068,7 @@ fn snapshot_vm_state_is_separate_from_disk_bytes() {
         });
         let directory = managed.0.join("set-0000000000000001");
         verify_exported_checkpoint(&directory, profile, None);
-        let regenerated = qemu_savevm::reencode_ram(vm_profile, &saved_state);
+        let regenerated = qemu_savevm::reencode_checkpoint_records(vm_profile, &saved_state);
         verify_exported_checkpoint(
             &directory,
             profile,
