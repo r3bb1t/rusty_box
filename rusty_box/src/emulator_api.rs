@@ -11,12 +11,12 @@ use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use crate::config::{A20Mask, BxLinAddress, BxPhyAddress};
-#[cfg(feature = "alloc")]
-use crate::cpu::ResetReason;
 use crate::cpu::api_bridge::FlatSegments;
 #[cfg(feature = "alloc")]
 use crate::cpu::instrumentation::EmuStopReason;
 use crate::cpu::instrumentation::{CpuSetupMode, CpuSnapshot, X86Reg};
+#[cfg(feature = "alloc")]
+use crate::cpu::{CpuModel, ResetReason};
 #[cfg(feature = "alloc")]
 use crate::emulator::EmulatorConfig;
 #[cfg(feature = "alloc")]
@@ -1364,7 +1364,7 @@ impl<'a, E: SliceEngine<()> + Default> Emulator<(), E> {
     /// Returns `Box<Self>` because `Emulator` is ~1.4 MB — stack allocation
     /// would silently overflow on most platforms.
     pub fn with_engine(config: EmulatorConfig, mode: CpuSetupMode) -> Result<Box<Self>> {
-        let mut emu = Self::with_tracer_factory(config, || ())?;
+        let mut emu = Self::with_tracer_factory(config, || (), CpuModel::default)?;
         // Minimal init: memory + CPU registers + async event flags. We skip
         // load_bios + pc_system.start etc. since the user will not run a BIOS.
         emu.init_memory_and_pc_system()?;
@@ -1399,7 +1399,7 @@ impl<'a, T: crate::cpu::instrumentation::Instrumentation, E: SliceEngine<T>> Emu
     where
         E: Default,
     {
-        let mut emu = Self::with_tracer(config, tracer)?;
+        let mut emu = Self::with_tracer(config, tracer, CpuModel::default())?;
         emu.init_memory_and_pc_system()?;
         emu.initialize_cpus_from_config()?;
         emu.reset(crate::cpu::ResetReason::Hardware)?;

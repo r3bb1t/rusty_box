@@ -2,11 +2,13 @@
 
 use core::fmt;
 
+use rusty_box_core::ClockHz;
 use rusty_box_core::snap::qemu::{
     DeviceSection, DeviceSubsection, FramingFault, MigrationSectionVersion, SectionReader,
 };
 use rusty_box_core::snap::{ItemCount, ItemLimit, SnapError, SnapRead, SnapWrite, StreamResult};
 
+use crate::cpu::{Cpu, CpuConfig, CpuModel, NoEl2, Reg};
 use crate::{El, Pstate, SysReg};
 
 const CPU: &[u8] = b"cpu";
@@ -63,6 +65,8 @@ pub enum ArmCpuFault {
     UnsupportedPstate {
         encoded: u64,
     },
+    UnavailableEl2Bank,
+    UnavailableRegister(SysReg),
 }
 
 impl fmt::Display for ArmCpuFault {
@@ -95,6 +99,48 @@ pub struct ArmCpuRegisters {
     pub v: [u128; 32],
     pub fpcr: u64,
     pub fpsr: u64,
+}
+
+impl ArmCpuRegisters {
+    /// Create an isolated EL1 Cortex-A57 with this AArch64 register file.
+    /// Its other system registers, clock, and execution state start at reset.
+    pub fn cortex_a57_core(&self, ips: ClockHz) -> Result<Cpu<NoEl2>, ArmCpuFault> {
+        let config = CpuConfig {
+            ips,
+            reset_pc: self.pc,
+        };
+        let mut cpu: Cpu<NoEl2> = Cpu::new(CpuModel::CortexA57, config);
+        if self.pstate.el > El::El1 || cpu.held(self.pstate) != self.pstate {
+            return Err(ArmCpuFault::UnsupportedPstate {
+                encoded: self.pstate.to_spsr(),
+            });
+        }
+        if self.sp_el[2] | self.elr_el2 | self.spsr_el2 != 0 {
+            return Err(ArmCpuFault::UnavailableEl2Bank);
+        }
+        if self.spsr_el1 & !cpu.spsr_mask() != 0 {
+            return Err(ArmCpuFault::UnavailableRegister(SysReg::SPSR_EL1));
+        }
+        cpu.set_reg(Reg::Fpcr, self.fpcr);
+        cpu.set_reg(Reg::Fpsr, self.fpsr);
+        if cpu.reg(Reg::Fpcr) != self.fpcr || cpu.reg(Reg::Fpsr) != self.fpsr {
+            return Err(ArmCpuFault::ConflictingFpState);
+        }
+        cpu.x = self.x;
+        cpu.sp_el0 = self.sp_el[0];
+        cpu.sp_el1 = self.sp_el[1];
+        cpu.set_reg(Reg::Pc, self.pc);
+        cpu.set_pstate(self.pstate)
+            .map_err(|_| ArmCpuFault::UnsupportedPstate {
+                encoded: self.pstate.to_spsr(),
+            })?;
+        cpu.sys.elr_el1 = self.elr_el1;
+        cpu.sys.spsr_el1 = self.spsr_el1;
+        for (index, &value) in self.v.iter().enumerate() {
+            cpu.write_v(index, value);
+        }
+        Ok(cpu)
+    }
 }
 
 /// QEMU virtual-clock deadlines in nanoseconds. An absent timer is encoded

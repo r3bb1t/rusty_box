@@ -1245,10 +1245,34 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
 
         let function = self.eax();
         let sub_function = self.ecx();
+        let leaf = self.cpuid.get_cpuid_leaf(function, sub_function);
+        let (eax, ebx, ecx, mut edx) = if self.cpuid.uses_model_cpuid() {
+            leaf
+        } else {
+            self.bochs_cpuid_leaf(function, sub_function, leaf)
+        };
+        // Bochs cpuid.cc and QEMU hw/intc/apic.c `apic_set_base`: a
+        // globally disabled local APIC clears the standard feature bit.
+        if function == CPUID_LEAF_FEATURE_INFO
+            && self.lapic.get_mode() == super::apic::ApicMode::GloballyDisabled
+        {
+            edx &= !CPUID_APIC_EDX_BIT;
+        }
 
-        let (mut eax, mut ebx, mut ecx, mut edx) =
-            self.cpuid.get_cpuid_leaf(function, sub_function);
+        // Bochs proc_ctrl.cc: RAX = leaf.eax (writes 64-bit, zero-extending)
+        self.set_rax(eax as u64);
+        self.set_rbx(ebx as u64);
+        self.set_rcx(ecx as u64);
+        self.set_rdx(edx as u64);
+        Ok(())
+    }
 
+    fn bochs_cpuid_leaf(
+        &self,
+        function: u32,
+        sub_function: u32,
+        (mut eax, mut ebx, mut ecx, mut edx): (u32, u32, u32, u32),
+    ) -> (u32, u32, u32, u32) {
         // Dynamic fixups — Bochs computes these from CPU state at runtime.
         // Our static trait returns base values; we patch them here.
         match function {
@@ -1257,12 +1281,6 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
                 // Bochs cpuid.cc — base value does NOT include this bit
                 if self.cr4.osxsave() {
                     ecx |= CPUID_OSXSAVE_ECX_BIT;
-                }
-
-                // EDX bit 9 (APIC): cleared when APIC is globally disabled
-                // Bochs cpuid.cc
-                if self.lapic.get_mode() == super::apic::ApicMode::GloballyDisabled {
-                    edx &= !CPUID_APIC_EDX_BIT;
                 }
 
                 // ECX bit 3 (MONITOR), withdrawn with the instructions it
@@ -1399,12 +1417,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             _ => {}
         }
 
-        // Bochs proc_ctrl.cc: RAX = leaf.eax (writes 64-bit, zero-extending)
-        self.set_rax(eax as u64);
-        self.set_rbx(ebx as u64);
-        self.set_rcx(ecx as u64);
-        self.set_rdx(edx as u64);
-        Ok(())
+        (eax, ebx, ecx, edx)
     }
 }
 

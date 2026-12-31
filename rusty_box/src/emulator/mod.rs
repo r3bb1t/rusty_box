@@ -13,6 +13,8 @@ use core::sync::atomic::AtomicBool;
 
 use crate::Result;
 use crate::config::{BxLinAddress, BxPhyAddress};
+#[cfg(feature = "alloc")]
+use crate::cpu::CpuModel;
 use crate::cpu::cpu::CpuActivityState;
 use crate::cpu::instrumentation::{ExitSet, Instrumentation};
 use crate::cpu::{BxCpuC, CpuidFreq, ResetReason, Result as CpuResult};
@@ -1129,7 +1131,7 @@ impl Emulator<()> {
     /// engine has to be named where a machine is built and this shorthand
     /// cannot name one.
     pub(crate) fn new(config: EmulatorConfig) -> Result<Box<Self>> {
-        Self::with_tracer_factory(config, || ())
+        Self::with_tracer_factory(config, || (), CpuModel::default)
     }
 }
 
@@ -1138,7 +1140,11 @@ impl<'a, T: Instrumentation, E: SliceEngine<T>> Emulator<T, E> {
     /// Construct an uninitialised machine whose sole processor carries
     /// `tracer`. One tracer instance cannot be shared, so this shape is
     /// uniprocessor; `MachineBuilder` is what enforces that.
-    pub(crate) fn with_tracer(config: EmulatorConfig, tracer: T) -> Result<Box<Self>>
+    pub(crate) fn with_tracer(
+        config: EmulatorConfig,
+        tracer: T,
+        model: CpuModel,
+    ) -> Result<Box<Self>>
     where
         E: Default,
     {
@@ -1147,7 +1153,7 @@ impl<'a, T: Instrumentation, E: SliceEngine<T>> Emulator<T, E> {
             return Err(BuildError::InstrumentedSmp { requested }.into());
         }
         let topology = config.cpu_params.cpu_topology();
-        let mut cpu = BxCpuBuilder::new().build_with_tracer(tracer)?;
+        let mut cpu = BxCpuBuilder::new_with_model(model).build_with_tracer(tracer)?;
         cpu.configure_smp(0, topology);
         cpu.set_smp_quantum(config.smp_quantum);
         cpu.set_cpuid_freq(config.cpuid_freq, config.ips.per_second());
@@ -1160,12 +1166,13 @@ impl<'a, T: Instrumentation, E: SliceEngine<T>> Emulator<T, E> {
     pub(crate) fn with_tracer_factory(
         config: EmulatorConfig,
         make_tracer: fn() -> T,
+        make_model: fn() -> CpuModel,
     ) -> Result<Box<Self>>
     where
         E: Default,
     {
         Self::new_inner(config, move || {
-            Ok(BxCpuBuilder::new().build_with_tracer(make_tracer())?)
+            Ok(BxCpuBuilder::new_with_model(make_model()).build_with_tracer(make_tracer())?)
         })
     }
 

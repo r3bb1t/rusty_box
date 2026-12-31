@@ -20,6 +20,8 @@ use super::{Emulator, EmulatorConfig, SliceEngine};
 #[cfg(feature = "std")]
 use super::{Journal, VolatileDisk};
 use crate::Result;
+#[cfg(feature = "alloc")]
+use crate::cpu::CpuModel;
 use crate::cpu::ResetReason;
 use crate::cpu::instrumentation::Instrumentation;
 
@@ -440,6 +442,8 @@ let outcome = machine.step(RunBudget::Instructions(InstructionCount::new(100_000
 pub struct MachineBuilder<'r, T: Instrumentation = ()> {
     config: EmulatorConfig,
     tracers: Tracers<T>,
+    #[cfg(feature = "alloc")]
+    cpu_model: fn() -> CpuModel,
     settings: Settings<'r>,
 }
 
@@ -450,6 +454,8 @@ impl<'r> MachineBuilder<'r, ()> {
         Self {
             config,
             tracers: untraced(),
+            #[cfg(feature = "alloc")]
+            cpu_model: CpuModel::default,
             settings: Settings::default(),
         }
     }
@@ -457,6 +463,12 @@ impl<'r> MachineBuilder<'r, ()> {
 
 #[cfg(feature = "alloc")]
 impl<'r, T: Instrumentation> MachineBuilder<'r, T> {
+    /// Select the CPU model to construct for each configured processor.
+    pub fn cpu_model(mut self, make: fn() -> CpuModel) -> Self {
+        self.cpu_model = make;
+        self
+    }
+
     /// Give the sole processor `tracer`. The resulting machine is
     /// uniprocessor: one instance cannot be shared between processors, and
     /// `Instrumentation` is not required to be cloneable. For an instrumented
@@ -474,6 +486,7 @@ impl<'r, T: Instrumentation> MachineBuilder<'r, T> {
         MachineBuilder {
             config: self.config,
             tracers,
+            cpu_model: self.cpu_model,
             settings: self.settings,
         }
     }
@@ -669,9 +682,10 @@ impl<'r, T: Instrumentation> MachineBuilder<'r, T> {
         let Self {
             config,
             tracers,
+            cpu_model,
             settings,
         } = self;
-        let mut machine = construct(config, tracers)?;
+        let mut machine = construct(config, tracers, cpu_model)?;
         settings.furnish(&mut machine)?;
         Ok(machine)
     }
@@ -706,10 +720,11 @@ impl<'r> MachineBuilder<'r, ()> {
 fn construct<T: Instrumentation, E: SliceEngine<T> + Default>(
     config: EmulatorConfig,
     tracers: Tracers<T>,
+    cpu_model: fn() -> CpuModel,
 ) -> Result<alloc::boxed::Box<Emulator<T, E>>> {
     match tracers {
-        Tracers::Single(tracer) => Emulator::with_tracer(config, tracer),
-        Tracers::PerProcessor(make) => Emulator::with_tracer_factory(config, make),
+        Tracers::Single(tracer) => Emulator::with_tracer(config, tracer, cpu_model()),
+        Tracers::PerProcessor(make) => Emulator::with_tracer_factory(config, make, cpu_model),
     }
 }
 

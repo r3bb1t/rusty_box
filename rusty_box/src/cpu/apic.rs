@@ -27,11 +27,17 @@ pub const APIC_LEVEL_TRIGGERED: u8 = 1;
 
 /// Default Local APIC base address (Bochs: BX_LAPIC_BASE_ADDR)
 pub const BX_LAPIC_BASE_ADDR: BxPhyAddress = BxPhyAddress::new(0xFEE00000);
+const APIC_BASE_EXTENDED_MODE: u64 = 1 << 10;
 
 impl<T: super::Instrumentation> super::BxCpuC<T> {
     /// Change the MSR and its physical decoder together. The previous decoder
     /// remains live if the requested xAPIC page belongs to a host device.
     pub(super) fn try_set_apic_base(&mut self, value: u64) -> bool {
+        // QEMU hw/intc/apic.c `apic_set_base_check`: EXTD is reserved
+        // when CPUID does not advertise x2APIC.
+        if self.cpuid.uses_model_cpuid() && value & APIC_BASE_EXTENDED_MODE != 0 {
+            return false;
+        }
         if ApicMode::from_raw((value >> 10) & 3) == ApicMode::XapicMode
             && self
                 .mmio

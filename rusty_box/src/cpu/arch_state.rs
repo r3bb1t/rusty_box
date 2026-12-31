@@ -849,7 +849,7 @@ impl<T: Instrumentation> BxCpuC<T> {
         if groups.contains(ArchGroups::VECTOR) {
             out.fpu = FpuState {
                 control_word: self.the_i387.cwd,
-                status_word: self.the_i387.swd,
+                status_word: self.the_i387.get_status_word(),
                 tag_word: self.the_i387.twd,
                 opcode: self.the_i387.foo,
                 instruction_pointer: self.the_i387.fip,
@@ -990,7 +990,7 @@ impl<T: Instrumentation> BxCpuC<T> {
 
         if groups.contains(ArchGroups::VECTOR) {
             self.the_i387.cwd = state.fpu.control_word;
-            self.the_i387.swd = state.fpu.status_word;
+            self.the_i387.set_status_word(state.fpu.status_word);
             self.the_i387.twd = state.fpu.tag_word;
             self.the_i387.foo = state.fpu.opcode;
             self.the_i387.fip = state.fpu.instruction_pointer;

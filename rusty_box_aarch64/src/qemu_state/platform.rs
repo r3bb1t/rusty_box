@@ -8,8 +8,16 @@ use rusty_box_core::snap::qemu::{
 };
 use rusty_box_core::snap::{ByteCount, SnapError, SnapRead};
 
+use super::acpi_ged::GED;
 use super::gic::GIC;
-use super::{ArmCpuFault, ArmCpuSection, ArmGicFault, ArmGicSection};
+use super::gpex::{BUS, HOST, ROOT};
+use super::pl011::PL011;
+use super::pl031::PL031;
+use super::{
+    ArmCpuFault, ArmCpuSection, ArmGedFault, ArmGedSection, ArmGicFault, ArmGicSection,
+    ArmPciBusSection, ArmPciFault, ArmPciHostSection, ArmPciRootSection, ArmRtcFault,
+    ArmRtcSection, ArmUartFault, ArmUartSection,
+};
 use crate::board::FLASH_BANK_SIZE;
 
 const TIMER: &[u8] = b"timer";
@@ -33,6 +41,12 @@ pub struct ArmCheckpointInspection {
     pub execution: ArmExecutionState,
     pub cpu: ArmCpuSection,
     pub gic: ArmGicSection,
+    pub uart: ArmUartSection,
+    pub rtc: ArmRtcSection,
+    pub pci_root: ArmPciRootSection,
+    pub pci_host: ArmPciHostSection,
+    pub pci_bus: ArmPciBusSection,
+    pub ged: ArmGedSection,
     pub first_unsupported: DeviceSection,
 }
 
@@ -40,6 +54,10 @@ pub struct ArmCheckpointInspection {
 pub enum ArmCheckpointFault {
     Cpu(ArmCpuFault),
     Gic(ArmGicFault),
+    Uart(ArmUartFault),
+    Rtc(ArmRtcFault),
+    Pci(ArmPciFault),
+    Ged(ArmGedFault),
     Framing(FramingFault),
     SectionVersionOrInstance(DeviceSection),
     UnsupportedSection(DeviceSection),
@@ -65,6 +83,10 @@ impl core::error::Error for ArmCheckpointFault {
         match self {
             Self::Cpu(source) => Some(source),
             Self::Gic(source) => Some(source),
+            Self::Uart(source) => Some(source),
+            Self::Rtc(source) => Some(source),
+            Self::Pci(source) => Some(source),
+            Self::Ged(source) => Some(source),
             Self::Framing(source) => Some(source),
             _ => None,
         }
@@ -118,8 +140,34 @@ pub fn inspect_arm_checkpoint<R: SnapRead>(
     source: R,
     scratch: &mut [u8],
 ) -> Result<ArmCheckpointInspection, SnapError<DecodeFault<ArmCheckpointFault>, R::Error>> {
-    let mut sections = [None; 7];
-    let mut sink = ArmInspectionSink::default();
+    inspect_arm_checkpoint_with_ram(source, scratch, |_| {})
+}
+
+/// As [`inspect_arm_checkpoint`], with a visitor for the RAM pages encountered
+/// before the inspection boundary. The visitor borrows each decoded page
+/// until it returns, and any collected data is provisional until inspection
+/// succeeds.
+pub fn inspect_arm_checkpoint_with_ram<R: SnapRead, F: FnMut(RamPage<'_>)>(
+    source: R,
+    scratch: &mut [u8],
+    ram_page: F,
+) -> Result<ArmCheckpointInspection, SnapError<DecodeFault<ArmCheckpointFault>, R::Error>> {
+    let mut sections = [None; 13];
+    let mut sink = ArmInspectionSink {
+        ram_page,
+        clock: None,
+        flash: [None, None],
+        flash_ram: [false, false],
+        execution: None,
+        cpu: None,
+        gic: None,
+        uart: None,
+        rtc: None,
+        pci_root: None,
+        pci_host: None,
+        pci_bus: None,
+        ged: None,
+    };
     let result = decode_checkpoint(
         source,
         DecodeOptions::new(MachineProfile::ArmVirtV11_2),
@@ -142,17 +190,23 @@ pub fn inspect_arm_checkpoint<R: SnapRead>(
         .map_err(|error| SnapError::Rejected(DecodeFault::Destination(error)))
 }
 
-#[derive(Default)]
-struct ArmInspectionSink {
+struct ArmInspectionSink<F> {
+    ram_page: F,
     clock: Option<ArmClockState>,
     flash: [Option<FlashSection>; 2],
     flash_ram: [bool; 2],
     execution: Option<ArmExecutionState>,
     cpu: Option<ArmCpuSection>,
     gic: Option<ArmGicSection>,
+    uart: Option<ArmUartSection>,
+    rtc: Option<ArmRtcSection>,
+    pci_root: Option<ArmPciRootSection>,
+    pci_host: Option<ArmPciHostSection>,
+    pci_bus: Option<ArmPciBusSection>,
+    ged: Option<ArmGedSection>,
 }
 
-impl ArmInspectionSink {
+impl<F> ArmInspectionSink<F> {
     fn into_inspection(
         self,
         first_unsupported: DeviceSection,
@@ -167,12 +221,18 @@ impl ArmInspectionSink {
             execution: self.execution.ok_or(missing(CPU_COMMON, 0))?,
             cpu: self.cpu.ok_or(missing(CPU, 0))?,
             gic: self.gic.ok_or(missing(GIC, 0))?,
+            uart: self.uart.ok_or(missing(PL011, 0))?,
+            rtc: self.rtc.ok_or(missing(PL031, 0))?,
+            pci_root: self.pci_root.ok_or(missing(ROOT, 0))?,
+            pci_host: self.pci_host.ok_or(missing(HOST, 0))?,
+            pci_bus: self.pci_bus.ok_or(missing(BUS, 0))?,
+            ged: self.ged.ok_or(missing(GED, 0))?,
             first_unsupported,
         })
     }
 }
 
-impl CheckpointSink for ArmInspectionSink {
+impl<F: FnMut(RamPage<'_>)> CheckpointSink for ArmInspectionSink<F> {
     type Fault = ArmCheckpointFault;
 
     fn ram_block(&mut self, block: RamBlock) -> Result<(), Self::Fault> {
@@ -190,7 +250,8 @@ impl CheckpointSink for ArmInspectionSink {
         Ok(())
     }
 
-    fn ram_page(&mut self, _: RamPage<'_>) -> Result<(), Self::Fault> {
+    fn ram_page(&mut self, page: RamPage<'_>) -> Result<(), Self::Fault> {
+        (self.ram_page)(page);
         Ok(())
     }
 
@@ -214,6 +275,48 @@ impl CheckpointSink for ArmInspectionSink {
                 self.gic = Some(
                     ArmGicSection::read(section, source)
                         .map_err(|error| error.map_fault(ArmCheckpointFault::Gic))?,
+                );
+                return Ok(());
+            }
+            PL011 => {
+                self.uart = Some(
+                    ArmUartSection::read(section, source)
+                        .map_err(|error| error.map_fault(ArmCheckpointFault::Uart))?,
+                );
+                return Ok(());
+            }
+            PL031 => {
+                self.rtc = Some(
+                    ArmRtcSection::read(section, source)
+                        .map_err(|error| error.map_fault(ArmCheckpointFault::Rtc))?,
+                );
+                return Ok(());
+            }
+            ROOT => {
+                self.pci_root = Some(
+                    ArmPciRootSection::read(section, source)
+                        .map_err(|error| error.map_fault(ArmCheckpointFault::Pci))?,
+                );
+                return Ok(());
+            }
+            HOST => {
+                self.pci_host = Some(
+                    ArmPciHostSection::read(section, source)
+                        .map_err(|error| error.map_fault(ArmCheckpointFault::Pci))?,
+                );
+                return Ok(());
+            }
+            BUS => {
+                self.pci_bus = Some(
+                    ArmPciBusSection::read(section, source)
+                        .map_err(|error| error.map_fault(ArmCheckpointFault::Pci))?,
+                );
+                return Ok(());
+            }
+            GED => {
+                self.ged = Some(
+                    ArmGedSection::read(section, source)
+                        .map_err(|error| error.map_fault(ArmCheckpointFault::Ged))?,
                 );
                 return Ok(());
             }
@@ -250,7 +353,7 @@ impl CheckpointSink for ArmInspectionSink {
     }
 
     fn finish(&mut self, _: &CheckpointInventory<'_>) -> Result<(), Self::Fault> {
-        Err(missing(b"pl011", 0))
+        Err(missing(b"fw_cfg", 0))
     }
 }
 

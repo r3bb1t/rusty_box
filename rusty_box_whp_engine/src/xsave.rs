@@ -36,6 +36,8 @@ use crate::state::VpRegisters;
 const FCW: usize = 0;
 const FSW: usize = 2;
 const FTW_ABRIDGED: usize = 4;
+const FSW_TOP_MASK: u16 = 0x3800;
+const FSW_TOP_SHIFT: u32 = 11;
 const FOP: usize = 6;
 const FIP: usize = 8;
 const FDP: usize = 16;
@@ -309,17 +311,22 @@ impl XsaveArea {
         let xcomp_bv = u64_at(area, XCOMP_BV);
 
         if xstate_bv & (1 << X87) != 0 {
+            let status_word = u16_at(area, FSW);
+            let top = usize::from((status_word & FSW_TOP_MASK) >> FSW_TOP_SHIFT);
             state.fpu = FpuState {
                 control_word: u16_at(area, FCW),
-                status_word: u16_at(area, FSW),
+                status_word,
                 tag_word: full_tag(area.get(FTW_ABRIDGED).copied().unwrap_or(0)),
                 opcode: u16_at(area, FOP),
                 instruction_pointer: u64_at(area, FIP),
                 data_pointer: u64_at(area, FDP),
                 instruction_selector: 0,
                 data_selector: 0,
-                stack: core::array::from_fn(|slot| {
-                    let at = ST0 + slot * 16;
+                stack: core::array::from_fn(|physical| {
+                    // Intel SDM FXSAVE lists ST(i) in logical order. The
+                    // abridged tag maps the corresponding physical slots.
+                    let logical = (physical + 8 - top) & 7;
+                    let at = ST0 + logical * 16;
                     (u64_at(area, at), u16_at(area, at + 8))
                 }),
             };
@@ -432,8 +439,10 @@ impl XsaveArea {
         put(area, FOP, &state.fpu.opcode.to_le_bytes());
         put(area, FIP, &state.fpu.instruction_pointer.to_le_bytes());
         put(area, FDP, &state.fpu.data_pointer.to_le_bytes());
-        for (slot, (significand, sign_exp)) in state.fpu.stack.iter().enumerate() {
-            let at = ST0 + slot * 16;
+        let top = usize::from((state.fpu.status_word & FSW_TOP_MASK) >> FSW_TOP_SHIFT);
+        for logical in 0..state.fpu.stack.len() {
+            let (significand, sign_exp) = state.fpu.stack[(top + logical) & 7];
+            let at = ST0 + logical * 16;
             put(area, at, &significand.to_le_bytes());
             put(area, at + 8, &sign_exp.to_le_bytes());
         }
@@ -605,6 +614,39 @@ mod tests {
         assert_eq!(read_back.vector[7][16..32], [0x5A; 16]);
         assert_eq!(read_back.vector[7][..16], [0; 16]);
         assert_eq!(read_back.vector[3][16..32], [0; 16]);
+    }
+
+    #[test]
+    fn x87_logical_slots_use_top_and_the_tags_keep_physical_order() {
+        const ONE: (u64, u16) = (0x8000_0000_0000_0000, 0x3FFF);
+        const TWO: (u64, u16) = (0x8000_0000_0000_0000, 0x4000);
+        const THREE: (u64, u16) = (0xC000_0000_0000_0000, 0x4000);
+        let mut bytes = area_of(1 << X87, MEASURED_XCOMP);
+        put(&mut bytes, FSW, &0x3000_u16.to_le_bytes()); // TOP = 6
+        put(&mut bytes, FTW_ABRIDGED, &[0b1100_0001]); // physical slots 6, 7, 0
+        for (logical, (significand, exponent)) in [ONE, TWO, THREE].into_iter().enumerate() {
+            let at = ST0 + 16 * logical;
+            put(&mut bytes, at, &significand.to_le_bytes());
+            put(&mut bytes, at + 8, &exponent.to_le_bytes());
+        }
+        let mut state = VcpuArchState::default();
+        boxed(bytes, measured_host()).fill(&mut state);
+        assert_eq!(state.fpu.stack[6], ONE);
+        assert_eq!(state.fpu.stack[7], TWO);
+        assert_eq!(state.fpu.stack[0], THREE);
+        assert_eq!(state.fpu.tag_word, 0x0FFC);
+
+        let mut area = boxed(area_of(0, MEASURED_XCOMP), measured_host());
+        area.patch(&state).expect("every live component has a span");
+        assert_eq!(u16_at(area.area(), FSW), 0x3000);
+        assert_eq!(area.area()[FTW_ABRIDGED], 0b1100_0001);
+        for (logical, expected) in [ONE, TWO, THREE].into_iter().enumerate() {
+            let at = ST0 + 16 * logical;
+            assert_eq!(
+                (u64_at(area.area(), at), u16_at(area.area(), at + 8)),
+                expected
+            );
+        }
     }
 
     /// An area marked all-init fills the shadow with the architecture's init

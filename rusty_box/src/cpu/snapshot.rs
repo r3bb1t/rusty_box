@@ -145,7 +145,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> BxCpuC<T> {
         writer.write_i64(self.tsc_offset)?;
 
         writer.write_u16(self.the_i387.cwd)?;
-        writer.write_u16(self.the_i387.swd)?;
+        writer.write_u16(self.the_i387.get_status_word())?;
         writer.write_u16(self.the_i387.twd)?;
         writer.write_u16(self.the_i387.foo)?;
         writer.write_u64(self.the_i387.fip)?;
@@ -394,7 +394,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> BxCpuC<T> {
         self.tsc_offset = reader.read_i64()?;
 
         self.the_i387.cwd = reader.read_u16()?;
-        self.the_i387.swd = reader.read_u16()?;
+        self.the_i387.set_status_word(reader.read_u16()?);
         self.the_i387.twd = reader.read_u16()?;
         self.the_i387.foo = reader.read_u16()?;
         self.the_i387.fip = reader.read_u64()?;
@@ -1587,6 +1587,54 @@ mod tests {
                 || error.to_string().contains("SVM capability does not match"),
             "a cross-model image must be refused, not read: {error}"
         );
+    }
+
+    #[test]
+    fn snapshot_resumes_a_populated_x87_stack() {
+        use crate::cpu::memory_session::{EntryMode, MemorySession, SessionStop};
+        use crate::memory::flat::FlatMemory;
+
+        let mut source = BxCpuBuilder::new().build().unwrap();
+        let mut ram = [0; 4096];
+        let mut stamps = [0; 1];
+        let mut memory = FlatMemory::new(&mut ram, &mut stamps).unwrap();
+        memory
+            .write(
+                BxPhyAddress::new(0x100),
+                &[
+                    0xDB, 0xE3, // fninit
+                    0xD9, 0xE8, // fld1
+                    0xDF, 0x1E, 0x00, 0x02, // fistp word [0x200]
+                ],
+            )
+            .unwrap();
+
+        {
+            let mut session = MemorySession::new(&mut source, memory.loan());
+            session.reset_at(EntryMode::Real16, 0x100, 0x800).unwrap();
+            assert!(matches!(
+                session.run_controlled(2).stop,
+                SessionStop::Budget
+            ));
+        }
+        assert_eq!(source.the_i387.get_status_word() & 0x3800, 0x3800);
+        let mut bytes = Vec::new();
+        source.save_snapshot_v3_body(&mut bytes).unwrap();
+
+        let mut restored = BxCpuBuilder::new().build().unwrap();
+        restored.reset(ResetReason::Hardware);
+        let mut reader = SnapshotReader::new(bytes.as_slice(), bytes.len() as u64).unwrap();
+        restored
+            .restore_snapshot_v3_body(&mut reader, source.snapshot_cpu_id())
+            .unwrap();
+        reader.finish_exact().unwrap();
+        {
+            let mut session = MemorySession::new(&mut restored, memory.loan());
+            assert!(matches!(session.step().stop, SessionStop::Budget));
+        }
+        let mut output = [0; 2];
+        memory.read(BxPhyAddress::new(0x200), &mut output).unwrap();
+        assert_eq!(output, 1_u16.to_le_bytes());
     }
 
     #[test]

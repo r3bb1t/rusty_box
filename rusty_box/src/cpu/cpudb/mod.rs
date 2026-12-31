@@ -1,8 +1,17 @@
 pub(crate) mod amd;
 pub(crate) mod intel;
+#[cfg(feature = "qemu-state")]
+mod qemu64;
 
 use amd::amd_ryzen::AmdRyzen;
 use intel::core_i7_skylake::Corei7SkylakeX;
+#[cfg(feature = "qemu-state")]
+use qemu64::Qemu64;
+
+/// Keeps the model choice closed when the QEMU adapter is disabled.
+#[cfg(not(feature = "qemu-state"))]
+#[derive(Debug)]
+pub enum Qemu64 {}
 
 use super::Result;
 use super::cpuid::{BxCpuIdTrait, CpuidFreq, SVMExtensions, VMXExtensions};
@@ -21,6 +30,7 @@ use super::decoder::BX_ISA_EXTENSIONS_ARRAY_SIZE;
 pub enum CpuModel {
     Corei7SkylakeX(Corei7SkylakeX),
     AmdRyzen(AmdRyzen),
+    Qemu64(Qemu64),
 }
 
 impl CpuModel {
@@ -32,6 +42,15 @@ impl CpuModel {
     /// Power-on Ryzen model, const-constructible for static placement.
     pub const fn amd_ryzen() -> Self {
         Self::AmdRyzen(AmdRyzen::INIT)
+    }
+
+    #[cfg(feature = "qemu-state")]
+    pub(crate) const fn qemu64() -> Self {
+        Self::Qemu64(Qemu64::INIT)
+    }
+
+    pub(crate) const fn uses_model_cpuid(&self) -> bool {
+        matches!(self, Self::Qemu64(_))
     }
 }
 
@@ -48,6 +67,10 @@ macro_rules! delegate_to_model {
         match $self {
             CpuModel::Corei7SkylakeX($model) => $body,
             CpuModel::AmdRyzen($model) => $body,
+            #[cfg(feature = "qemu-state")]
+            CpuModel::Qemu64($model) => $body,
+            #[cfg(not(feature = "qemu-state"))]
+            CpuModel::Qemu64(unavailable) => match *unavailable {},
         }
     };
 }

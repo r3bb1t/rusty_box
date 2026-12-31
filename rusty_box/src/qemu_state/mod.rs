@@ -10,6 +10,8 @@ mod chipset;
 mod cpu;
 mod dma;
 mod platform;
+mod registers;
+mod rtc;
 
 use core::fmt;
 
@@ -24,12 +26,22 @@ pub use cpu::{
 };
 pub use dma::{DmaChannelState, DmaController, DmaState};
 pub use platform::{ApicSipi, CpuCommonState, LocalApicBody, LocalApicState, TimerState};
+pub use registers::{RegisterImageFault, SegmentName};
+pub use rtc::{RtcClockInstant, RtcClockProjection, RtcInterpolationFault, RtcState, RtcTimer};
 use rusty_box_core::snap::qemu::ram::{RamBlock, RamPage};
 use rusty_box_core::snap::qemu::{
     CheckpointInventory, CheckpointSink, DeviceSection, DeviceSubsection, FramingFault,
     MigrationSectionVersion, SectionReader,
 };
 use rusty_box_core::snap::{SnapError, SnapRead, SnapWrite};
+
+/// Select the CPUID and ISA reference model for the single `qemu64`
+/// processor exposed by QEMU 11.2 TCG on `pc-i440fx-11.2`. Complete PC
+/// checkpoint continuation also requires the machine-check MSRs, firmware,
+/// memory map, device state and clock configuration.
+pub const fn qemu64_cpu_model() -> crate::cpu::CpuModel {
+    crate::cpu::CpuModel::qemu64()
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PcStateFault {
@@ -85,6 +97,13 @@ pub enum PcStateFault {
         controller: DmaController,
         found: u8,
     },
+    RtcIndex {
+        found: u8,
+    },
+    RtcDeadline {
+        timer: RtcTimer,
+        found: i64,
+    },
 }
 
 impl fmt::Display for PcStateFault {
@@ -119,6 +138,7 @@ pub struct PcCheckpointSections {
     pub fw_cfg: Option<FwCfgState>,
     /// Eight-bit and sixteen-bit ISA controllers, in stream instance order.
     pub dma: [Option<DmaState>; 2],
+    pub rtc: Option<RtcState>,
 }
 
 impl PcCheckpointSections {
@@ -187,6 +207,10 @@ impl PcCheckpointSections {
                 let slot = &mut self.dma[controller.index()];
                 check_version(section, 1, slot.is_some())?;
                 *slot = Some(DmaState::read(source, controller)?);
+            }
+            b"mc146818rtc" => {
+                check_section(section, 3, self.rtc.is_some())?;
+                self.rtc = Some(RtcState::read(source)?);
             }
             _ => {
                 return Err(SnapError::Rejected(PcStateFault::UnsupportedSection {

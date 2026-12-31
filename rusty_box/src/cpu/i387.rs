@@ -134,6 +134,13 @@ impl I387 {
         (self.swd & !FPU_SW_TOP) | (((self.tos as u16) << 11) & FPU_SW_TOP)
     }
 
+    /// Load the architectural status word and its separately tracked TOP.
+    #[inline]
+    pub(super) fn set_status_word(&mut self, status: u16) {
+        self.swd = status & !FPU_SW_TOP;
+        self.tos = ((status & FPU_SW_TOP) >> 11) as u8;
+    }
+
     #[inline]
     pub fn get_partial_status(&self) -> u16 {
         self.swd
