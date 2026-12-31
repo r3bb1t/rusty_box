@@ -1582,6 +1582,77 @@ fn interrupted_refcount_amendment_can_reopen_or_requires_repair() {
     assert!(completed);
 }
 
+#[test]
+fn interrupted_version_upgrade_preserves_guest_and_snapshot_bytes() {
+    use rusty_box_bximage::qcow2::write::{SnapshotCapture, WritableProfileFault, WriteError};
+    use rusty_box_bximage::qcow2::{
+        Header, Image, QcowVersion, SnapshotId, SnapshotKey, SnapshotName, SnapshotTime,
+        SubsecondNanos, UnixSeconds, ViewSize, VmClockNanos,
+    };
+
+    let options = CreateOptions::v2(
+        GuestCapacity::from_bytes(1 << 20).unwrap(),
+        ClusterBits::from_encoded(9).unwrap(),
+    );
+    let store = create(InterruptedStore::default(), options).unwrap();
+    let mut image = WritableImage::open(store).unwrap();
+    let id = SnapshotId::new(b"1").unwrap();
+    let name = SnapshotName::new(b"saved").unwrap();
+    let timestamp = SnapshotTime::new(UnixSeconds::new(0), SubsecondNanos::new(0).unwrap());
+    image.write(GuestOffset::ZERO, &[0xA7; 512]).unwrap();
+    image
+        .create_snapshot(SnapshotCapture::new(id, name, timestamp, VmClockNanos::new(0)))
+        .unwrap();
+    image.write(GuestOffset::ZERO, &[0x52; 512]).unwrap();
+
+    let mut baseline = image.into_store();
+    let directory = Header::read(&mut baseline).unwrap().snapshots_offset();
+    let mut entry = [0; 512];
+    baseline.read_exact_at(directory, &mut entry).unwrap();
+    let extra = u32::from_be_bytes(entry[36..40].try_into().unwrap()) as usize;
+    entry.copy_within(40 + extra..40 + extra + 6, 40);
+    entry[36..40].fill(0);
+    baseline.write_all_at(directory, &entry).unwrap();
+    baseline.flush().unwrap();
+
+    let mut saw_v2_failure = false;
+    let mut saw_dirty_v3 = false;
+    for cut in 0..96 {
+        let mut store = baseline.clone();
+        store.before_cut = Some(cut);
+        let mut disk = WritableImage::open(store).unwrap();
+        let attempt = disk.upgrade_to_v3(&mut [0; 512]);
+        if attempt.is_err() {
+            assert!(matches!(disk.flush(), Err(WriteError::WriterNeedsRecovery)));
+        }
+        let durable = disk.into_store().durable;
+        let mut image = Image::open(InterruptedStore::from_durable(durable.clone())).unwrap();
+        let header = image.header();
+        let mut sector = [0; 512];
+        image.read(GuestOffset::ZERO, &mut sector).unwrap();
+        assert_eq!(sector, [0x52; 512]);
+        let mut saved = image.snapshot_view(SnapshotKey::Id(id), ViewSize::Saved).unwrap();
+        saved.read(GuestOffset::ZERO, &mut sector).unwrap();
+        assert_eq!(sector, [0xA7; 512]);
+
+        if attempt.is_ok() {
+            assert_eq!(header.version(), QcowVersion::V3);
+            assert!(!header.features().incompatible().dirty());
+            assert!(saw_v2_failure && saw_dirty_v3);
+            return;
+        }
+        saw_v2_failure |= header.version() == QcowVersion::V2;
+        if header.features().incompatible().dirty() {
+            saw_dirty_v3 = true;
+            assert!(matches!(
+                WritableImage::open(InterruptedStore::from_durable(durable)),
+                Err(WriteError::Profile(WritableProfileFault::NeedsRepair))
+            ));
+        }
+    }
+    panic!("version upgrade never crossed all simulated failures");
+}
+
 #[derive(Clone, Copy)]
 enum Publishing {
     BeforeRoot,

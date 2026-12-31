@@ -1,7 +1,9 @@
 mod refcount_width;
+mod version;
 
 use super::super::{CompressionDecoder, QcowVersion, RefcountWidth};
 use super::{ReferenceCount, WritableAuxiliary, WritableImage, WriteError, write_at};
+use crate::disk::ByteCount;
 use crate::storage::{FileOffset, WriteStore};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -14,6 +16,16 @@ pub enum RefcountMode {
 pub enum AmendFault {
     #[error("lazy refcounts require QCOW2 version 3")]
     LazyNeedsVersion3,
+    #[error("version upgrade needs {required:?} of header workspace, supplied {supplied:?}")]
+    VersionWorkspace {
+        required: ByteCount,
+        supplied: ByteCount,
+    },
+    #[error("the upgraded header needs {required:?}, which exceeds the cluster size {cluster:?}")]
+    VersionHeaderSpace {
+        required: ByteCount,
+        cluster: ByteCount,
+    },
     #[error("QCOW2 version 2 requires sixteen-bit refcounts")]
     RefcountWidthNeedsVersion3 { requested: RefcountWidth },
     #[error("reference count {count:?} at {offset:?} exceeds {requested:?} width")]
