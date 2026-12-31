@@ -63,6 +63,115 @@ impl Drop for Qemu {
 }
 
 #[test]
+fn relocates_qemu_disk_with_internal_snapshot_and_relative_backing() {
+    use rusty_box_bximage::files::{self, DiskMoveError, ImageSelection};
+
+    let qemu = Qemu::new();
+    for folder in ["original", "moved", "other/deep"] {
+        fs::create_dir_all(qemu.0.join(folder)).unwrap();
+    }
+    let backing = qemu.0.join("base.raw");
+    fs::write(&backing, [0x33; 4096]).unwrap();
+    fs::write(qemu.0.join("other/base.raw"), [0x44; 4096]).unwrap();
+    let source = qemu.0.join("original/child.qcow2");
+    qemu.image(&[
+        "create",
+        "-f",
+        "qcow2",
+        "-F",
+        "raw",
+        "-b",
+        "../base.raw",
+        "original/child.qcow2",
+    ]);
+    qemu.io(&[
+        "-f",
+        "qcow2",
+        "-c",
+        "write -P 90 512 512",
+        "original/child.qcow2",
+    ]);
+    qemu.image(&["snapshot", "-c", "saved", "original/child.qcow2"]);
+    qemu.io(&[
+        "-f",
+        "qcow2",
+        "-c",
+        "write -P 107 512 512",
+        "original/child.qcow2",
+    ]);
+    assert!(files::disk_uses_file(&source, ImageSelection::Detect, &backing).unwrap());
+
+    let wrong = qemu.0.join("other/deep/child.qcow2");
+    assert!(matches!(
+        files::stage_disk_move(&source, &wrong, ImageSelection::Detect),
+        Err(DiskMoveError::DependenciesChanged)
+    ));
+    assert!(source.exists());
+    assert!(!wrong.exists());
+
+    let destination = qemu.0.join("moved/child.qcow2");
+    let staged = files::stage_disk_move(&source, &destination, ImageSelection::Detect).unwrap();
+    assert!(source.exists());
+    assert_eq!(fs::read(&source).unwrap(), fs::read(&destination).unwrap());
+    staged.finish().unwrap();
+    assert!(!source.exists());
+    qemu.image(&["check", "moved/child.qcow2"]);
+    qemu.io(&[
+        "-f",
+        "qcow2",
+        "-c",
+        "read -P 107 512 512",
+        "moved/child.qcow2",
+    ]);
+    let key = SnapshotKey::Name(SnapshotName::new(b"saved").unwrap());
+    let mut snapshot = files::open_snapshot(&destination, key).unwrap();
+    let mut sector = [0; 512];
+    snapshot
+        .read(GuestOffset::from_bytes(512), &mut sector)
+        .unwrap();
+    assert_eq!(sector, [90; 512]);
+}
+
+#[test]
+fn relocates_qemu_external_data_only_when_it_still_resolves_to_the_same_file() {
+    use rusty_box_bximage::files::{self, DiskMoveError, ImageSelection};
+
+    let qemu = Qemu::new();
+    qemu.image(&[
+        "create",
+        "-f",
+        "qcow2",
+        "-o",
+        "data_file=external.raw,data_file_raw=on",
+        "external.qcow2",
+        "8M",
+    ]);
+    qemu.io(&["-f", "qcow2", "-c", "write -P 67 0 512", "external.qcow2"]);
+    fs::create_dir(qemu.0.join("other")).unwrap();
+    fs::copy(
+        qemu.0.join("external.raw"),
+        qemu.0.join("other/external.raw"),
+    )
+    .unwrap();
+
+    let source = qemu.0.join("external.qcow2");
+    let wrong = qemu.0.join("other/external.qcow2");
+    assert!(matches!(
+        files::stage_disk_move(&source, &wrong, ImageSelection::Detect),
+        Err(DiskMoveError::DependenciesChanged)
+    ));
+    assert!(!wrong.exists());
+
+    let destination = qemu.0.join("renamed.qcow2");
+    files::stage_disk_move(&source, &destination, ImageSelection::Detect)
+        .unwrap()
+        .finish()
+        .unwrap();
+    qemu.image(&["check", "renamed.qcow2"]);
+    qemu.io(&["-f", "qcow2", "-c", "read -P 67 0 512", "renamed.qcow2"]);
+}
+
+#[test]
 fn standard_reads_and_snapshot_selection() {
     let qemu = Qemu::new();
 

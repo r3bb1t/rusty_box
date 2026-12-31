@@ -20,8 +20,9 @@ pub use conversion::{FileConversionSourceFault, FileConvertError, convert_file, 
 mod graph;
 pub use graph::{ChainDepth, GraphEdge, GraphFault, GraphReadFault};
 mod publication;
-
+mod relocation;
 use publication::{PublicationDirectory, parent_directory, replacement_matches, same_file};
+pub use relocation::{DiskMoveError, StagedDiskMove, stage_disk_move};
 
 use crate::storage::{FileOffset, FileStore, ReadStore};
 
@@ -197,6 +198,37 @@ fn selected(
 
 pub fn inspect(path: &Path) -> Result<ImageMetadata, FileImageError> {
     inspect_as(path, ImageSelection::Detect)
+}
+
+/// Inspect whether this image or one of its local backing or data files
+/// identifies the target file.
+pub fn disk_uses_file(
+    image: &Path,
+    selection: ImageSelection,
+    target: &Path,
+) -> Result<bool, FileImageError> {
+    let open = |path: &Path| {
+        let metadata = path
+            .metadata()
+            .map_err(|source| FileImageError::Open { source })?;
+        if !metadata.is_file() {
+            return Err(FileImageError::Open {
+                source: io::ErrorKind::InvalidInput.into(),
+            });
+        }
+        File::open(path).map_err(|source| FileImageError::Open { source })
+    };
+    let target_file = open(target)?;
+    let file = open(image)?;
+    if same_file(&file, &target_file).map_err(|source| FileImageError::Reopen { source })? {
+        return Ok(true);
+    }
+    let mut store = FileStore::new(file);
+    if selected(image, &mut store, selection)? == DiskFormat::Raw {
+        return Ok(false);
+    }
+    lock(store.file(), DiskAccess::ReadOnly)?;
+    graph::contains_file(image, store, target, &FileStore::new(target_file))
 }
 
 pub fn inspect_as(path: &Path, selection: ImageSelection) -> Result<ImageMetadata, FileImageError> {

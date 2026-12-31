@@ -225,9 +225,43 @@ impl Auxiliary for HostedAux {
 /// Resolve local backing and external data files before lending the image
 /// to the guest. The chain is bounded and retains each inspected handle.
 pub(super) fn resolve(path: &Path, store: FileStore) -> Result<HostedImage, FileImageError> {
+    resolve_from(path, path, store).map(|(image, _)| image)
+}
+
+fn resolve_from(
+    opened_path: &Path,
+    reference_base: &Path,
+    store: FileStore,
+) -> Result<(HostedImage, Vec<FileIdentity>), FileImageError> {
     let mut seen = Vec::new();
-    register(&store, path, &mut seen)?;
-    resolve_qcow(path, store, ChainDepth(1), &mut seen)
+    register(&store, opened_path, &mut seen)?;
+    let image = resolve_qcow(reference_base, store, ChainDepth(1), &mut seen)?;
+    Ok((image, seen))
+}
+
+/// Keep both sets of reference handles open while the caller publishes the move.
+pub(super) fn resolve_relocation(
+    source: &Path,
+    destination: &Path,
+    original: FileStore,
+    candidate: FileStore,
+) -> Result<Option<(HostedImage, HostedImage)>, FileImageError> {
+    let (original, current) = resolve_from(source, source, original)?;
+    let (candidate, relocated) = resolve_from(source, destination, candidate)?;
+    // Both traversals start with the same root. Every later element identifies
+    // a backing or external data file reached from its respective location.
+    Ok((current[1..] == relocated[1..]).then_some((original, candidate)))
+}
+
+pub(super) fn contains_file(
+    path: &Path,
+    store: FileStore,
+    target: &Path,
+    target_store: &FileStore,
+) -> Result<bool, FileImageError> {
+    let target = identity(target_store, target)?;
+    let (_image, files) = resolve_from(path, path, store)?;
+    Ok(files.contains(&target))
 }
 
 fn register(

@@ -724,6 +724,7 @@ impl FileBrowser {
             BrowseTarget::NewDisk | BrowseTarget::NewFloppy => FileFilter::Extension("img"),
             // An Arm board's disk may be an ISO as well as a raw image.
             BrowseTarget::HardDisk
+            | BrowseTarget::MoveDisk
             | BrowseTarget::Bios
             | BrowseTarget::VgaBios
             | BrowseTarget::Firmware

@@ -99,6 +99,14 @@ continuing a suspended QEMU guest with its CPU and device state requires QEMU.
 Rusty Box's own machine checkpoints need disk-generation binding before they
 can save or restore a machine with a QCOW2 attachment.
 
+To relocate a library VM's disk, power it off and choose **Hardware → Hard Disk
+→ Move Disk**. Pick a new location and filename. The move preserves the disk
+image, including its internal snapshots, and updates the library VM's saved
+path. For a QCOW2 image that uses backing or external data files, choose a
+location where its references still resolve to the same files. Stop any
+external VM using the image and account for any dependent disks outside the
+library before moving it.
+
 ## Open a VM file
 
 To repeat a setup, save one of the files below in the checkout and put its guest

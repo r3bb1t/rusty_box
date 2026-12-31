@@ -35,6 +35,42 @@ impl Drop for Temp {
 }
 
 #[test]
+fn staged_move_requires_exclusive_access_and_can_be_cancelled() {
+    use rusty_box_bximage::files::DiskMoveError;
+
+    let directory = tempfile::tempdir().unwrap();
+    let source = directory.path().join("source.raw");
+    let destination = directory.path().join("destination.raw");
+    let selection = ImageSelection::Explicit(DiskFormat::Raw);
+    std::fs::write(&source, [0x32; 512]).unwrap();
+    std::fs::write(&destination, [0x45; 512]).unwrap();
+    assert!(matches!(
+        files::stage_disk_move(&source, &destination, selection),
+        Err(DiskMoveError::DestinationExists { .. })
+    ));
+    assert_eq!(std::fs::read(&destination).unwrap(), [0x45; 512]);
+    std::fs::remove_file(&destination).unwrap();
+
+    let attached = files::open_as(&source, DiskAccess::ReadOnly, selection).unwrap();
+    assert!(matches!(
+        files::stage_disk_move(&source, &destination, selection),
+        Err(DiskMoveError::Image(FileImageError::Lock { .. }))
+    ));
+    assert!(!destination.exists());
+    drop(attached);
+
+    let staged = files::stage_disk_move(&source, &destination, selection).unwrap();
+    assert_eq!(std::fs::read(&destination).unwrap(), [0x32; 512]);
+    assert!(matches!(
+        files::open_as(&destination, DiskAccess::ReadOnly, selection),
+        Err(FileImageError::Lock { .. })
+    ));
+    staged.cancel().unwrap();
+    assert!(!destination.exists());
+    assert_eq!(std::fs::read(&source).unwrap(), [0x32; 512]);
+}
+
+#[test]
 fn detects_qcow_and_excludes_another_writer() {
     let path = Temp::new();
     let capacity = GuestCapacity::from_bytes(8 * 1024 * 1024).unwrap();

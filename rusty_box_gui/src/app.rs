@@ -4,7 +4,7 @@ use std::path::Path;
 use std::path::PathBuf;
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::{
-    mpsc::Sender,
+    mpsc::{self, Receiver, Sender},
     {Arc, Mutex},
 };
 
@@ -21,6 +21,8 @@ use rusty_box::gui::shared_display::SharedDisplay;
 use rusty_box::params::{BX_CPU_CORES_LIMIT, BX_CPU_HT_THREADS_LIMIT, BX_CPU_PROCESSORS_LIMIT};
 use rusty_box::params::{BX_MAX_SMP_THREADS_SUPPORTED, BxParams};
 use rusty_box_bximage::FloppyFormat;
+#[cfg(not(target_arch = "wasm32"))]
+use rusty_box_bximage::files::{self, DiskFormat, DiskMoveError, StagedDiskMove};
 #[cfg(target_arch = "wasm32")]
 use rusty_box_bximage::{CreatedImage as BxCreatedImage, ImageSize};
 #[cfg(not(target_arch = "wasm32"))]
@@ -122,6 +124,8 @@ pub struct StartRun {
 pub(crate) enum BrowseTarget {
     /// The hard disk image attached at the next power-on.
     HardDisk,
+    /// The new path of the attached image.
+    MoveDisk,
     /// The CD/DVD image attached at the next power-on.
     Cdrom,
     /// The system BIOS ROM.
@@ -377,6 +381,7 @@ pub struct NativeShellApp {
     floppy_maker_open: bool,
     /// The Hard disk page's new-disk sheet, while it is open.
     new_disk: Option<NewDiskDraft>,
+    disk_move: Option<DiskMoveJob>,
     disk_capacity: Option<DiskCapacityDisplay>,
     /// The Summary page's file-name editor, while it is open.
     #[cfg(not(target_arch = "wasm32"))]
@@ -791,6 +796,26 @@ struct DiskCapacityDisplay {
     modified: Option<std::time::SystemTime>,
     capacity: Option<rusty_box_bximage::disk::ByteCount>,
     observed_at: std::time::Instant,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct DiskMoveJob {
+    vm: VmOrigin,
+    original_config: crate::config::ResolvedConfig,
+    result: Receiver<Result<StagedDiskMove, PrepareDiskMoveError>>,
+    _source_hold: Hold,
+    _destination_hold: Hold,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug, thiserror::Error)]
+enum PrepareDiskMoveError {
+    #[error(
+        "{vm} also uses the disk. Its attachment or backing chain must be updated before moving this file"
+    )]
+    UsedByVm { vm: String },
+    #[error(transparent)]
+    Storage(#[from] DiskMoveError),
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -2452,6 +2477,33 @@ fn disk_in_use(path: &Path, holder: &HeldBy) -> String {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+fn disk_move_error(error: &dyn std::error::Error) -> String {
+    let mut message = error.to_string();
+    let mut cause = error.source();
+    while let Some(error) = cause {
+        message.push_str(&format!(". {error}"));
+        cause = error.source();
+    }
+    message
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn move_disk_spec(
+    config: &crate::config::ResolvedConfig,
+) -> Option<(&Path, files::ImageSelection)> {
+    match &config.machine {
+        crate::config::MachineConfig::Pc(pc) => pc
+            .disk
+            .as_ref()
+            .map(|disk| (&*disk.path, disk.source.selection())),
+        crate::config::MachineConfig::ArmVirt(virt) => virt
+            .disk
+            .as_ref()
+            .map(|disk| (&*disk.path, disk.source.selection())),
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn status_snapshot(
     shared: &Arc<Mutex<rusty_box::gui::shared_display::SharedDisplay>>,
 ) -> ShellStatus {
@@ -2562,6 +2614,7 @@ impl NativeShellApp {
             floppy_maker: FloppyMaker::default(),
             floppy_maker_open: false,
             new_disk: None,
+            disk_move: None,
             disk_capacity: None,
             #[cfg(not(target_arch = "wasm32"))]
             file_rename: None,
@@ -4931,6 +4984,14 @@ impl NativeShellApp {
     /// otherwise a choice between a new disk and a file when the VM has no
     /// disk, or the disk it has. Returns whether the VM's settings changed.
     fn draw_hard_disk(&mut self, ui: &mut egui::Ui) -> bool {
+        if self
+            .disk_move
+            .as_ref()
+            .is_some_and(|job| job.vm == self.shown_vm())
+        {
+            ui.label("Moving disk…");
+            return false;
+        }
         if self.new_disk.is_some() {
             self.draw_new_disk_sheet(ui);
             return false;
@@ -5012,6 +5073,16 @@ impl NativeShellApp {
                         if ui.button("Change").clicked() {
                             changed |= self.browse(BrowseTarget::HardDisk);
                         }
+                        let move_blocked = self.disk_move_blocker();
+                        let mut move_button =
+                            ui.add_enabled(move_blocked.is_none(), egui::Button::new("Move Disk…"));
+                        if let Some(reason) = move_blocked {
+                            move_button = move_button.on_disabled_hover_text(reason);
+                        }
+                        if move_button.clicked() {
+                            self.browse(BrowseTarget::MoveDisk);
+                            ui.ctx().request_repaint();
+                        }
                         if ui.button("Detach").clicked() {
                             self.settings.detach_hard_disk();
                             changed = true;
@@ -5037,6 +5108,221 @@ impl NativeShellApp {
             self.open_new_disk_sheet();
         }
         changed
+    }
+
+    fn disk_move_blocker(&self) -> Option<&'static str> {
+        if self.disk_move.is_some() {
+            return Some("Wait for the current disk move to finish.");
+        }
+        let vm = self.shown_vm();
+        if self.sessions.is_live(&vm) {
+            return Some("Power off the VM before moving its disk.");
+        }
+        if !matches!(vm, VmOrigin::Library(_)) {
+            return Some("Keep this VM in the library before moving its disk.");
+        }
+        None
+    }
+
+    fn start_disk_move(&mut self, destination: PathBuf) {
+        if let Some(reason) = self.disk_move_blocker() {
+            self.notify(ShellNotice::warning(reason));
+            return;
+        }
+        if let Err(message) = self.apply_pending_settings() {
+            self.notify(ShellNotice::error(message));
+            return;
+        }
+        let Some((source, selection)) = move_disk_spec(&self.config) else {
+            return;
+        };
+        let source = source.to_owned();
+        let vm = self.shown_vm();
+        let source_identity = disk_identity(&source);
+        if source_identity == disk_identity(&destination) {
+            self.notify(ShellNotice::warning(
+                "Choose a different location for the disk.",
+            ));
+            return;
+        }
+        let by = HeldBy {
+            name: self.vm_name(&vm).to_owned(),
+        };
+        let source_hold = match self.take_disk(&source, by.clone()) {
+            Ok(hold) => hold,
+            Err(holder) => {
+                self.notify(ShellNotice::warning(disk_in_use(&source, &holder)));
+                return;
+            }
+        };
+        let destination_hold = match self.take_disk(&destination, by) {
+            Ok(hold) => hold,
+            Err(holder) => {
+                self.notify(ShellNotice::warning(disk_in_use(&destination, &holder)));
+                return;
+            }
+        };
+        let (send, result) = mpsc::channel();
+        let other_disks: Vec<_> = self
+            .profiles
+            .iter()
+            .filter(|profile| profile.origin != vm)
+            .filter_map(|profile| {
+                let (path, selection) = move_disk_spec(&profile.config)?;
+                Some((path.to_owned(), selection, profile.name.clone()))
+            })
+            .collect();
+        let worker = std::thread::Builder::new()
+            .name("move-disk".to_owned())
+            .spawn(move || {
+                let result = if let Some((_, _, vm)) =
+                    other_disks.into_iter().find(|(path, selection, _)| {
+                        files::disk_uses_file(path, *selection, &source).is_ok_and(|uses| uses)
+                    }) {
+                    Err(PrepareDiskMoveError::UsedByVm { vm })
+                } else {
+                    files::stage_disk_move(&source, &destination, selection)
+                        .map_err(PrepareDiskMoveError::from)
+                };
+                if let Err(mpsc::SendError(Ok(staged))) = send.send(result) {
+                    let _ = staged.cancel();
+                }
+            });
+        if let Err(error) = worker {
+            self.notify(ShellNotice::error(format!(
+                "Could not start the disk move. {error}"
+            )));
+            return;
+        }
+        self.disk_move = Some(DiskMoveJob {
+            vm,
+            original_config: self.config.clone(),
+            result,
+            _source_hold: source_hold,
+            _destination_hold: destination_hold,
+        });
+    }
+
+    fn poll_disk_move(&mut self, ctx: &egui::Context) {
+        let Some(job) = &self.disk_move else { return };
+        let result = match job.result.try_recv() {
+            Ok(result) => result,
+            Err(mpsc::TryRecvError::Empty) => {
+                ctx.request_repaint_after(std::time::Duration::from_millis(100));
+                return;
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.disk_move = None;
+                self.notify(ShellNotice::error(
+                    "The disk move stopped before the VM was updated.",
+                ));
+                return;
+            }
+        };
+        let job = self.disk_move.take().expect("ready disk move");
+        match result {
+            Ok(staged) => self.save_moved_disk(&job, staged),
+            Err(error) => self.notify(ShellNotice::error(disk_move_error(&error))),
+        }
+    }
+
+    fn save_moved_disk(&mut self, job: &DiskMoveJob, staged: StagedDiskMove) {
+        let index = self
+            .profiles
+            .iter()
+            .position(|profile| profile.origin == job.vm && profile.config == job.original_config);
+        let (Some(index), VmOrigin::Library(stem)) = (index, &job.vm) else {
+            self.cancel_moved_disk(
+                staged,
+                "The VM changed before the move finished.".to_owned(),
+            );
+            return;
+        };
+        if let Err(error) = staged.verify_destination() {
+            self.cancel_moved_disk(staged, disk_move_error(&error));
+            return;
+        }
+        let mut config = job.original_config.clone();
+        let destination = staged.destination().to_owned();
+        let format = match staged.format() {
+            DiskFormat::Qcow2 => crate::config::DiskFormatName::Qcow2,
+            DiskFormat::Raw => crate::config::DiskFormatName::Raw,
+        };
+        let source = match &mut config.machine {
+            crate::config::MachineConfig::Pc(pc) => {
+                let disk = pc.disk.as_mut().expect("moving attached PC disk");
+                disk.path.clone_from(&destination);
+                disk.source.format = Some(format);
+                disk.creation = None;
+                disk.source.clone()
+            }
+            crate::config::MachineConfig::ArmVirt(virt) => {
+                let disk = virt.disk.as_mut().expect("moving attached Arm disk");
+                disk.path.clone_from(&destination);
+                disk.source.format = Some(format);
+                disk.source.clone()
+            }
+        };
+        let profile = &mut self.profiles[index];
+        if let Err(error) = self.library.save(stem, &profile.name, &config) {
+            self.cancel_moved_disk(staged, format!("Could not save the new disk path. {error}"));
+            return;
+        }
+
+        let attachment = AttachedDiskSource {
+            path: destination.clone(),
+            source,
+        };
+        match &config.machine {
+            crate::config::MachineConfig::Pc(_) => {
+                profile.settings.disk_path = destination.display().to_string();
+                profile.settings.original_disk = Some(attachment);
+                profile.settings.disk_creation = None;
+            }
+            crate::config::MachineConfig::ArmVirt(_) => {
+                profile.settings.virt.disk_path = destination.display().to_string();
+                profile.settings.virt.original_disk = Some(attachment);
+            }
+        }
+        profile.file = Some(VmFileContents::of(&profile.name, &config));
+        profile.save_state = SaveState::Saved;
+        profile.config = config;
+        self.refresh_library_entry(index);
+        if index == self.chrome.selected_vm() {
+            let profile = &self.profiles[index];
+            self.config.clone_from(&profile.config);
+            self.settings.clone_from(&profile.settings);
+            self.vm_info = profile.vm_info();
+        }
+        self.disk_capacity = None;
+
+        // The old name remains until the new configuration's directory entry
+        // is durable. If syncing fails, both names remain usable.
+        #[cfg(unix)]
+        if let Err(error) = std::fs::File::open(self.library.dir()).and_then(|dir| dir.sync_all()) {
+            self.notify(ShellNotice::warning(format!(
+                "The VM uses the new path. The original disk was kept because the VM library could not be synced. {error}"
+            )));
+            return;
+        }
+        match staged.finish() {
+            Ok(()) => self.notify(ShellNotice::info(format!(
+                "Moved disk to {}.",
+                destination.display()
+            ))),
+            Err(error) => self.notify(ShellNotice::warning(format!(
+                "The VM configuration was saved with the new path. {}",
+                disk_move_error(&error)
+            ))),
+        }
+    }
+
+    fn cancel_moved_disk(&mut self, staged: StagedDiskMove, message: String) {
+        let message = match staged.cancel() {
+            Ok(()) => message,
+            Err(error) => format!("{message} {}", disk_move_error(&error)),
+        };
+        self.notify(ShellNotice::error(message));
     }
 
     fn draw_disk_format(&mut self, ui: &mut egui::Ui, path: &Path) -> bool {
@@ -6502,6 +6788,19 @@ impl NativeShellApp {
                     .map_or_else(|| "disk.img".to_owned(), |draft| draft.name.clone());
                 save_native_file(&name)
             }
+            BrowseTarget::MoveDisk => {
+                let Some(disk) = self.config.hard_disk() else {
+                    return false;
+                };
+                let mut dialog = rfd::FileDialog::new().set_title("Move Disk");
+                if let Some(parent) = disk.path.parent() {
+                    dialog = dialog.set_directory(parent);
+                }
+                if let Some(name) = disk.path.file_name() {
+                    dialog = dialog.set_file_name(name.to_string_lossy());
+                }
+                dialog.save_file()
+            }
             BrowseTarget::NewFloppy => save_native_file(FLOPPY_FILE_NAME),
             BrowseTarget::RamDump => save_native_file(RAM_DUMP_FILE_NAME),
             BrowseTarget::HardDisk
@@ -6538,6 +6837,10 @@ impl NativeShellApp {
                 let mut settings = self.settings.clone();
                 settings.choose_hard_disk(&path);
                 self.set_disk_settings(settings)
+            }
+            BrowseTarget::MoveDisk => {
+                self.start_disk_move(path);
+                false
             }
             BrowseTarget::Cdrom => {
                 self.settings.cdrom_path = text;
@@ -6630,6 +6933,10 @@ impl NativeShellApp {
         let target = self.browse_request.take()?;
         let (current, save_name) = match target {
             BrowseTarget::HardDisk => (PathBuf::from(self.settings.hard_disk_path().trim()), None),
+            BrowseTarget::MoveDisk => (
+                PathBuf::from(self.settings.hard_disk_path().trim()),
+                Some("disk.qcow2"),
+            ),
             BrowseTarget::Cdrom => (PathBuf::from(self.settings.cdrom_path.trim()), None),
             BrowseTarget::Bios => (PathBuf::from(self.settings.bios_path.trim()), None),
             BrowseTarget::VgaBios => (PathBuf::from(self.settings.vga_bios_path.trim()), None),
@@ -6690,6 +6997,7 @@ impl NativeShellApp {
     /// alone under its corner menu. A runtime error is taken first, so the
     /// frame that raises it already shows it.
     fn draw_shell(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        self.poll_disk_move(ui.ctx());
         self.take_runtime_error_notice();
         self.take_dump_notices();
         #[cfg(target_os = "android")]
@@ -12806,6 +13114,87 @@ mod tests {
 
         drop(writer);
         remove_test_file(&disk);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn move_disk_updates_the_library_and_refuses_a_running_vm() {
+        let (mut app, _command_rx, scratch) = library_app();
+        let source = scratch.dir.join("original.qcow2");
+        let destination = scratch.dir.join("moved.img");
+        let capacity = rusty_box_bximage::disk::GuestCapacity::from_bytes(8 * 1024 * 1024).unwrap();
+        files::create(
+            &source,
+            rusty_box_bximage::qcow2::write::CreateOptions::new(capacity),
+        )
+        .unwrap();
+        assert!(app.set_browsed_path(BrowseTarget::HardDisk, source.clone()));
+        app.apply_pending_settings().unwrap();
+        app.flush_unsaved();
+
+        app.shown_display().lock().unwrap().emu_running = true;
+        app.start_disk_move(destination.clone());
+        assert!(app.disk_move.is_none());
+        assert!(source.exists());
+        assert!(!destination.exists());
+        app.shown_display().lock().unwrap().emu_running = false;
+        app.begin_frame();
+
+        app.start_disk_move(destination.clone());
+        wait_for_disk_move(&mut app);
+        assert!(!source.exists());
+        assert!(destination.exists());
+        assert_eq!(app.config.hard_disk().unwrap().path, destination);
+        assert_eq!(
+            app.settings.disk_source(&destination).format,
+            Some(crate::config::DiskFormatName::Qcow2)
+        );
+        let file = fs::read_to_string(scratch.dir.join("alpine.toml")).unwrap();
+        assert!(file.contains("moved.img"));
+        assert!(!file.contains("original.qcow2"));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn move_disk_rolls_back_the_new_name_when_saving_fails() {
+        let (mut app, _command_rx, scratch) = library_app();
+        let source = scratch.dir.join("original.img");
+        let destination = scratch.dir.join("moved.img");
+        write_test_disk(&source);
+        assert!(app.set_browsed_path(BrowseTarget::HardDisk, source.clone()));
+        app.apply_pending_settings().unwrap();
+        app.flush_unsaved();
+        let vm_file = scratch.dir.join("alpine.toml");
+        fs::remove_file(&vm_file).unwrap();
+        fs::create_dir(&vm_file).unwrap();
+
+        app.start_disk_move(destination.clone());
+        wait_for_disk_move(&mut app);
+        assert!(source.exists());
+        assert!(!destination.exists());
+        assert_eq!(app.config.hard_disk().unwrap().path, source);
+        assert!(matches!(
+            app.shell_notice,
+            Some(ShellNotice {
+                kind: ShellNoticeKind::Error,
+                ..
+            })
+        ));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn wait_for_disk_move(app: &mut NativeShellApp) {
+        assert!(app.disk_move.is_some(), "disk move did not start");
+        let context = egui::Context::default();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while app.disk_move.is_some() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "disk move did not finish"
+            );
+            app.poll_disk_move(&context);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
     }
 
     #[cfg(not(target_arch = "wasm32"))]
