@@ -31,6 +31,7 @@ use crate::android_support::{
 use crate::app::{
     BrowseRequest, BrowseTarget, HostWindow, NativeEmulatorCommand, NativeShellApp, THIS_PLATFORM,
 };
+use crate::error::MediaKind;
 use crate::library::VmLibrary;
 use crate::sessions::AliveEffect;
 use crate::{RunError, RunSummary};
@@ -288,9 +289,9 @@ struct PhoneLibrary {
 fn phone_library(storage: &Path) -> Result<PhoneLibrary, RunError> {
     let library = VmLibrary::open(storage.join("vms"))?;
     let carried = storage.join("carried");
-    let bios = stage("BIOS", &carried, "BIOS-bochs-latest", BIOS_DATA)?;
+    let bios = stage(MediaKind::Bios, &carried, "BIOS-bochs-latest", BIOS_DATA)?;
     let vga_bios = stage(
-        "VGA BIOS",
+        MediaKind::VgaBios,
         &carried,
         "VGABIOS-lgpl-latest.bin",
         VGA_BIOS_DATA,
@@ -309,7 +310,7 @@ fn phone_library(storage: &Path) -> Result<PhoneLibrary, RunError> {
     Ok(PhoneLibrary { library, notice })
 }
 
-fn stage(kind: &'static str, dir: &Path, name: &str, bytes: &[u8]) -> Result<PathBuf, RunError> {
+fn stage(kind: MediaKind, dir: &Path, name: &str, bytes: &[u8]) -> Result<PathBuf, RunError> {
     stage_file(dir, name, bytes).map_err(|source| RunError::StageFile {
         kind,
         path: dir.join(name),
