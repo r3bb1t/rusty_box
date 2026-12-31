@@ -1177,6 +1177,8 @@ impl<T: crate::cpu::instrumentation::Instrumentation> BxCpuC<T> {
         if self.lapic.intr_pending {
             self.signal_event(Self::BX_EVENT_PENDING_LAPIC_INTR);
             self.lapic.intr_pending = false;
+        } else if self.lapic.uses_qemu_profile() && !self.lapic.intr {
+            self.clear_event(Self::BX_EVENT_PENDING_LAPIC_INTR);
         }
         if self.lapic.has_scheduler_work() {
             self.request_scheduler_boundary();

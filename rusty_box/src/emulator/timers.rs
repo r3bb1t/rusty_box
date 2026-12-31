@@ -308,11 +308,13 @@ impl<'a, T: Instrumentation, E: SliceEngine<T>> Emulator<T, E> {
             )?;
         }
         let current_ticks = self.pc_system.time_ticks();
-        self.devices.request_timer_after_usec(
-            DeviceTimerOwner::Pit,
-            current_ticks,
-            self.device_manager.pit.next_event_usec(),
-        );
+        if !self.device_manager.pit.uses_qemu_timing() {
+            self.devices.request_timer_after_usec(
+                DeviceTimerOwner::Pit,
+                current_ticks,
+                self.device_manager.pit.next_event_usec(),
+            );
+        }
         self.devices
             .apply_cmos_timer_sync(current_ticks, self.device_manager.cmos.timer_sync());
         self.drain_device_timer_requests();
@@ -380,6 +382,8 @@ impl<'a, T: Instrumentation, E: SliceEngine<T>> Emulator<T, E> {
                 .overflow_delay_usec(self.pc_system.clock_at(current_ticks)),
         );
         self.drain_device_timer_requests();
+        #[cfg(feature = "qemu-state")]
+        self.with_pit_ctx(current_ticks, |pit, ctx| pit.reset_qemu_timing(ctx));
         // Bochs hpet.cc reset() queued comparator deactivations and the
         // PIT/RTC pin re-enables — apply them to the fresh machine.
         self.drain_hpet_pending();
@@ -689,6 +693,21 @@ impl<'a, T: Instrumentation, E: SliceEngine<T>> Emulator<T, E> {
 
     /// Service one expiry of the PIT's event timer through the device API.
     fn fire_pit_timer(&mut self, current_ticks: u64) {
+        self.with_pit_ctx(current_ticks, |pit, ctx| {
+            rusty_box_devices::api::TimedDevice::timer_fired(
+                pit,
+                crate::iodev::pit::BxPitC::EVENT_TIMER_LOCAL,
+                1,
+                ctx,
+            )
+        });
+    }
+
+    fn with_pit_ctx(
+        &mut self,
+        current_ticks: u64,
+        apply: impl FnOnce(&mut crate::iodev::pit::BxPitC, &mut rusty_box_devices::api::DeviceCtx<'_>),
+    ) {
         let mut handles = crate::iodev::wiring::TimerHandles::default();
         handles.set(
             crate::iodev::pit::BxPitC::EVENT_TIMER_LOCAL,
@@ -704,14 +723,7 @@ impl<'a, T: Instrumentation, E: SliceEngine<T>> Emulator<T, E> {
             &mut self.pc_system,
             handles,
             current_ticks,
-            |ctx| {
-                rusty_box_devices::api::TimedDevice::timer_fired(
-                    pit,
-                    crate::iodev::pit::BxPitC::EVENT_TIMER_LOCAL,
-                    1,
-                    ctx,
-                )
-            },
+            |ctx| apply(pit, ctx),
         );
     }
 
@@ -770,7 +782,19 @@ impl<'a, T: Instrumentation, E: SliceEngine<T>> Emulator<T, E> {
         }
         let pending = self.device_manager.hpet.take_pending();
         if let Some(enabled) = pending.pit_irq_gate {
-            self.device_manager.pit.enable_irq(enabled);
+            self.with_pit_ctx(self.pc_system.time_ticks(), |pit, ctx| {
+                let qemu_timing = pit.uses_qemu_timing();
+                if qemu_timing && enabled {
+                    ctx.irq.set_level(rusty_box_devices::api::IrqLine(0), false);
+                }
+                pit.set_irq_gate(enabled, ctx);
+                if qemu_timing && !enabled {
+                    // Clearing the shared wires lets the next HPET edge reach
+                    // both interrupt controllers.
+                    ctx.irq.set_level(rusty_box_devices::api::IrqLine(0), false);
+                    ctx.irq.set_level(rusty_box_devices::api::IrqLine(8), false);
+                }
+            });
         }
         if let Some(enabled) = pending.cmos_irq_gate {
             self.device_manager.cmos.enable_irq(enabled);

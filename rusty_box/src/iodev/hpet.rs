@@ -14,6 +14,8 @@
 //! emulator drains the queue at the scheduler boundary the access requests.
 //! Fired timers are serviced in emulator context and drain immediately, so
 //! all guest-visible times and IRQ edges match Bochs exactly.
+//! An activated QEMU checkpoint uses QEMU timing for 64-bit one-shot
+//! comparators.
 
 use rusty_box_core::time::{ClockHz, VmClock, VmInstant};
 
@@ -151,6 +153,8 @@ impl HpetPending {
 /// Bochs `bx_hpet_c`.
 #[derive(Debug)]
 pub struct BxHpetC {
+    #[cfg(feature = "qemu-state")]
+    schedule: HpetSchedule,
     pub(crate) capability: u64,
     pub(crate) config: u64,
     pub(crate) isr: u64,
@@ -170,6 +174,13 @@ pub struct BxHpetC {
     pending: HpetPending,
 }
 
+#[cfg(feature = "qemu-state")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HpetSchedule {
+    Native,
+    Qemu11_2,
+}
+
 impl Default for BxHpetC {
     fn default() -> Self {
         Self::new()
@@ -183,6 +194,8 @@ impl BxHpetC {
         let mut capability: u64 = 0x8086_A001 | (((HPET_NUM_TIMERS as u64) - 1) << 8);
         capability |= (HPET_CLK_PERIOD * FS_PER_NS) << 32;
         Self {
+            #[cfg(feature = "qemu-state")]
+            schedule: HpetSchedule::Native,
             capability,
             config: 0,
             isr: 0,
@@ -323,6 +336,26 @@ impl BxHpetC {
         timer.config & HPET_TN_ENABLE != 0
     }
 
+    pub(crate) const fn qemu_mode(&self) -> bool {
+        #[cfg(feature = "qemu-state")]
+        {
+            matches!(self.schedule, HpetSchedule::Qemu11_2)
+        }
+        #[cfg(not(feature = "qemu-state"))]
+        {
+            false
+        }
+    }
+
+    #[cfg(feature = "qemu-state")]
+    pub(crate) fn use_qemu_11_2_scheduling(&mut self) {
+        self.schedule = HpetSchedule::Qemu11_2;
+    }
+
+    fn qemu_oneshot_64(&self, timer: &HpetTimer) -> bool {
+        self.qemu_mode() && timer.config & (HPET_TN_PERIODIC | HPET_TN_32BIT) == 0
+    }
+
     pub(crate) fn routes_irq(&self, line: u8) -> bool {
         self.timers.iter().enumerate().any(|(index, timer)| {
             (index > 1 || !self.in_legacy_mode())
@@ -376,8 +409,9 @@ impl BxHpetC {
                 } else if timer.config & HPET_TN_TYPE_LEVEL != 0 {
                     self.push_irq(route, true);
                 } else {
-                    self.push_irq(route, false);
-                    self.push_irq(route, true);
+                    let first_level = self.qemu_oneshot_64(&timer);
+                    self.push_irq(route, first_level);
+                    self.push_irq(route, !first_level);
                 }
             }
         }
@@ -388,6 +422,18 @@ impl BxHpetC {
     fn hpet_set_timer(&mut self, index: usize) {
         let cur_tick = self.hpet_get_ticks();
         let timer = self.timers[index];
+        #[cfg(feature = "qemu-state")]
+        if self.qemu_oneshot_64(&timer) {
+            // QEMU arms the signed absolute nanosecond time, clamped to 0.
+            let compare_ns = Self::ticks_to_ns(timer.cmp.wrapping_sub(self.hpet_reference_value))
+                .wrapping_add(self.hpet_reference_time) as i64;
+            let deadline = (u128::from(compare_ns.max(0) as u64)
+                * u128::from(self.clock.rate().get()))
+            .div_ceil(1_000_000_000);
+            let deadline = u64::try_from(deadline).unwrap_or(u64::MAX);
+            self.pending.timer_ops[index] = Some(HpetTimerOp::ArmAtTicks(deadline));
+            return;
+        }
         let mut diff = Self::calculate_diff(&timer, cur_tick);
         if diff == 0 {
             diff = if timer.config & HPET_TN_32BIT != 0 {
@@ -421,6 +467,12 @@ impl BxHpetC {
         let cur_time = self.time_nsec();
         let cur_tick = self.hpet_get_ticks();
         let timer = self.timers[index];
+        #[cfg(feature = "qemu-state")]
+        if self.qemu_oneshot_64(&timer) {
+            // QEMU applies the IRQ once, including for a deadline already due.
+            self.update_irq(index, true);
+            return;
+        }
 
         if Self::timer_is_periodic(&timer) {
             if timer.config & HPET_TN_32BIT != 0 {
@@ -921,6 +973,40 @@ mod tests {
         // Bochs hpet.cc: 3 timers, rev 1, 10 ns (100 MHz) period.
         assert_eq!((hpet.capability >> 8) & 0x1F, (HPET_NUM_TIMERS as u64) - 1);
         assert_eq!(hpet.capability >> 32, HPET_CLK_PERIOD * FS_PER_NS);
+    }
+
+    #[cfg(feature = "qemu-state")]
+    #[test]
+    fn qemu_past_64bit_comparator_fires_once_after_enable() {
+        for (trigger, expected_isr, expected_irq) in [
+            (0, 0, &[(4, true), (4, false)][..]),
+            (HPET_TN_TYPE_LEVEL, 1, &[(4, true)][..]),
+        ] {
+            let mut hpet = BxHpetC::new();
+            hpet.use_qemu_11_2_scheduling();
+            hpet.hpet_counter = 2;
+            hpet.timers[0].config = trigger | HPET_TN_ENABLE | (4 << HPET_TN_INT_ROUTE_SHIFT);
+            hpet.timers[0].cmp = 1;
+            hpet.set_now(clock_at(1_000));
+
+            hpet.write_aligned(
+                HPET_BASE + u64::from(HPET_CFG),
+                HPET_CFG_ENABLE as u32,
+                false,
+            );
+            let pending = hpet.take_pending();
+            assert_eq!(pending.timer_ops[0], Some(HpetTimerOp::ArmAtTicks(990)));
+            assert_eq!(pending.irq_op_count, 0);
+            assert_eq!(hpet.isr, 0);
+
+            // The PC timer queue delivers a past absolute deadline on the next tick.
+            hpet.set_now(clock_at(1_001));
+            hpet.timer_fired(0);
+            let pending = hpet.take_pending();
+            assert_eq!(pending.timer_ops[0], None);
+            assert_eq!(&pending.irq_ops[..pending.irq_op_count], expected_irq);
+            assert_eq!(hpet.isr, expected_isr);
+        }
     }
 
     #[test]

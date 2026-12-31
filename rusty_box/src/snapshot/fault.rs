@@ -1068,12 +1068,16 @@ impl core::error::Error for FwCfgSnapshotFault {}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HpetSnapshotFault {
+    QemuProfile,
     UnsupportedHPETSectionVersion,
 }
 
 impl core::fmt::Display for HpetSnapshotFault {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
+            Self::QemuProfile => {
+                f.write_str("native snapshot format does not encode QEMU HPET mode")
+            }
             Self::UnsupportedHPETSectionVersion => {
                 f.write_str("unsupported HPET snapshot section version")
             }
@@ -1302,6 +1306,7 @@ impl core::error::Error for KeyboardSnapshotFault {}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LapicSnapshotFault {
+    QemuProfile,
     FIFOShapeInvalid,
     IPICountOverflows,
     CPUControlFIFOHole,
@@ -1344,6 +1349,9 @@ pub enum LapicSnapshotFault {
 impl core::fmt::Display for LapicSnapshotFault {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
+            Self::QemuProfile => {
+                f.write_str("the native LAPIC snapshot does not encode the QEMU profile")
+            }
             Self::FIFOShapeInvalid => f.write_str("LAPIC FIFO shape is invalid"),
             Self::IPICountOverflows => f.write_str("LAPIC IPI count overflows"),
             Self::CPUControlFIFOHole => f.write_str("LAPIC CPU-control FIFO has a hole"),
@@ -1835,6 +1843,7 @@ impl core::error::Error for PicSnapshotFault {}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PitSnapshotFault {
+    QemuProfile,
     CounterCountExceedsImplementationBound,
     CounterCountDoesNotFitU64,
     UnsupportedPITSectionVersion,
@@ -1853,6 +1862,9 @@ pub enum PitSnapshotFault {
 impl core::fmt::Display for PitSnapshotFault {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
+            Self::QemuProfile => {
+                f.write_str("native snapshot format does not encode QEMU PIT timing")
+            }
             Self::CounterCountExceedsImplementationBound => {
                 f.write_str("PIT counter count exceeds implementation bound")
             }

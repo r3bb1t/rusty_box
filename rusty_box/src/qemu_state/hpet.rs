@@ -176,6 +176,7 @@ pub enum HpetRestoreFault {
 impl<T: Instrumentation> Emulator<T> {
     /// Install a stopped HPET's counter and comparator registers without
     /// generating an interrupt or changing the PIT/RTC routing.
+    /// Once enabled, its 64-bit one-shot comparators follow QEMU 11.2 timing.
     pub fn restore_qemu_hpet_quiescent(
         &mut self,
         saved: &HpetState,
@@ -214,6 +215,7 @@ impl<T: Instrumentation> Emulator<T> {
             target.period = source.period.ticks();
             target.last_checked = 0;
         }
+        hpet.use_qemu_11_2_scheduling();
         Ok(())
     }
 }

@@ -957,6 +957,21 @@ impl<T: crate::cpu::instrumentation::Instrumentation, E: SliceEngine<T>> Emulato
                 IoApicSnapshotFault::QemuProfile,
             )));
         }
+        if self.device_manager.hpet.qemu_mode() {
+            return Err(SnapError::Rejected(PcSnapshotFault::Hpet(
+                HpetSnapshotFault::QemuProfile,
+            )));
+        }
+        if self.device_manager.pit.uses_qemu_timing() {
+            return Err(SnapError::Rejected(PcSnapshotFault::Pit(
+                PitSnapshotFault::QemuProfile,
+            )));
+        }
+        if (0..self.cpu_count()).any(|index| self.cpu_ref(index).lapic.uses_qemu_profile()) {
+            return Err(SnapError::Rejected(PcSnapshotFault::Lapic(
+                LapicSnapshotFault::QemuProfile,
+            )));
+        }
         if !self.cpu().mmio.is_empty() {
             return Err(SnapError::Rejected(PcSnapshotFault::HostMappingsPresent));
         }

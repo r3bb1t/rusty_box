@@ -31,6 +31,7 @@ on:
       - 'rusty_box/src/snapshot/**'
       - 'rusty_box/tests/qcow2_boot.rs'
       - 'rusty_box/tests/qemu_pc_processor.rs'
+      - 'rusty_box/tests/qemu_pc_local_apic.rs'
       - 'rusty_box/tests/checkpoint_runtime.rs'
       - 'rusty_box_aarch64/Cargo.toml'
       - 'rusty_box_aarch64/src/disk.rs'
@@ -97,7 +98,7 @@ jobs:
 
       - name: Decode and continue machine state captured from QEMU
         run: |
-          cargo test --locked --release -p rusty_box --features qemu-interop,qemu-state --test qemu_pc_processor
+          cargo test --locked --release -p rusty_box --features qemu-interop,qemu-state --test qemu_pc_processor --test qemu_pc_local_apic
           cargo test --locked --release -p rusty_box_aarch64 --features qemu-interop,qemu-state --test qemu_arm_state
 
       - name: Resume Rusty Box checkpoints with verified disk generations

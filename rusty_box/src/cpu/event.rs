@@ -715,8 +715,8 @@ impl<T: crate::cpu::instrumentation::Instrumentation> ExecCtx<'_, T> {
         }
     }
 
-    /// One interrupt-acknowledge moment: LAPIC first, then the 8259, in the
-    /// priority order Bochs event.cc HandleExtInterrupt takes them.
+    /// One interrupt-acknowledge moment. Bochs checks the LAPIC first.
+    /// QEMU's apic_get_interrupt gives the admitted 8259 pin precedence.
     ///
     /// The machine's single INTA chain (R5): the interpreter delivers what
     /// this returns into the guest's IDT, and an execution engine injects it
@@ -724,8 +724,10 @@ impl<T: crate::cpu::instrumentation::Instrumentation> ExecCtx<'_, T> {
     /// the fabric's counted acknowledge and the spurious-vector handling can
     /// never drift between them.
     pub(crate) fn acknowledge_external_interrupt(&mut self) -> AcknowledgedInterrupt {
-        // Check LAPIC first (higher priority than PIC in APIC mode)
-        if self.lapic.intr {
+        let pic_has_priority = self.lapic.uses_qemu_profile()
+            && self.lapic.lint0_admits_ext_int()
+            && self.legacy_intr_asserted();
+        if self.lapic.intr && !pic_has_priority {
             // Clear event before acknowledge — acknowledge_int() calls
             // service_local_apic() which may re-signal if more IRQs pending.
             self.clear_event(BxCpuC::<T>::BX_EVENT_PENDING_LAPIC_INTR);
@@ -745,7 +747,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> ExecCtx<'_, T> {
             return AcknowledgedInterrupt::Lapic(vector);
         }
 
-        // Then the 8259, through LINT0 — only if the LAPIC didn't answer.
+        // The 8259 answers through the LINT0 gate.
         //
         // LVT0 gates the INTA as well as the raise (`set_legacy_intr_level`),
         // because the two are separate hazards and this one is reachable
@@ -1633,6 +1635,105 @@ mod tests {
     const LAPIC_VECTOR_IRR_OFFSET: u32 = 0x220;
     /// Bit 0x41 % 32 = 1 inside that word.
     const LAPIC_VECTOR_REG_BIT: u32 = 1 << 1;
+
+    #[cfg(feature = "qemu-state")]
+    fn qemu_lapic_cpu() -> alloc::boxed::Box<BxCpuC> {
+        use crate::cpu::builder::BxCpuBuilder;
+        use crate::qemu_state::{LocalApicBody, LocalApicState, qemu64_cpu_model};
+
+        let mut cpu = BxCpuBuilder::new_with_model(qemu64_cpu_model())
+            .build()
+            .unwrap();
+        cpu.reset(ResetReason::Hardware);
+        LocalApicState {
+            body: LocalApicBody {
+                base: 0xFEE0_0900,
+                id: 0,
+                arbitration_id: 0,
+                task_priority: 0,
+                spurious_vector: 0xFF,
+                logical_destination: 0,
+                destination_format: 0xF,
+                in_service: [0; 8],
+                trigger_mode: [0; 8],
+                interrupt_request: [0; 8],
+                local_vectors: [1 << 16; 6],
+                error_status: 0,
+                interrupt_command: [0; 2],
+                divide_configuration: 0,
+                count_shift: 0,
+                initial_count: 0,
+                initial_count_load_time: 0,
+                next_time: 0,
+                timer_expiry: -1,
+            },
+            sipi: None,
+        }
+        .restore_into(&mut cpu)
+        .unwrap();
+        cpu
+    }
+
+    #[cfg(feature = "qemu-state")]
+    #[test]
+    fn qemu_apic_retracts_intr_when_priority_or_svr_masks_it() {
+        use crate::cpu::apic::APIC_EDGE_TRIGGERED;
+
+        let mut cpu = qemu_lapic_cpu();
+        let pending = BxCpuC::<()>::BX_EVENT_PENDING_LAPIC_INTR;
+        cpu.lapic.write_aligned(LAPIC_SVR_OFFSET, 0x1FF, 0);
+        cpu.lapic
+            .trigger_irq(LAPIC_VECTOR, APIC_EDGE_TRIGGERED, false);
+        cpu.sync_lapic_events();
+
+        for (register, mask, unmask) in [(0x80, 0x40, 0), (LAPIC_SVR_OFFSET, 0xFF, 0x1FF)] {
+            assert_ne!(cpu.pending_event & pending, 0);
+            cpu.lapic.write_aligned(register, mask, 0);
+            cpu.sync_lapic_events();
+            assert!(!cpu.lapic.intr);
+            assert_eq!(cpu.pending_event & pending, 0);
+            assert_eq!(
+                cpu.lapic.read_aligned(LAPIC_VECTOR_IRR_OFFSET, 0),
+                LAPIC_VECTOR_REG_BIT,
+            );
+            cpu.lapic.write_aligned(register, unmask, 0);
+            cpu.sync_lapic_events();
+            assert!(cpu.lapic.intr);
+            assert_ne!(cpu.pending_event & pending, 0);
+        }
+    }
+
+    #[cfg(feature = "qemu-state")]
+    #[test]
+    fn qemu_extint_beats_lapic_and_disabled_svr_preserves_lint0_writes() {
+        use crate::cpu::apic::APIC_EDGE_TRIGGERED;
+
+        let mut cpu = qemu_lapic_cpu();
+        let mut bus = TestBus::new();
+        cpu.lapic.write_aligned(0x350, 0x700, 0);
+        assert_eq!(cpu.lapic.read_aligned(0x350, 0), 0x700);
+        cpu.lapic.write_aligned(LAPIC_SVR_OFFSET, 0x1FF, 0);
+        cpu.lapic
+            .trigger_irq(LAPIC_VECTOR, APIC_EDGE_TRIGGERED, false);
+        cpu.sync_lapic_events();
+
+        bus.device_manager.irq.pic_mut().master.imr = 0;
+        bus.device_manager.irq.raise(KEYBOARD_LINE);
+        cpu.set_legacy_intr_level(bus.device_manager.irq.int_pin_asserted());
+        cpu.eflags.insert(EFlags::IF_);
+        cpu.handle_interrupt_mask_change();
+        assert_eq!(bus.io().pop_deliverable_vector(&mut cpu), Some(IRQ1_VECTOR));
+        assert_eq!(bus.device_manager.irq.acknowledge_count(), 1);
+        assert_eq!(
+            cpu.lapic.read_aligned(LAPIC_VECTOR_IRR_OFFSET, 0),
+            LAPIC_VECTOR_REG_BIT,
+        );
+        assert_eq!(
+            bus.io().pop_deliverable_vector(&mut cpu),
+            Some(LAPIC_VECTOR)
+        );
+        assert_eq!(bus.device_manager.irq.acknowledge_count(), 1);
+    }
 
     /// With BOTH controllers armed, the LAPIC answers the boundary and the
     /// 8259 is left untouched — Bochs event.cc interrupt_acknowledge

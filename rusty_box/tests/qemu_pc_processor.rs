@@ -16,19 +16,21 @@ use rusty_box::cpu::instrumentation::CpuSetupMode;
 use rusty_box::cpu::memory_session::{MemorySession, SessionStop};
 use rusty_box::cpu::{CpuError, MsrRefusal, ResetReason, X86Reg};
 use rusty_box::emulator::{
-    AtaSlot, DiskGeometry, EmulatorConfig, EncodedChs, InstructionCount, MachineBuilder,
-    MemorySize, RunBudget,
+    AtaSlot, DiskGeometry, Emulator, EmulatorConfig, EncodedChs, InstructionCount, Ips,
+    MachineBuilder, MemorySize, RunBudget,
 };
 use rusty_box::iodev::IoPort;
 use rusty_box::iodev::acpi::{PmControl, PmEnable};
 use rusty_box::memory::flat::FlatMemory;
 use rusty_box::qemu_state::{
     DmaController, HpetState, I2cSelection, IdeBusError, IdeChannel, IdeFault, IdeRecovery,
-    IdeUnit, IoApicState, PcCheckpointSections, PcStateFault, PcStateResult, PicController,
-    PicState, PiixIdeState, PmSubsection, RegisterImageFault, RtcClockInstant, VapicMode,
-    qemu64_cpu_model,
+    IdeUnit, IoApicState, PcCheckpointSections, PcSpeakerState, PcStateFault, PcStateResult,
+    PicController, PicState, PiixIdeState, PitInstant, PitState, PmSubsection, RegisterImageFault,
+    RtcClockInstant, VapicMode, qemu64_cpu_model,
 };
-use rusty_box::snapshot::{AtaSnapshotFault, IoApicSnapshotFault, PcSnapshotFault};
+use rusty_box::snapshot::{
+    AtaSnapshotFault, IoApicSnapshotFault, PcSnapshotFault, PitSnapshotFault,
+};
 use rusty_box_bximage::checkpoint::{ReadCheckpointState, StateLength, StateOffset};
 use rusty_box_bximage::disk::{DiskAccess, GuestCapacity, GuestOffset};
 use rusty_box_bximage::files::{self, FileImage};
@@ -99,7 +101,8 @@ const ATA_READ_NEXT: &[u8] = &[
 ];
 
 const RESUME_READBACK_EXTRA: u8 =
-    (ATA_HOB_READBACK.len() + ATA_READ_NEXT.len() + PM_READBACK.len() - 8) as u8;
+    (ATA_HOB_READBACK.len() + ATA_READ_NEXT.len() + PM_READBACK.len() + PIT_READBACK.len() - 8)
+        as u8;
 
 const NATIVE_ATA_READ: &[u8] = &[
     0xFA, // cli
@@ -138,6 +141,53 @@ const SCI_VECTOR: usize = 0x51;
 const SCI_ROUTE: u32 = 0x0001_8051;
 const HPET_COUNTER: u32 = 0x0045_6789;
 const HPET_COMPARATOR: u32 = 0x0053_0000;
+const PIT_VECTOR: usize = 0x52;
+
+const PIT_START: &[u8] = &[
+    0xB0, 0xB0, 0xE6, 0x43, // channel 2, mode 0, low then high
+    0xB0, 0x34, 0xE6, 0x42, 0xB0, 0x6B, 0xE6, 0x42, // load 0x6b34
+    0xB0, 0x80, 0xE6, 0x43, // latch channel 2 count without reading it
+    0xB0, 0x02, 0xE6, 0x61, 0xE4, 0x61, // speaker data on, gate low, advance refresh bit
+];
+
+const PIT_READBACK: &[u8] = &[
+    0xBF, 0x60, 0x41, // ES:DI = results
+    0xE4, 0x42, 0xAA, 0xE4, 0x42, 0xAA, 0xE4, 0x61, 0xAA, // read saved latch and port 0x61
+];
+
+const NATIVE_PIT_READ: &[u8] = &[
+    0xFA, 0x0F, 0x01, 0x1D, 0x00, 0x41, 0x00, 0x00, // cli; lidt [0x4100]
+    0xBC, 0x00, 0x90, 0x00, 0x00, // mov esp, 0x9000
+    0xC7, 0x05, 0xF0, 0x00, 0xE0, 0xFE, 0xFF, 0x01, 0x00, 0x00, // LAPIC SVR = 0x1ff
+    0xC7, 0x05, 0x50, 0x03, 0xE0, 0xFE, 0x00, 0x00, 0x01, 0x00, // mask LINT0
+    0xC7, 0x05, 0x00, 0x00, 0xC0, 0xFE, 0x14, 0x00, 0x00, 0x00, // IOREGSEL = pin 2 low
+    0xC7, 0x05, 0x10, 0x00, 0xC0, 0xFE, 0x52, 0x00, 0x00, 0x00, // unmask IRQ0 as vector 0x52
+    0xBF, 0x60, 0x41, 0x00, 0x00, // ES:EDI = results
+    0xE4, 0x42, 0xAA, 0xE4, 0x42, 0xAA, 0xE4, 0x61, 0xAA, // read saved latch and speaker
+    0xFB, // sti
+    0x80, 0x3D, 0x00, 0x43, 0x00, 0x00, 0x00, 0x74, 0xF7, // wait for IRQ0 handler
+    0xFA, 0xEB, 0xFE, // cli; spin so halted fast-forward cannot move the clock
+];
+
+const NATIVE_PIT_LEGACY_INPUTS: &[u8] = &[
+    0xBB, 0x00, 0x00, 0xC0, 0xFE, // mov ebx, 0xfec00000
+    0xC7, 0x03, 0x14, 0x00, 0x00, 0x00, // select IOAPIC pin 2
+    0xC7, 0x43, 0x10, 0x52, 0x80, 0x01, 0x00, // mask IRQ0, level-sensitive
+    0xC7, 0x03, 0x20, 0x00, 0x00, 0x00, // select IOAPIC pin 8
+    0xC7, 0x43, 0x10, 0x58, 0x80, 0x01, 0x00, // mask IRQ8, level-sensitive
+    0xB0, 0x30, 0xE6, 0x43, // PIT channel 0, mode 0, low then high
+    0xB0, 0x40, 0xE6, 0x40, 0x30, 0xC0, 0xE6, 0x40, // raise IRQ0 after 64 PIT clocks
+    0xB0, 0x0B, 0xE6, 0x70, 0xE4, 0x71, 0x0C, 0x40, 0xE6, 0x71, // RTC periodic IRQs
+    0xEB, 0xFE, // spin
+];
+
+const NATIVE_PIT_RESET_READ: &[u8] = &[
+    0xB0, 0xE8, 0xE6, 0x43, 0xE4, 0x42, 0xA2, 0x60, 0x41, 0x00, 0x00, // channel 2 status
+    0xB0, 0x80, 0xE6, 0x43, 0xE4, 0x42, 0xA2, 0x61, 0x41, 0x00, 0x00, // latch counter, low
+    0xE4, 0x42, 0xA2, 0x62, 0x41, 0x00, 0x00, // high byte
+    0xE4, 0x61, 0xA2, 0x63, 0x41, 0x00, 0x00, // channel 2 gate
+    0xEB, 0xFE, // spin
+];
 
 // Set up an FS cache that can reach the I/O APIC, then return to real mode.
 // Leave IOREGSEL on the SCI route, masked and level-triggered.
@@ -180,7 +230,8 @@ const NATIVE_IOAPIC_READ: &[u8] = &[
 ];
 
 const QEMU_INITIAL_CODE_SIZE: u64 =
-    (IOAPIC_START.len() + ATA_START.len() + PM_START.len() + PIIX3_START.len()) as u64;
+    (IOAPIC_START.len() + ATA_START.len() + PM_START.len() + PIIX3_START.len() + PIT_START.len())
+        as u64;
 
 const PM_START: &[u8] = &[
     0xBA, 0xF8, 0x0C, 0x66, 0xB8, 0x40, 0x0B, 0x00, 0x80, 0x66, 0xEF, // select PMBA
@@ -348,33 +399,7 @@ fn native_ioapic_resume(saved: &IoApicState, hpet: &HpetState) {
                 ));
                 assert!(native_checkpoint.is_empty());
 
-                let code = BxPhyAddress::new(0x3000);
-                let isr = BxPhyAddress::new(0x3600);
-                let idt = BxPhyAddress::new(0x5000);
-                let selector = (machine.reg_read(X86Reg::Cs) as u16).to_le_bytes();
-                let offset = (isr.get() as u32).to_le_bytes();
-                let gate = [
-                    offset[0],
-                    offset[1],
-                    selector[0],
-                    selector[1],
-                    0,
-                    0x8E,
-                    offset[2],
-                    offset[3],
-                ];
-                machine
-                    .mem_write(idt + (SCI_VECTOR * 8) as u64, &gate)
-                    .unwrap();
-                machine
-                    .mem_write(BxPhyAddress::new(0x4100), &[0xFF, 0x07, 0x00, 0x50, 0, 0])
-                    .unwrap();
-                machine
-                    .mem_write(isr, &[0xFE, 0x05, 0x00, 0x43, 0, 0, 0xCF])
-                    .unwrap(); // inc byte [0x4300]; iretd
-                machine.mem_write(code, NATIVE_IOAPIC_READ).unwrap();
-                machine.reg_write(X86Reg::Rflags, 2);
-                machine.reg_write(X86Reg::Rip, code.get());
+                prepare_interrupt_probe(&mut machine, SCI_VECTOR, NATIVE_IOAPIC_READ);
                 for _ in 0..8 {
                     let outcome = machine
                         .step(RunBudget::Instructions(InstructionCount::new(20_000)))
@@ -406,6 +431,137 @@ fn native_ioapic_resume(saved: &IoApicState, hpet: &HpetState) {
                 let after = machine.capture_qemu_ioapic().unwrap();
                 assert_eq!(after.pending(SCI_PIN), Some(true));
                 assert!(!after.route(SCI_PIN).unwrap().remote_irr());
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    });
+}
+
+fn prepare_interrupt_probe(machine: &mut Emulator, vector: usize, code: &[u8]) {
+    let start = BxPhyAddress::new(0x3000);
+    let isr = BxPhyAddress::new(0x3600);
+    let idt = BxPhyAddress::new(0x5000);
+    let selector = (machine.reg_read(X86Reg::Cs) as u16).to_le_bytes();
+    let offset = (isr.get() as u32).to_le_bytes();
+    let gate = [
+        offset[0],
+        offset[1],
+        selector[0],
+        selector[1],
+        0,
+        0x8E,
+        offset[2],
+        offset[3],
+    ];
+    machine.mem_write(idt + (vector * 8) as u64, &gate).unwrap();
+    machine
+        .mem_write(BxPhyAddress::new(0x4100), &[0xFF, 0x07, 0x00, 0x50, 0, 0])
+        .unwrap();
+    machine
+        .mem_write(isr, &[0xFE, 0x05, 0x00, 0x43, 0, 0, 0xCF])
+        .unwrap(); // inc byte [0x4300]; iretd
+    machine.mem_write(start, code).unwrap();
+    machine.reg_write(X86Reg::Rflags, 2);
+    machine.reg_write(X86Reg::Rip, start.get());
+}
+
+fn run_timer_probe(machine: &mut Emulator, code: &[u8], instructions: u64) {
+    let start = BxPhyAddress::new(0x3000);
+    machine.mem_write(start, code).unwrap();
+    machine.reg_write(X86Reg::Rip, start.get());
+    let outcome = machine
+        .step(RunBudget::Instructions(InstructionCount::new(instructions)))
+        .unwrap();
+    assert!(!outcome.is_terminal(), "{outcome:?}");
+}
+
+fn native_pit_resume(
+    pit: &PitState,
+    speaker: PcSpeakerState,
+    source: PitInstant,
+    ioapic: &IoApicState,
+) {
+    thread::scope(|scope| {
+        thread::Builder::new()
+            .stack_size(64 * 1024 * 1024)
+            .spawn_scoped(scope, || {
+                let config = EmulatorConfig {
+                    ips: Ips::new(1_000_000),
+                    ..EmulatorConfig::default()
+                };
+                let rate = config.ips.per_second_u64();
+                let mut machine = MachineBuilder::new(config)
+                    .cpu_model(qemu64_cpu_model)
+                    .build()
+                    .unwrap();
+                machine
+                    .setup_cpu_mode(CpuSetupMode::FlatProtected32)
+                    .unwrap();
+                machine.restore_qemu_pit(pit, speaker, source).unwrap();
+                let before = machine.ticks();
+                let mut native_checkpoint = Vec::new();
+                assert!(matches!(
+                    machine.save_snapshot(&mut native_checkpoint),
+                    Err(SnapError::Rejected(PcSnapshotFault::Pit(
+                        PitSnapshotFault::QemuProfile
+                    )))
+                ));
+                assert!(native_checkpoint.is_empty());
+                machine.restore_qemu_ioapic(ioapic).unwrap();
+                prepare_interrupt_probe(&mut machine, PIT_VECTOR, NATIVE_PIT_READ);
+                let delay = pit.next_irq_transition().unwrap().nanoseconds() - source.nanoseconds();
+                let earliest = (delay * rate).div_ceil(1_000_000_000);
+                let latest = earliest + rate * 60 / 1000;
+                let firings = BxPhyAddress::new(0x4300);
+                while machine.ticks() - before < latest
+                    && machine.mem_read_u8(firings).unwrap() == 0
+                {
+                    let now = machine.ticks();
+                    let outcome = machine
+                        .step(RunBudget::Instructions(InstructionCount::new(10_000)))
+                        .unwrap();
+                    assert!(!outcome.is_terminal(), "{outcome:?}");
+                    assert!(machine.ticks() > now, "{outcome:?}");
+                }
+                assert_eq!(machine.mem_read_u8(firings).unwrap(), 1);
+                let elapsed = machine.ticks() - before;
+                assert!(
+                    (earliest..=latest).contains(&elapsed),
+                    "{elapsed} ticks for IRQ0, expected {earliest}..={latest}"
+                );
+                let results = BxPhyAddress::new(0x4160);
+                assert_eq!(
+                    machine.mem_read_u16_le(results).unwrap(),
+                    pit.channels[2].latched_count().unwrap()
+                );
+                assert_eq!(machine.mem_read_u8(results + 2).unwrap() & 0x13, 0x02);
+
+                run_timer_probe(&mut machine, NATIVE_PIT_LEGACY_INPUTS, 4_000);
+                let before = machine.capture_qemu_ioapic().unwrap();
+                assert_eq!(before.pending(IrqLine(2)), Some(true));
+                assert_eq!(before.pending(IrqLine(8)), Some(true));
+                run_timer_probe(
+                    &mut machine,
+                    &[
+                        0xC7, 0x05, 0x10, 0x00, 0xD0, 0xFE, 0x02, 0x00, 0x00,
+                        0x00, // HPET legacy
+                        0xEB, 0xFE,
+                    ],
+                    32,
+                );
+                let legacy = machine.capture_qemu_ioapic().unwrap();
+                assert_eq!(legacy.pending(IrqLine(2)), Some(false));
+                assert_eq!(legacy.pending(IrqLine(8)), Some(false));
+
+                machine.reset(ResetReason::Hardware).unwrap();
+                machine
+                    .setup_cpu_mode(CpuSetupMode::FlatProtected32)
+                    .unwrap();
+                run_timer_probe(&mut machine, NATIVE_PIT_RESET_READ, 32);
+                assert_eq!(machine.mem_read_u8(results).unwrap(), 0xB6);
+                assert!(machine.mem_read_u16_le(results + 1).unwrap() > 0xFF00);
+                assert_eq!(machine.mem_read_u8(results + 3).unwrap() & 1, 0);
             })
             .unwrap()
             .join()
@@ -473,10 +629,12 @@ fn bios() -> Vec<u8> {
     guest.extend_from_slice(ATA_START);
     guest.extend_from_slice(PM_START);
     guest.extend_from_slice(PIIX3_START);
+    guest.extend_from_slice(PIT_START);
     guest.extend_from_slice(CODE);
     guest.extend_from_slice(ATA_HOB_READBACK);
     guest.extend_from_slice(ATA_READ_NEXT);
     guest.extend_from_slice(PM_READBACK);
+    guest.extend_from_slice(PIT_READBACK);
     guest.extend_from_slice(&[0xB0, b'R', 0xE6, 0xE9, 0xF4, 0xEB, 0xFD]);
     bios[..guest.len()].copy_from_slice(&guest);
     bios[0xFFC0..0xFFC6].copy_from_slice(&[0x17, 0, 0xD0, 0xFF, 0x0F, 0]);
@@ -759,7 +917,7 @@ impl CheckpointSink for Probe {
 }
 
 fn decode(bytes: &[u8], probe: &mut Probe) -> DecodeFault<PcStateFault> {
-    let mut sections = [None; 21];
+    let mut sections = [None; 23];
     let result = decode_checkpoint(
         bytes,
         DecodeOptions::new(MachineProfile::PcI440FxV11_2),
@@ -830,10 +988,10 @@ fn qemu_pc_processor_round_trip_and_resume() {
     else {
         panic!("unexpected checkpoint refusal");
     };
-    assert_eq!(section.name().as_bytes(), b"i8254");
+    assert_eq!(section.name().as_bytes(), b"fdc");
     assert_eq!(section.instance().wire(), 0);
-    assert_eq!(section.version().wire(), 3);
-    assert_eq!(probe.bodies.len(), 20);
+    assert_eq!(section.version().wire(), 2);
+    assert_eq!(probe.bodies.len(), 22);
     let apic = probe.decoded.local_apic.unwrap();
     let timers = probe.decoded.timers.unwrap();
     let common = probe.decoded.cpu_common.unwrap();
@@ -854,6 +1012,8 @@ fn qemu_pc_processor_round_trip_and_resume() {
     let [pic_master, pic_slave] = probe.decoded.pic.map(Option::unwrap);
     let ioapic = probe.decoded.ioapic.unwrap();
     let hpet = probe.decoded.hpet.unwrap();
+    let pit = probe.decoded.pit.unwrap();
+    let speaker = probe.decoded.pc_speaker.unwrap();
 
     assert_eq!(apic.body.base, 0xFEE0_0900);
     assert_eq!(apic.body.timer_expiry, -1);
@@ -1010,6 +1170,19 @@ fn qemu_pc_processor_round_trip_and_resume() {
     assert_eq!(hpet.counter.ticks(), 0);
     assert_eq!(hpet.comparators[0].compare.ticks(), u64::MAX);
     assert_eq!(hpet.comparators[0].deadline(), None);
+    assert_eq!(pit.channels[0].mode(), 3);
+    assert_eq!(pit.channels[0].reload_count(), 65_536);
+    assert!(pit.irq_enabled());
+    assert_eq!(pit.channels[2].mode(), 0);
+    assert_eq!(pit.channels[2].reload_count(), 0x6B34);
+    let pit_latched = pit.channels[2].latched_count().unwrap();
+    assert!(speaker.data_enabled());
+    native_pit_resume(
+        &pit,
+        speaker,
+        PitInstant::from_nanoseconds(sampled_ns),
+        &ioapic,
+    );
 
     // Change the stopped counter and timer 0 comparator in the real body.
     // QEMU and the native guest below must read those values after restore.
@@ -1023,7 +1196,7 @@ fn qemu_pc_processor_round_trip_and_resume() {
     let mut edited = Probe::default();
     assert!(matches!(decode(&with_hpet, &mut edited),
         DecodeFault::Destination(PcStateFault::UnsupportedSection { section })
-            if section.name().as_bytes() == b"i8254"));
+            if section.name().as_bytes() == b"fdc"));
     let edited_hpet = edited.decoded.hpet.unwrap();
     native_ioapic_resume(&ioapic, &edited_hpet);
 
@@ -1093,7 +1266,7 @@ fn qemu_pc_processor_round_trip_and_resume() {
     assert_eq!(&native_marker[4..6], &1_u16.to_le_bytes());
     assert_eq!(&native_marker[8..], &NONCE.to_le_bytes());
 
-    let mut reencoded: [Vec<u8>; 20] = core::array::from_fn(|_| Vec::new());
+    let mut reencoded: [Vec<u8>; 22] = core::array::from_fn(|_| Vec::new());
     apic.write_body(&mut reencoded[0]).unwrap();
     timers.write_body(&mut reencoded[1]).unwrap();
     common.write_body(&mut reencoded[2]).unwrap();
@@ -1120,6 +1293,8 @@ fn qemu_pc_processor_round_trip_and_resume() {
     pic_slave.write_body(&mut reencoded[17]).unwrap();
     ioapic.write_body(&mut reencoded[18]).unwrap();
     hpet.write_body(&mut reencoded[19]).unwrap();
+    pit.write_body(&mut reencoded[20]).unwrap();
+    speaker.write_body(&mut reencoded[21]).unwrap();
     for (body, span) in reencoded.iter().zip(&probe.bodies) {
         assert_eq!(body, &bytes[span.clone()]);
     }
@@ -1150,7 +1325,7 @@ fn qemu_pc_processor_round_trip_and_resume() {
     assert!(matches!(
         decode(&with_reinjection, &mut extra_probe),
         DecodeFault::Destination(PcStateFault::UnsupportedSection { section })
-            if section.name().as_bytes() == b"i8254"
+            if section.name().as_bytes() == b"fdc"
     ));
     let extra_rtc = extra_probe.decoded.rtc.unwrap();
     assert_eq!(extra_rtc.irq_reinject_on_ack_count(), Some(7));
@@ -1197,7 +1372,7 @@ fn qemu_pc_processor_round_trip_and_resume() {
     assert!(matches!(
         decode(&bytes, &mut armed),
         DecodeFault::Destination(PcStateFault::UnsupportedSection { section })
-            if section.name().as_bytes() == b"i8254"
+            if section.name().as_bytes() == b"fdc"
     ));
     let armed_timer = armed.decoded.pm.unwrap().timer;
     assert_eq!(
@@ -1367,7 +1542,7 @@ fn qemu_pc_processor_round_trip_and_resume() {
     assert!(matches!(
         decode(&bytes, &mut held_reset),
         DecodeFault::Destination(PcStateFault::UnsupportedSection { section })
-            if section.name().as_bytes() == b"i8254"
+            if section.name().as_bytes() == b"fdc"
     ));
     let held_ide = held_reset.decoded.ide.unwrap();
     assert_eq!(held_ide.bus[1].control, 0x05);
@@ -1428,6 +1603,9 @@ fn qemu_pc_processor_round_trip_and_resume() {
         r#"{"execute":"pmemsave","arguments":{"val":16688,"size":5,"filename":"ata-hob.bin"}}"#,
     );
     qmp.command(r#"{"execute":"pmemsave","arguments":{"val":16672,"size":8,"filename":"pm.bin"}}"#);
+    qmp.command(
+        r#"{"execute":"pmemsave","arguments":{"val":16736,"size":3,"filename":"pit.bin"}}"#,
+    );
     qmp.quit();
     assert_eq!(
         std::fs::read(resumed.path().join("continued.bin")).unwrap(),
@@ -1443,4 +1621,7 @@ fn qemu_pc_processor_round_trip_and_resume() {
     );
     let pm_result = std::fs::read(resumed.path().join("pm.bin")).unwrap();
     assert_eq!(pm_result, [0, 4, 1, 0, 0x6A, 0x2D, 1, 2]);
+    let pit_result = std::fs::read(resumed.path().join("pit.bin")).unwrap();
+    assert_eq!(&pit_result[..2], &pit_latched.to_le_bytes());
+    assert_eq!(pit_result[2] & 0x13, 0x02);
 }

@@ -13,6 +13,7 @@ mod hpet;
 mod ide;
 mod ioapic;
 mod pic;
+mod pit;
 mod platform;
 mod pm;
 mod registers;
@@ -38,7 +39,12 @@ pub use ide::{
 };
 pub use ioapic::{IoApicRestoreFault, IoApicState};
 pub use pic::{PicController, PicState};
-pub use platform::{ApicSipi, CpuCommonState, LocalApicBody, LocalApicState, TimerState};
+pub(crate) use pit::QemuPitRuntime;
+pub use pit::{PcSpeakerState, PitChannelState, PitFault, PitInstant, PitRestoreFault, PitState};
+pub use platform::{
+    ApicSipi, CpuCommonState, LocalApicBody, LocalApicRegister, LocalApicRestoreFault,
+    LocalApicState, TimerState,
+};
 pub use pm::{
     AcpiCpuHotplug, AcpiCpuSelector, AcpiGpeState, AcpiMemorySlotSelector, AcpiPciBusSelector,
     AcpiPciHotplug, AcpiPciIndex, AcpiPciSlotEvents, AcpiPciSlotMask, AcpiPmRegisters, AcpiPmTicks,
@@ -124,6 +130,7 @@ pub enum PcStateFault {
         found: i64,
     },
     Ide(IdeFault),
+    Pit(PitFault),
     MissingPmSubsection(PmSubsection),
     PmTimerDeadline {
         found: i64,
@@ -181,6 +188,8 @@ pub struct PcCheckpointSections {
     pub pic: [Option<PicState>; 2],
     pub ioapic: Option<IoApicState>,
     pub hpet: Option<HpetState>,
+    pub pit: Option<PitState>,
+    pub pc_speaker: Option<PcSpeakerState>,
 }
 
 impl PcCheckpointSections {
@@ -290,6 +299,14 @@ impl PcCheckpointSections {
             b"hpet" => {
                 check_section(section, 2, self.hpet.is_some())?;
                 self.hpet = Some(HpetState::read(source)?);
+            }
+            b"i8254" => {
+                check_section(section, 3, self.pit.is_some())?;
+                self.pit = Some(PitState::read(source)?);
+            }
+            b"pcspk" => {
+                check_section(section, 1, self.pc_speaker.is_some())?;
+                self.pc_speaker = Some(PcSpeakerState::read(source)?);
             }
             _ => {
                 return Err(SnapError::Rejected(PcStateFault::UnsupportedSection {

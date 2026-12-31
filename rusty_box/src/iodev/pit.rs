@@ -819,6 +819,8 @@ impl PitCounter {
 /// 8254 PIT Controller
 #[derive(Debug)]
 pub struct BxPitC {
+    #[cfg(feature = "qemu-state")]
+    qemu_timing: Option<crate::qemu_state::QemuPitRuntime>,
     /// Three counters
     pub(crate) counters: [PitCounter; 3],
     /// Bochs pit.cc s.irq_enabled — counter 0's OUT pin drives IRQ0 only
@@ -890,6 +892,8 @@ impl BxPitC {
     /// constructor + init()).
     pub fn new() -> Self {
         let mut pit = Self {
+            #[cfg(feature = "qemu-state")]
+            qemu_timing: None,
             counters: [PitCounter::new(0), PitCounter::new(1), PitCounter::new(2)],
             irq_enabled: true,
             total_ticks: 0,
@@ -909,6 +913,22 @@ impl BxPitC {
         };
         pit.init();
         pit
+    }
+
+    pub(crate) fn uses_qemu_timing(&self) -> bool {
+        #[cfg(feature = "qemu-state")]
+        {
+            self.qemu_timing.is_some()
+        }
+        #[cfg(not(feature = "qemu-state"))]
+        {
+            false
+        }
+    }
+
+    #[cfg(feature = "qemu-state")]
+    pub(crate) fn activate_qemu_timing(&mut self, timing: crate::qemu_state::QemuPitRuntime) {
+        self.qemu_timing = Some(timing);
     }
 
     /// Power-on initialization — Bochs pit.cc bx_pit_c::init. This is the
@@ -943,6 +963,13 @@ impl BxPitC {
     /// init() programs the counters.
     pub fn reset(&mut self) {}
 
+    #[cfg(feature = "qemu-state")]
+    pub(crate) fn reset_qemu_timing(&mut self, ctx: &mut rusty_box_devices::api::DeviceCtx<'_>) {
+        if let Some(timing) = &mut self.qemu_timing {
+            timing.reset(ctx, Self::event_timer_key());
+        }
+    }
+
     /// Store the scheduler's single PIT owner timer handle.
     pub(crate) fn set_timer_handle(&mut self, handle: usize) {
         self.timer_handle = Some(handle);
@@ -957,6 +984,20 @@ impl BxPitC {
     /// driven by the HPET's legacy-replacement mode (hpet.cc).
     pub(crate) fn enable_irq(&mut self, enabled: bool) {
         self.irq_enabled = enabled;
+    }
+
+    pub(crate) fn set_irq_gate(
+        &mut self,
+        enabled: bool,
+        ctx: &mut rusty_box_devices::api::DeviceCtx<'_>,
+    ) {
+        self.enable_irq(enabled);
+        #[cfg(feature = "qemu-state")]
+        if let Some(timing) = &mut self.qemu_timing {
+            timing.set_irq_enabled(enabled, ctx, Self::event_timer_key());
+        }
+        #[cfg(not(feature = "qemu-state"))]
+        let _ = ctx;
     }
 
     /// Initialize icount synchronization for fine-grained PIT timing.
@@ -1705,6 +1746,10 @@ impl rusty_box_devices::api::PioDevice for BxPitC {
         len: rusty_box_devices::api::IoLen,
         ctx: &mut rusty_box_devices::api::DeviceCtx<'_>,
     ) -> u32 {
+        #[cfg(feature = "qemu-state")]
+        if let Some(timing) = &mut self.qemu_timing {
+            return timing.read(port, ctx.clock);
+        }
         // Bochs pit.cc runs handle_timer() before reading a register, which
         // can clock counter 0's OUT pin — so the read itself can produce an
         // IRQ0 edge that must reach the PIC before the guest resumes.
@@ -1721,6 +1766,11 @@ impl rusty_box_devices::api::PioDevice for BxPitC {
         len: rusty_box_devices::api::IoLen,
         ctx: &mut rusty_box_devices::api::DeviceCtx<'_>,
     ) {
+        #[cfg(feature = "qemu-state")]
+        if let Some(timing) = &mut self.qemu_timing {
+            timing.write(port, value as u8, ctx, Self::event_timer_key());
+            return;
+        }
         self.write(port, value, len.bytes(), ctx.clock);
         self.drain_irq0(ctx);
         self.arm_next_event(ctx);
@@ -1737,6 +1787,11 @@ impl rusty_box_devices::api::TimedDevice for BxPitC {
         _fires: u32,
         ctx: &mut rusty_box_devices::api::DeviceCtx<'_>,
     ) {
+        #[cfg(feature = "qemu-state")]
+        if let Some(timing) = &mut self.qemu_timing {
+            timing.fire(ctx, Self::event_timer_key());
+            return;
+        }
         let callback = self.timer_callback(ctx.clock);
         if self.irq_enabled {
             let was_high = ctx.irq.level(rusty_box_devices::api::IrqLine(0));

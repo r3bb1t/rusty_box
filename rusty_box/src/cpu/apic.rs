@@ -29,6 +29,66 @@ pub const APIC_LEVEL_TRIGGERED: u8 = 1;
 pub const BX_LAPIC_BASE_ADDR: BxPhyAddress = BxPhyAddress::new(0xFEE00000);
 const APIC_BASE_EXTENDED_MODE: u64 = 1 << 10;
 
+#[cfg(feature = "qemu-state")]
+const QEMU_PC_APIC_BASE: u64 = 0xFEE0_0900;
+
+/// A QEMU Local APIC register with a value outside the supported profile.
+#[cfg(feature = "qemu-state")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LocalApicRegister {
+    ApicBase,
+    Id,
+    ArbitrationId,
+    SpuriousVector,
+    DestinationFormat,
+    InService,
+    TriggerMode,
+    InterruptRequest,
+    TimerVector,
+    ThermalVector,
+    PerformanceVector,
+    Lint0Vector,
+    Lint1Vector,
+    ErrorVector,
+    TimerDivideConfiguration,
+    TimerCountShift,
+}
+
+/// The live boundary of the pinned, single-CPU QEMU xAPIC profile.
+#[cfg(feature = "qemu-state")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LocalApicRestoreFault {
+    NativeProfile,
+    BaseConflict,
+    Register {
+        register: LocalApicRegister,
+        bits: u64,
+    },
+    StartupSequence,
+    TimerState,
+    NativeWorkPending,
+    NativeExtensions,
+}
+
+#[cfg(feature = "qemu-state")]
+impl core::fmt::Display for LocalApicRestoreFault {
+    fn fmt(&self, out: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(out, "QEMU PC Local APIC checkpoint: {self:?}")
+    }
+}
+
+#[cfg(feature = "qemu-state")]
+impl core::error::Error for LocalApicRestoreFault {}
+
+#[cfg(feature = "qemu-state")]
+#[derive(Clone, Copy, Debug, Default)]
+#[repr(u8)]
+enum ApicCompatibility {
+    #[default]
+    Native = 0,
+    Qemu11_2,
+}
+
 impl<T: super::Instrumentation> super::BxCpuC<T> {
     /// Change the MSR and its physical decoder together. The previous decoder
     /// remains live if the requested xAPIC page belongs to a host device.
@@ -51,6 +111,192 @@ impl<T: super::Instrumentation> super::BxCpuC<T> {
         self.async_event |= super::cpu::BX_ASYNC_EVENT_STOP_TRACE;
         self.sync_lapic_events();
         true
+    }
+
+    #[cfg(feature = "qemu-state")]
+    pub(crate) fn restore_qemu_local_apic(
+        &mut self,
+        state: &crate::qemu_state::LocalApicState,
+    ) -> Result<(), LocalApicRestoreFault> {
+        self.lapic.check_qemu_boundary()?;
+        Self::validate_qemu_local_apic(state)?;
+        if !self.try_set_apic_base(u64::from(state.body.base)) {
+            return Err(LocalApicRestoreFault::BaseConflict);
+        }
+
+        let body = &state.body;
+        let lapic = &mut self.lapic;
+        lapic.compatibility = ApicCompatibility::Qemu11_2;
+        lapic.software_enabled = body.spurious_vector & 0x100 != 0;
+        lapic.spurious_vector = body.spurious_vector as u8;
+        lapic.focus_disable = false;
+        lapic.task_priority = body.task_priority.into();
+        lapic.ldr = body.logical_destination.into();
+        lapic.dest_format = body.destination_format.into();
+        lapic.isr = body.in_service;
+        lapic.tmr = body.trigger_mode;
+        lapic.irr = body.interrupt_request;
+        for (target, value) in lapic.lvt[..6].iter_mut().zip(body.local_vectors) {
+            *target = LvtBits::from_raw(value);
+        }
+        lapic.error_status = body.error_status;
+        lapic.icr_lo = body.interrupt_command[0];
+        lapic.icr_hi = body.interrupt_command[1];
+        lapic.timer_divconf = body.divide_configuration;
+        lapic.timer_divide_factor = 1 << body.count_shift;
+        lapic.service_local_apic();
+
+        self.clear_event(Self::BX_EVENT_PENDING_LAPIC_INTR);
+        self.sync_lapic_events();
+        Ok(())
+    }
+
+    #[cfg(feature = "qemu-state")]
+    pub(crate) fn capture_qemu_local_apic(
+        &self,
+    ) -> Result<crate::qemu_state::LocalApicState, LocalApicRestoreFault> {
+        use crate::qemu_state::{LocalApicBody, LocalApicState};
+
+        let lapic = &self.lapic;
+        lapic.check_qemu_boundary()?;
+        if !lapic.uses_qemu_profile() {
+            return Err(LocalApicRestoreFault::NativeProfile);
+        }
+        if self.msr.apicbase != QEMU_PC_APIC_BASE {
+            return Err(LocalApicRestoreFault::Register {
+                register: LocalApicRegister::ApicBase,
+                bits: self.msr.apicbase,
+            });
+        }
+        let state = LocalApicState {
+            body: LocalApicBody {
+                base: self.msr.apicbase as u32,
+                id: lapic.apic_id as u8,
+                arbitration_id: 0,
+                task_priority: lapic.task_priority as u8,
+                spurious_vector: u32::from(lapic.spurious_vector)
+                    | (u32::from(lapic.software_enabled) << 8),
+                logical_destination: lapic.ldr as u8,
+                destination_format: lapic.dest_format as u8,
+                in_service: lapic.isr,
+                trigger_mode: lapic.tmr,
+                interrupt_request: lapic.irr,
+                local_vectors: core::array::from_fn(|index| lapic.lvt[index].bits()),
+                error_status: lapic.error_status,
+                interrupt_command: [lapic.icr_lo, lapic.icr_hi],
+                divide_configuration: lapic.timer_divconf,
+                count_shift: lapic.timer_divide_factor.trailing_zeros() as i32,
+                initial_count: 0,
+                initial_count_load_time: 0,
+                next_time: 0,
+                timer_expiry: -1,
+            },
+            sipi: None,
+        };
+        Self::validate_qemu_local_apic(&state)?;
+        Ok(state)
+    }
+
+    #[cfg(feature = "qemu-state")]
+    fn validate_qemu_local_apic(
+        state: &crate::qemu_state::LocalApicState,
+    ) -> Result<(), LocalApicRestoreFault> {
+        use LocalApicRegister as Reg;
+
+        let body = &state.body;
+        if state.sipi.is_some() {
+            return Err(LocalApicRestoreFault::StartupSequence);
+        }
+        if body.timer_expiry != -1
+            || body.initial_count != 0
+            || body.initial_count_load_time != 0
+            || body.next_time != 0
+        {
+            return Err(LocalApicRestoreFault::TimerState);
+        }
+        for (register, value, valid) in [
+            (
+                Reg::ApicBase,
+                body.base,
+                u64::from(body.base) == QEMU_PC_APIC_BASE,
+            ),
+            (Reg::Id, u32::from(body.id), body.id == 0),
+            (
+                Reg::ArbitrationId,
+                u32::from(body.arbitration_id),
+                body.arbitration_id == 0,
+            ),
+            (
+                Reg::SpuriousVector,
+                body.spurious_vector,
+                body.spurious_vector & !0x1FF == 0,
+            ),
+            (
+                Reg::DestinationFormat,
+                u32::from(body.destination_format),
+                matches!(body.destination_format, 0 | 15),
+            ),
+            (
+                Reg::InService,
+                body.in_service[0],
+                body.in_service[0] & 0xFFFF == 0,
+            ),
+            (
+                Reg::TriggerMode,
+                body.trigger_mode[0],
+                body.trigger_mode[0] & 0xFFFF == 0,
+            ),
+            (
+                Reg::InterruptRequest,
+                body.interrupt_request[0],
+                body.interrupt_request[0] & 0xFFFF == 0,
+            ),
+            (
+                Reg::TimerDivideConfiguration,
+                body.divide_configuration,
+                body.divide_configuration & !0xB == 0,
+            ),
+        ] {
+            if !valid {
+                return Err(LocalApicRestoreFault::Register {
+                    register,
+                    bits: value.into(),
+                });
+            }
+        }
+        let divide = body.divide_configuration;
+        let programmed_shift = (((divide & 3) | ((divide >> 1) & 4)) + 1) & 7;
+        if body.count_shift != programmed_shift as i32 && !(divide == 0 && body.count_shift == 0) {
+            return Err(LocalApicRestoreFault::Register {
+                register: Reg::TimerCountShift,
+                bits: u64::from(body.count_shift as u32),
+            });
+        }
+        for (index, register) in [
+            Reg::TimerVector,
+            Reg::ThermalVector,
+            Reg::PerformanceVector,
+            Reg::Lint0Vector,
+            Reg::Lint1Vector,
+            Reg::ErrorVector,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let value = body.local_vectors[index];
+            let mask = if index == 0 {
+                LVT_MASKS[0] & !LvtBits::TIMER_TSC_DEADLINE.bits()
+            } else {
+                LVT_MASKS[index]
+            };
+            if value & !mask != 0 {
+                return Err(LocalApicRestoreFault::Register {
+                    register,
+                    bits: value.into(),
+                });
+            }
+        }
+        Ok(())
     }
 }
 
@@ -421,6 +667,8 @@ pub struct BxLocalApic {
     base_addr: BxPhyAddress,
     /// Current APIC operating mode (Bochs: mode)
     mode: ApicMode,
+    #[cfg(feature = "qemu-state")]
+    compatibility: ApicCompatibility,
     /// Whether XAPIC mode is enabled (determines ID width, SVR vector bits)
     xapic: bool,
     /// Enabled extended XAPIC features bitmask
@@ -592,6 +840,8 @@ impl Default for BxLocalApic {
             trace: Default::default(),
             base_addr: BX_LAPIC_BASE_ADDR,
             mode: ApicMode::GloballyDisabled,
+            #[cfg(feature = "qemu-state")]
+            compatibility: ApicCompatibility::Native,
             xapic: SIMULATE_XAPIC,
             xapic_ext: 0,
             apic_id: 0,
@@ -653,6 +903,39 @@ impl Default for BxLocalApic {
 // ─── Static helper functions (Bochs: apic.cc) ────────────────────────
 
 impl BxLocalApic {
+    #[inline]
+    pub(crate) fn uses_qemu_profile(&self) -> bool {
+        #[cfg(feature = "qemu-state")]
+        return matches!(self.compatibility, ApicCompatibility::Qemu11_2);
+        #[cfg(not(feature = "qemu-state"))]
+        false
+    }
+
+    #[cfg(feature = "qemu-state")]
+    fn check_qemu_boundary(&self) -> Result<(), LocalApicRestoreFault> {
+        if self.bus_cpu_count != 1
+            || self.apic_id != 0
+            || !self.xapic
+            || self.apic_version_id != 0x0005_0014
+        {
+            return Err(LocalApicRestoreFault::NativeProfile);
+        }
+        if self.has_scheduler_work() {
+            return Err(LocalApicRestoreFault::NativeWorkPending);
+        }
+        if self.timer_active
+            || self.timer_initial != 0
+            || self.vmx_timer_active
+            || self.mwaitx_timer_active
+        {
+            return Err(LocalApicRestoreFault::TimerState);
+        }
+        if self.xapic_ext != 0 || self.ier != [u32::MAX; 8] || self.shadow_error_status != 0 {
+            return Err(LocalApicRestoreFault::NativeExtensions);
+        }
+        Ok(())
+    }
+
     /// Get the live system tick count. In Bochs SMP, CPU traces do not advance
     /// global time; the scheduler advances it only after a full CPU round.
     #[inline]
@@ -777,11 +1060,12 @@ impl BxLocalApic {
         /// Unmasked, delivery mode 0b111 (ExtINT). QEMU spelled the same
         /// constant `0x700` in `apic_reset_common`.
         const VIRTUAL_WIRE: u32 = 0x0000_0700;
-        self.lvt[LocalVectorTableEntry::Lint0 as usize] = if self.apic_id == 0 {
-            LvtBits::from_raw(VIRTUAL_WIRE)
-        } else {
-            LvtBits::MASKED
-        };
+        self.lvt[LocalVectorTableEntry::Lint0 as usize] =
+            if self.apic_id == 0 && !self.uses_qemu_profile() {
+                LvtBits::from_raw(VIRTUAL_WIRE)
+            } else {
+                LvtBits::MASKED
+            };
     }
 
     /// Whether an 8259 INTR assertion on LINT0 reaches this processor.
@@ -993,7 +1277,9 @@ impl BxLocalApic {
             }
             // Arbitration priority (apic.cc)
             0x090 => {
-                data = self.get_apr() as u32;
+                if !self.uses_qemu_profile() {
+                    data = self.get_apr() as u32;
+                }
             }
             // Processor priority (apic.cc)
             0x0A0 => {
@@ -1155,18 +1441,28 @@ impl BxLocalApic {
             0x280 => {
                 // Write to ESR latches shadow into visible register, clears shadow.
                 // IA-devguide-3 p.7-45: write before read to update register.
-                self.error_status = self.shadow_error_status;
-                self.shadow_error_status = 0;
+                if !self.uses_qemu_profile() {
+                    self.error_status = self.shadow_error_status;
+                    self.shadow_error_status = 0;
+                }
             }
             // ICR low — triggers IPI send (apic.cc)
             0x300 => {
-                self.icr_lo = value & !(1 << 12); // force delivery status bit = 0 (idle)
+                self.icr_lo = if self.uses_qemu_profile() {
+                    value
+                } else {
+                    value & !(1 << 12)
+                };
                 let dest = (self.icr_hi >> 24) & 0xFF;
                 self.send_ipi(dest, self.icr_lo);
             }
             // ICR high (apic.cc)
             0x310 => {
-                self.icr_hi = value & 0xFF00_0000;
+                self.icr_hi = if self.uses_qemu_profile() {
+                    value
+                } else {
+                    value & 0xFF00_0000
+                };
             }
             0x320 | 0x330 | 0x340 | 0x350 | 0x360 | 0x370 => {
                 self.set_lvt_entry(apic_reg, value);
@@ -1395,8 +1691,9 @@ impl BxLocalApic {
         // Apply LVT mask for this entry
         self.lvt[lvt_entry] = LvtBits::from_raw(value & LVT_MASKS[lvt_entry]);
 
-        // If APIC software-disabled, force mask bit (apic.cc)
-        if !self.software_enabled {
+        // Bochs masks a software-disabled LAPIC's LVT entries. QEMU gates
+        // local delivery through SVR and preserves the programmed LVT.
+        if !self.software_enabled && !self.uses_qemu_profile() {
             self.lvt[lvt_entry].insert(LvtBits::MASKED);
         }
     }
@@ -1524,6 +1821,13 @@ impl BxLocalApic {
     fn write_spurious_interrupt_register(&mut self, value: u32) {
         debug!("write of {:#x} to spurious interrupt register", value);
 
+        if self.uses_qemu_profile() {
+            self.spurious_vector = value as u8;
+            self.software_enabled = value & 0x100 != 0;
+            self.service_local_apic();
+            return;
+        }
+
         if self.xapic {
             self.spurious_vector = (value & 0xFF) as u8;
         } else {
@@ -1562,14 +1866,16 @@ impl BxLocalApic {
             debug!("EOI written without any bit in ISR");
         } else {
             let vec_u32 = vec as u32;
-            if vec_u32 != self.spurious_vector as u32 {
+            if self.uses_qemu_profile() || vec_u32 != self.spurious_vector as u32 {
                 debug!("local apic received EOI, for vector {:#04x}", vec);
                 Self::clear_vector(&mut self.isr, vec_u32);
                 if Self::get_vector(&self.tmr, vec_u32) {
                     // Level-triggered: broadcast EOI to I/O APIC
                     // Bochs apic.cc: apic_bus_broadcast_eoi(vec)
                     self.pending_eoi_vector = Some(vec as u8);
-                    Self::clear_vector(&mut self.tmr, vec_u32);
+                    if !self.uses_qemu_profile() {
+                        Self::clear_vector(&mut self.tmr, vec_u32);
+                    }
                 }
                 self.service_local_apic();
             }
@@ -1616,6 +1922,18 @@ impl BxLocalApic {
     }
 
     pub(crate) fn service_local_apic(&mut self) {
+        if self.uses_qemu_profile() {
+            // QEMU apic_irq_pending compares priority classes and gates the
+            // line with SVR, including when a guest raises its priority.
+            let vector = self.highest_priority_int(&self.irr);
+            let deliverable = self.mode == ApicMode::XapicMode
+                && self.software_enabled
+                && vector > 0
+                && (vector as u8 & 0xF0) > (self.get_ppr() & 0xF0);
+            self.intr = deliverable;
+            self.intr_pending = deliverable;
+            return;
+        }
         // If INTR already raised, nothing to do (apic.cc)
         if self.intr {
             return;
@@ -1719,7 +2037,7 @@ impl BxLocalApic {
         let vec_u32 = vector as u32;
 
         // Check if already pending in IRR (unless bypassing) (apic.cc)
-        if !bypass_irr_isr && Self::get_vector(&self.irr, vec_u32) {
+        if !bypass_irr_isr && !self.uses_qemu_profile() && Self::get_vector(&self.irr, vec_u32) {
             debug!(
                 "triggered vector {:#04x} not accepted (already in IRR)",
                 vector
@@ -1905,11 +2223,10 @@ impl BxLocalApic {
     /// If lowered, re-check for deliverable interrupts.
     /// Bochs: set_tpr (apic.cc)
     pub(crate) fn set_tpr(&mut self, priority: u8) {
-        if (priority as u32) < self.task_priority {
-            self.task_priority = priority as u32;
+        let lowered = u32::from(priority) < self.task_priority;
+        self.task_priority = u32::from(priority);
+        if lowered || self.uses_qemu_profile() {
             self.service_local_apic();
-        } else {
-            self.task_priority = priority as u32;
         }
     }
 
@@ -2457,7 +2774,19 @@ impl BxLocalApic {
 
 #[cfg(feature = "std")]
 impl BxLocalApic {
+    fn check_native_snapshot_profile(&self) -> SnapResult<()> {
+        if self.uses_qemu_profile() {
+            return Err(SnapError::Rejected(
+                crate::snapshot::PcSnapshotFault::Lapic(
+                    crate::snapshot::LapicSnapshotFault::QemuProfile,
+                ),
+            ));
+        }
+        Ok(())
+    }
+
     pub(crate) fn snapshot_v3_body_len(&self) -> SnapResult<u64> {
+        self.check_native_snapshot_profile()?;
         if self.pending_ipi_len > PENDING_IPI_CAPACITY
             || self.pending_ipi_head >= PENDING_IPI_CAPACITY
             || self.pending_cpu_event_len > PENDING_CPU_EVENT_CAPACITY
@@ -2658,6 +2987,8 @@ impl BxLocalApic {
         &mut self,
         reader: &mut R,
     ) -> SnapResult<LocalApicSnapshotRestore, R::Error> {
+        self.check_native_snapshot_profile()
+            .map_err(crate::snapshot::SnapError::with_transport)?;
         let base_addr = reader.read_u64()?;
         if base_addr & 0xFFF != 0 {
             return Err(SnapError::Rejected(

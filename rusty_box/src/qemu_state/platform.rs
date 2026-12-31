@@ -3,6 +3,7 @@ use rusty_box_core::snap::{SnapError, SnapRead, SnapWrite, StreamResult};
 
 use super::wire::Wire;
 use super::{PcStateFault, PcStateResult, check_subsection, read_subsection, write_subsection};
+pub use crate::cpu::apic::{LocalApicRegister, LocalApicRestoreFault};
 
 const EXCEPTION_INDEX: &[u8] = b"cpu_common/exception_index";
 const CRASH_OCCURRED: &[u8] = b"cpu_common/crash_occurred";
@@ -136,6 +137,24 @@ pub struct LocalApicState {
 }
 
 impl LocalApicState {
+    /// Activate this state on its matching one-vCPU xAPIC processor. The
+    /// processor's interrupt event is derived from the new IRR, ISR and TPR.
+    /// Activation requires an unprogrammed timer. Scheduled work needs the
+    /// machine clock.
+    pub fn restore_into<T: crate::cpu::Instrumentation>(
+        &self,
+        cpu: &mut crate::cpu::BxCpuC<T>,
+    ) -> Result<(), LocalApicRestoreFault> {
+        cpu.restore_qemu_local_apic(self)
+    }
+
+    /// Capture the current QEMU xAPIC state at a processor boundary.
+    pub fn capture_from<T: crate::cpu::Instrumentation>(
+        cpu: &crate::cpu::BxCpuC<T>,
+    ) -> Result<Self, LocalApicRestoreFault> {
+        cpu.capture_qemu_local_apic()
+    }
+
     pub(super) fn read<R: SnapRead>(
         source: &mut SectionReader<R>,
     ) -> PcStateResult<Self, R::Error> {
@@ -166,5 +185,26 @@ impl LocalApicState {
             write_subsection(target, APIC_SIPI, 1, sipi)?;
         }
         Ok(())
+    }
+}
+
+impl<T: crate::cpu::Instrumentation> crate::Emulator<T> {
+    /// Activate QEMU's saved local interrupt controller on the sole CPU.
+    pub fn restore_qemu_local_apic(
+        &mut self,
+        state: &LocalApicState,
+    ) -> Result<(), LocalApicRestoreFault> {
+        if self.cpu_count() != 1 {
+            return Err(LocalApicRestoreFault::NativeProfile);
+        }
+        state.restore_into(self.cpu_mut_at(0))
+    }
+
+    /// Capture the sole CPU's QEMU local interrupt controller.
+    pub fn capture_qemu_local_apic(&self) -> Result<LocalApicState, LocalApicRestoreFault> {
+        if self.cpu_count() != 1 {
+            return Err(LocalApicRestoreFault::NativeProfile);
+        }
+        LocalApicState::capture_from(self.cpu_ref(0))
     }
 }
