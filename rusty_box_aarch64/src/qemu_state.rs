@@ -34,7 +34,11 @@ pub use firmware::{
 pub use gic::{ArmGicFault, ArmGicSection, GicCpuField, GicInterrupt, GicInterruptField};
 pub use gpex::{ArmPciBusSection, ArmPciFault, ArmPciHostSection, ArmPciRootSection, QemuVirtPci};
 #[cfg(feature = "std")]
-pub use hosted::{HostedArmCaptureFault, HostedArmResumeFault, resume_hosted_arm_checkpoint};
+pub use hosted::{
+    HOSTED_ARM_CHECKPOINT_MIN_SCRATCH, HostedArmCaptureFault, HostedArmCheckpointDisk,
+    HostedArmCheckpointInspection, HostedArmInspectionFault, HostedArmResumeFault,
+    inspect_hosted_arm_checkpoint, resume_hosted_arm_checkpoint,
+};
 pub use pl011::{ArmUartFault, ArmUartSection, QemuVirtUart};
 pub use pl031::{ArmRtcFault, ArmRtcSection, QemuRtcClocks, QemuRtcInstant, QemuVirtRtc};
 pub use platform::{

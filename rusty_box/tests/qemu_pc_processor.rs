@@ -27,10 +27,10 @@ use rusty_box::iodev::floppy::{FloppyClockInstant, FloppyDrive};
 use rusty_box::memory::flat::FlatMemory;
 use rusty_box::qemu_state::{
     DmaController, FdcPhase, FdcResultTimer, FdcState, HpetState, I2cSelection, IdeBusError,
-    IdeChannel, IdeFault, IdeRecovery, IdeUnit, IoApicState, PcCheckpointSections, PcSpeakerState,
-    PcStateFault, PcStateResult, PicController, PicState, PiixIdeState, PitInstant, PitState,
-    PmSubsection, RegisterImageFault, RtcClockInstant, VapicMode, pc_checkpoint_decode_options,
-    qemu64_cpu_model,
+    IdeChannel, IdeFault, IdeRecovery, IdeUnit, IoApicState, PcCheckpointInspectionStatus,
+    PcCheckpointSections, PcSpeakerState, PcStateFault, PcStateResult, PicController, PicState,
+    PiixIdeState, PitInstant, PitState, PmSubsection, RegisterImageFault, RtcClockInstant,
+    VapicMode, inspect_pc_checkpoint, pc_checkpoint_decode_options, qemu64_cpu_model,
 };
 use rusty_box::snapshot::{
     AtaSnapshotFault, IoApicSnapshotFault, PcSnapshotFault, PitSnapshotFault,
@@ -1117,6 +1117,32 @@ fn qemu_pc_processor_round_trip_and_resume() {
     let mut probe = Probe::default();
     decode(&bytes, &mut probe).unwrap();
     assert_eq!(probe.bodies.len(), 30);
+
+    let mut scratch = [0; 4096];
+    let inspection = inspect_pc_checkpoint(bytes.as_slice(), &mut scratch).unwrap();
+    assert_eq!(inspection.status, PcCheckpointInspectionStatus::Complete);
+    assert_eq!(inspection.sections.local_apic, probe.decoded.local_apic);
+    assert!(inspection.sections.global_state.is_some());
+
+    let section_name_end = probe.bodies[29].start - 2 * size_of::<u32>();
+    let section_name = section_name_end - b"globalstate".len()..section_name_end;
+    assert_eq!(&bytes[section_name.clone()], b"globalstate");
+    bytes[section_name.clone()].copy_from_slice(b"extra-board");
+    let inspection = inspect_pc_checkpoint(bytes.as_slice(), &mut scratch).unwrap();
+    assert!(matches!(
+        inspection.status,
+        PcCheckpointInspectionStatus::StoppedAtUnsupportedSection(section)
+            if section.name().as_bytes() == b"extra-board"
+    ));
+    assert!(inspection.sections.cpu.is_some());
+    assert!(inspection.sections.global_state.is_none());
+    bytes[section_name].copy_from_slice(b"globalstate");
+
+    assert!(matches!(
+        inspect_pc_checkpoint(&bytes[..probe.bodies[0].start + 1], &mut scratch),
+        Err(SnapError::Stream(StreamError::Truncated { .. }))
+    ));
+
     let apic = probe.decoded.local_apic.unwrap();
     let timers = probe.decoded.timers.unwrap();
     let common = probe.decoded.cpu_common.unwrap();
@@ -1468,6 +1494,13 @@ fn qemu_pc_processor_round_trip_and_resume() {
 
     let version_byte = probe.bodies[11].start - 1;
     bytes[version_byte] = 4;
+    assert!(matches!(
+        inspect_pc_checkpoint(bytes.as_slice(), &mut scratch),
+        Err(SnapError::Rejected(DecodeFault::Destination(PcStateFault::SectionVersion {
+            section,
+            expected,
+        }))) if section.name().as_bytes() == b"mc146818rtc" && expected.wire() == 3
+    ));
     let mut invalid = Probe::default();
     assert!(matches!(
         decode_fault(&bytes, &mut invalid),

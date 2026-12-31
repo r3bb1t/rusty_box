@@ -745,6 +745,30 @@ pub struct DiskSource {
 }
 
 impl DiskSource {
+    pub(crate) fn open_attachment(
+        &self,
+        path: &Path,
+        access: rusty_box_bximage::disk::DiskAccess,
+        selection: rusty_box_bximage::files::ImageSelection,
+    ) -> Result<rusty_box_bximage::disk::Attachment, RunError> {
+        use rusty_box_bximage::files::{self, AttachmentOptions};
+
+        let options = match &self.snapshot {
+            Some(snapshot) => {
+                let key = snapshot.key().map_err(RunError::SnapshotSelector)?;
+                match snapshot.generation()? {
+                    Some(generation) => AttachmentOptions::saved_generation(key, generation),
+                    None => AttachmentOptions::saved(key),
+                }
+            }
+            None => AttachmentOptions::active_as(access, selection),
+        };
+        files::open_attachment(path, options).map_err(|source| RunError::DiskImage {
+            path: path.to_owned(),
+            source,
+        })
+    }
+
     pub fn selection(&self) -> rusty_box_bximage::files::ImageSelection {
         use rusty_box_bximage::files::{DiskFormat, ImageSelection};
         match self.format {

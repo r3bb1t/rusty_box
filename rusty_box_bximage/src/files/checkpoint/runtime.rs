@@ -301,20 +301,7 @@ impl CheckpointStore {
             ) {
                 return Err(HostedCheckpointError::NotRuntimeCheckpoint { id });
             }
-            let mut bindings = Vec::with_capacity(required.len());
-            for identity in required {
-                let slot = identity.slot();
-                let member = manifest
-                    .members
-                    .iter()
-                    .find(|member| member.source.slot() == slot)
-                    .ok_or(CheckpointFault::MissingDisk { slot })?;
-                bindings.push(identity.with_generation(member.generation));
-            }
-            super::check_bindings(&bindings, manifest.members.len(), |index| {
-                manifest.members[index].source
-            })?;
-            Ok(bindings)
+            super::checkpoint_identity_bindings(required, manifest, |member| member.generation)
         })
     }
 }

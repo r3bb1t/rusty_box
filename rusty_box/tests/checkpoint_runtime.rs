@@ -9,12 +9,12 @@ use rusty_box::emulator::{
     MemorySize, RunBudget,
 };
 use rusty_box_bximage::checkpoint::{DiskSlot, MediaIdentity, StateOffset};
-use rusty_box_bximage::disk::{Attachment, GuestOffset, ReadDisk};
+use rusty_box_bximage::disk::{Attachment, DiskAccess, GuestOffset, ReadDisk};
 use rusty_box_bximage::files::checkpoint::{
-    CheckpointId, CheckpointSource, CheckpointState, CheckpointStore, CheckpointView,
-    RuntimeCheckpointRequest, checkpoint_source_bindings,
+    CheckpointId, CheckpointSource, CheckpointStore, CheckpointView, RuntimeCheckpointRequest,
+    checkpoint_source_bindings,
 };
-use rusty_box_bximage::files::{DiskFormat, ImageSelection};
+use rusty_box_bximage::files::{self, AttachmentOptions, DiskFormat, ImageSelection};
 use rusty_box_bximage::qcow2::write::SnapshotCapture;
 use rusty_box_bximage::qcow2::{
     SnapshotId, SnapshotName, SnapshotTime, SubsecondNanos, UnixSeconds, VmClockNanos,
@@ -53,11 +53,15 @@ fn native_checkpoint_captures_guest_writes_and_resumes_from_a_private_fork() {
             let directory = temp.path().join("checkpoints");
             std::fs::create_dir(&directory).unwrap();
             std::fs::write(&raw, [0x42; 512]).unwrap();
+            let runtime_disk = temp.path().join("runtime.raw");
+            std::fs::copy(&raw, &runtime_disk).unwrap();
+            let selection = ImageSelection::Explicit(DiskFormat::Raw);
             let sources = [CheckpointSource {
                 slot: BOOT,
                 medium: MediaIdentity::from_bytes([7; 32]),
                 path: &raw,
-                view: CheckpointView::Active(ImageSelection::Explicit(DiskFormat::Raw)),
+                access: DiskAccess::ReadWrite,
+                view: CheckpointView::Active(selection),
             }];
             let mut workspace = vec![0; 65536];
             let expected = checkpoint_source_bindings(&sources, &mut workspace).unwrap();
@@ -68,26 +72,10 @@ fn native_checkpoint_captures_guest_writes_and_resumes_from_a_private_fork() {
                 SnapshotTime::new(UnixSeconds::new(0), SubsecondNanos::new(0).unwrap()),
                 VmClockNanos::new(0),
             );
-            let pristine_id = CheckpointId::new(1);
-            store
-                .publish(
-                    pristine_id,
-                    &expected,
-                    &sources,
-                    capture,
-                    CheckpointState::DiskOnly,
-                    &mut workspace,
-                )
-                .unwrap();
-            let mut pristine = store
-                .open_checkpoint(pristine_id, &expected, &mut workspace)
-                .unwrap();
-            let disk = pristine
-                .fork_for_runtime(temp.path(), &mut workspace)
-                .unwrap()
-                .pop()
-                .unwrap();
-            let mut running = machine(disk.into_attachment());
+            let options = AttachmentOptions::active_as(DiskAccess::ReadWrite, selection)
+                .with_checkpoint_identity(expected[0].identity());
+            let disk = files::open_attachment(&runtime_disk, options).unwrap();
+            let mut running = machine(disk);
             running
                 .mem_write(BxPhyAddress::new(CODE), WRITE_FIRST_SECTOR)
                 .unwrap();
@@ -157,6 +145,7 @@ fn native_checkpoint_captures_guest_writes_and_resumes_from_a_private_fork() {
                 .unwrap();
             assert_eq!(restored.reg_read(X86Reg::Rax), 43);
             assert_eq!(std::fs::read(&raw).unwrap(), [0x42; 512]);
+            assert_eq!(std::fs::read(&runtime_disk).unwrap(), [0xA7; 512]);
         })
         .unwrap()
         .join()

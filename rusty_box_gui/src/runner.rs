@@ -379,36 +379,21 @@ where
             sectors_per_track: disk.geometry.sectors_per_track,
         })
         .map_err(RunError::GuestDiskGeometry)?;
-        let path = path_to_str(&disk.path)?;
         use rusty_box_bximage::disk::DiskAccess as ImageAccess;
-        use rusty_box_bximage::files::{self, FileImage};
-        let image_error = |source| RunError::DiskImage {
-            path: disk.path.clone(),
-            source,
-        };
         builder = match &disk.mode {
-            DiskMode::Flat => match &disk.source.snapshot {
-                Some(snapshot) => {
-                    let image = rusty_box_bximage::disk::Attachment::own_read_only(
-                        snapshot.open_reader(&disk.path)?,
-                    );
-                    builder.disk_image(slot, image, geometry)
-                }
-                None => match files::open_as(
+            DiskMode::Flat => {
+                let image = disk.source.open_attachment(
                     &disk.path,
                     ImageAccess::ReadWrite,
                     disk.attachment_selection(),
-                )
-                .map_err(image_error)?
-                {
-                    FileImage::Raw(file) => builder.raw_disk_file(slot, file, path, geometry),
-                    FileImage::Qcow2(image) => builder.disk_image(slot, image, geometry),
-                },
-            },
+                )?;
+                builder.disk_image(slot, image, geometry)
+            }
             DiskMode::Volatile { journal } => {
                 let volatile = match carried {
                     Some(volatile) => volatile,
                     None => {
+                        let path = path_to_str(&disk.path)?;
                         let journal = journal_for(journal.as_deref());
                         match &disk.source.snapshot {
                             Some(snapshot) => {

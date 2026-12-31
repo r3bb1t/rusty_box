@@ -4,7 +4,7 @@
 
 use core::fmt;
 
-use rusty_box_bximage::disk::GuestCapacity;
+use rusty_box_bximage::disk::{GuestCapacity, SectorCount};
 use rusty_box_core::snap::qemu::{
     DeviceSection, DeviceSubsection, FramingFault, MigrationSectionVersion, SectionReader,
 };
@@ -50,7 +50,10 @@ pub enum ArmVirtioBlockFault {
     ConfigLength(u32),
     QueueCount(u32),
     QueueSelect(u16),
-    FeatureSelectors { device: u32, driver: u32 },
+    FeatureSelectors {
+        device: u32,
+        driver: u32,
+    },
     QueueSize(u32),
     QueueTopology(QueueCapacity),
     QueueAlignment(u32),
@@ -61,7 +64,11 @@ pub enum ArmVirtioBlockFault {
     InterruptStatus(u8),
     FeatureState(u64),
     HostFeatures(BlockFeatures),
-    DiskShape,
+    DiskCapacity {
+        expected: SectorCount,
+        found: SectorCount,
+    },
+    DiskAccess(Access),
     DiskGeometry(BlockGeometry),
     QueueState(SplitQueueRestoreFault),
 }
@@ -132,6 +139,37 @@ pub struct BlockProfile {
     pub disk_capacity: GuestCapacity,
     pub geometry: BlockGeometry,
     pub serial: BlockSerial,
+}
+
+impl BlockProfile {
+    pub(super) fn validate(
+        self,
+        disk_sectors: SectorCount,
+        access: Access,
+    ) -> Result<(), ArmVirtioBlockFault> {
+        if self.host_features.bits() != HOST_FEATURES {
+            return Err(ArmVirtioBlockFault::HostFeatures(self.host_features));
+        }
+        let expected = QueueCapacity::from_device(crate::devices::virtio::block::QUEUE_SIZE);
+        if self.queue_capacity != expected {
+            return Err(ArmVirtioBlockFault::QueueTopology(self.queue_capacity));
+        }
+        let expected = self.disk_capacity.sectors();
+        if expected != disk_sectors {
+            return Err(ArmVirtioBlockFault::DiskCapacity {
+                expected,
+                found: disk_sectors,
+            });
+        }
+        if access != Access::ReadWrite {
+            return Err(ArmVirtioBlockFault::DiskAccess(access));
+        }
+        let geometry = self.geometry;
+        if geometry.cylinders == 0 || geometry.heads == 0 || geometry.sectors_per_track == 0 {
+            return Err(ArmVirtioBlockFault::DiskGeometry(geometry));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -366,6 +404,19 @@ impl ArmVirtioBlockSection {
         BlockFeatures(self.negotiated_features)
     }
 
+    pub(super) fn validate_profile(
+        &self,
+        profile: BlockProfile,
+    ) -> Result<(), ArmVirtioBlockFault> {
+        if self.negotiated_features & !profile.host_features.bits() != 0 {
+            return Err(ArmVirtioBlockFault::FeatureState(self.negotiated_features));
+        }
+        if self.config_len != PROFILE_CONFIG_BYTES {
+            return Err(ArmVirtioBlockFault::ConfigLength(self.config_len as u32));
+        }
+        Ok(())
+    }
+
     /// Activate the matched single-queue block profile over its selected disk
     /// generation. DeviceFeatures come from the matching machine configuration;
     /// the migration stream carries the negotiated and latched bits.
@@ -375,29 +426,8 @@ impl ArmVirtioBlockSection {
         guest_ram: &GuestRam<'_>,
         profile: BlockProfile,
     ) -> Result<QemuVirtioBlock, ArmVirtioBlockFault> {
-        let host_features = profile.host_features;
-        if host_features.bits() != HOST_FEATURES {
-            return Err(ArmVirtioBlockFault::HostFeatures(host_features));
-        }
-        if self.negotiated_features & !host_features.bits() != 0 {
-            return Err(ArmVirtioBlockFault::FeatureState(self.negotiated_features));
-        }
-        if self.config_len != PROFILE_CONFIG_BYTES {
-            return Err(ArmVirtioBlockFault::ConfigLength(self.config_len as u32));
-        }
-        let expected = QueueCapacity::from_device(crate::devices::virtio::block::QUEUE_SIZE);
-        if profile.queue_capacity != expected {
-            return Err(ArmVirtioBlockFault::QueueTopology(profile.queue_capacity));
-        }
-        if profile.disk_capacity.sectors().count() != disk.sectors()
-            || disk.access() != Access::ReadWrite
-        {
-            return Err(ArmVirtioBlockFault::DiskShape);
-        }
-        let geometry = profile.geometry;
-        if geometry.cylinders == 0 || geometry.heads == 0 || geometry.sectors_per_track == 0 {
-            return Err(ArmVirtioBlockFault::DiskGeometry(geometry));
-        }
+        profile.validate(SectorCount::new(disk.sectors()), disk.access())?;
+        self.validate_profile(profile)?;
         let transport = Transport::restore_drained_block(
             disk,
             guest_ram,
@@ -418,7 +448,7 @@ impl ArmVirtioBlockSection {
                 queue_sel: u32::from(self.queue_select),
                 host_features_sel: self.host_features_select,
                 guest_features_sel: self.guest_features_select,
-                host_features: host_features.bits(),
+                host_features: profile.host_features.bits(),
                 guest_features: self.negotiated_features,
                 latched_features: self.driver_features,
                 status: self.status,
@@ -429,7 +459,7 @@ impl ArmVirtioBlockSection {
         .map_err(ArmVirtioBlockFault::QueueState)?;
         Ok(QemuVirtioBlock {
             transport,
-            geometry,
+            geometry: profile.geometry,
             config: self.config,
         })
     }

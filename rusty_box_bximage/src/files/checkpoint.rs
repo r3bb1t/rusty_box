@@ -27,8 +27,8 @@ use super::{
     snapshot_from_store,
 };
 use crate::checkpoint::{
-    BoundDisk, CheckpointFault, CheckpointSet, DiskBinding, DiskGeneration, DiskSlot,
-    MediaIdentity, ReadCheckpointState, StateLength, StateOffset, validate_disk_bindings,
+    BoundDisk, CheckpointDiskIdentity, CheckpointFault, CheckpointSet, DiskBinding, DiskGeneration,
+    DiskSlot, MediaIdentity, ReadCheckpointState, StateLength, StateOffset, validate_disk_bindings,
     validate_state_role,
 };
 use crate::conversion::{QcowConversionError, flatten_qcow2};
@@ -66,6 +66,8 @@ pub struct CheckpointSource<'a> {
     pub medium: MediaIdentity,
     pub path: &'a Path,
     pub view: CheckpointView<'a>,
+    /// Guest access to a private runtime fork. Source files are opened read-only.
+    pub access: DiskAccess,
 }
 
 /// Disk-only publication, preservation of an existing snapshot's state, or
@@ -133,6 +135,8 @@ pub enum HostedCheckpointError {
     RuntimeSnapshotTagTooLong { length: ByteCount },
     #[error("checkpoint {id:?} lacks a native runtime capture")]
     NotRuntimeCheckpoint { id: CheckpointId },
+    #[error("checkpoint {id:?} contains a native runtime capture")]
+    NotImportedCheckpoint { id: CheckpointId },
     #[error("checkpoint slot {slot:?} has a separate machine-state file")]
     SeparateStateExport { slot: DiskSlot },
     #[error("checkpoint disk could not be saved")]
@@ -178,6 +182,32 @@ pub fn checkpoint_source_bindings(
         source.verify(*binding, scratch)?;
     }
     Ok(bindings)
+}
+
+/// A durable publication ID and the original source generations it captured.
+#[derive(Debug)]
+pub struct ImportedCheckpoint {
+    id: CheckpointId,
+    bindings: Vec<DiskBinding>,
+}
+
+impl ImportedCheckpoint {
+    pub const fn id(&self) -> CheckpointId {
+        self.id
+    }
+
+    pub fn bindings(&self) -> &[DiskBinding] {
+        &self.bindings
+    }
+
+    /// Reopen the exact source generations captured by this receipt.
+    pub fn open(
+        &self,
+        store: &CheckpointStore,
+        scratch: &mut [u8],
+    ) -> Result<HostedCheckpoint, HostedCheckpointError> {
+        store.open_checkpoint(self.id, &self.bindings, scratch)
+    }
 }
 
 /// An exclusively opened checkpoint directory. A successful reopen discards
@@ -231,7 +261,46 @@ impl CheckpointStore {
         check_workspace(scratch)?;
         let mut sources = acquire(inputs, scratch)?;
         check_bindings(required, sources.len(), |index| sources[index].0)?;
-        check_carrier(required, state.carrier())?;
+        self.publish_acquired(id, required, &mut sources, capture, state, scratch)
+    }
+
+    /// Import an offline snapshot set and preserve the carrier's embedded state.
+    /// Each source graph is opened once and retains its leases through staging
+    /// and the final generation check. Use [`Self::publish`] to require source
+    /// generations supplied by the caller.
+    pub fn import_snapshot(
+        &self,
+        id: CheckpointId,
+        inputs: &[CheckpointSource<'_>],
+        carrier: DiskSlot,
+        capture: SnapshotCapture<'_>,
+        scratch: &mut [u8],
+    ) -> Result<ImportedCheckpoint, HostedCheckpointError> {
+        check_workspace(scratch)?;
+        let mut sources = acquire(inputs, scratch)?;
+        let bindings: Vec<_> = sources.iter().map(|(binding, _)| *binding).collect();
+        check_bindings(&bindings, sources.len(), |index| sources[index].0)?;
+        self.publish_acquired(
+            id,
+            &bindings,
+            &mut sources,
+            capture,
+            CheckpointState::Snapshot(carrier),
+            scratch,
+        )?;
+        Ok(ImportedCheckpoint { id, bindings })
+    }
+
+    fn publish_acquired(
+        &self,
+        id: CheckpointId,
+        bindings: &[DiskBinding],
+        sources: &mut [(DiskBinding, Source)],
+        capture: SnapshotCapture<'_>,
+        state: CheckpointState<'_>,
+        scratch: &mut [u8],
+    ) -> Result<(), HostedCheckpointError> {
+        check_carrier(bindings, state.carrier())?;
         let (snapshot_carrier, separate_length) = match &state {
             CheckpointState::Snapshot(slot) => (Some(*slot), StateLength::from_bytes(0)),
             CheckpointState::DiskOnly => (None, StateLength::from_bytes(0)),
@@ -241,14 +310,14 @@ impl CheckpointStore {
                 (None, length)
             }
         };
-        for (binding, source) in &sources {
+        for (binding, source) in sources.iter() {
             validate_state_role(snapshot_carrier, binding.slot(), source.disk.state_length())?;
             source.paths.verify()?;
         }
 
         let mut transaction = self.begin_transaction(id)?;
         let mut members = Vec::with_capacity(sources.len());
-        for (binding, source) in &mut sources {
+        for (binding, source) in sources.iter_mut() {
             members.push(stage_disk(
                 &transaction.path,
                 *binding,
@@ -266,7 +335,7 @@ impl CheckpointStore {
                 stage_state(&transaction.path, stream, separate_length, scratch)?,
             ),
         };
-        for (binding, source) in &sources {
+        for (binding, source) in sources.iter() {
             source.verify(*binding, scratch)?;
         }
         self.finish_transaction(
@@ -315,6 +384,26 @@ impl CheckpointStore {
                 manifest.members[index].source
             })?;
             Ok(required.to_vec())
+        })
+    }
+
+    /// Reopen an externally published set by ID and the VM's configured disk
+    /// identities. The committed manifest supplies the original source bindings
+    /// and each managed member is checked against its stored generation.
+    pub fn open_imported_checkpoint(
+        &self,
+        id: CheckpointId,
+        required: &[CheckpointDiskIdentity],
+        scratch: &mut [u8],
+    ) -> Result<HostedCheckpoint, HostedCheckpointError> {
+        self.open_checkpoint_with(id, scratch, |manifest| {
+            if matches!(
+                manifest.state,
+                StoredState::Runtime(..) | StoredState::RuntimeSnapshot(_)
+            ) {
+                return Err(HostedCheckpointError::NotImportedCheckpoint { id });
+            }
+            checkpoint_identity_bindings(required, manifest, |member| member.source.generation())
         })
     }
 
@@ -397,9 +486,38 @@ pub struct HostedCheckpoint {
     disks: Vec<BoundDisk<HostedCheckpointDisk>>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct CheckpointDiskCount(usize);
+
+impl CheckpointDiskCount {
+    pub const fn get(self) -> usize {
+        self.0
+    }
+}
+
 impl HostedCheckpoint {
     pub const fn state_owner(&self) -> Option<DiskSlot> {
         self.carrier
+    }
+
+    pub fn disk_count(&self) -> CheckpointDiskCount {
+        CheckpointDiskCount(self.disks.len())
+    }
+
+    pub fn disk_capacity(&self, slot: DiskSlot) -> Option<GuestCapacity> {
+        self.disk_at(slot).map(ReadDisk::capacity)
+    }
+
+    /// Return the guest access recorded for a runtime fork of the member.
+    pub fn disk_access(&self, slot: DiskSlot) -> Option<DiskAccess> {
+        self.disk_at(slot).map(|disk| disk.access)
+    }
+
+    fn disk_at(&self, slot: DiskSlot) -> Option<&HostedCheckpointDisk> {
+        self.disks
+            .iter()
+            .find(|member| member.binding().slot() == slot)
+            .map(BoundDisk::disk)
     }
 
     pub fn validate(
@@ -666,7 +784,7 @@ fn stage_disk(
     Ok(Member {
         source: binding,
         generation,
-        access: DiskAccess::ReadWrite,
+        access: source.access,
     })
 }
 
@@ -798,6 +916,27 @@ fn check_bindings(
         return Err(HostedCheckpointError::NoMembers);
     }
     Ok(validate_disk_bindings(required, count, found)?)
+}
+
+fn checkpoint_identity_bindings(
+    required: &[CheckpointDiskIdentity],
+    manifest: &Manifest,
+    generation: impl Fn(&Member) -> DiskGeneration,
+) -> Result<Vec<DiskBinding>, HostedCheckpointError> {
+    let mut bindings = Vec::with_capacity(required.len());
+    for identity in required {
+        let slot = identity.slot();
+        let member = manifest
+            .members
+            .iter()
+            .find(|member| member.source.slot() == slot)
+            .ok_or(CheckpointFault::MissingDisk { slot })?;
+        bindings.push(identity.with_generation(generation(member)));
+    }
+    check_bindings(&bindings, manifest.members.len(), |index| {
+        manifest.members[index].source
+    })?;
+    Ok(bindings)
 }
 
 fn check_carrier(

@@ -7,15 +7,17 @@ use std::io;
 use std::path::Path;
 use std::vec::Vec;
 
+use crate::checkpoint::CheckpointDiskIdentity;
 use crate::disk::{
-    Attachment, AttachmentError, ByteCount, DiskAccess, GuestCapacity, GuestOffset, ReadDisk,
-    WriteDisk,
+    AttachableDisk, Attachment, AttachmentError, ByteCount, DiskAccess, GuestCapacity, GuestOffset,
+    ReadDisk, WriteDisk,
 };
 use crate::qcow2::write::{self, CreateOptions, WritableImage, WriteError};
 use crate::qcow2::{
     Header, OwnedCompression, OwnedSnapshot, QcowError, SnapshotEntry, SnapshotGeneration,
     SnapshotId, SnapshotKey, SnapshotName, ViewSize, VmStateOffset,
 };
+use crate::raw::{RawDisk, RawError};
 
 pub mod checkpoint;
 mod conversion;
@@ -51,6 +53,54 @@ pub enum ImageSelection {
     /// Preserve format detection for an existing configuration that permits raw writes.
     DetectWithRawFallback,
     Explicit(DiskFormat),
+}
+
+/// Select the active disk or a read-only saved view, with an optional stable
+/// identity for future checkpoint captures.
+#[derive(Clone, Copy, Debug)]
+pub struct AttachmentOptions<'a> {
+    view: AttachmentView<'a>,
+    identity: Option<CheckpointDiskIdentity>,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum AttachmentView<'a> {
+    Active(DiskAccess, ImageSelection),
+    Saved(SnapshotKey<'a>, Option<SnapshotGeneration>),
+}
+
+impl<'a> AttachmentOptions<'a> {
+    pub const fn active(access: DiskAccess) -> Self {
+        Self::active_as(access, ImageSelection::Detect)
+    }
+
+    pub const fn active_as(access: DiskAccess, selection: ImageSelection) -> Self {
+        Self {
+            view: AttachmentView::Active(access, selection),
+            identity: None,
+        }
+    }
+
+    pub const fn saved(key: SnapshotKey<'a>) -> Self {
+        Self {
+            view: AttachmentView::Saved(key, None),
+            identity: None,
+        }
+    }
+
+    /// Require the saved generation from an earlier inspection of a
+    /// standalone image.
+    pub const fn saved_generation(key: SnapshotKey<'a>, generation: SnapshotGeneration) -> Self {
+        Self {
+            view: AttachmentView::Saved(key, Some(generation)),
+            identity: None,
+        }
+    }
+
+    pub const fn with_checkpoint_identity(mut self, identity: CheckpointDiskIdentity) -> Self {
+        self.identity = Some(identity);
+        self
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -149,6 +199,8 @@ pub enum FileImageError {
     },
     #[error("QCOW2 disk capacity is invalid")]
     Capacity(#[from] crate::disk::AddressFault),
+    #[error("raw disk image could not be attached")]
+    RawAttachment(#[source] RawError<io::Error>),
     #[error("could not create a temporary disk")]
     Stage {
         #[source]
@@ -277,6 +329,62 @@ pub fn open(path: &Path, access: DiskAccess) -> Result<FileImage, FileImageError
     open_as(path, access, ImageSelection::Detect)
 }
 
+/// Open a raw disk, QCOW2 disk, or saved QCOW2 view for machine attachment.
+/// Raw attachments expose a fixed capacity in whole 512-byte sectors.
+pub fn open_attachment(
+    path: &Path,
+    options: AttachmentOptions<'_>,
+) -> Result<Attachment, FileImageError> {
+    attach_selected(path, options, |access| {
+        open_handle(path, access).map_err(|source| FileImageError::Open { source })
+    })
+}
+
+/// Attach the selected view while retaining the identity of an acquired file.
+/// The returned attachment holds its own lease on that file.
+pub fn attachment_from_file(
+    path: &Path,
+    file: File,
+    options: AttachmentOptions<'_>,
+) -> Result<Attachment, FileImageError> {
+    attach_selected(path, options, |access| reopen_image(path, file, access))
+}
+
+fn attach_selected(
+    path: &Path,
+    options: AttachmentOptions<'_>,
+    acquire: impl FnOnce(DiskAccess) -> Result<File, FileImageError>,
+) -> Result<Attachment, FileImageError> {
+    let disk = match options.view {
+        AttachmentView::Active(access, selection) => {
+            match attach(path, acquire(access)?, access, selection)? {
+                FileImage::Raw(file) => {
+                    let raw = RawDisk::open(FileStore::new(file))
+                        .map_err(FileImageError::RawAttachment)?;
+                    let raw = AttachableDisk::new(raw);
+                    match access {
+                        DiskAccess::ReadOnly => Attachment::own_read_only(raw),
+                        DiskAccess::ReadWrite => Attachment::own_writable(raw),
+                    }
+                }
+                FileImage::Qcow2(disk) => disk,
+            }
+        }
+        AttachmentView::Saved(key, generation) => {
+            let snapshot =
+                attach_snapshot(path, acquire(DiskAccess::ReadOnly)?, key, ViewSize::Saved)?;
+            if let Some(generation) = generation {
+                snapshot.require_standalone_generation(generation)?;
+            }
+            Attachment::own_read_only(snapshot)
+        }
+    };
+    Ok(match options.identity {
+        Some(identity) => disk.with_checkpoint_identity(identity),
+        None => disk,
+    })
+}
+
 pub fn open_as(
     path: &Path,
     access: DiskAccess,
@@ -300,6 +408,10 @@ pub fn from_file_as(
     access: DiskAccess,
     selection: ImageSelection,
 ) -> Result<FileImage, FileImageError> {
+    attach(path, reopen_image(path, file, access)?, access, selection)
+}
+
+fn reopen_image(path: &Path, file: File, access: DiskAccess) -> Result<File, FileImageError> {
     let supplied = FileStore::new(file);
     #[cfg(any(target_os = "linux", target_os = "android"))]
     if access == DiskAccess::ReadWrite {
@@ -307,10 +419,7 @@ pub fn from_file_as(
             .validate_positional_write()
             .map_err(|source| FileImageError::WritableHandle { source })?;
     }
-    let file = reopen_handle(path, supplied.file(), access)
-        .map_err(|source| FileImageError::Reopen { source })?;
-    drop(supplied);
-    attach(path, file, access, selection)
+    reopen_handle(path, supplied.file(), access).map_err(|source| FileImageError::Reopen { source })
 }
 
 fn open_handle(path: &Path, access: DiskAccess) -> io::Result<File> {
@@ -416,19 +525,6 @@ pub fn commit_qcow2(
         .map_err(|source| FileImageError::Commit { source })
 }
 
-fn writable_qcow(
-    path: &Path,
-    store: FileStore,
-) -> Result<WritableImage<FileStore, OwnedCompression>, FileImageError> {
-    let open = || {
-        let image = crate::qcow2::Image::open(store)
-            .map_err(WriteError::ImageRead)?
-            .with_compression(OwnedCompression::new());
-        WritableImage::open_file_image(image, parent_directory(path))
-    };
-    open().map_err(|source| FileImageError::Writer { source })
-}
-
 /// One hosted catalog entry, including identifiers exactly as QEMU stored them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostedSnapshotEntry {
@@ -477,16 +573,14 @@ impl HostedSnapshotCatalog {
         Ok(())
     }
 
-    /// Acquire a writer only if the path still names the inspected image.
-    pub fn open_writer(
-        &self,
-        path: &Path,
-    ) -> Result<WritableImage<FileStore, OwnedCompression>, FileImageError> {
+    /// Acquire a writer with leases on the disk graph, after checking the
+    /// path still names the inspected root image.
+    pub fn open_writer(&self, path: &Path) -> Result<QcowFileWriter, FileImageError> {
         let file = open_handle(path, DiskAccess::ReadWrite)
             .map_err(|source| FileImageError::Open { source })?;
         let store = qcow_snapshot_store(path, file, DiskAccess::ReadWrite)?;
         self.check_image(&store)?;
-        writable_qcow(path, store)
+        writable_qcow_graph(path, store)
     }
 
     /// Open the selected snapshot and keep its backing files leased for use.
@@ -541,8 +635,7 @@ fn read_snapshot_catalog(
 
 /// Attach an internal snapshot using the capacity it recorded.
 pub fn open_snapshot(path: &Path, key: SnapshotKey<'_>) -> Result<Attachment, FileImageError> {
-    let snapshot = open_snapshot_reader(path, key, ViewSize::Saved)?;
-    Ok(Attachment::own_read_only(snapshot))
+    open_attachment(path, AttachmentOptions::saved(key))
 }
 
 /// Bind a snapshot and all of its backing files without copying guest data.

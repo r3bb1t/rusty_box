@@ -251,9 +251,17 @@ impl ReadStore for FileStore {
     type Error = std::io::Error;
 
     fn length(&self) -> Result<FileLength, Self::Error> {
-        self.file
-            .metadata()
-            .map(|metadata| FileLength(metadata.len()))
+        let metadata = self.file.metadata()?;
+        #[cfg(unix)]
+        {
+            use std::io::{Seek, SeekFrom};
+            use std::os::unix::fs::FileTypeExt;
+
+            if metadata.file_type().is_block_device() {
+                return (&self.file).seek(SeekFrom::End(0)).map(FileLength);
+            }
+        }
+        Ok(FileLength(metadata.len()))
     }
 
     fn read_exact_at(&mut self, at: FileOffset, out: &mut [u8]) -> Result<(), Self::Error> {

@@ -290,9 +290,8 @@ impl CheckpointPrefix {
     }
 
     /// Validate RAM framing, block names and page ranges through the first
-    /// complete device header.
-    /// A returned inspection identifies an unsupported body at the cursor.
-    /// RAM is discarded after parsing and no machine is constructed.
+    /// complete device header. The reader stops at the start of its body and
+    /// discards the RAM data after parsing.
     pub fn inspect<R: SnapRead>(
         self,
         source: &mut R,
@@ -308,7 +307,7 @@ impl CheckpointPrefix {
             })?;
         let record = MigrationRecord::read(source)
             .map_err(|error| error.map_fault(CheckpointFault::Framing))?;
-        let MigrationRecord::Full(first_unsupported) = record else {
+        let MigrationRecord::Full(first_device_section) = record else {
             return Err(SnapError::Rejected(
                 CheckpointFault::MissingCompleteSection { record },
             ));
@@ -316,7 +315,7 @@ impl CheckpointPrefix {
         Ok(CheckpointInspection {
             prefix: self,
             primary_ram,
-            first_unsupported,
+            first_device_section,
         })
     }
 
@@ -407,13 +406,12 @@ impl CheckpointPrefix {
     }
 }
 
-/// Findings for the parsed prefix. The complete device body and everything
-/// following it remain opaque, and this result cannot authorize restoration.
+/// Findings through the first complete device header after RAM.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CheckpointInspection {
     prefix: CheckpointPrefix,
     primary_ram: RamBlock,
-    first_unsupported: DeviceSection,
+    first_device_section: DeviceSection,
 }
 
 impl CheckpointInspection {
@@ -425,7 +423,7 @@ impl CheckpointInspection {
         &self.primary_ram
     }
 
-    pub const fn first_unsupported_section(&self) -> &DeviceSection {
-        &self.first_unsupported
+    pub const fn first_device_section(&self) -> &DeviceSection {
+        &self.first_device_section
     }
 }

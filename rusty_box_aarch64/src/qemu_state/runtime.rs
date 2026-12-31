@@ -17,8 +17,8 @@ use super::{
     ArmGicFault, ArmGicSection, ArmPciBusSection, ArmPciHostSection, ArmPciRootSection,
     ArmRtcFault, ArmRtcSection, ArmUartFault, ArmUartSection, ArmVirtioBlockFault,
     ArmVirtioBlockSection, BlockProfile, FirmwareCatalog, FirmwareDmaMemory, FirmwareRestoreFault,
-    FlashSection, GedEvent, GuestRam, QemuRtcClocks, QemuRtcInstant, QemuVirtFirmware, QemuVirtGed,
-    QemuVirtPci, QemuVirtRtc, QemuVirtUart, QemuVirtioBlock,
+    FlashSection, GedEvent, GuestRam, IcountState, QemuRtcClocks, QemuRtcInstant, QemuVirtFirmware,
+    QemuVirtGed, QemuVirtPci, QemuVirtRtc, QemuVirtUart, QemuVirtioBlock,
 };
 use crate::Disk;
 use crate::board::{
@@ -28,7 +28,7 @@ use crate::board::{
 use crate::bus::{
     AccessWidth, BusFault, CodeEpoch, FetchSource, PhysAddr, PhysBus, RegOffset, Writes, le_value,
 };
-use crate::cpu::{CounterRate, NoEl2, VirtualLines};
+use crate::cpu::{CounterRate, Cpu, NoEl2, VirtualLines};
 use crate::devices::cfi_flash::{CfiFlash, FlashArray};
 use crate::devices::gicv2::{GicNames, GicShape, GicV2, MsiFrame, PriorityBits, SpiCount};
 use crate::devices::virtio_mmio::{Layout as VirtioLayout, read_empty_transport};
@@ -89,7 +89,7 @@ pub enum QemuArmFlashBank {
 }
 
 impl QemuArmFlashBank {
-    const fn index(self) -> usize {
+    pub(super) const fn index(self) -> usize {
         match self {
             Self::Boot => 0,
             Self::Variables => 1,
@@ -184,17 +184,22 @@ pub struct QemuArmBoard<'a, C> {
     serial: RingBuffer<u8, SERIAL_CAPACITY>,
 }
 
-impl<'a, C: FirmwareCatalog> QemuArmBoard<'a, C> {
-    /// Activate an inspected complete checkpoint over its already-loaded RAM,
-    /// flash and corresponding disk generation. Borrowed firmware entries can
-    /// likewise refer to the auxiliary RAM blocks loaded from the stream.
-    pub fn resume(
+pub(super) struct ArmBoardResumeState<C> {
+    cpu: Cpu<NoEl2>,
+    flash: [CfiFlash; 2],
+    gic: GicV2,
+    rtc: QemuVirtRtc,
+    firmware: QemuVirtFirmware<C>,
+    pub(super) icount: IcountState,
+}
+
+impl<C: FirmwareCatalog> ArmBoardResumeState<C> {
+    pub(super) fn prepare(
         checkpoint: &ArmCheckpointInspection,
-        memory: QemuArmMemory<'a>,
-        disk: Disk,
+        memory: &QemuArmMemory<'_>,
         catalog: C,
         profile: QemuArmResumeProfile,
-    ) -> Result<QemuArmMachine<'a, C>, QemuArmRuntimeFault<C::RestoreError>> {
+    ) -> Result<Self, QemuArmRuntimeFault<C::RestoreError>> {
         if let Some(section) = checkpoint.first_unsupported {
             return Err(QemuArmRuntimeFault::Unsupported(section));
         }
@@ -236,27 +241,50 @@ impl<'a, C: FirmwareCatalog> QemuArmBoard<'a, C> {
             .rtc
             .restore(rtc_clocks(clock))
             .map_err(QemuArmRuntimeFault::Rtc)?;
-        let block = checkpoint
+        checkpoint
             .block
-            .restore(disk, &GuestRam::new(memory.ram), profile.block)
+            .validate_profile(profile.block)
             .map_err(QemuArmRuntimeFault::Block)?;
         let firmware =
             QemuVirtFirmware::restore(checkpoint.firmware, Some(checkpoint.acpi_build), catalog)
                 .map_err(QemuArmRuntimeFault::Firmware)?;
+        Ok(Self {
+            cpu,
+            flash: [flash0, flash1],
+            gic,
+            rtc,
+            firmware,
+            icount,
+        })
+    }
+}
+
+impl<'a, C: FirmwareCatalog> QemuArmBoard<'a, C> {
+    pub(super) fn resume(
+        checkpoint: &ArmCheckpointInspection,
+        state: ArmBoardResumeState<C>,
+        memory: QemuArmMemory<'a>,
+        disk: Disk,
+        profile: QemuArmResumeProfile,
+    ) -> Result<QemuArmMachine<'a, C>, QemuArmRuntimeFault<C::RestoreError>> {
+        let block = checkpoint
+            .block
+            .restore(disk, &GuestRam::new(memory.ram), profile.block)
+            .map_err(QemuArmRuntimeFault::Block)?;
         let board = Self {
             memory,
-            flash: [flash0, flash1],
+            flash: state.flash,
             flash_profile: profile.flash,
-            gic,
+            gic: state.gic,
             uart: checkpoint.uart.restore(),
-            rtc,
+            rtc: state.rtc,
             pci: checkpoint
                 .pci_root
                 .restore(checkpoint.pci_host, checkpoint.pci_bus),
             pci_host: checkpoint.pci_host,
             pci_bus: checkpoint.pci_bus,
             ged: checkpoint.ged.restore(),
-            firmware,
+            firmware: state.firmware,
             acpi_build: checkpoint.acpi_build,
             block,
             dma: Writes::NONE,
@@ -265,7 +293,7 @@ impl<'a, C: FirmwareCatalog> QemuArmBoard<'a, C> {
             serial: RingBuffer::new(),
         };
         Ok(Aarch64Machine::from_checkpoint(
-            cpu,
+            state.cpu,
             board,
             PhysAddr::new(FLASH0_BASE),
         ))

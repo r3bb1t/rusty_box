@@ -1,27 +1,27 @@
 //! Inspection and hosted restoration of QEMU checkpoints.
 
-use rusty_box::qemu_state::{PcCheckpointSections, PcStateFault, pc_checkpoint_decode_options};
+use rusty_box::qemu_state::PcStateFault;
+pub use rusty_box::qemu_state::{PcCheckpointInspection, PcCheckpointInspectionStatus};
 use rusty_box_aarch64::qemu_state::{ArmCheckpointFault, ArmCheckpointInspection};
 pub use rusty_box_aarch64::qemu_state::{
-    ArmResumeInputs, ArmResumedCheckpoint, HostedArmCaptureFault, HostedArmResumeFault,
-    QemuArmFlashAccess, QemuArmFlashProfile, QemuArmMemory, QemuArmResumeProfile,
-    resume_hosted_arm_checkpoint,
+    ArmResumeInputs, ArmResumedCheckpoint, HostedArmCaptureFault, HostedArmCheckpointDisk,
+    HostedArmCheckpointInspection, HostedArmInspectionFault, HostedArmResumeFault,
+    QemuArmFlashAccess, QemuArmFlashBank, QemuArmFlashProfile, QemuArmMemory, QemuArmResumeProfile,
+    inspect_hosted_arm_checkpoint, resume_hosted_arm_checkpoint,
 };
 use rusty_box_bximage::checkpoint::{
     CheckpointSet, ReadCheckpointState, StateOffset, StateReadError,
 };
+use rusty_box_core::snap::qemu::DecodeFault;
 use rusty_box_core::snap::qemu::configuration::{CheckpointFault, CheckpointPrefix};
 pub use rusty_box_core::snap::qemu::configuration::{CheckpointInspection, MachineProfile};
-use rusty_box_core::snap::qemu::{
-    CheckpointInventory, DecodeFault, DeviceSection, decode_checkpoint,
-};
 use rusty_box_core::snap::{BoundedReader, ByteCount, SnapError, StreamOffset};
 
 pub type InspectionError<E> = SnapError<CheckpointFault, StateReadError<E>>;
 pub type MachineInspectionError<F, E> = SnapError<DecodeFault<F>, StateReadError<E>>;
 
 /// Verify the machine class, page size and RAM framing before reporting the
-/// first unsupported device section. The checkpoint remains read-only.
+/// first device header. The checkpoint remains read-only.
 pub fn inspect_checkpoint<D: ReadCheckpointState>(
     checkpoint: &mut CheckpointSet<'_, D>,
     profile: MachineProfile,
@@ -36,14 +36,12 @@ pub fn inspect_checkpoint<D: ReadCheckpointState>(
     })
 }
 
-/// Read supported PC state from the leased carrier. The caller can inspect
-/// the decoded sections when the stream reaches an unsupported device.
-pub fn inspect_pc_checkpoint<'a, D: ReadCheckpointState>(
+/// Inspect PC state from the leased carrier through the first unsupported
+/// device or the end of the stream. Supply at least 4 KiB of scratch space.
+pub fn inspect_pc_checkpoint<D: ReadCheckpointState>(
     checkpoint: &mut CheckpointSet<'_, D>,
     scratch: &mut [u8],
-    sections: &'a mut [Option<DeviceSection>],
-    state: &mut PcCheckpointSections,
-) -> Result<CheckpointInventory<'a>, MachineInspectionError<PcStateFault, D::Error>> {
+) -> Result<PcCheckpointInspection, MachineInspectionError<PcStateFault, D::Error>> {
     checkpoint.inspect(|carrier| {
         let reader = BoundedReader::new(
             ByteCount::new(carrier.length().bytes()),
@@ -51,13 +49,7 @@ pub fn inspect_pc_checkpoint<'a, D: ReadCheckpointState>(
                 carrier.read(StateOffset::from_bytes(offset.bytes()), out)
             },
         );
-        decode_checkpoint(
-            reader,
-            pc_checkpoint_decode_options(),
-            scratch,
-            sections,
-            state,
-        )
+        rusty_box::qemu_state::inspect_pc_checkpoint(reader, scratch)
     })
 }
 

@@ -5,7 +5,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rusty_box_bximage::files::{
     self, DiskFormat, FileConvertError, FileImageError, GraphEdge, HostedSnapshotCatalog,
-    HostedSnapshotEntry, QcowSnapshot,
+    HostedSnapshotEntry, QcowFileWriter, QcowSnapshot,
 };
 use rusty_box_bximage::qcow2::write::{SnapshotCapture, WriteError};
 use rusty_box_bximage::qcow2::{
@@ -190,11 +190,14 @@ impl NativeShellApp {
                 return;
             }
             let standalone = panel.catalog.files.len() == 1;
-            let can_edit = SNAPSHOT_WRITES_SUPPORTED && standalone && source.snapshot.is_none();
+            let external_data = panel.catalog.files.iter()
+                .take_while(|file| file.edge() != Some(GraphEdge::Backing))
+                .any(|file| file.edge() == Some(GraphEdge::ExternalData));
+            let can_edit = SNAPSHOT_WRITES_SUPPORTED && !external_data && source.snapshot.is_none();
             if !SNAPSHOT_WRITES_SUPPORTED {
                 ui.label("Snapshot editing requires QEMU-compatible disk locking on this host.");
-            } else if !standalone {
-                ui.label("Snapshot editing requires a standalone QCOW2 image.");
+            } else if external_data {
+                ui.label("Internal snapshots require embedded data in the top image.");
             }
             field_row(ui, "New snapshot", |ui| {
                 ui.text_edit_singleline(&mut panel.name);
@@ -396,12 +399,7 @@ impl NativeShellApp {
     fn edit_disk_snapshots(
         &mut self,
         panel: &mut SnapshotPanel,
-        edit: impl FnOnce(
-            &mut rusty_box_bximage::qcow2::write::WritableImage<
-                rusty_box_bximage::storage::FileStore,
-                rusty_box_bximage::qcow2::OwnedCompression,
-            >,
-        ) -> Result<(), DiskSnapshotError>,
+        edit: impl FnOnce(&mut QcowFileWriter) -> Result<(), DiskSnapshotError>,
         success: &'static str,
     ) -> bool {
         if !SNAPSHOT_WRITES_SUPPORTED {

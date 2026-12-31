@@ -69,8 +69,8 @@ use rusty_box_core::snap::qemu::configuration::MachineProfile;
 use rusty_box_core::snap::qemu::global_state::GlobalStateFault;
 use rusty_box_core::snap::qemu::ram::{RamBlock, RamPage};
 use rusty_box_core::snap::qemu::{
-    CheckpointInventory, CheckpointSink, DecodeOptions, DeviceSection, DeviceSubsection,
-    FramingFault, MigrationSectionVersion, SectionReader,
+    CheckpointInventory, CheckpointSink, DecodeFault, DecodeOptions, DeviceSection,
+    DeviceSubsection, FramingFault, MigrationSectionVersion, SectionReader, decode_checkpoint,
 };
 use rusty_box_core::snap::{ByteCount, SnapError, SnapRead, SnapWrite};
 
@@ -80,6 +80,54 @@ pub const fn pc_checkpoint_decode_options() -> DecodeOptions {
     DecodeOptions::new(MachineProfile::PcI440FxV11_2)
         .with_optional_description_limit(ByteCount::new(16 << 20))
         .with_required_end()
+}
+
+/// Decoded device state and the point reached by PC checkpoint inspection.
+#[derive(Debug)]
+pub struct PcCheckpointInspection {
+    pub sections: PcCheckpointSections,
+    pub status: PcCheckpointInspectionStatus,
+}
+
+/// Distinguishes a verified stream from a checkpoint inspected up to an
+/// unsupported device.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PcCheckpointInspectionStatus {
+    /// The reader reached the end and verified all required PC sections.
+    Complete,
+    /// The reader verified the preceding sections and stopped at this header.
+    StoppedAtUnsupportedSection(DeviceSection),
+}
+
+/// Inspect the saved VMState bytes for a single-CPU `pc-i440fx-11.2` machine.
+/// Supply at least one 4 KiB RAM page of scratch space. An unknown device
+/// returns the decoded state up to its header. Errors while reading or
+/// validating sections that the reader reaches are returned separately.
+///
+/// Use [`decode_checkpoint`] with [`pc_checkpoint_decode_options`] and a
+/// custom sink to receive RAM pages or inspect the section inventory.
+pub fn inspect_pc_checkpoint<R: SnapRead>(
+    source: R,
+    scratch: &mut [u8],
+) -> Result<PcCheckpointInspection, SnapError<DecodeFault<PcStateFault>, R::Error>> {
+    // The supported PC has up to 30 full device sections, counting the two
+    // DMA and two PIC instances. Leave room to recognize an unknown header.
+    let mut inventory = [None; 31];
+    let mut sections = PcCheckpointSections::default();
+    let status = match decode_checkpoint(
+        source,
+        pc_checkpoint_decode_options(),
+        scratch,
+        &mut inventory,
+        &mut sections,
+    ) {
+        Ok(_) => PcCheckpointInspectionStatus::Complete,
+        Err(SnapError::Rejected(DecodeFault::Destination(PcStateFault::UnsupportedSection {
+            section,
+        }))) => PcCheckpointInspectionStatus::StoppedAtUnsupportedSection(section),
+        Err(error) => return Err(error),
+    };
+    Ok(PcCheckpointInspection { sections, status })
 }
 
 /// Select the CPUID and ISA reference model for the single `qemu64`

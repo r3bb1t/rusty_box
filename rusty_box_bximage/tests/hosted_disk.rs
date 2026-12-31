@@ -145,6 +145,49 @@ fn detects_qcow_and_excludes_another_writer() {
 }
 
 #[test]
+fn raw_attachment_keeps_the_acquired_file_access_and_checkpoint_identity() {
+    use rusty_box_bximage::checkpoint::{CheckpointDiskIdentity, DiskSlot, MediaIdentity};
+    use rusty_box_bximage::disk::{AttachmentError, WriteDisk};
+    use rusty_box_bximage::files::AttachmentOptions;
+
+    let path = Temp::new();
+    let original = path.create();
+    original.set_len(512).unwrap();
+    let held = Temp::new();
+    std::fs::rename(&path.0, &held.0).unwrap();
+    std::fs::write(&path.0, [0x31; 512]).unwrap();
+    let selection = ImageSelection::Explicit(DiskFormat::Raw);
+    let identity =
+        CheckpointDiskIdentity::new(DiskSlot::new(1), MediaIdentity::from_bytes([7; 32]));
+    let options = AttachmentOptions::active_as(DiskAccess::ReadWrite, selection)
+        .with_checkpoint_identity(identity);
+    let mut attached = files::attachment_from_file(&path.0, original, options).unwrap();
+    assert_eq!(attached.access(), DiskAccess::ReadWrite);
+    assert_eq!(attached.checkpoint_identity(), Some(identity));
+    attached.write(GuestOffset::ZERO, &[0x25; 512]).unwrap();
+    attached.flush().unwrap();
+    drop(attached);
+    assert_eq!(std::fs::read(&path.0).unwrap(), [0x31; 512]);
+    assert_eq!(std::fs::read(&held.0).unwrap(), [0x25; 512]);
+
+    let mut read_only =
+        files::open_attachment(&held.0, AttachmentOptions::active(DiskAccess::ReadOnly)).unwrap();
+    assert!(matches!(
+        read_only.write(GuestOffset::ZERO, &[0x21; 512]),
+        Err(AttachmentError::ReadOnly { .. })
+    ));
+    assert!(matches!(
+        files::open_attachment(&held.0, AttachmentOptions::active(DiskAccess::ReadWrite)),
+        Err(FileImageError::Lock { .. })
+    ));
+    drop(read_only);
+    assert!(matches!(
+        files::open_attachment(&held.0, AttachmentOptions::active(DiskAccess::ReadWrite)),
+        Err(FileImageError::RawFormatRequired)
+    ));
+}
+
+#[test]
 fn append_handles_are_refused_before_positional_mutation() {
     let path = Temp::new();
     let capacity = GuestCapacity::from_bytes(8 * 1024 * 1024).unwrap();

@@ -278,44 +278,20 @@ fn boot<'i, L: Levels>(
     built.map_err(|source| RunError::VirtBuild { source })
 }
 
-/// The disk `disk` names, opened as QEMU opens a raw image (block/file-posix.c
-/// `raw_open_common`): for reading and writing, or, when the guest may not
-/// write it (`readonly=on`), for reading alone, so a file the host lets this
-/// process only read can still be one.
+/// Attach the selected disk view with its guest access mode.
 fn open_disk(disk: &VirtDisk) -> Result<Disk, RunError> {
     use rusty_box_bximage::disk::DiskAccess as ImageAccess;
-    use rusty_box_bximage::files::{self, FileImage};
-    let image_error = |source| RunError::DiskImage {
-        path: disk.path.clone(),
-        source,
-    };
-    if let Some(snapshot) = &disk.source.snapshot {
-        let image =
-            rusty_box_bximage::disk::Attachment::own_read_only(snapshot.open_reader(&disk.path)?);
-        return Ok(Disk::from_attachment(image));
-    }
     let access = match disk.access {
         DiskAccess::ReadWrite => ImageAccess::ReadWrite,
         DiskAccess::ReadOnly => ImageAccess::ReadOnly,
     };
-    let opened = files::open_as(
-        &disk.path,
-        access,
-        disk.source.attachment_selection(&disk.path),
-    )
-    .map_err(image_error)?;
-    let opened = match opened {
-        FileImage::Raw(file) => Disk::file(file).map_err(|source| RunError::MediaAttach {
-            kind: MediaKind::Disk,
-            path: disk.path.clone(),
-            source,
-        })?,
-        FileImage::Qcow2(disk) => Disk::from_attachment(disk),
-    };
-    Ok(match disk.access {
-        DiskAccess::ReadWrite => opened,
-        DiskAccess::ReadOnly => opened.read_only(),
-    })
+    disk.source
+        .open_attachment(
+            &disk.path,
+            access,
+            disk.source.attachment_selection(&disk.path),
+        )
+        .map(Disk::from_attachment)
 }
 
 /// Logs the host error the guest's disk last met, which the guest was told

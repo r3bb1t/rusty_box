@@ -18,6 +18,7 @@ use crate::storage::{FileOffset, FileStore, ReadStore};
 pub(super) struct Source {
     pub(super) disk: SourceDisk,
     pub(super) paths: graph::ImagePaths,
+    pub(super) access: DiskAccess,
 }
 
 pub(super) enum SourceDisk {
@@ -137,7 +138,11 @@ impl Source {
             }
         };
 
-        Ok(Self { disk, paths })
+        Ok(Self {
+            disk,
+            paths,
+            access: source.access,
+        })
     }
 
     pub(super) fn verify(

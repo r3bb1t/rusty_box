@@ -38,6 +38,7 @@ fn input(path: &Path, slot: DiskSlot, format: DiskFormat) -> CheckpointSource<'_
         medium: MediaIdentity::from_bytes([slot.index() as u8; 32]),
         path,
         view: CheckpointView::Active(ImageSelection::Explicit(format)),
+        access: DiskAccess::ReadWrite,
     }
 }
 
@@ -157,6 +158,111 @@ impl ReadCheckpointState for Bytes {
         out.copy_from_slice(&self.0[start..start + out.len()]);
         Ok(())
     }
+}
+
+#[test]
+fn offline_import_reopens_without_sources_and_preserves_guest_access() {
+    const STATE: &[u8] = b"imported machine state";
+
+    let temp = tempfile::tempdir().unwrap();
+    let boot = temp.path().join("boot.qcow2");
+    let data = temp.path().join("data.raw");
+    let capacity = GuestCapacity::from_bytes(512).unwrap();
+    let mut scratch = vec![0; 65536];
+    write::create(
+        FileStore::new(File::create_new(&boot).unwrap()),
+        CreateOptions::new(capacity),
+    )
+    .unwrap();
+    let mut disk = files::open_writable_qcow2(&boot).unwrap();
+    disk.write(GuestOffset::ZERO, &[0x35; 512]).unwrap();
+    disk.create_snapshot_with_state(capture(), &mut Bytes(STATE), &mut scratch)
+        .unwrap();
+    disk.flush().unwrap();
+    drop(disk);
+    fs::write(&data, [0x57; 512]).unwrap();
+
+    let inputs = [
+        CheckpointSource {
+            view: CheckpointView::Snapshot(SnapshotKey::Id(capture().id())),
+            ..input(&boot, BOOT, DiskFormat::Qcow2)
+        },
+        CheckpointSource {
+            access: DiskAccess::ReadOnly,
+            ..input(&data, DATA, DiskFormat::Raw)
+        },
+    ];
+    let identities = inputs.map(|input| CheckpointDiskIdentity::new(input.slot, input.medium));
+    let store = CheckpointStore::open(temp.path()).unwrap();
+    let imported = store
+        .import_snapshot(SAVED, &inputs, BOOT, capture(), &mut scratch)
+        .unwrap();
+    assert_eq!(imported.id(), SAVED);
+    drop(store);
+    fs::remove_file(boot).unwrap();
+    fs::remove_file(data).unwrap();
+
+    let store = CheckpointStore::open(temp.path()).unwrap();
+    let exact = imported.open(&store, &mut scratch).unwrap();
+    assert_eq!(exact.disk_access(DATA), Some(DiskAccess::ReadOnly));
+    let bindings: Vec<_> = exact
+        .into_disks()
+        .iter()
+        .map(|disk| disk.binding())
+        .collect();
+    assert_eq!(bindings.as_slice(), imported.bindings());
+
+    let wrong = CheckpointDiskIdentity::new(DATA, MediaIdentity::from_bytes([0x99; 32]));
+    assert!(matches!(
+        store.open_imported_checkpoint(SAVED, &[identities[0], wrong], &mut scratch),
+        Err(HostedCheckpointError::Binding(
+            CheckpointFault::MediumMismatch { slot: DATA, .. }
+        ))
+    ));
+    let mut reopened = store
+        .open_imported_checkpoint(SAVED, &identities, &mut scratch)
+        .unwrap();
+    assert_eq!(reopened.state_owner(), Some(BOOT));
+    assert_eq!(reopened.disk_count().get(), 2);
+    assert_eq!(reopened.disk_capacity(BOOT), Some(capacity));
+    assert_eq!(reopened.disk_access(BOOT), Some(DiskAccess::ReadWrite));
+    assert_eq!(reopened.disk_access(DATA), Some(DiskAccess::ReadOnly));
+    reopened
+        .validate()
+        .unwrap()
+        .unwrap()
+        .inspect(|carrier| {
+            let mut state = [0; STATE.len()];
+            carrier.read(StateOffset::ZERO, &mut state)?;
+            assert_eq!(&state, STATE);
+            Ok::<_, rusty_box_bximage::checkpoint::StateReadError<_>>(())
+        })
+        .unwrap();
+    let forks = reopened
+        .fork_for_runtime(temp.path(), &mut scratch)
+        .unwrap();
+    let mut data = forks
+        .into_iter()
+        .find(|disk| disk.binding().slot() == DATA)
+        .unwrap()
+        .into_attachment();
+    assert_eq!(data.access(), DiskAccess::ReadOnly);
+    let mut contents = [0; 512];
+    data.read(GuestOffset::ZERO, &mut contents).unwrap();
+    assert_eq!(contents, [0x57; 512]);
+    assert!(data.write(GuestOffset::ZERO, &[0]).is_err());
+
+    drop(reopened);
+    let member = temp.path().join("set-0000000000000001/disk-0001.qcow2");
+    let mut altered = fs::read(&member).unwrap();
+    *altered.last_mut().unwrap() ^= 1;
+    fs::write(member, altered).unwrap();
+    assert!(matches!(
+        store.open_imported_checkpoint(SAVED, &identities, &mut scratch),
+        Err(HostedCheckpointError::Binding(
+            CheckpointFault::GenerationMismatch { slot: DATA, .. }
+        ))
+    ));
 }
 
 #[test]
@@ -363,6 +469,14 @@ fn live_capture_retries_after_state_failure_and_keeps_guest_access_modes() {
             &mut scratch,
         )
         .unwrap();
+    assert!(matches!(
+        store.open_imported_checkpoint(
+            saved.id(),
+            &[saved.bindings()[0].identity(), saved.bindings()[1].identity()],
+            &mut scratch,
+        ),
+        Err(HostedCheckpointError::NotImportedCheckpoint { id }) if id == saved.id()
+    ));
     let forks = checkpoint
         .fork_for_runtime(temp.path(), &mut scratch)
         .unwrap();

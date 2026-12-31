@@ -2,7 +2,7 @@ use core::fmt;
 
 use rusty_box_bximage::checkpoint::{
     ActivatedCheckpoint, BoundDisk, CheckpointFault, CheckpointSet, ReadCheckpointState,
-    StateOffset, StateReadError,
+    StateCarrier, StateOffset, StateReadError,
 };
 use rusty_box_bximage::disk::Attachment;
 use rusty_box_core::snap::qemu::configuration::MachineProfile;
@@ -11,9 +11,12 @@ use rusty_box_core::snap::qemu::{
     CheckpointLayout, CheckpointSource, DecodeFault, DeviceSection, EncodeFault, EncodeOptions,
     encode_checkpoint,
 };
-use rusty_box_core::snap::{BoundedReader, ByteCount, SnapError, SnapWrite, StreamOffset};
+use rusty_box_core::snap::{
+    BoundedReader, ByteCount, SnapError, SnapRead, SnapWrite, StreamOffset,
+};
 
-use super::platform::{ArmStreamLayout, LoadedArmState, load_arm_state};
+use super::platform::{ArmStreamLayout, LoadedArmState, MAIN_RAM_NAME, load_arm_state};
+use super::runtime::ArmBoardResumeState;
 use super::{
     ArmAuxiliaryRam, ArmCheckpointFault, ArmCheckpointInspection, FirmwareCatalog, IcountState,
     QemuArmBoard, QemuArmMachine, QemuArmMemory, QemuArmResumeProfile, QemuArmRuntimeFault,
@@ -115,35 +118,90 @@ where
     checkpoint
         .require_single_disk(disk.binding())
         .map_err(ArmCheckpointResumeFault::DiskSet)?;
-    let ArmResumeInputs {
-        memory,
-        mut catalog,
-        profile,
-    } = inputs;
     let prepared = checkpoint.prepare(|carrier| {
-        let length = ByteCount::new(carrier.length().bytes());
-        let source = BoundedReader::new(length, |offset: StreamOffset, out: &mut [u8]| {
-            carrier.read(StateOffset::from_bytes(offset.bytes()), out)
-        });
-        let LoadedArmState { state, layout } = load_arm_state(
+        PreparedArmState::decode(carrier, inputs, scratch)?
+            .with_disk(disk)
+            .map_err(ArmCheckpointResumeFault::Machine)
+    })?;
+    Ok(prepared.activate(ActivatedCheckpoint::into_machine))
+}
+
+pub(super) fn arm_state_reader<'a, 'set, D: ReadCheckpointState>(
+    carrier: &'a mut StateCarrier<'set, D>,
+) -> impl SnapRead<Error = StateReadError<D::Error>> + use<'a, 'set, D> {
+    let length = ByteCount::new(carrier.length().bytes());
+    BoundedReader::new(length, move |offset: StreamOffset, out: &mut [u8]| {
+        carrier.read(StateOffset::from_bytes(offset.bytes()), out)
+    })
+}
+
+pub(super) struct PreparedArmState<'a, C> {
+    loaded: LoadedArmState,
+    board: ArmBoardResumeState<C>,
+    memory: QemuArmMemory<'a>,
+    profile: QemuArmResumeProfile,
+}
+
+impl<'a, C: FirmwareCatalog + ArmAuxiliaryRam> PreparedArmState<'a, C> {
+    pub(super) fn decode<D: ReadCheckpointState>(
+        carrier: &mut StateCarrier<'_, D>,
+        inputs: ArmResumeInputs<'a, C>,
+        scratch: &mut [u8],
+    ) -> Result<Self, ArmCheckpointResumeFault<D::Error, C::RestoreError>> {
+        let ArmResumeInputs {
+            memory,
+            mut catalog,
+            profile,
+        } = inputs;
+        let source = arm_state_reader(carrier);
+        let loaded = load_arm_state(
             source,
             scratch,
-            memory.ram,
-            [memory.flash0, memory.flash1],
+            &mut *memory.ram,
+            [&mut *memory.flash0, &mut *memory.flash1],
             &mut catalog,
         )
         .map_err(ArmCheckpointResumeFault::Stream)?;
-        let initial_icount = state.clock.icount.ok_or(ArmCheckpointResumeFault::Machine(
-            QemuArmRuntimeFault::Clock,
-        ))?;
+        let board = ArmBoardResumeState::prepare(&loaded.state, &memory, catalog, profile)
+            .map_err(ArmCheckpointResumeFault::Machine)?;
+        Ok(Self {
+            loaded,
+            board,
+            memory,
+            profile,
+        })
+    }
+
+    #[cfg(feature = "std")]
+    pub(super) fn activate<D: ReadCheckpointState>(
+        self,
+        checkpoint: CheckpointSet<'_, D>,
+        disk: BoundDisk<Attachment>,
+    ) -> Result<ArmResumedCheckpoint<'a, C>, ArmCheckpointResumeFault<D::Error, C::RestoreError>>
+    {
+        checkpoint
+            .require_single_disk(disk.binding())
+            .map_err(ArmCheckpointResumeFault::DiskSet)?;
+        let prepared = checkpoint.prepare(|_| {
+            self.with_disk(disk)
+                .map_err(ArmCheckpointResumeFault::Machine)
+        })?;
+        Ok(prepared.activate(ActivatedCheckpoint::into_machine))
+    }
+
+    fn with_disk(
+        self,
+        disk: BoundDisk<Attachment>,
+    ) -> Result<ArmResumedCheckpoint<'a, C>, QemuArmRuntimeFault<C::RestoreError>> {
+        let LoadedArmState { state, layout } = self.loaded;
+        let initial_icount = self.board.icount;
         let machine = QemuArmBoard::resume(
             &state,
-            memory,
+            self.board,
+            self.memory,
             Disk::from_attachment(disk.into_attachment()),
-            catalog,
-            profile,
-        )
-        .map_err(ArmCheckpointResumeFault::Machine)?;
+            self.profile,
+        )?;
         let initial_instructions = machine.instructions();
         Ok(ArmResumedCheckpoint {
             machine,
@@ -152,8 +210,7 @@ where
             initial_icount,
             initial_instructions,
         })
-    })?;
-    Ok(prepared.activate(ActivatedCheckpoint::into_machine))
+    }
 }
 
 impl<'a, C: FirmwareCatalog + ArmAuxiliaryRam> ArmResumedCheckpoint<'a, C> {
@@ -273,7 +330,7 @@ impl<C: FirmwareCatalog + ArmAuxiliaryRam> CheckpointSource for ArmCheckpointSou
     ) -> Result<(), Self::Fault> {
         let name = block.name();
         let bytes = match name.as_bytes() {
-            b"mach-virt.ram" => self.board.ram(),
+            MAIN_RAM_NAME => self.board.ram(),
             b"virt.flash0" => self.board.flash0(),
             b"virt.flash1" => self.board.flash1(),
             _ => self

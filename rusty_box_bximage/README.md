@@ -223,17 +223,29 @@ device state requires machine-specific translation.
 
 For native PC and Arm checkpoints, assign each attached disk a
 `CheckpointDiskIdentity` that identifies its VM slot and medium across
-writes. `CheckpointStore::publish_runtime` captures the current disks and
-machine state through an exclusive machine borrow. Reopen by checkpoint
-ID and disk identities with `open_runtime_checkpoint`, and attach the
-private disk forks before restoring the saved native state.
+writes. `files::open_attachment` opens raw or QCOW2 disks as the same
+`Attachment` type. `AttachmentOptions::active` selects the guest access,
+`active_as` also selects the format, and `saved` selects a read-only
+snapshot. `with_checkpoint_identity` records the disk identity when
+opening the attachment. `CheckpointStore::publish_runtime` captures the
+current disks and machine state through an exclusive machine borrow.
+Reopen by checkpoint ID and disk identities with `open_runtime_checkpoint`,
+and attach the private disk forks before restoring the saved native state.
 
 For QEMU 11.2.0 Arm `virt-11.2`, the Arm crate's `qemu-state`
 feature supports a native continuation path for the one-CPU Cortex-A57
-TCG profile with GICv2 and a single virtio-mmio block device. Preserve the
-source internal snapshot using `CheckpointStore::publish` with
-`CheckpointState::Snapshot`. Supply the original firmware catalog, flash
-access modes and block configuration to `resume_hosted_arm_checkpoint`.
+TCG profile with GICv2 and a single virtio-mmio block device. Import the
+source snapshot set with `CheckpointStore::import_snapshot`. Each
+`CheckpointSource` specifies the saved view, disk identity and guest
+access. The receipt opens the exact imported generation with
+`ImportedCheckpoint::open`. `open_imported_checkpoint` reopens it after
+restart using the checkpoint ID and disk identities.
+
+Use `inspect_hosted_arm_checkpoint` to size the RAM and flash buffers and
+check the saved disk's capacity and access. Supply the original firmware
+catalog, flash access modes and block configuration to
+`resume_hosted_arm_checkpoint`.
+The Arm continuation profile requires a writable virtio disk.
 The source must use `-icount shift=0,sleep=off` and `-rtc clock=vm` with
 virtualization and secure state disabled.
 

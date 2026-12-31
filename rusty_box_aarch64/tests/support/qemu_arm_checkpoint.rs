@@ -19,21 +19,21 @@ use rusty_box_aarch64::qemu_state::{
     ArmPciRootSection, ArmResumeInputs, ArmRtcFault, ArmRtcSection, ArmUartFault, ArmUartSection,
     ArmVirtioBlockFault, BlockFeatures, BlockGeometry, BlockProfile, BlockSerial,
     FirmwareAcpiState, FirmwareCatalog, FlashSection, GedEvent, GicCpuField, GuestRam,
-    QemuArmFlashProfile, QemuArmMemory, QemuArmResumeProfile, QemuRtcClocks, QemuRtcInstant,
-    QemuVirtGed, QemuVirtPci, QemuVirtRtc, QemuVirtUart, QemuVirtioBlock, SplitQueueRestoreFault,
+    HostedArmInspectionFault, HostedArmResumeFault, QemuArmFlashBank, QemuArmFlashProfile,
+    QemuArmMemory, QemuArmResumeProfile, QemuRtcClocks, QemuRtcInstant, QemuVirtGed, QemuVirtPci,
+    QemuVirtRtc, QemuVirtUart, QemuVirtioBlock, SplitQueueRestoreFault,
     inspect_arm_checkpoint_with_ram, inspect_arm_checkpoint_with_ram_records,
-    resume_hosted_arm_checkpoint,
+    inspect_hosted_arm_checkpoint, resume_hosted_arm_checkpoint,
 };
 use rusty_box_aarch64::snapshot::QueueCapacity;
 use rusty_box_aarch64::{
     AccessWidth, CounterRate, Disk, El, GicShape, NoInstrumentation, PriorityBits, SpiCount, SysReg,
 };
 use rusty_box_bximage::checkpoint::{DiskSlot, MediaIdentity, StateOffset};
-use rusty_box_bximage::disk::{GuestCapacity, GuestOffset, ReadDisk, WriteDisk};
+use rusty_box_bximage::disk::{DiskAccess, GuestCapacity, GuestOffset, ReadDisk, WriteDisk};
 use rusty_box_bximage::files;
 use rusty_box_bximage::files::checkpoint::{
-    CheckpointId, CheckpointSource, CheckpointState, CheckpointStore, CheckpointView,
-    RuntimeCheckpointRequest, checkpoint_source_bindings,
+    CheckpointId, CheckpointSource, CheckpointStore, CheckpointView, RuntimeCheckpointRequest,
 };
 use rusty_box_bximage::qcow2::write::{CreateOptions, SnapshotCapture};
 use rusty_box_bximage::qcow2::{
@@ -659,6 +659,7 @@ fn qemu_arm_snapshot_runs_natively_and_loads_back_into_qemu() {
         slot,
         medium: MediaIdentity::from_bytes([0xA5; 32]),
         path: &disk,
+        access: DiskAccess::ReadWrite,
         view: CheckpointView::Snapshot(SnapshotKey::Name(name)),
     }];
     let capture = |id, nanos| {
@@ -670,21 +671,36 @@ fn qemu_arm_snapshot_runs_natively_and_loads_back_into_qemu() {
         )
     };
     let mut scratch = vec![0; 64 * 1024];
-    let bindings = checkpoint_source_bindings(&sources, &mut scratch).unwrap();
     let store = CheckpointStore::open(&checkpoints).unwrap();
-    store
-        .publish(
+    let imported = store
+        .import_snapshot(
             CheckpointId::new(1),
-            &bindings,
             &sources,
+            slot,
             capture(b"1", 0),
-            CheckpointState::Snapshot(slot),
             &mut scratch,
         )
         .unwrap();
-    let mut checkpoint = store
-        .open_checkpoint(CheckpointId::new(1), &bindings, &mut scratch)
-        .unwrap();
+    let mut checkpoint = imported.open(&store, &mut scratch).unwrap();
+    assert!(matches!(
+        inspect_hosted_arm_checkpoint(&mut checkpoint, &mut [0; 512]),
+        Err(HostedArmInspectionFault::Scratch { .. })
+    ));
+    let report = inspect_hosted_arm_checkpoint(&mut checkpoint, &mut scratch).unwrap();
+    assert_eq!(report.disk.slot, slot);
+    assert_eq!(report.disk.capacity, disk_capacity);
+    assert_eq!(report.disk.access, DiskAccess::ReadWrite);
+    let ram_size = report.ram().unwrap().bytes();
+    assert_eq!(ram_size, 32 * 1024 * 1024);
+    assert_eq!(
+        report.flash(QemuArmFlashBank::Boot).unwrap().bytes(),
+        FLASH_BANK_SIZE
+    );
+    assert_eq!(
+        report.flash(QemuArmFlashBank::Variables).unwrap().bytes(),
+        FLASH_BANK_SIZE
+    );
+    assert!(report.first_unsupported.is_none());
 
     let mut catalog = RoundtripFirmware::default();
     let mut advertised = [0; 8];
@@ -718,7 +734,7 @@ fn qemu_arm_snapshot_runs_natively_and_loads_back_into_qemu() {
         })
     })
     .unwrap();
-    let mut ram = vec![0xA5; 32 * 1024 * 1024];
+    let mut ram = vec![0xA5; ram_size as usize];
     let mut flash0 = vec![0xA5; FLASH_BANK_SIZE as usize];
     let mut flash1 = vec![0xA5; FLASH_BANK_SIZE as usize];
     let inputs = ArmResumeInputs {
@@ -744,6 +760,28 @@ fn qemu_arm_snapshot_runs_natively_and_loads_back_into_qemu() {
             },
         },
     };
+    let mut wrong_profile = inputs.profile;
+    wrong_profile.block.disk_capacity = GuestCapacity::ZERO;
+    let invalid = ArmResumeInputs {
+        memory: QemuArmMemory {
+            ram: &mut [],
+            flash0: &mut [],
+            flash1: &mut [],
+        },
+        catalog: RoundtripFirmware::default(),
+        profile: wrong_profile,
+    };
+    assert!(matches!(
+        resume_hosted_arm_checkpoint(
+            &mut checkpoint,
+            &root.0.join("no-fork-directory"),
+            invalid,
+            &mut scratch
+        ),
+        Err(HostedArmResumeFault::BlockProfile(
+            ArmVirtioBlockFault::DiskCapacity { .. }
+        ))
+    ));
     let mut native =
         resume_hosted_arm_checkpoint(&mut checkpoint, &root.0, inputs, &mut scratch).unwrap();
     for _ in 0..512 {

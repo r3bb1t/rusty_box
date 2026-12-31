@@ -34,7 +34,8 @@ const EXCEPTION_INDEX: &[u8] = b"cpu_common/exception_index";
 const CRASH_OCCURRED: &[u8] = b"cpu_common/crash_occurred";
 const CPU: &[u8] = b"cpu";
 const WRITE_BLOCK: usize = 4096;
-const FLASH_NAMES: [&[u8]; 2] = [b"virt.flash0", b"virt.flash1"];
+pub(super) const MAIN_RAM_NAME: &[u8] = MachineProfile::ArmVirtV11_2.primary_ram_name();
+pub(super) const FLASH_NAMES: [&[u8]; 2] = [b"virt.flash0", b"virt.flash1"];
 pub(super) const DEVICE_SECTIONS: usize = 17;
 pub(super) const RAM_SECTIONS: usize = 16;
 const DESCRIPTION_LIMIT: ByteCount = ByteCount::new(16 << 20);
@@ -454,7 +455,7 @@ fn ram_target<'a, A: ArmAuxiliaryRam>(
     name: &RamBlockName,
 ) -> Result<&'a mut [u8], ArmCheckpointFault> {
     match name.as_bytes() {
-        b"mach-virt.ram" => Ok(ram),
+        MAIN_RAM_NAME => Ok(ram),
         b"virt.flash0" => Ok(flash[0]),
         b"virt.flash1" => Ok(flash[1]),
         _ => auxiliary

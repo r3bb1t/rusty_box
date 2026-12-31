@@ -177,6 +177,11 @@ impl<D> BoundDisk<D> {
         self.disk
     }
 
+    #[cfg(feature = "std")]
+    pub(crate) const fn disk(&self) -> &D {
+        &self.disk
+    }
+
     pub(crate) fn disk_mut(&mut self) -> &mut D {
         &mut self.disk
     }

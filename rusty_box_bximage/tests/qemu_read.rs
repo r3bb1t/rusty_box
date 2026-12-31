@@ -542,6 +542,61 @@ fn commit_extends_a_short_parent() {
 }
 
 #[test]
+fn catalog_writer_edits_a_qemu_overlay_and_preserves_its_saved_view() {
+    use rusty_box_bximage::disk::{DiskAccess, WriteDisk};
+    use rusty_box_bximage::files::{self, AttachmentOptions};
+    use rusty_box_bximage::qcow2::write::SnapshotCapture;
+    use rusty_box_bximage::qcow2::{
+        SnapshotId, SnapshotTime, SubsecondNanos, UnixSeconds, VmClockNanos,
+    };
+
+    let qemu = Qemu::new();
+    fs::write(qemu.0.join("base.raw"), [0x33; 4096]).unwrap();
+    qemu.image(&[
+        "create",
+        "-f",
+        "qcow2",
+        "-F",
+        "raw",
+        "-b",
+        "base.raw",
+        "overlay.qcow2",
+    ]);
+    let path = qemu.0.join("overlay.qcow2");
+    let catalog = files::inspect_snapshots(&path).unwrap();
+    assert_eq!(catalog.files.len(), 2);
+    let name = SnapshotName::new(b"save").unwrap();
+    let key = SnapshotKey::Name(name);
+    let mut writer = catalog.open_writer(&path).unwrap();
+    writer
+        .create_snapshot(SnapshotCapture::new(
+            SnapshotId::new(b"1").unwrap(),
+            name,
+            SnapshotTime::new(UnixSeconds::new(0), SubsecondNanos::new(0).unwrap()),
+            VmClockNanos::new(0),
+        ))
+        .unwrap();
+    writer.write(GuestOffset::ZERO, &[0x41; 512]).unwrap();
+    writer.flush().unwrap();
+    drop(writer);
+
+    let mut saved = files::open_attachment(&path, AttachmentOptions::saved(key)).unwrap();
+    assert_eq!(saved.access(), DiskAccess::ReadOnly);
+    let mut sector = [0; 512];
+    saved.read(GuestOffset::ZERO, &mut sector).unwrap();
+    assert_eq!(sector, [0x33; 512]);
+    drop(saved);
+    qemu.io(&["-f", "qcow2", "-c", "read -P 65 0 512", "overlay.qcow2"]);
+    let mut writer = catalog.open_writer(&path).unwrap();
+    writer.apply_snapshot(key).unwrap();
+    writer.delete_snapshot(key).unwrap();
+    drop(writer);
+    qemu.io(&["-f", "qcow2", "-c", "read -P 51 0 512", "overlay.qcow2"]);
+    qemu.image(&["check", "overlay.qcow2"]);
+    assert_eq!(qemu.bytes("base.raw"), [0x33; 4096]);
+}
+
+#[test]
 fn growing_backed_disk_masks_bytes_beyond_its_old_end() {
     use rusty_box_bximage::disk::GuestCapacity;
     use rusty_box_bximage::files;
@@ -860,6 +915,7 @@ impl MachineProfile {
 #[test]
 fn snapshot_vm_state_is_separate_from_disk_bytes() {
     use rusty_box_bximage::checkpoint::{CheckpointFault, DiskSlot, MediaIdentity, StateOffset};
+    use rusty_box_bximage::disk::DiskAccess;
     use rusty_box_bximage::files::checkpoint::{
         CheckpointId, CheckpointSource, CheckpointState, CheckpointStore, CheckpointView,
         HostedCheckpointError, HostedStateError, checkpoint_source_bindings,
@@ -928,12 +984,14 @@ fn snapshot_vm_state_is_separate_from_disk_bytes() {
                 slot: boot_slot,
                 medium: MediaIdentity::from_bytes([1; 32]),
                 path: &boot_path,
+                access: DiskAccess::ReadWrite,
                 view: CheckpointView::Snapshot(name),
             },
             CheckpointSource {
                 slot: peer_slot,
                 medium: MediaIdentity::from_bytes([2; 32]),
                 path: &peer_path,
+                access: DiskAccess::ReadOnly,
                 view: CheckpointView::Snapshot(name),
             },
         ];
@@ -991,20 +1049,15 @@ fn snapshot_vm_state_is_separate_from_disk_bytes() {
             Err(HostedCheckpointError::Binding(CheckpointFault::UnexpectedState { slot, .. })) if slot == peer_slot
         ));
         assert_eq!([qemu.bytes("vm.qcow2"), qemu.bytes("peer.qcow2")], before);
-        store
-            .publish(
-                id,
-                &expected,
-                &inputs,
-                capture,
-                CheckpointState::Snapshot(boot_slot),
-                &mut scratch,
-            )
+        let imported = store
+            .import_snapshot(id, &inputs, boot_slot, capture, &mut scratch)
             .unwrap();
+        assert_eq!(imported.bindings(), &expected);
         drop(store);
         let store = CheckpointStore::open(&managed.0).unwrap();
-        let mut opened = store.open_checkpoint(id, &expected, &mut scratch).unwrap();
+        let mut opened = imported.open(&store, &mut scratch).unwrap();
         assert_eq!(opened.state_owner(), Some(boot_slot));
+        assert_eq!(opened.disk_access(peer_slot), Some(DiskAccess::ReadOnly));
         use rusty_box_core::snap::qemu::configuration::{
             CheckpointPrefix, MachineProfile as VmProfile,
         };
@@ -1049,7 +1102,7 @@ fn snapshot_vm_state_is_separate_from_disk_bytes() {
         assert_eq!(inspection.primary_ram().length().bytes(), 64 * 1024 * 1024);
         assert!(
             !inspection
-                .first_unsupported_section()
+                .first_device_section()
                 .name()
                 .as_bytes()
                 .is_empty()
