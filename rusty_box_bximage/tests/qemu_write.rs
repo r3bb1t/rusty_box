@@ -104,6 +104,161 @@ impl Drop for TempImage {
 }
 
 #[test]
+fn failed_vmstate_copy_releases_unpublished_snapshot_storage() {
+    use rusty_box_bximage::checkpoint::{ReadCheckpointState, StateLength, StateOffset};
+    use rusty_box_bximage::qcow2::write::{SnapshotCapture, SnapshotStateWriteError};
+    use rusty_box_bximage::qcow2::{
+        SnapshotId, SnapshotName, SnapshotTime, SubsecondNanos, UnixSeconds, VmClockNanos,
+    };
+
+    struct InterruptedState;
+    impl ReadCheckpointState for InterruptedState {
+        type Error = io::ErrorKind;
+
+        fn state_length(&self) -> StateLength {
+            StateLength::from_bytes(40 * 1024)
+        }
+
+        fn read_checkpoint_state(
+            &mut self,
+            offset: StateOffset,
+            out: &mut [u8],
+        ) -> Result<(), Self::Error> {
+            if offset.bytes() >= 32 * 1024 {
+                return Err(io::ErrorKind::UnexpectedEof);
+            }
+            out.fill(0x37);
+            Ok(())
+        }
+    }
+
+    let image = TempImage::new();
+    let options = CreateOptions::v3(
+        GuestCapacity::from_bytes(8192).unwrap(),
+        Layout::Standard(ClusterBits::from_encoded(9).unwrap()),
+        RefcountWidth::Sixteen,
+    );
+    let mut disk = WritableImage::open(create(image.create(), options).unwrap()).unwrap();
+    let before = fs::metadata(&image.0).unwrap().len();
+    let capture = SnapshotCapture::new(
+        SnapshotId::new(b"1").unwrap(),
+        SnapshotName::new(b"broken").unwrap(),
+        SnapshotTime::new(UnixSeconds::new(0), SubsecondNanos::new(0).unwrap()),
+        VmClockNanos::new(0),
+    );
+    assert!(matches!(
+        disk.create_snapshot_with_state(capture, &mut InterruptedState, &mut [0; 512]),
+        Err(SnapshotStateWriteError::Source { source: io::ErrorKind::UnexpectedEof, offset })
+            if offset.bytes() == 32 * 1024
+    ));
+    assert_eq!(fs::metadata(&image.0).unwrap().len(), before);
+    disk.write(GuestOffset::ZERO, &[0x84; 512]).unwrap();
+    drop(disk);
+    assert!(
+        rusty_box_bximage::files::list_snapshots(&image.0)
+            .unwrap()
+            .is_empty()
+    );
+    image.check();
+}
+
+#[test]
+fn unknown_vmstate_round_trips_with_extended_l2() {
+    use rusty_box_bximage::checkpoint::{ReadCheckpointState, StateLength, StateOffset};
+    use rusty_box_bximage::qcow2::write::SnapshotCapture;
+    use rusty_box_bximage::qcow2::{
+        ExtendedClusterBits, SnapshotId, SnapshotKey, SnapshotName, SnapshotTime, SubsecondNanos,
+        UnixSeconds, ViewSize, VmClockNanos, VmStateOffset,
+    };
+
+    struct OpaqueState(Vec<u8>);
+    impl ReadCheckpointState for OpaqueState {
+        type Error = std::convert::Infallible;
+
+        fn state_length(&self) -> StateLength {
+            StateLength::from_bytes(self.0.len() as u64)
+        }
+
+        fn read_checkpoint_state(
+            &mut self,
+            offset: StateOffset,
+            out: &mut [u8],
+        ) -> Result<(), Self::Error> {
+            let start = offset.bytes() as usize;
+            out.copy_from_slice(&self.0[start..start + out.len()]);
+            Ok(())
+        }
+    }
+
+    let image = TempImage::new();
+    let capacity = GuestCapacity::from_bytes(8 * 1024 * 1024).unwrap();
+    let bits = ExtendedClusterBits::new(ClusterBits::from_encoded(14).unwrap()).unwrap();
+    let options = CreateOptions::v3(capacity, Layout::Extended(bits), RefcountWidth::Sixteen);
+    let mut disk = WritableImage::open(create(image.create(), options).unwrap()).unwrap();
+    let id = SnapshotId::new(b"1").unwrap();
+    let capture = SnapshotCapture::new(
+        id,
+        SnapshotName::new(b"unknown").unwrap(),
+        SnapshotTime::new(UnixSeconds::new(0), SubsecondNanos::new(0).unwrap()),
+        VmClockNanos::new(0),
+    );
+    let mut state = OpaqueState((0..130_017).map(|offset| (offset % 251) as u8).collect());
+    disk.create_snapshot_with_state(capture, &mut state, &mut [0; 257])
+        .unwrap();
+    drop(disk);
+
+    image.check();
+    let mut saved = rusty_box_bximage::files::open_snapshot_reader(
+        &image.0,
+        SnapshotKey::Id(id),
+        ViewSize::Saved,
+    )
+    .unwrap();
+    assert_eq!(saved.capacity(), capacity);
+    let mut contents = vec![0; state.0.len()];
+    saved
+        .read_vm_state(VmStateOffset::ZERO, &mut contents)
+        .unwrap();
+    assert_eq!(contents, state.0);
+    drop(saved);
+    image.qemu("QEMU_IMG", "qemu-img", &["snapshot", "-d", "unknown"]);
+    image.check();
+}
+
+#[test]
+fn make_empty_preserves_internal_snapshots() {
+    let image = TempImage::new();
+    let capacity = GuestCapacity::from_bytes(8 * 1024 * 1024).unwrap();
+    let store = create(image.create(), CreateOptions::new(capacity)).unwrap();
+    drop(store);
+    image.qemu(
+        "QEMU_IO",
+        "qemu-io",
+        &["-f", "qcow2", "-c", "write -P 90 512 512"],
+    );
+    image.qemu("QEMU_IMG", "qemu-img", &["snapshot", "-c", "saved"]);
+
+    let mut disk = WritableImage::open(image.open()).unwrap();
+    disk.make_empty().unwrap();
+    assert_eq!(disk.capacity(), capacity);
+    drop(disk);
+
+    image.check();
+    image.qemu(
+        "QEMU_IO",
+        "qemu-io",
+        &["-f", "qcow2", "-c", "read -P 0 512 512"],
+    );
+    image.qemu("QEMU_IMG", "qemu-img", &["snapshot", "-a", "saved"]);
+    image.qemu(
+        "QEMU_IO",
+        "qemu-io",
+        &["-f", "qcow2", "-c", "read -P 90 512 512"],
+    );
+    image.check();
+}
+
+#[test]
 fn create_and_exchange_sparse_image() {
     let image = TempImage::new();
     let capacity = GuestCapacity::from_bytes(8 * 1024 * 1024).unwrap();

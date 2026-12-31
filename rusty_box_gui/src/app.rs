@@ -1,4 +1,7 @@
 #[cfg(not(target_arch = "wasm32"))]
+mod disk_snapshots;
+
+#[cfg(not(target_arch = "wasm32"))]
 use std::path::Path;
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::PathBuf;
@@ -126,6 +129,8 @@ pub(crate) enum BrowseTarget {
     HardDisk,
     /// The new path of the attached image.
     MoveDisk,
+    /// Where a selected saved disk view is exported as its own image.
+    ExportDiskSnapshot,
     /// The CD/DVD image attached at the next power-on.
     Cdrom,
     /// The system BIOS ROM.
@@ -382,6 +387,9 @@ pub struct NativeShellApp {
     /// The Hard disk page's new-disk sheet, while it is open.
     new_disk: Option<NewDiskDraft>,
     disk_move: Option<DiskMoveJob>,
+    disk_snapshots: Option<disk_snapshots::SnapshotPanel>,
+    disk_snapshot_export: Option<disk_snapshots::SnapshotExport>,
+    disk_snapshot_export_job: Option<disk_snapshots::SnapshotExportJob>,
     disk_capacity: Option<DiskCapacityDisplay>,
     /// The Summary page's file-name editor, while it is open.
     #[cfg(not(target_arch = "wasm32"))]
@@ -1111,9 +1119,7 @@ impl VirtSettings {
             disk: attached_disk_path(self.disk_enabled, &self.disk_path)?.map(|path| {
                 let source = disk_source_at(self.original_disk.as_ref(), &path);
                 crate::config::VirtDisk {
-                    access: crate::config::DiskAccess::of_read_only(
-                        self.disk_read_only || source.snapshot.is_some(),
-                    ),
+                    access: crate::config::DiskAccess::of_read_only(self.disk_read_only),
                     source,
                     path,
                 }
@@ -1197,13 +1203,7 @@ impl NativeVmSettings {
             }),
             disk_channel: disk.map_or(0, |disk| disk.channel),
             disk_drive: disk.map_or(0, |disk| disk.drive),
-            // The geometry the configuration already resolved, carried rather
-            // than re-derived. Detecting it a second time here is a second
-            // answer for the same disk, and the two disagree whenever the
-            // image's sector count is not a multiple of the detected heads
-            // times sectors-per-track: the tail of the image becomes
-            // unreachable, which is where a boot loader keeps its map.
-            disk_chs_override: disk.map(|disk| disk.geometry),
+            disk_chs_override: disk.and_then(crate::config::ResolvedDisk::geometry_override),
             disk_creation: disk.and_then(|disk| disk.creation.clone()),
             disk_mode: match disk.map(|disk| &disk.mode) {
                 None | Some(crate::config::DiskMode::Flat) => crate::config::DiskModeName::Flat,
@@ -1460,6 +1460,11 @@ impl NativeVmSettings {
                 source,
                 path,
                 geometry,
+                geometry_source: if self.disk_chs_override.is_some() {
+                    crate::config::DiskGeometrySource::Override
+                } else {
+                    crate::config::DiskGeometrySource::Automatic
+                },
                 channel: self.disk_channel,
                 drive: self.disk_drive,
                 mode,
@@ -2123,7 +2128,7 @@ impl NewDiskDraft {
         Self {
             name: crate::hard_disk::default_disk_name(vm_name),
             size,
-            format: crate::config::DiskFormatName::Raw,
+            format: crate::config::DiskFormatName::default(),
             custom: size_in_custom_units(size),
             #[cfg(not(target_arch = "wasm32"))]
             folder: DiskFolder::Documents,
@@ -2615,6 +2620,9 @@ impl NativeShellApp {
             floppy_maker_open: false,
             new_disk: None,
             disk_move: None,
+            disk_snapshots: None,
+            disk_snapshot_export: None,
+            disk_snapshot_export_job: None,
             disk_capacity: None,
             #[cfg(not(target_arch = "wasm32"))]
             file_rename: None,
@@ -4992,6 +5000,9 @@ impl NativeShellApp {
             ui.label("Moving disk…");
             return false;
         }
+        if self.draw_disk_snapshots(ui) {
+            return false;
+        }
         if self.new_disk.is_some() {
             self.draw_new_disk_sheet(ui);
             return false;
@@ -5082,6 +5093,13 @@ impl NativeShellApp {
                         if move_button.clicked() {
                             self.browse(BrowseTarget::MoveDisk);
                             ui.ctx().request_repaint();
+                        }
+                        let stopped = !self.sessions.is_live(&self.shown_vm());
+                        if ui
+                            .add_enabled(stopped, egui::Button::new("Snapshots…"))
+                            .clicked()
+                        {
+                            self.open_disk_snapshots(&path);
                         }
                         if ui.button("Detach").clicked() {
                             self.settings.detach_hard_disk();
@@ -6785,7 +6803,7 @@ impl NativeShellApp {
                 let name = self
                     .new_disk
                     .as_ref()
-                    .map_or_else(|| "disk.img".to_owned(), |draft| draft.name.clone());
+                    .map_or_else(|| "disk.qcow2".to_owned(), |draft| draft.name.clone());
                 save_native_file(&name)
             }
             BrowseTarget::MoveDisk => {
@@ -6801,6 +6819,10 @@ impl NativeShellApp {
                 }
                 dialog.save_file()
             }
+            BrowseTarget::ExportDiskSnapshot => self
+                .disk_snapshot_export
+                .as_ref()
+                .and_then(|export| save_native_file(&export.suggested_name())),
             BrowseTarget::NewFloppy => save_native_file(FLOPPY_FILE_NAME),
             BrowseTarget::RamDump => save_native_file(RAM_DUMP_FILE_NAME),
             BrowseTarget::HardDisk
@@ -6815,6 +6837,9 @@ impl NativeShellApp {
             | BrowseTarget::Initrd
             | BrowseTarget::DeviceTree => pick_native_file(),
         };
+        if target == BrowseTarget::ExportDiskSnapshot && chosen.is_none() {
+            self.disk_snapshot_export = None;
+        }
         chosen.is_some_and(|path| self.set_browsed_path(target, path))
     }
 
@@ -6840,6 +6865,10 @@ impl NativeShellApp {
             }
             BrowseTarget::MoveDisk => {
                 self.start_disk_move(path);
+                false
+            }
+            BrowseTarget::ExportDiskSnapshot => {
+                self.start_disk_snapshot_export(path);
                 false
             }
             BrowseTarget::Cdrom => {
@@ -6937,6 +6966,10 @@ impl NativeShellApp {
                 PathBuf::from(self.settings.hard_disk_path().trim()),
                 Some("disk.qcow2"),
             ),
+            BrowseTarget::ExportDiskSnapshot => (
+                self.disk_snapshot_export.as_ref()?.suggested_path(),
+                Some("snapshot.qcow2"),
+            ),
             BrowseTarget::Cdrom => (PathBuf::from(self.settings.cdrom_path.trim()), None),
             BrowseTarget::Bios => (PathBuf::from(self.settings.bios_path.trim()), None),
             BrowseTarget::VgaBios => (PathBuf::from(self.settings.vga_bios_path.trim()), None),
@@ -6961,7 +6994,7 @@ impl NativeShellApp {
                         .unwrap_or_default()
                         .join(draft.name.trim())
                 });
-                (current, Some("disk.img"))
+                (current, Some("disk.qcow2"))
             }
             BrowseTarget::NewFloppy => (
                 PathBuf::from(self.floppy_maker.path.trim()),
@@ -6981,6 +7014,13 @@ impl NativeShellApp {
     /// Takes the Android host's answer to a Browse press and applies the VM's
     /// settings as an edit on the page would.
     #[cfg(target_os = "android")]
+    pub(crate) fn dismiss_browse_request(&mut self, target: BrowseTarget) {
+        if target == BrowseTarget::ExportDiskSnapshot {
+            self.disk_snapshot_export = None;
+        }
+    }
+
+    #[cfg(target_os = "android")]
     pub(crate) fn apply_browsed_path(&mut self, target: BrowseTarget, path: PathBuf) {
         if self.set_browsed_path(target, path) {
             if let Err(message) = self.apply_pending_settings() {
@@ -6998,6 +7038,7 @@ impl NativeShellApp {
     /// frame that raises it already shows it.
     fn draw_shell(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         self.poll_disk_move(ui.ctx());
+        self.poll_disk_snapshot_export(ui.ctx());
         self.take_runtime_error_notice();
         self.take_dump_notices();
         #[cfg(target_os = "android")]
@@ -9396,6 +9437,7 @@ mod tests {
         config.pc_mut().expect("a PC").disk = Some(crate::config::ResolvedDisk {
             source: crate::config::DiskSource::default(),
             path: disk.clone(),
+            geometry_source: crate::config::DiskGeometrySource::Automatic,
             geometry: crate::args::DiskGeometry {
                 cylinders: 20,
                 heads: 16,
@@ -10832,7 +10874,12 @@ mod tests {
         settings.apply_to_config(&mut config).unwrap();
         let disk = config.arm_virt().unwrap().disk.as_ref().unwrap();
         assert_eq!(disk.source, source);
-        assert_eq!(disk.access, DiskAccess::ReadOnly);
+        assert_eq!(disk.effective_access(), DiskAccess::ReadOnly);
+        assert_eq!(disk.access, DiskAccess::ReadWrite);
+        assert_eq!(
+            config.to_file_config().virt.unwrap().disk_read_only,
+            Some(false)
+        );
 
         settings.attach_created_disk(Path::new("base.qcow2"), DiskFormatName::Qcow2);
         settings.apply_to_config(&mut config).unwrap();
@@ -11066,8 +11113,9 @@ mod tests {
         config.pc_mut().expect("a PC").disk = Some(crate::config::ResolvedDisk {
             source: crate::config::DiskSource::default(),
             path: disk.to_path_buf(),
+            geometry_source: crate::config::DiskGeometrySource::Automatic,
             geometry: crate::args::DiskGeometry {
-                cylinders: 16,
+                cylinders: 20,
                 heads: 16,
                 sectors_per_track: 63,
             },
@@ -11077,7 +11125,7 @@ mod tests {
             creation: Some(crate::config::ResolvedDiskCreation {
                 format: crate::config::DiskFormatName::Raw,
                 path: disk.to_path_buf(),
-                size: rusty_box_bximage::ImageSize::mib(8),
+                size: rusty_box_bximage::ImageSize::mib(10),
                 overwrite: true,
             }),
         });
@@ -11751,6 +11799,7 @@ mod tests {
         config.pc_mut().expect("a PC").disk = Some(crate::config::ResolvedDisk {
             source: crate::config::DiskSource::default(),
             path: disk_path.clone(),
+            geometry_source: crate::config::DiskGeometrySource::Automatic,
             geometry: crate::args::DiskGeometry {
                 cylinders: 20,
                 heads: 16,
@@ -11790,6 +11839,7 @@ mod tests {
         config.pc_mut().expect("a PC").disk = Some(crate::config::ResolvedDisk {
             source: crate::config::DiskSource::default(),
             path: disk_path.clone(),
+            geometry_source: crate::config::DiskGeometrySource::Override,
             geometry: crate::args::DiskGeometry {
                 cylinders: 20,
                 heads: 16,
@@ -13031,6 +13081,7 @@ mod tests {
                 snapshot: Some(crate::config::SavedDiskName::try_from("old".to_owned()).unwrap()),
             },
             path: disk.clone(),
+            geometry_source: crate::config::DiskGeometrySource::Override,
             geometry: crate::args::DiskGeometry {
                 cylinders: 99,
                 heads: 16,
@@ -13114,6 +13165,104 @@ mod tests {
 
         drop(writer);
         remove_test_file(&disk);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn new_disk_defaults_to_qcow2() {
+        let draft = NewDiskDraft::for_vm("Alpine");
+        assert_eq!(draft.format, crate::config::DiskFormatName::Qcow2);
+        assert_eq!(draft.name, "Alpine.qcow2");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn selecting_a_disk_snapshot_preserves_the_saved_view_and_can_switch_back() {
+        use rusty_box_bximage::disk::GuestCapacity;
+        use rusty_box_bximage::qcow2::write::{CreateOptions, SnapshotCapture};
+        use rusty_box_bximage::qcow2::{
+            SnapshotId, SnapshotName, SnapshotTime, SubsecondNanos, UnixSeconds, VmClockNanos,
+        };
+
+        let (mut app, _command_rx, scratch) = library_app();
+        let path = scratch.dir.join("saved.qcow2");
+        let capacity = GuestCapacity::from_bytes(8 * 1024 * 1024).unwrap();
+        let active_capacity = GuestCapacity::from_bytes(16 * 1024 * 1024).unwrap();
+        files::create(&path, CreateOptions::new(capacity)).unwrap();
+        let mut writer = files::open_writable_qcow2(&path).unwrap();
+        writer
+            .create_snapshot(SnapshotCapture::new(
+                SnapshotId::new(b"1").unwrap(),
+                SnapshotName::new(b"saved").unwrap(),
+                SnapshotTime::new(UnixSeconds::new(0), SubsecondNanos::new(0).unwrap()),
+                VmClockNanos::new(0),
+            ))
+            .unwrap();
+        writer.resize(active_capacity).unwrap();
+        drop(writer);
+
+        assert!(app.set_browsed_path(BrowseTarget::HardDisk, path.clone()));
+        app.apply_pending_settings().unwrap();
+        app.open_disk_snapshots(&path);
+        assert!(app.disk_snapshots.is_some());
+        let selection =
+            crate::config::SavedDiskName::from_catalog(&files::list_snapshots(&path).unwrap()[0]);
+        app.use_disk_snapshot(&path, Some(selection.clone()));
+        let geometry = |capacity: GuestCapacity| {
+            crate::config::geometry_for_disk_capacity(
+                &path,
+                rusty_box_bximage::disk::ByteCount::from_bytes(capacity.bytes()),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            app.config.pc().unwrap().disk.as_ref().unwrap().geometry,
+            geometry(capacity)
+        );
+        assert_eq!(
+            app.config.hard_disk().unwrap().access,
+            crate::config::DiskAccess::ReadOnly
+        );
+        let file = scratch.dir.join("alpine.toml");
+        let saved: crate::config::FileConfig =
+            toml::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+        assert!(saved.disk.as_ref().unwrap().chs.is_none());
+        let saved = saved.disk.unwrap().snapshot.unwrap();
+        assert_eq!(saved, selection);
+        let mut writer = files::open_writable_qcow2(&path).unwrap();
+        writer
+            .delete_snapshot(rusty_box_bximage::qcow2::SnapshotKey::Id(
+                SnapshotId::new(b"1").unwrap(),
+            ))
+            .unwrap();
+        writer
+            .create_snapshot(SnapshotCapture::new(
+                SnapshotId::new(b"1").unwrap(),
+                SnapshotName::new(b"saved").unwrap(),
+                SnapshotTime::new(UnixSeconds::new(1), SubsecondNanos::new(0).unwrap()),
+                VmClockNanos::new(0),
+            ))
+            .unwrap();
+        drop(writer);
+        assert!(matches!(
+            saved.open_reader(&path),
+            Err(crate::error::RunError::DiskImage {
+                source: files::FileImageError::SnapshotGenerationChanged,
+                ..
+            })
+        ));
+        app.use_disk_snapshot(&path, None);
+        assert_eq!(
+            app.config.pc().unwrap().disk.as_ref().unwrap().geometry,
+            geometry(active_capacity)
+        );
+        assert_eq!(
+            app.config.hard_disk().unwrap().access,
+            crate::config::DiskAccess::ReadWrite
+        );
+        let active: crate::config::FileConfig =
+            toml::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+        assert!(active.disk.unwrap().snapshot.is_none());
     }
 
     #[cfg(not(target_arch = "wasm32"))]

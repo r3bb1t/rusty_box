@@ -3,21 +3,24 @@ use core::convert::Infallible;
 use super::super::header::{MAX_DIRECTORY_BYTES, MAX_SNAPSHOTS};
 use super::super::snapshot::directory_span;
 use super::super::{
-    CompressionDecoder, FileSpan, Header, RefcountWidth, SnapshotEntry, SnapshotFault, SnapshotId,
-    SnapshotIdentity, SnapshotKey, SnapshotName, SnapshotTime, Table, ViewSize, VmClockNanos,
+    CompressionDecoder, FileSpan, Header, RecordedInstructions, RefcountWidth, SnapshotEntry,
+    SnapshotFault, SnapshotId, SnapshotIdentity, SnapshotKey, SnapshotName, SnapshotTime, Table,
+    ViewSize, VmClockNanos,
 };
 use super::bitmap::BitmapUpdate;
 use super::compressed::PayloadClusters;
-use super::geometry::WriteGeometry;
+use super::geometry::{WriteGeometry, WriteLayout};
 use super::{
     COPIED, MutationStatus, OFFSET_MASK, ReferenceCount, WritableImage, WriteError, read_word,
     write_at,
 };
+use crate::checkpoint::{ReadCheckpointState, StateLength, StateOffset};
 use crate::disk::{ByteCount, GuestOffset, GuestRange};
-use crate::storage::{FileOffset, ReadStore, WriteStore};
+use crate::storage::{FileLength, FileOffset, ReadStore, WriteStore};
 
 const SNAPSHOT_ENTRY_BYTES: u64 = 40;
 const SNAPSHOT_EXTRA_BYTES: u64 = 24;
+const MAX_L1_ENTRIES: u64 = 32 * 1024 * 1024 / 8;
 
 /// Metadata supplied by the caller when saving the active disk view.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -26,6 +29,7 @@ pub struct SnapshotCapture<'a> {
     name: SnapshotName<'a>,
     created: SnapshotTime,
     vm_clock: VmClockNanos,
+    instructions: RecordedInstructions,
 }
 
 impl<'a> SnapshotCapture<'a> {
@@ -40,7 +44,13 @@ impl<'a> SnapshotCapture<'a> {
             name,
             created,
             vm_clock,
+            instructions: RecordedInstructions::NotRecorded,
         }
+    }
+
+    pub const fn with_instructions(mut self, instructions: RecordedInstructions) -> Self {
+        self.instructions = instructions;
+        self
     }
 }
 
@@ -54,6 +64,10 @@ pub enum SnapshotMutationFault {
     DirectoryEntryLimit,
     #[error("snapshot directory needs {required:?}")]
     DirectoryByteLimit { required: ByteCount },
+    #[error("the snapshot L1 table cannot address the supplied VM state of {length:?}")]
+    StateTableLimit { length: StateLength },
+    #[error("VM state transfer requires a nonempty buffer")]
+    StateWorkspace,
     #[error("reference count {current:?} at {offset:?} cannot increase with {width:?}")]
     RefcountOverflow {
         offset: FileOffset,
@@ -62,13 +76,78 @@ pub enum SnapshotMutationFault {
     },
 }
 
+#[derive(Debug, thiserror::Error)]
+pub enum SnapshotStateWriteError<D, R> {
+    #[error(transparent)]
+    Destination(#[from] WriteError<D>),
+    #[error("could not read the snapshot state at {offset:?}")]
+    Source { offset: StateOffset, source: R },
+    #[error("could not discard unpublished state after a read failure at {offset:?}")]
+    Rollback {
+        offset: StateOffset,
+        read_error: R,
+        #[source]
+        source: WriteError<D>,
+    },
+}
+
+struct SnapshotRoot {
+    l1: FileOffset,
+    guest_entries: u64,
+    state_l2: FileOffset,
+    state_data: FileOffset,
+}
+
 impl<S: WriteStore, C: CompressionDecoder> WritableImage<S, C> {
+    pub fn snapshot_metadata(
+        &mut self,
+        key: SnapshotKey<'_>,
+    ) -> Result<SnapshotEntry, WriteError<S::Error>> {
+        self.require_ready()?;
+        self.locate(key)
+    }
+
     /// Capture the current disk generation while leaving the active disk
     /// writable. The new snapshot contains disk bytes only.
     pub fn create_snapshot(
         &mut self,
         capture: SnapshotCapture<'_>,
     ) -> Result<(), WriteError<S::Error>> {
+        self.create_snapshot_inner::<Infallible>(capture, StateLength::from_bytes(0), |_, _| Ok(()))
+            .map_err(|error| match error {
+                SnapshotStateWriteError::Destination(error) => error,
+                SnapshotStateWriteError::Source { source, .. } => match source {},
+                SnapshotStateWriteError::Rollback { read_error, .. } => match read_error {},
+            })
+    }
+
+    /// Save the active disk view and an opaque VM state stream supplied by
+    /// the caller. The caller must pair the stream with the matching disk
+    /// generation. Only the snapshot root addresses the supplied bytes.
+    pub fn create_snapshot_with_state<R: ReadCheckpointState>(
+        &mut self,
+        capture: SnapshotCapture<'_>,
+        state: &mut R,
+        scratch: &mut [u8],
+    ) -> Result<(), SnapshotStateWriteError<S::Error, R::Error>> {
+        let length = state.state_length();
+        if length.bytes() != 0 && scratch.is_empty() {
+            return Err(WriteError::from(SnapshotMutationFault::StateWorkspace).into());
+        }
+        self.create_snapshot_inner(capture, length, |image, root| {
+            image.write_snapshot_state(root, length, state, scratch)
+        })
+    }
+
+    fn create_snapshot_inner<E>(
+        &mut self,
+        capture: SnapshotCapture<'_>,
+        state_length: StateLength,
+        write_state: impl FnOnce(
+            &mut Self,
+            SnapshotRoot,
+        ) -> Result<(), SnapshotStateWriteError<S::Error, E>>,
+    ) -> Result<(), SnapshotStateWriteError<S::Error, E>> {
         self.require_ready()?;
         self.validate_identity(SnapshotKey::Id(capture.id))?;
         self.validate_identity(SnapshotKey::Name(capture.name))?;
@@ -76,7 +155,7 @@ impl<S: WriteStore, C: CompressionDecoder> WritableImage<S, C> {
         let header = self.image.header();
         let count = header.snapshot_count().get();
         if count == MAX_SNAPSHOTS {
-            return Err(SnapshotMutationFault::DirectoryEntryLimit.into());
+            return Err(WriteError::from(SnapshotMutationFault::DirectoryEntryLimit).into());
         }
 
         let old_directory = self.image.snapshot_area;
@@ -90,32 +169,96 @@ impl<S: WriteStore, C: CompressionDecoder> WritableImage<S, C> {
             + ByteCount::of(name).bytes();
         let new_bytes = ByteCount::from_bytes(aligned + record_bytes);
         if new_bytes.bytes() > MAX_DIRECTORY_BYTES {
-            return Err(SnapshotMutationFault::DirectoryByteLimit {
+            return Err(WriteError::from(SnapshotMutationFault::DirectoryByteLimit {
                 required: new_bytes,
-            }
+            })
             .into());
         }
 
         let table = header
             .active_l1()
             .guest_prefix(header.capacity(), header.layout());
+        let guest_entries = u64::from(table.entries().get());
+        let state_entries = state_length
+            .bytes()
+            .div_ceil(header.layout().l1_coverage().bytes());
+        let root_entries = guest_entries + state_entries;
+        if root_entries > MAX_L1_ENTRIES {
+            return Err(WriteError::from(SnapshotMutationFault::StateTableLimit {
+                length: state_length,
+            })
+            .into());
+        }
+        let cluster = self.geometry.cluster;
+        let l1_bytes = (root_entries * 8).next_multiple_of(cluster);
+        let data_start = l1_bytes + state_entries * cluster;
+        let allocation =
+            ByteCount::from_bytes(data_start + state_length.bytes().next_multiple_of(cluster));
         self.preflight_increment(table)?;
         self.begin_mutation()?;
-        let root = self.copy_root(table)?;
+        let root = self.claim_extent(allocation)?;
+        let guest_span = table.span();
+        self.copy_store(
+            guest_span.offset().bytes(),
+            root.bytes(),
+            guest_span.length().bytes(),
+        )?;
+        let data = SnapshotRoot {
+            l1: root,
+            guest_entries,
+            state_l2: FileOffset::from_bytes(root.bytes() + l1_bytes),
+            state_data: FileOffset::from_bytes(root.bytes() + data_start),
+        };
+        match write_state(self, data) {
+            Ok(()) => {}
+            Err(SnapshotStateWriteError::Source { offset, source }) => {
+                // No table or directory points into this extent yet. Neither
+                // guest mappings nor their reference counts have changed.
+                let rollback = self
+                    .retire_span(FileSpan::new(root, allocation))
+                    .and_then(|()| {
+                        // The unpublished root and payload are at EOF. Any
+                        // refcount blocks created for them precede this span.
+                        let length = FileLength::from_bytes(root.bytes());
+                        self.image
+                            .store
+                            .resize(length)
+                            .map_err(|source| WriteError::StoreResize { length, source })
+                    })
+                    .and_then(|()| self.complete_snapshot_mutation());
+                return match rollback {
+                    Ok(()) => Err(SnapshotStateWriteError::Source { offset, source }),
+                    Err(error) => Err(SnapshotStateWriteError::Rollback {
+                        offset,
+                        read_error: source,
+                        source: error,
+                    }),
+                };
+            }
+            Err(error) => return Err(error),
+        }
         let directory = self.claim_extent(new_bytes)?;
         self.copy_store(old_directory.offset().bytes(), directory.bytes(), old_bytes)?;
         let record_at = directory.bytes() + aligned;
         let mut record = [0; 64];
         record[..8].copy_from_slice(&root.bytes().to_be_bytes());
-        record[8..12].copy_from_slice(&table.entries().get().to_be_bytes());
+        record[8..12].copy_from_slice(&(root_entries as u32).to_be_bytes());
         record[12..14].copy_from_slice(&(id.len() as u16).to_be_bytes());
         record[14..16].copy_from_slice(&(name.len() as u16).to_be_bytes());
         record[16..20].copy_from_slice(&capture.created.seconds().to_be_bytes());
         record[20..24].copy_from_slice(&capture.created.subsecond_nanos().to_be_bytes());
         record[24..32].copy_from_slice(&capture.vm_clock.nanos().to_be_bytes());
+        // QEMU's legacy field is zero when the value needs the 64-bit extension.
+        let legacy_state_length = u32::try_from(state_length.bytes()).unwrap_or_default();
+        record[32..36].copy_from_slice(&legacy_state_length.to_be_bytes());
         record[36..40].copy_from_slice(&(SNAPSHOT_EXTRA_BYTES as u32).to_be_bytes());
+        record[40..48].copy_from_slice(&state_length.bytes().to_be_bytes());
         record[48..56].copy_from_slice(&header.capacity().bytes().to_be_bytes());
-        record[56..64].copy_from_slice(&u64::MAX.to_be_bytes());
+        let instructions = match capture.instructions {
+            RecordedInstructions::NotRecorded => u64::MAX,
+            RecordedInstructions::Count(count) => count.count(),
+        };
+        record[56..64].copy_from_slice(&instructions.to_be_bytes());
         write_at(&mut self.image.store, record_at, &record)?;
         write_at(&mut self.image.store, record_at + record.len() as u64, id)?;
         write_at(
@@ -128,7 +271,59 @@ impl<S: WriteStore, C: CompressionDecoder> WritableImage<S, C> {
         refresh_copied_flags(&mut self.image.store, self.geometry, table)?;
         self.publish_directory(directory, count + 1)?;
         self.retire_span(old_directory)?;
-        self.complete_snapshot_mutation()
+        self.complete_snapshot_mutation()?;
+        Ok(())
+    }
+
+    fn write_snapshot_state<R: ReadCheckpointState>(
+        &mut self,
+        root: SnapshotRoot,
+        length: StateLength,
+        state: &mut R,
+        scratch: &mut [u8],
+    ) -> Result<(), SnapshotStateWriteError<S::Error, R::Error>> {
+        let layout = self.geometry.layout;
+        let cluster = self.geometry.cluster;
+        let l2_stride = layout.entry_bytes();
+        let coverage = cluster / l2_stride * cluster;
+        let mut next = 0;
+        while next < length.bytes() {
+            let window = (length.bytes() - next).min(coverage);
+            let l2_index = next / coverage;
+            let l2 = root.state_l2.bytes() + l2_index * cluster;
+            let data = root.state_data.bytes() + next;
+            let mut written = 0;
+            while written < window {
+                let count = (window - written).min(scratch.len() as u64) as usize;
+                let offset = StateOffset::from_bytes(next + written);
+                let part = &mut scratch[..count];
+                state
+                    .read_checkpoint_state(offset, part)
+                    .map_err(|source| SnapshotStateWriteError::Source { offset, source })?;
+                write_at(&mut self.image.store, data + written, part)?;
+                written += count as u64;
+            }
+            let mut entry = [0; 16];
+            if matches!(layout, WriteLayout::Extended) {
+                entry[8..].copy_from_slice(&u64::from(u32::MAX).to_be_bytes());
+            }
+            for index in 0..window.div_ceil(cluster) {
+                let offset = data + index * cluster;
+                entry[..8].copy_from_slice(&(offset | COPIED).to_be_bytes());
+                write_at(
+                    &mut self.image.store,
+                    l2 + index * l2_stride,
+                    &entry[..l2_stride as usize],
+                )?;
+            }
+            write_at(
+                &mut self.image.store,
+                root.l1.bytes() + (root.guest_entries + l2_index) * 8,
+                &(l2 | COPIED).to_be_bytes(),
+            )?;
+            next += window;
+        }
+        Ok(())
     }
 
     /// Set the active disk view to the selected saved generation. Machine
@@ -158,6 +353,29 @@ impl<S: WriteStore, C: CompressionDecoder> WritableImage<S, C> {
             ByteCount::from_bytes(capacity.bytes()),
             capacity,
         )?;
+        self.track_guest_range(changed)?;
+        self.complete_snapshot_mutation()
+    }
+
+    /// Drop the mappings of a standalone image's active disk, keeping its
+    /// capacity and all internal snapshots. The active disk then reads as zero.
+    pub fn make_empty(&mut self) -> Result<(), WriteError<S::Error>> {
+        self.require_ready()?;
+        let header = self.image.header();
+        let capacity = header.capacity();
+        let old_table = header.active_l1();
+        let guest_table = old_table.guest_prefix(capacity, header.layout());
+        let changed = GuestRange::checked(
+            GuestOffset::ZERO,
+            ByteCount::from_bytes(capacity.bytes()),
+            capacity,
+        )?;
+
+        self.begin_mutation()?;
+        let root = self.claim_extent(guest_table.span().length())?;
+        self.publish_active_root(capacity, guest_table.entries().get(), root)?;
+        self.change_root_refs(old_table, ReferenceUpdate::Decrease)?;
+        self.retire_span(old_table.span())?;
         self.track_guest_range(changed)?;
         self.complete_snapshot_mutation()
     }

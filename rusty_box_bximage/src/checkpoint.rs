@@ -325,6 +325,22 @@ impl<D: ReadCheckpointState> StateCarrier<'_, D> {
     }
 }
 
+impl<D: ReadCheckpointState> ReadCheckpointState for StateCarrier<'_, D> {
+    type Error = StateReadError<D::Error>;
+
+    fn state_length(&self) -> StateLength {
+        self.length()
+    }
+
+    fn read_checkpoint_state(
+        &mut self,
+        offset: StateOffset,
+        out: &mut [u8],
+    ) -> Result<(), Self::Error> {
+        self.read(offset, out)
+    }
+}
+
 /// A decoded machine with the exact disk generations its state requires.
 pub struct PreparedCheckpoint<'a, D, M> {
     disks: &'a mut [BoundDisk<D>],

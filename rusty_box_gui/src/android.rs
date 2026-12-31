@@ -594,8 +594,12 @@ impl eframe::App for AndroidShellApp {
 
         // A Browse pressed while a browser is open is dropped: the open
         // browser, and whatever was typed in it, stays.
-        if let (Some(request), None) = (self.shell.take_browse_request(), &self.browser) {
-            self.browser = Some(FileBrowser::open(request, &self.app));
+        if let Some(request) = self.shell.take_browse_request() {
+            if self.browser.is_none() {
+                self.browser = Some(FileBrowser::open(request, &self.app));
+            } else {
+                self.shell.dismiss_browse_request(request.target);
+            }
         }
         if let Some(browser) = &mut self.browser {
             match browser.show(&ctx, safe_rect, &self.app) {
@@ -604,7 +608,10 @@ impl eframe::App for AndroidShellApp {
                     self.shell.apply_browsed_path(target, path);
                     self.browser = None;
                 }
-                BrowserOutcome::Dismissed => self.browser = None,
+                BrowserOutcome::Dismissed => {
+                    self.shell.dismiss_browse_request(browser.target);
+                    self.browser = None;
+                }
             }
         }
         self.draw_keypad(&ctx, safe_rect);
@@ -721,10 +728,12 @@ impl FileBrowser {
     fn open(request: BrowseRequest, app: &AndroidApp) -> Self {
         let filter = match request.target {
             BrowseTarget::Cdrom => FileFilter::Extension("iso"),
-            BrowseTarget::NewDisk | BrowseTarget::NewFloppy => FileFilter::Extension("img"),
+            BrowseTarget::NewFloppy => FileFilter::Extension("img"),
             // An Arm board's disk may be an ISO as well as a raw image.
             BrowseTarget::HardDisk
             | BrowseTarget::MoveDisk
+            | BrowseTarget::ExportDiskSnapshot
+            | BrowseTarget::NewDisk
             | BrowseTarget::Bios
             | BrowseTarget::VgaBios
             | BrowseTarget::Firmware

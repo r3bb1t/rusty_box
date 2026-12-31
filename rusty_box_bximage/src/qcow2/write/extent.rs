@@ -1,8 +1,6 @@
 use super::super::CompressionDecoder;
 use super::geometry::WriteGeometry;
-use super::{
-    OFFSET_MASK, ReferenceCount, WritableImage, WriteError, WriteMappingFault, write_at, zero_at,
-};
+use super::{OFFSET_MASK, ReferenceCount, WritableImage, WriteError, WriteMappingFault, write_at};
 use crate::disk::ByteCount;
 use crate::storage::{FileLength, FileOffset, ReadStore, WriteStore};
 
@@ -105,11 +103,8 @@ impl WriteGeometry {
         store
             .resize(length)
             .map_err(|source| WriteError::StoreResize { length, source })?;
-        zero_at(
-            store,
-            first * self.cluster,
-            reservation.total() * self.cluster,
-        )?;
+        // The entire extent is beyond the old EOF. WriteStore guarantees
+        // zero-filled growth, so this also works with sparse stores.
         store.flush().map_err(WriteError::StoreFlush)?;
 
         let mut next = first;

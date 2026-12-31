@@ -64,7 +64,7 @@ impl Drop for Qemu {
 
 #[test]
 fn relocates_qemu_disk_with_internal_snapshot_and_relative_backing() {
-    use rusty_box_bximage::files::{self, DiskMoveError, ImageSelection};
+    use rusty_box_bximage::files::{self, DiskMoveError, GraphEdge, ImageSelection};
 
     let qemu = Qemu::new();
     for folder in ["original", "moved", "other/deep"] {
@@ -100,6 +100,26 @@ fn relocates_qemu_disk_with_internal_snapshot_and_relative_backing() {
         "original/child.qcow2",
     ]);
     assert!(files::disk_uses_file(&source, ImageSelection::Detect, &backing).unwrap());
+    let report = files::inspect_snapshots(&source).unwrap();
+    assert_eq!(report.capacity.bytes(), 4096);
+    assert_eq!(report.snapshots[0].name().bytes(), b"saved");
+    assert_eq!(report.files.len(), 2);
+    assert_eq!(report.files[0].path(), source);
+    assert_eq!(report.files[0].edge(), None);
+    assert_eq!(report.files[1].edge(), Some(GraphEdge::Backing));
+    assert_eq!(
+        report.files[1].path().canonicalize().unwrap(),
+        backing.canonicalize().unwrap()
+    );
+    assert_eq!(report.files[1].length().bytes(), 4096);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        assert_eq!(
+            report.files[1].allocated().unwrap().bytes(),
+            backing.metadata().unwrap().blocks() * 512
+        );
+    }
 
     let wrong = qemu.0.join("other/deep/child.qcow2");
     assert!(matches!(
@@ -656,8 +676,103 @@ fn snapshot_vm_state_is_separate_from_disk_bytes() {
             assert_eq!(ready.machine_mut(), b"QEVM\0\0\0\x03");
             assert!(ready.disk_mut(peer_slot).is_some());
         });
+        verify_exported_checkpoint(&qemu, profile, name, &saved_state);
         verify_saved_generations_after_writes(&qemu, profile, name, &saved_state);
     }
+}
+
+fn verify_exported_checkpoint(
+    original: &Qemu,
+    profile: MachineProfile,
+    key: SnapshotKey<'_>,
+    expected_state: &[u8],
+) {
+    use rusty_box_bximage::conversion::flatten_qcow2;
+    use rusty_box_bximage::disk::WriteDisk;
+    use rusty_box_bximage::files::open_snapshot_reader;
+    use rusty_box_bximage::qcow2::write::{CreateOptions, SnapshotCapture, WritableImage};
+    use rusty_box_bximage::qcow2::{ClusterBits, RefcountWidth, SnapshotId, VmStateOffset};
+    use rusty_box_bximage::storage::FileStore;
+
+    let exported = Qemu::new();
+    let mut scratch = [0; 4096];
+    for (path, role) in [
+        ("vm.qcow2", SavedDiskRole::Carrier),
+        ("peer.qcow2", SavedDiskRole::Participant),
+    ] {
+        let mut saved = open_snapshot_reader(&original.0.join(path), key, ViewSize::Saved).unwrap();
+        let metadata = saved.metadata();
+        let capture = SnapshotCapture::new(
+            SnapshotId::new(b"1").unwrap(),
+            SnapshotName::new(b"anchor").unwrap(),
+            metadata.created(),
+            metadata.vm_clock(),
+        );
+        let destination = exported.0.join(path);
+        let file = fs::OpenOptions::new()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .open(&destination)
+            .unwrap();
+        let options = CreateOptions::v3(
+            saved.capacity(),
+            Layout::Standard(ClusterBits::from_encoded(12).unwrap()),
+            RefcountWidth::Sixteen,
+        );
+        let store = flatten_qcow2(&mut saved, FileStore::new(file), options, &mut scratch)
+            .unwrap()
+            .into_store();
+        let mut disk = WritableImage::open(store).unwrap();
+        match role {
+            SavedDiskRole::Carrier => disk
+                .create_snapshot_with_state(capture, &mut saved, &mut scratch)
+                .unwrap(),
+            SavedDiskRole::Participant => disk.create_snapshot(capture).unwrap(),
+        }
+        disk.write(GuestOffset::ZERO, &[0xA6; 512]).unwrap();
+        drop(disk);
+
+        exported.image(&["check", "-f", "qcow2", path]);
+        let mut saved = open_snapshot_reader(&destination, key, ViewSize::Saved).unwrap();
+        if matches!(role, SavedDiskRole::Carrier) {
+            assert_eq!(
+                saved.metadata().vm_state_length().bytes(),
+                expected_state.len() as u64
+            );
+            for (index, expected) in expected_state.chunks(scratch.len()).enumerate() {
+                let offset = VmStateOffset::from_bytes((index * scratch.len()) as u64);
+                let actual = &mut scratch[..expected.len()];
+                saved.read_vm_state(offset, actual).unwrap();
+                assert_eq!(actual, expected);
+            }
+        }
+    }
+
+    load_checkpoint_in_qemu(&exported, profile);
+    for path in ["vm.qcow2", "peer.qcow2"] {
+        exported.image(&["check", "-f", "qcow2", path]);
+        exported.io(&["-f", "qcow2", "-c", "read -P 0 0 512", path]);
+    }
+}
+
+fn load_checkpoint_in_qemu(qemu: &Qemu, profile: MachineProfile) {
+    let mut qmp = Qmp::launch(&mut profile.command(&qemu.0));
+    qmp.execute(r#"{"execute":"qmp_capabilities"}"#);
+    qmp.execute(r#"{"execute":"snapshot-load","arguments":{"job-id":"restore","tag":"anchor","vmstate":"d0","devices":["d0","d1"]}}"#);
+    let mut concluded = false;
+    for _ in 0..100 {
+        let jobs = qmp.execute(r#"{"execute":"query-jobs"}"#);
+        if jobs.contains("\"concluded\"") {
+            assert!(jobs.contains("\"restore\""));
+            concluded = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(concluded, "snapshot-load job did not conclude");
+    qmp.execute(r#"{"execute":"job-dismiss","arguments":{"id":"restore"}}"#);
+    qmp.finish();
 }
 
 fn verify_saved_generations_after_writes(
@@ -708,22 +823,7 @@ fn verify_saved_generations_after_writes(
         }
     }
 
-    let mut qmp = Qmp::launch(&mut profile.command(&qemu.0));
-    qmp.execute(r#"{"execute":"qmp_capabilities"}"#);
-    qmp.execute(r#"{"execute":"snapshot-load","arguments":{"job-id":"restore","tag":"anchor","vmstate":"d0","devices":["d0","d1"]}}"#);
-    let mut concluded = false;
-    for _ in 0..100 {
-        let jobs = qmp.execute(r#"{"execute":"query-jobs"}"#);
-        if jobs.contains("\"concluded\"") {
-            assert!(jobs.contains("\"restore\""));
-            concluded = true;
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
-    assert!(concluded, "snapshot-load job did not conclude");
-    qmp.execute(r#"{"execute":"job-dismiss","arguments":{"id":"restore"}}"#);
-    qmp.finish();
+    load_checkpoint_in_qemu(qemu, profile);
     for path in ["vm.qcow2", "peer.qcow2"] {
         qemu.image(&["check", "-f", "qcow2", path]);
         qemu.io(&["-f", "qcow2", "-c", "read -P 0 0 512", path]);

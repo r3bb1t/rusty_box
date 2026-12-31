@@ -17,7 +17,7 @@ use std::time::UNIX_EPOCH;
 
 use rusty_box_bximage::disk::{Attachment, DiskAccess, GuestOffset, ReadDisk};
 use rusty_box_bximage::files::{self, FileImage, FileImageError, ImageSelection};
-use rusty_box_bximage::qcow2::{SnapshotKey, ViewSize};
+use rusty_box_bximage::qcow2::{SnapshotGeneration, SnapshotKey, ViewSize};
 
 /// The bytes of one sector of a hard disk image.
 pub(crate) const SECTOR: usize = 512;
@@ -298,7 +298,7 @@ const _: () = assert_send_sync::<VolatileDisk>();
 
 enum VolatileBase<'a> {
     Active(ImageSelection),
-    Saved(SnapshotKey<'a>),
+    Saved(SnapshotKey<'a>, Option<SnapshotGeneration>),
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -373,9 +373,14 @@ impl VolatileImage {
                     FileImage::Qcow2(disk) => Some(disk),
                 }
             }
-            VolatileBase::Saved(key) => {
+            VolatileBase::Saved(key, expected) => {
                 let snapshot = files::snapshot_from_file(path, file, key, ViewSize::Saved)
                     .map_err(image_fault)?;
+                if let Some(generation) = expected {
+                    snapshot
+                        .require_standalone_generation(generation)
+                        .map_err(image_fault)?;
+                }
                 Some(Attachment::own_read_only(snapshot))
             }
         };
@@ -551,7 +556,17 @@ impl VolatileDisk {
         journal: &Journal,
         key: SnapshotKey<'_>,
     ) -> Result<Self, VolatileDiskFault> {
-        Self::open_base(path, journal, VolatileBase::Saved(key))
+        Self::open_snapshot_generation(path, journal, key, None)
+    }
+
+    /// Validate an expected saved root on the same lease used by the journal.
+    pub fn open_snapshot_generation(
+        path: &str,
+        journal: &Journal,
+        key: SnapshotKey<'_>,
+        expected: Option<SnapshotGeneration>,
+    ) -> Result<Self, VolatileDiskFault> {
+        Self::open_base(path, journal, VolatileBase::Saved(key, expected))
     }
 
     fn open_base(

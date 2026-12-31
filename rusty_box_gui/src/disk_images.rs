@@ -18,7 +18,7 @@ pub(crate) enum DiskProvisionOutcome {
     /// An existing, valid image was kept as-is (no data written).
     Reused {
         path: std::path::PathBuf,
-        bytes: u64,
+        capacity: rusty_box_bximage::disk::ByteCount,
     },
 }
 
@@ -48,7 +48,7 @@ pub(crate) fn provision_startup_disk(
             } else {
                 Ok(DiskProvisionOutcome::Reused {
                     path: creation.path.clone(),
-                    bytes,
+                    capacity: info.capacity(),
                 })
             }
         }

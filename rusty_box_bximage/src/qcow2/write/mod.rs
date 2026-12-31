@@ -34,7 +34,7 @@ pub use create::{
 };
 use geometry::{MutationStatus, WriteGeometry, WriteLayout};
 pub use resize::ResizeFault;
-pub use snapshots::{SnapshotCapture, SnapshotMutationFault};
+pub use snapshots::{SnapshotCapture, SnapshotMutationFault, SnapshotStateWriteError};
 pub use zero::WriteZeroes;
 
 use super::{

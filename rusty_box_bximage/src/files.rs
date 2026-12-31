@@ -1,9 +1,11 @@
 //! Hosted image detection and attachment. The inspected file descriptor is
 //! retained when a QCOW2 image is attached.
 
+use std::boxed::Box;
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::path::Path;
+use std::vec::Vec;
 
 use crate::disk::{
     Attachment, AttachmentError, ByteCount, DiskAccess, GuestCapacity, GuestOffset, ReadDisk,
@@ -11,14 +13,17 @@ use crate::disk::{
 };
 use crate::qcow2::write::{self, CreateOptions, WritableImage, WriteError};
 use crate::qcow2::{
-    Header, OwnedCompression, OwnedSnapshot, QcowError, SnapshotEntry, SnapshotKey, ViewSize,
-    VmStateOffset,
+    Header, OwnedCompression, OwnedSnapshot, QcowError, SnapshotEntry, SnapshotGeneration,
+    SnapshotId, SnapshotKey, SnapshotName, ViewSize, VmStateOffset,
 };
 
 mod conversion;
-pub use conversion::{FileConversionSourceFault, FileConvertError, convert_file, convert_snapshot};
+pub use conversion::{
+    FileConversionSourceFault, FileConvertError, convert_file, convert_open_snapshot,
+    convert_snapshot,
+};
 mod graph;
-pub use graph::{ChainDepth, GraphEdge, GraphFault, GraphReadFault};
+pub use graph::{ChainDepth, GraphEdge, GraphFault, GraphReadFault, HostedGraphFile};
 mod publication;
 mod relocation;
 use publication::{PublicationDirectory, parent_directory, replacement_matches, same_file};
@@ -84,6 +89,12 @@ pub enum FileImageError {
     RawFormatRequired,
     #[error("selecting a snapshot requires a QCOW2 image")]
     SnapshotRequiresQcow,
+    #[error("the selected QCOW2 snapshot no longer identifies the saved disk generation")]
+    SnapshotGenerationChanged,
+    #[error("the disk image at this path was replaced after it was inspected")]
+    SnapshotImageChanged,
+    #[error("a bound snapshot requires a standalone QCOW2 image")]
+    SnapshotGenerationRequiresStandalone,
     #[error("could not select the QCOW2 snapshot")]
     Snapshot {
         #[source]
@@ -345,18 +356,146 @@ fn attach(
                 DiskAccess::ReadOnly => {
                     Attachment::own_read_only(QcowReader(graph::resolve(path, store)?))
                 }
-                DiskAccess::ReadWrite => Attachment::own_writable(QcowWriter(
-                    WritableImage::open_file_with_compression(
-                        store,
-                        OwnedCompression::new(),
-                        parent_directory(path),
-                    )
-                    .map_err(|source| FileImageError::Writer { source })?,
-                )),
+                DiskAccess::ReadWrite => {
+                    Attachment::own_writable(QcowWriter(writable_qcow(path, store)?))
+                }
             };
             Ok(FileImage::Qcow2(disk))
         }
     }
+}
+
+/// Open the full standalone QCOW2 writer with the same exclusive host lock
+/// and verification used for a writable disk attachment.
+pub fn open_writable_qcow2(
+    path: &Path,
+) -> Result<WritableImage<FileStore, OwnedCompression>, FileImageError> {
+    let file = open_handle(path, DiskAccess::ReadWrite)
+        .map_err(|source| FileImageError::Open { source })?;
+    let store = qcow_snapshot_store(path, file, DiskAccess::ReadWrite)?;
+    writable_qcow(path, store)
+}
+
+fn writable_qcow(
+    path: &Path,
+    store: FileStore,
+) -> Result<WritableImage<FileStore, OwnedCompression>, FileImageError> {
+    WritableImage::open_file_with_compression(
+        store,
+        OwnedCompression::new(),
+        parent_directory(path),
+    )
+    .map_err(|source| FileImageError::Writer { source })
+}
+
+/// One hosted catalog entry, including identifiers exactly as QEMU stored them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostedSnapshotEntry {
+    id: Box<[u8]>,
+    name: Box<[u8]>,
+    metadata: SnapshotEntry,
+}
+
+impl HostedSnapshotEntry {
+    pub fn id(&self) -> SnapshotId<'_> {
+        SnapshotId::new(&self.id).expect("catalog identifier length was validated")
+    }
+
+    pub fn name(&self) -> SnapshotName<'_> {
+        SnapshotName::new(&self.name).expect("catalog name length was validated")
+    }
+
+    pub const fn metadata(&self) -> SnapshotEntry {
+        self.metadata
+    }
+}
+
+/// List the saved generations in their on-disk order under a shared lease.
+pub fn list_snapshots(path: &Path) -> Result<Vec<HostedSnapshotEntry>, FileImageError> {
+    let file = File::open(path).map_err(|source| FileImageError::Open { source })?;
+    let store = qcow_snapshot_store(path, file, DiskAccess::ReadOnly)?;
+    let mut image = graph::resolve(path, store)?;
+    read_snapshot_catalog(&mut image)
+}
+
+/// A point-in-time report from a single shared opening of the disk graph.
+pub struct HostedSnapshotCatalog {
+    pub capacity: GuestCapacity,
+    pub files: Vec<HostedGraphFile>,
+    pub snapshots: Vec<HostedSnapshotEntry>,
+    identity: File,
+}
+
+impl HostedSnapshotCatalog {
+    fn check_image(&self, store: &FileStore) -> Result<(), FileImageError> {
+        if !same_file(&self.identity, store.file())
+            .map_err(|source| FileImageError::Reopen { source })?
+        {
+            return Err(FileImageError::SnapshotImageChanged);
+        }
+        Ok(())
+    }
+
+    /// Acquire a writer only if the path still names the inspected image.
+    pub fn open_writer(
+        &self,
+        path: &Path,
+    ) -> Result<WritableImage<FileStore, OwnedCompression>, FileImageError> {
+        let file = open_handle(path, DiskAccess::ReadWrite)
+            .map_err(|source| FileImageError::Open { source })?;
+        let store = qcow_snapshot_store(path, file, DiskAccess::ReadWrite)?;
+        self.check_image(&store)?;
+        writable_qcow(path, store)
+    }
+
+    /// Open the selected snapshot and keep its backing files leased for use.
+    pub fn open_view(
+        &self,
+        path: &Path,
+        entry: &HostedSnapshotEntry,
+    ) -> Result<QcowSnapshot, FileImageError> {
+        let file = File::open(path).map_err(|source| FileImageError::Open { source })?;
+        let store = qcow_snapshot_store(path, file, DiskAccess::ReadOnly)?;
+        self.check_image(&store)?;
+        let snapshot =
+            snapshot_from_store(path, store, SnapshotKey::Id(entry.id()), ViewSize::Saved)?;
+        if snapshot.metadata() != entry.metadata() {
+            return Err(FileImageError::SnapshotGenerationChanged);
+        }
+        Ok(snapshot)
+    }
+}
+
+pub fn inspect_snapshots(path: &Path) -> Result<HostedSnapshotCatalog, FileImageError> {
+    let file = File::open(path).map_err(|source| FileImageError::Open { source })?;
+    let store = qcow_snapshot_store(path, file, DiskAccess::ReadOnly)?;
+    // Keep an independent unleased handle for exact file identity checks.
+    let identity = reopen_handle(path, store.file(), DiskAccess::ReadOnly)
+        .map_err(|source| FileImageError::Reopen { source })?;
+    let (mut image, files) = graph::inspect(path, store)?;
+    Ok(HostedSnapshotCatalog {
+        capacity: image.capacity(),
+        files,
+        snapshots: read_snapshot_catalog(&mut image)?,
+        identity,
+    })
+}
+
+fn read_snapshot_catalog(
+    image: &mut graph::HostedImage,
+) -> Result<Vec<HostedSnapshotEntry>, FileImageError> {
+    let mut directory = image.snapshots();
+    let error = |source| FileImageError::Snapshot { source };
+    let mut catalog = Vec::new();
+    while let Some(mut record) = directory.next_entry().map_err(error)? {
+        let metadata = record.metadata();
+        let mut id = std::vec![0; metadata.id_length().bytes() as usize].into_boxed_slice();
+        let mut name = std::vec![0; metadata.name_length().bytes() as usize].into_boxed_slice();
+        record.read_id(&mut id).map_err(error)?;
+        record.read_name(&mut name).map_err(error)?;
+        catalog.push(HostedSnapshotEntry { id, name, metadata });
+    }
+    Ok(catalog)
 }
 
 /// Attach an internal snapshot using the capacity it recorded.
@@ -393,15 +532,33 @@ fn attach_snapshot(
     key: SnapshotKey<'_>,
     size: ViewSize,
 ) -> Result<QcowSnapshot, FileImageError> {
-    let mut store = FileStore::new(file);
-    lock(store.file(), DiskAccess::ReadOnly)?;
-    if detect(path, &mut store)? != DiskFormat::Qcow2 {
-        return Err(FileImageError::SnapshotRequiresQcow);
-    }
+    let store = qcow_snapshot_store(path, file, DiskAccess::ReadOnly)?;
+    snapshot_from_store(path, store, key, size)
+}
+
+fn snapshot_from_store(
+    path: &Path,
+    store: FileStore,
+    key: SnapshotKey<'_>,
+    size: ViewSize,
+) -> Result<QcowSnapshot, FileImageError> {
     let snapshot = graph::resolve(path, store)?
         .into_snapshot(key, size)
         .map_err(|source| FileImageError::Snapshot { source })?;
     Ok(QcowSnapshot(snapshot))
+}
+
+fn qcow_snapshot_store(
+    path: &Path,
+    file: File,
+    access: DiskAccess,
+) -> Result<FileStore, FileImageError> {
+    let mut store = FileStore::new(file);
+    lock(store.file(), access)?;
+    if detect(path, &mut store)? != DiskFormat::Qcow2 {
+        return Err(FileImageError::SnapshotRequiresQcow);
+    }
+    Ok(store)
 }
 
 /// A hosted read-only snapshot with access to its optional machine state.
@@ -410,6 +567,21 @@ pub struct QcowSnapshot(OwnedSnapshot<FileStore, graph::HostedAux, OwnedCompress
 impl QcowSnapshot {
     pub const fn metadata(&self) -> SnapshotEntry {
         self.0.metadata()
+    }
+
+    pub fn require_standalone_generation(
+        &self,
+        generation: SnapshotGeneration,
+    ) -> Result<(), FileImageError> {
+        let header = self.0.header();
+        if header.backing_name().is_some() || header.data_file() != crate::qcow2::DataFile::Embedded
+        {
+            return Err(FileImageError::SnapshotGenerationRequiresStandalone);
+        }
+        if self.metadata().generation() != generation {
+            return Err(FileImageError::SnapshotGenerationChanged);
+        }
+        Ok(())
     }
 
     pub fn read_vm_state(

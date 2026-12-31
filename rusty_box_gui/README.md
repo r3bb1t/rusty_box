@@ -134,7 +134,7 @@ A power-on with nothing to boot is refused with `Choose a firmware or a kernel u
 Several VMs run at once, each on a thread of its own. Select one in the sidebar to see its console, VM bar and status strip; the others keep running, and only the VM shown gets the keyboard and mouse. A VM can be added, or another powered on, while VMs run. The selected VM's row has a dot in its state's colour, and so has the row of every other VM that runs or is starting; a VM that is off and not selected has none. A VM that runs or is starting cannot be deleted until it stops. Two things are used by one running VM at a time:
 
 - **The hypervisor.** A process holds one Windows Hypervisor Platform partition at a time, so one VM at a time runs on it. Another VM set to it starts on the interpreter, with the warning `<VM> runs on the interpreter: <VM> is using the hypervisor.` naming both, and its status strip and Summary page name the interpreter while it runs; its Engine setting is left as it is. The hypervisor is free again once the VM that holds it has stopped.
-- **A hard-disk image.** Two writers would corrupt it, so powering on a VM whose hard disk is a file another running VM in this window uses is refused, before any question about recreating the file, with `<path> is in use by <VM>; stop it first.` A new disk's `Replace it`, and the floppy maker's Create with `Replace an existing file`, are refused the same way for such a file, which is left as it is. Arm VMs whose disk is read-only only read it, so several of them can run on one file at once; a VM that writes the file is refused while any of them runs, and they are refused while it does, naming the VM that has it, as QEMU's image locking refuses a writer beside a `readonly=on` drive. A second `rusty_box_gui` window keeps no such record, so it can still open the same file. A CD/DVD image, which is only read, can be used by several VMs at once.
+- **A hard-disk image.** Two writers would corrupt it, so powering on a VM whose hard disk is already held in this window is refused before any question about recreating the file. The disk and floppy creators also refuse to replace a held disk image. Multiple read-only users can share a disk. Host file locks coordinate hard disk access with other Workstation windows and with QEMU on Linux. A CD/DVD image can be read by several VMs at once.
 
 **Closing while VMs run.** With no VM running or starting, closing the window, or `…` › `Quit`, closes it. Otherwise the window stays open and asks `VMs are still running`, naming them:
 
@@ -288,17 +288,18 @@ In TOML this is `emulator.cpu_capabilities`; `--cpu-capabilities` overrides it, 
 
 ## Disk images
 
-Disks are made with `rusty_box_bximage`: flat images, 16 heads and 63 sectors per track. An image is written by seeking to its end, so on filesystems that leave the skipped region unallocated, such as ext4 and APFS and a phone's storage, the file grows as the guest fills it; on NTFS the whole size is taken at once.
+New hard disks default to sparse QCOW2 v3 with 64 KiB clusters. Workstation also supports raw disks, with Bochs-compatible geometry for new raw PC images.
 
 ### A new hard disk
 
 `New Hard Disk` on the Summary page, and `+ New disk` under Hardware › Hard Disk, open the new-disk sheet there:
 
-- **Name.** The VM's name with `.img` after it, the characters a file name may not hold replaced.
+- **Name.** The VM's name with `.qcow2` after it, with characters a file name cannot hold replaced.
+- **Format.** QCOW2 is selected by default. Choose Raw for a flat `.img` file.
 - **Size.** `2 GB`, `8 GB`, `16 GB`, `32 GB` (the default) or `64 GB`, or `Custom`, in whole GB from 1 to 2048. A caption gives the sizes guests want: Linux 2 GB or more, Windows 7 16 GB or more, Windows 10 32 GB or more.
 - **Save to.** `Documents/Rusty Box` under your home folder (on a phone, in shared storage), or a folder chosen with `Other folder…`.
 - `Create and attach` writes the disk and attaches it to the VM (`Attached created disk image to <name>.`). If the VM is running or starting, the disk is written but not attached, with the notice `Disk image created. Stop the VM before attaching it.`; attach it under Hardware › Hard Disk once the VM is off.
-- A file of that name already in the folder stops the create with `<name> is already in this folder.` and three choices: `Replace it`, `Save as <name (2).img>` (the first free name) or `Cancel`. A file another running VM uses as its hard disk is never replaced (see [Several VMs at once](#several-vms-at-once)).
+- A file of that name already in the folder stops creation. Choose `Replace it`, save under the first free name, or cancel. See [Several VMs at once](#several-vms-at-once).
 
 ### Floppy images
 
@@ -306,7 +307,7 @@ Disks are made with `rusty_box_bximage`: flat images, 16 heads and 63 sectors pe
 
 ### In the browser
 
-The browser's sheet and floppy maker download what they make: zero-filled images built in memory, which are not attached to the browser VM. The sheet offers 16 MB to 512 MB, but a download is capped at 64 MiB: a larger disk is refused with `browser downloads are capped at 64 MiB; use the desktop app for larger disks`.
+The browser downloads new hard disks and floppy images. The hard disk sheet offers 16 MB to 512 MB of guest capacity. The download can contain at most 64 MiB of file data. Sparse QCOW2 fits larger guest capacities within that limit.
 
 ### Creating a disk at startup
 
@@ -317,7 +318,7 @@ cargo run --release -p rusty_box_gui -- `
   --no-config `
   --display egui `
   --bios C:/path/BIOS-bochs-latest `
-  --create-disk C:/tmp/c.img `
+  --create-disk C:/tmp/c.qcow2 `
   --create-disk-size 20G `
   --boot disk
 ```
@@ -330,14 +331,14 @@ channel = 0
 drive = 0
 
 [disk.create]
-path = "C:/tmp/c.img"
+path = "C:/tmp/c.qcow2"
 size = "20G"
 overwrite = false
 ```
 
 What provisioning does depends on `overwrite`:
 
-- **Without `overwrite`** (the default), provisioning reuses an existing image with a nonzero, sector-aligned capacity. If the file is absent, `.qcow2` selects QCOW2 v3 and other extensions select raw. Set `disk.format` or `--disk-format` to select the format explicitly. The default capacity is 20G.
+- **Without `overwrite`** (the default), provisioning reuses an existing image with a nonzero, sector-aligned capacity. A missing image is created as QCOW2 v3 unless you request raw via `disk.format = "raw"` or `--disk-format raw`. The default capacity is 20G.
 - **With `overwrite`** (`--overwrite-created-disk` or `disk.create.overwrite = true`), the file is recreated empty, whatever it holds.
 
 When provisioning happens depends on the display. A `terminal` or `headless` run provisions at every launch. In the egui shell, a plain creation (no `overwrite`) is provisioned at every power-on, which recreates a file removed since the last one and reuses a valid one untouched. An `overwrite` creation erases its file once per session, at the first power-on of a VM that uses the path, and not again at later power-ons or restarts in that session; a power-on whose disk creation fails leaves the path for the next power-on to try. An `overwrite` creation whose file already exists asks before the power-on that would erase it — `Overwrite <path>?`, `This VM's startup disk is set to be recreated, which erases the existing file.` — with the button `Overwrite and power on`; each file is asked about once per session, and a file that does not exist yet is created without asking and is not asked about again at the session's later power-ons. An answer counts once the power-on it lets through is sent, so a power-on that is not sent asks again at the next one. A file another running VM uses is refused before anything is asked (see [Several VMs at once](#several-vms-at-once)).

@@ -143,7 +143,9 @@ pub(crate) enum Console {
     Terminal,
 }
 
-pub(crate) fn create_configured_disk_images(config: &PcConfig) -> Result<(), RunError> {
+pub(crate) fn create_configured_disk_images(
+    config: &PcConfig,
+) -> Result<Option<crate::args::DiskGeometry>, RunError> {
     if let Some(disk) = &config.disk {
         if let Some(creation) = &disk.creation {
             match crate::disk_images::provision_startup_disk(creation, disk.source.selection())? {
@@ -154,16 +156,20 @@ pub(crate) fn create_configured_disk_images(config: &PcConfig) -> Result<(), Run
                         created.bytes
                     );
                 }
-                crate::disk_images::DiskProvisionOutcome::Reused { path, bytes } => {
+                crate::disk_images::DiskProvisionOutcome::Reused { path, capacity } => {
                     tracing::info!(
-                        "startup disk: reusing existing image {} ({bytes} bytes)",
-                        path.display()
+                        "startup disk: reusing existing image {} ({} bytes)",
+                        path.display(),
+                        capacity.bytes(),
                     );
+                    if disk.geometry_override().is_none() {
+                        return crate::config::geometry_for_disk_capacity(&path, capacity).map(Some);
+                    }
                 }
             }
         }
     }
-    Ok(())
+    Ok(None)
 }
 
 /// Human-readable summary of what launching this config will do to the startup
@@ -172,10 +178,13 @@ pub(crate) fn create_configured_disk_images(config: &PcConfig) -> Result<(), Run
 #[cfg(feature = "gui-egui")]
 pub(crate) fn startup_disk_action(config: &PcConfig) -> Option<String> {
     let creation = config.disk.as_ref()?.creation.as_ref()?;
+    let allocation = match creation.format {
+        crate::config::DiskFormatName::Raw => " Allocating the flat file can take a while.",
+        crate::config::DiskFormatName::Qcow2 => "",
+    };
     if creation.overwrite {
         Some(format!(
-            "Recreating disk image {} ({}) — overwrite is on, so any existing data is discarded. \
-             Allocating the full file can take a while; the window may look idle until it finishes.",
+            "Recreating disk image {} ({}) — overwrite is on, so any existing data is discarded.{allocation}",
             creation.path.display(),
             creation.size.display()
         ))
@@ -183,8 +192,7 @@ pub(crate) fn startup_disk_action(config: &PcConfig) -> Option<String> {
         None // reusing an existing image is instant; no warning needed
     } else {
         Some(format!(
-            "Creating disk image {} ({}). Allocating the full flat file can take a while — \
-             the window may look idle until the guest starts.",
+            "Creating disk image {} ({}).{allocation}",
             creation.path.display(),
             creation.size.display()
         ))
@@ -198,7 +206,7 @@ pub(crate) fn startup_disk_action(config: &PcConfig) -> Option<String> {
 fn prepare_configured_media_files(
     config: &PcConfig,
     create_startup_disks: bool,
-) -> Result<(), RunError> {
+) -> Result<Option<crate::args::DiskGeometry>, RunError> {
     let creates_disk = create_startup_disks
         && config
             .disk
@@ -210,13 +218,15 @@ fn prepare_configured_media_files(
     if let (Some(disk), false) = (&config.disk, creates_disk) {
         verify_media_file(MediaKind::Disk, &disk.path)?;
     }
-    if create_startup_disks {
-        create_configured_disk_images(config)?;
-    }
+    let reused_geometry = if create_startup_disks {
+        create_configured_disk_images(config)?
+    } else {
+        None
+    };
     if let (Some(disk), true) = (&config.disk, creates_disk) {
         verify_media_file(MediaKind::Disk, &disk.path)?;
     }
-    Ok(())
+    Ok(reused_geometry)
 }
 
 /// Prepares `config` and runs it on `gui` in one step, provisioning its
@@ -262,7 +272,7 @@ struct PreparedRun {
 /// an engine this build lacks, a blank or unreadable BIOS or a media slot
 /// that does not resolve has erased nothing.
 fn prepare_run(
-    config: PcConfig,
+    mut config: PcConfig,
     create_startup_disks: bool,
     epoch: rusty_box::RtcEpoch,
 ) -> Result<PreparedRun, RunError> {
@@ -289,7 +299,10 @@ fn prepare_run(
         None => None,
     };
     let slots = resolve_media_slots(&config)?;
-    prepare_configured_media_files(&config, create_startup_disks)?;
+    let reused_geometry = prepare_configured_media_files(&config, create_startup_disks)?;
+    if let (Some(disk), Some(geometry)) = (&mut config.disk, reused_geometry) {
+        disk.geometry = geometry;
+    }
 
     Ok(PreparedRun {
         config,
@@ -375,8 +388,9 @@ where
         builder = match &disk.mode {
             DiskMode::Flat => match &disk.source.snapshot {
                 Some(snapshot) => {
-                    let key = snapshot.key().map_err(RunError::SnapshotSelector)?;
-                    let image = files::open_snapshot(&disk.path, key).map_err(image_error)?;
+                    let image = rusty_box_bximage::disk::Attachment::own_read_only(
+                        snapshot.open_reader(&disk.path)?,
+                    );
                     builder.disk_image(slot, image, geometry)
                 }
                 None => match files::open_as(
@@ -398,7 +412,12 @@ where
                         match &disk.source.snapshot {
                             Some(snapshot) => {
                                 let key = snapshot.key().map_err(RunError::SnapshotSelector)?;
-                                VolatileDisk::open_snapshot(path, &journal, key)
+                                VolatileDisk::open_snapshot_generation(
+                                    path,
+                                    &journal,
+                                    key,
+                                    snapshot.generation()?,
+                                )
                             }
                             None => VolatileDisk::open_as(path, &journal, disk.source.selection()),
                         }?
@@ -1858,6 +1877,7 @@ mod tests {
             disk: Some(ResolvedDisk {
                 source: crate::config::DiskSource::default(),
                 path: path.clone(),
+                geometry_source: crate::config::DiskGeometrySource::Automatic,
                 geometry: DiskGeometry {
                     cylinders: 20,
                     heads: 16,
@@ -1917,11 +1937,16 @@ mod tests {
         // config: it must be kept as-is, not rewritten to the config size.
         fs::write(&disk, [0u8; 1024]).unwrap();
         let config = disk_creation_config(disk.clone(), false);
+        let pc = config.pc().unwrap();
+        fs::write(&pc.bios, [0xEA]).unwrap();
 
-        create_configured_disk_images(config.pc().expect("a PC")).unwrap();
+        let prepared = prepare_run(pc.clone(), true, rusty_box::RtcEpoch::DEFAULT).unwrap();
+        let geometry = prepared.config.disk.unwrap().geometry;
 
+        assert_eq!(geometry.cylinders, 1);
         assert_eq!(fs::metadata(&disk).unwrap().len(), 1024);
         remove_test_file(&disk);
+        remove_test_file(&pc.bios);
     }
 
     #[test]
@@ -2988,6 +3013,7 @@ mod tests {
         config.disk = Some(ResolvedDisk {
             source: crate::config::DiskSource::default(),
             path: disk.clone(),
+            geometry_source: crate::config::DiskGeometrySource::Override,
             geometry: DiskGeometry {
                 cylinders: 1,
                 heads: 16,
@@ -3707,6 +3733,7 @@ mod tests {
         ResolvedDisk {
             source: crate::config::DiskSource::default(),
             path: PathBuf::from("disk.img"),
+            geometry_source: crate::config::DiskGeometrySource::Override,
             geometry: DiskGeometry {
                 cylinders: 306,
                 heads: 4,

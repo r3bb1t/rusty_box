@@ -230,6 +230,13 @@ pub struct SnapshotEntry {
     state_base: VmStateBase,
 }
 
+/// Identity of a saved root within the disk image that contains it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SnapshotGeneration {
+    pub root: FileOffset,
+    pub created: SnapshotTime,
+}
+
 impl SnapshotEntry {
     pub const fn index(self) -> SnapshotIndex {
         self.index
@@ -253,6 +260,13 @@ impl SnapshotEntry {
 
     pub const fn vm_state_length(self) -> VmStateLength {
         self.state_length
+    }
+
+    pub const fn generation(self) -> SnapshotGeneration {
+        SnapshotGeneration {
+            root: self.table.offset(),
+            created: self.created,
+        }
     }
 
     pub const fn id_length(self) -> ByteCount {
@@ -613,6 +627,10 @@ pub struct OwnedSnapshot<S, A, C> {
 }
 
 impl<S: ReadStore, A: Auxiliary, C: CompressionDecoder> OwnedSnapshot<S, A, C> {
+    pub const fn header(&self) -> Header {
+        self.image.header()
+    }
+
     pub const fn metadata(&self) -> SnapshotEntry {
         self.selection.entry
     }

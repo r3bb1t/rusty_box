@@ -83,14 +83,23 @@ saved disk view, add `--disk guest.qcow2 --disk-snapshot checkpoint` to the laun
 command. The saved view opens read-only. On a PC, add `--disk-mode volatile` to
 allow guest writes in a temporary journal while keeping the source image intact.
 
+With the VM powered off, open **Hardware → Hard Disk → Snapshots…** to list
+saved views or export one as a standalone QCOW2 image. **Disk image details**
+shows the active virtual capacity, backing and data files, and filesystem
+allocation where the host reports it. On Linux and Android you can create,
+apply, and delete Workstation snapshots on standalone images. **Use saved view**
+binds a standalone image to its selected snapshot generation. For a saved view
+with backing or external data files, use **Export disk…** and attach the export.
+Use **Use active disk** to leave a saved view.
+
 A command-line `--disk` replaces the configured file and takes its format,
 snapshot, and PC geometry from the command line or the replacement image.
 For a raw image without an `.img` or `.raw` extension, choose **Raw** under
 **Advanced → Image format**, set `--disk-format raw`, or choose `raw` in the VM
 file before opening it for writing.
 
-For a new image, select **QCOW2** when creating the disk or use
-`--create-disk guest.qcow2 --disk-format qcow2 --create-disk-size 8G`. Standalone
+New disks default to **QCOW2**. From the command line, use
+`--create-disk guest.qcow2 --create-disk-size 8G`. Standalone
 QCOW2 images can be opened for writing. Large images use a temporary index to
 speed up verification. When temporary storage is unavailable, the writer uses
 bounded verification. Backing chains and external data images can be opened

@@ -290,8 +290,8 @@ fn open_disk(disk: &VirtDisk) -> Result<Disk, RunError> {
         source,
     };
     if let Some(snapshot) = &disk.source.snapshot {
-        let key = snapshot.key().map_err(RunError::SnapshotSelector)?;
-        let image = files::open_snapshot(&disk.path, key).map_err(image_error)?;
+        let image =
+            rusty_box_bximage::disk::Attachment::own_read_only(snapshot.open_reader(&disk.path)?);
         return Ok(Disk::from_attachment(image));
     }
     let access = match disk.access {

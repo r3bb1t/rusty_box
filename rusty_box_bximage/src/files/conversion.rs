@@ -3,13 +3,16 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use super::publication::{PublicationDirectory, parent_directory};
-use super::{DiskFormat, FileImage, FileImageError, ImageSelection, open_as, open_snapshot};
+use super::{
+    DiskFormat, FileImage, FileImageError, ImageSelection, QcowSnapshot, open_as,
+    open_snapshot_reader,
+};
 use crate::conversion::{
     CopyReport, QcowConversionError, RawConversionError, flatten_qcow2, flatten_raw,
 };
 use crate::disk::{Attachment, AttachmentError, DiskAccess, GuestCapacity, GuestOffset, ReadDisk};
-use crate::qcow2::SnapshotKey;
 use crate::qcow2::write::CreateOptions;
+use crate::qcow2::{SnapshotKey, ViewSize};
 use crate::raw::{RawDisk, RawError};
 use crate::storage::FileStore;
 
@@ -87,10 +90,21 @@ pub fn convert_snapshot(
     scratch: &mut [u8],
 ) -> Result<CopyReport, FileConvertError> {
     require_new_destination(destination)?;
-    let source =
-        open_snapshot(path, key).map_err(|source| FileConvertError::OpenSource { source })?;
+    let source = open_snapshot_reader(path, key, ViewSize::Saved)
+        .map_err(|source| FileConvertError::OpenSource { source })?;
+    convert_open_snapshot(source, destination, format, scratch)
+}
+
+/// Export the saved guest bytes from an already leased snapshot.
+pub fn convert_open_snapshot(
+    source: QcowSnapshot,
+    destination: &Path,
+    format: DiskFormat,
+    scratch: &mut [u8],
+) -> Result<CopyReport, FileConvertError> {
+    require_new_destination(destination)?;
     publish_conversion(
-        ConversionSource::Image(source),
+        ConversionSource::Image(Attachment::own_read_only(source)),
         destination,
         format,
         scratch,

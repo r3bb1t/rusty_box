@@ -100,7 +100,7 @@ pub(crate) fn format_disk_bytes(bytes: u64) -> String {
 const FORBIDDEN_IN_NAMES: &[char] = &['<', '>', ':', '"', '/', '\\', '|', '?', '*'];
 
 /// The file name a new disk is offered under: the VM's name with the
-/// characters a file system refuses replaced, and `.img` after it.
+/// characters a file system refuses replaced, and `.qcow2` after it.
 pub(crate) fn default_disk_name(vm_name: &str) -> String {
     let cleaned: String = vm_name
         .chars()
@@ -116,11 +116,18 @@ pub(crate) fn default_disk_name(vm_name: &str) -> String {
     // not be the name the file gets.
     let stem = cleaned.trim().trim_end_matches(['.', ' ']);
     let stem = if stem.is_empty() { "disk" } else { stem };
-    if stem.to_ascii_lowercase().ends_with(".img") {
-        stem.to_owned()
-    } else {
-        format!("{stem}.img")
-    }
+    let stem = stem.rsplit_once('.').map_or(stem, |(base, extension)| {
+        if ["qcow2", "img", "raw"]
+            .iter()
+            .any(|suffix| extension.eq_ignore_ascii_case(suffix))
+        {
+            base
+        } else {
+            stem
+        }
+    });
+    let stem = if stem.is_empty() { "disk" } else { stem };
+    format!("{stem}.qcow2")
 }
 
 /// `name` if nothing is called that yet, otherwise the first `stem (n).ext`
@@ -273,11 +280,11 @@ mod tests {
 
     #[test]
     fn the_default_name_is_the_vm_name_made_safe_for_a_file() {
-        assert_eq!(default_disk_name("Rusty Box"), "Rusty Box.img");
-        assert_eq!(default_disk_name("Win: 10/Pro?"), "Win_ 10_Pro_.img");
-        assert_eq!(default_disk_name("  ... "), "disk.img");
-        assert_eq!(default_disk_name("Alpine. "), "Alpine.img");
-        assert_eq!(default_disk_name("backup.IMG"), "backup.IMG");
+        assert_eq!(default_disk_name("Rusty Box"), "Rusty Box.qcow2");
+        assert_eq!(default_disk_name("Win: 10/Pro?"), "Win_ 10_Pro_.qcow2");
+        assert_eq!(default_disk_name("  ... "), "disk.qcow2");
+        assert_eq!(default_disk_name("Alpine. "), "Alpine.qcow2");
+        assert_eq!(default_disk_name("backup.IMG"), "backup.qcow2");
     }
 
     #[test]

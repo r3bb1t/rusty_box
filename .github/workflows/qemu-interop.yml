@@ -78,8 +78,8 @@ jobs:
 
       - name: Resolve QEMU disk views in Workstation
         run: >
-          cargo test --locked --release -p rusty_box_gui --no-default-features
-          --features qemu-interop qemu_disk_replacement_keeps_selection_with_its_file
+          cargo test --locked --release -p rusty_box_gui --no-default-features --lib
+          --features qemu-interop qemu_disk_
 
       - name: Read authorized LUKS image through a supplied passphrase
         run: >

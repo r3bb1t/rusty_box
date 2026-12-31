@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::vec::Vec;
 
 use super::{DiskFormat, FileImageError, detect, lock};
-use crate::disk::{DiskAccess, GuestCapacity, GuestOffset, ReadDisk};
+use crate::disk::{ByteCount, DiskAccess, GuestCapacity, GuestOffset, ReadDisk};
 use crate::qcow2::{Auxiliary, DataFile, FileSpan, Header, Image, OwnedCompression, QcowError};
 use crate::storage::{FileLength, FileOffset, FileStore, ReadStore};
 
@@ -14,6 +14,35 @@ use crate::storage::{FileLength, FileOffset, FileStore, ReadStore};
 pub enum GraphEdge {
     Backing,
     ExternalData,
+}
+
+/// A file reached while resolving the active QCOW2 disk graph.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostedGraphFile {
+    path: PathBuf,
+    edge: Option<GraphEdge>,
+    length: FileLength,
+    allocated: Option<ByteCount>,
+}
+
+impl HostedGraphFile {
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// The reference leading to this file, or `None` for the top image.
+    pub const fn edge(&self) -> Option<GraphEdge> {
+        self.edge
+    }
+
+    pub const fn length(&self) -> FileLength {
+        self.length
+    }
+
+    /// Filesystem allocation, including metadata, when reported by the host.
+    pub const fn allocated(&self) -> Option<ByteCount> {
+        self.allocated
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -228,15 +257,29 @@ pub(super) fn resolve(path: &Path, store: FileStore) -> Result<HostedImage, File
     resolve_from(path, path, store).map(|(image, _)| image)
 }
 
+pub(super) fn inspect(
+    path: &Path,
+    store: FileStore,
+) -> Result<(HostedImage, Vec<HostedGraphFile>), FileImageError> {
+    let mut report = Vec::new();
+    let mut files = ResolvedFiles {
+        identities: Vec::new(),
+        report: Some(&mut report),
+    };
+    files.register(&store, path, None)?;
+    let image = resolve_qcow(path, store, ChainDepth(1), &mut files)?;
+    Ok((image, report))
+}
+
 fn resolve_from(
     opened_path: &Path,
     reference_base: &Path,
     store: FileStore,
 ) -> Result<(HostedImage, Vec<FileIdentity>), FileImageError> {
-    let mut seen = Vec::new();
-    register(&store, opened_path, &mut seen)?;
-    let image = resolve_qcow(reference_base, store, ChainDepth(1), &mut seen)?;
-    Ok((image, seen))
+    let mut files = ResolvedFiles::default();
+    files.register(&store, opened_path, None)?;
+    let image = resolve_qcow(reference_base, store, ChainDepth(1), &mut files)?;
+    Ok((image, files.identities))
 }
 
 /// Keep both sets of reference handles open while the caller publishes the move.
@@ -264,27 +307,64 @@ pub(super) fn contains_file(
     Ok(files.contains(&target))
 }
 
-fn register(
-    store: &FileStore,
-    path: &Path,
-    seen: &mut Vec<FileIdentity>,
-) -> Result<(), GraphFault> {
-    let id = identity(store, path)?;
-    if seen.contains(&id) {
-        return Err(GraphFault::Alias {
-            path: path.to_path_buf(),
-        });
-    }
+#[derive(Default)]
+struct ResolvedFiles<'a> {
+    identities: Vec<FileIdentity>,
+    report: Option<&'a mut Vec<HostedGraphFile>>,
+}
 
-    seen.push(id);
-    Ok(())
+impl ResolvedFiles<'_> {
+    fn register(
+        &mut self,
+        store: &FileStore,
+        path: &Path,
+        edge: Option<GraphEdge>,
+    ) -> Result<(), FileImageError> {
+        let id = identity(store, path)?;
+        if self.identities.contains(&id) {
+            return Err(GraphFault::Alias {
+                path: path.to_path_buf(),
+            }
+            .into());
+        }
+        self.identities.push(id);
+        if edge.is_some() {
+            lock(store.file(), DiskAccess::ReadOnly)?;
+        }
+        if let Some(report) = &mut self.report {
+            let metadata = store
+                .file()
+                .metadata()
+                .map_err(|source| GraphFault::Identity {
+                    path: path.to_path_buf(),
+                    source,
+                })?;
+            #[cfg(unix)]
+            let allocated = {
+                use std::os::unix::fs::MetadataExt;
+                metadata
+                    .blocks()
+                    .checked_mul(512)
+                    .map(ByteCount::from_bytes)
+            };
+            #[cfg(not(unix))]
+            let allocated = None;
+            report.push(HostedGraphFile {
+                path: path.to_path_buf(),
+                edge,
+                length: FileLength::from_bytes(metadata.len()),
+                allocated,
+            });
+        }
+        Ok(())
+    }
 }
 
 fn resolve_qcow(
     path: &Path,
     mut store: FileStore,
     depth: ChainDepth,
-    seen: &mut Vec<FileIdentity>,
+    files: &mut ResolvedFiles<'_>,
 ) -> Result<HostedImage, FileImageError> {
     let header = Header::read(&mut store).map_err(|source| FileImageError::Inspect { source })?;
 
@@ -294,7 +374,7 @@ fn resolve_qcow(
             .ok_or(GraphFault::ExternalNameMissing)?;
         let edge = GraphEdge::ExternalData;
         let target = referenced_path(path, &read_reference(&mut store, span, edge)?, edge)?;
-        let data = open_reference(&target, edge, seen)?;
+        let data = open_reference(&target, edge, files)?;
         let length = data.length().map_err(|source| GraphFault::Identity {
             path: target,
             source,
@@ -321,7 +401,7 @@ fn resolve_qcow(
                 _ => Err(GraphFault::BackingFormat { name }),
             })
             .transpose()?;
-        let mut parent = open_reference(&target, edge, seen)?;
+        let mut parent = open_reference(&target, edge, files)?;
         let format = match expected {
             Some(DiskFormat::Raw) => DiskFormat::Raw,
             Some(DiskFormat::Qcow2) | None => detect(&target, &mut parent)?,
@@ -341,7 +421,7 @@ fn resolve_qcow(
         })?;
         Some(match format {
             DiskFormat::Qcow2 => {
-                Backing::Qcow(Box::new(resolve_qcow(&target, parent, next, seen)?))
+                Backing::Qcow(Box::new(resolve_qcow(&target, parent, next, files)?))
             }
             DiskFormat::Raw => Backing::Raw(RawBacking::new(parent, &target)?),
         })
@@ -396,7 +476,7 @@ fn referenced_path(parent: &Path, name: &[u8], edge: GraphEdge) -> Result<PathBu
 fn open_reference(
     path: &Path,
     edge: GraphEdge,
-    seen: &mut Vec<FileIdentity>,
+    files: &mut ResolvedFiles<'_>,
 ) -> Result<FileStore, FileImageError> {
     let fail = |source| GraphFault::OpenReference {
         edge,
@@ -421,7 +501,6 @@ fn open_reference(
         return Err(GraphFault::NonFileName { edge }.into());
     }
     let store = FileStore::new(file);
-    register(&store, path, seen)?;
-    lock(store.file(), DiskAccess::ReadOnly)?;
+    files.register(&store, path, Some(edge))?;
     Ok(store)
 }

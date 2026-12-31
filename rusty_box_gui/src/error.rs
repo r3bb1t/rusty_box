@@ -209,6 +209,10 @@ pub enum RunError {
 
     #[error("invalid snapshot selector: {0}")]
     SnapshotSelector(#[source] rusty_box_bximage::qcow2::SnapshotFault),
+    #[error("the saved disk generation has an invalid timestamp")]
+    SnapshotGenerationTimestamp(#[source] rusty_box_bximage::qcow2::TimestampPartFault),
+    #[error("set disk.format to raw to create a raw startup disk at {path:?}")]
+    RawStartupFilename { path: PathBuf },
 
     #[error("failed to open disk image {}: {source}", path.display())]
     DiskImage {

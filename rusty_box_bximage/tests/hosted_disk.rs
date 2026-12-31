@@ -35,6 +35,52 @@ impl Drop for Temp {
 }
 
 #[test]
+fn lists_disk_snapshots_created_under_the_hosted_writer_lock() {
+    use rusty_box_bximage::qcow2::write::SnapshotCapture;
+    use rusty_box_bximage::qcow2::{
+        SnapshotId, SnapshotName, SnapshotTime, SubsecondNanos, UnixSeconds, VmClockNanos,
+    };
+
+    let path = Temp::new();
+    let capacity = GuestCapacity::from_bytes(8 * 1024 * 1024).unwrap();
+    write::create(FileStore::new(path.create()), CreateOptions::new(capacity)).unwrap();
+    let mut image = files::open_writable_qcow2(&path.0).unwrap();
+    image
+        .create_snapshot(SnapshotCapture::new(
+            SnapshotId::new(b"1").unwrap(),
+            SnapshotName::new(b"saved").unwrap(),
+            SnapshotTime::new(UnixSeconds::new(17), SubsecondNanos::new(42).unwrap()),
+            VmClockNanos::new(0),
+        ))
+        .unwrap();
+    assert!(matches!(
+        files::list_snapshots(&path.0),
+        Err(FileImageError::Lock { .. })
+    ));
+    drop(image);
+    let catalog = files::list_snapshots(&path.0).unwrap();
+    assert_eq!(catalog.len(), 1);
+    assert_eq!(catalog[0].id().bytes(), b"1");
+    assert_eq!(catalog[0].name().bytes(), b"saved");
+    assert_eq!(catalog[0].metadata().capacity(), capacity);
+    assert_eq!(catalog[0].metadata().vm_state_length().bytes(), 0);
+
+    let inspected = files::inspect_snapshots(&path.0).unwrap();
+    drop(inspected.open_writer(&path.0).unwrap());
+    let replacement = Temp::new();
+    std::fs::copy(&path.0, &replacement.0).unwrap();
+    std::fs::rename(&replacement.0, &path.0).unwrap();
+    assert!(matches!(
+        inspected.open_writer(&path.0),
+        Err(FileImageError::SnapshotImageChanged)
+    ));
+    assert!(matches!(
+        inspected.open_view(&path.0, &inspected.snapshots[0]),
+        Err(FileImageError::SnapshotImageChanged)
+    ));
+}
+
+#[test]
 fn staged_move_requires_exclusive_access_and_can_be_cancelled() {
     use rusty_box_bximage::files::DiskMoveError;
 

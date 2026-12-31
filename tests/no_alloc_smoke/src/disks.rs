@@ -66,6 +66,12 @@ pub fn attach_pc(
 pub fn exercise_qemu() {
     use core::convert::Infallible;
 
+    use rusty_box_bximage::checkpoint::{ReadCheckpointState, StateLength, StateOffset};
+    use rusty_box_bximage::qcow2::write::SnapshotCapture;
+    use rusty_box_bximage::qcow2::{
+        SnapshotId, SnapshotKey, SnapshotName, SnapshotTime, SubsecondNanos, UnixSeconds, ViewSize,
+        VmClockNanos, VmStateOffset,
+    };
     use rusty_box_core::snap::qemu::{MigrationRecord, MigrationVersion};
     use rusty_box_core::snap::{SnapWrite, StreamResult};
 
@@ -85,6 +91,24 @@ pub fn exercise_qemu() {
         }
     }
 
+    impl ReadCheckpointState for Output {
+        type Error = Infallible;
+
+        fn state_length(&self) -> StateLength {
+            StateLength::from_bytes(self.len as u64)
+        }
+
+        fn read_checkpoint_state(
+            &mut self,
+            offset: StateOffset,
+            out: &mut [u8],
+        ) -> Result<(), Self::Error> {
+            let start = offset.bytes() as usize;
+            out.copy_from_slice(&self.bytes[start..start + out.len()]);
+            Ok(())
+        }
+    }
+
     let mut sink = Output {
         bytes: [0; 9],
         len: 0,
@@ -100,4 +124,32 @@ pub fn exercise_qemu() {
         MigrationRecord::read(&mut source).unwrap(),
         MigrationRecord::End
     );
+
+    let mut storage = [0; 8192];
+    let options = CreateOptions::v3(
+        GuestCapacity::from_bytes(8192).unwrap(),
+        Layout::Standard(ClusterBits::from_encoded(9).unwrap()),
+        RefcountWidth::Sixteen,
+    );
+    let store = write::create(BufferStore::empty(&mut storage), options).unwrap();
+    let mut image = WritableImage::open(store).unwrap();
+    let key = SnapshotName::new(b"state").unwrap();
+    let capture = SnapshotCapture::new(
+        SnapshotId::new(b"1").unwrap(),
+        key,
+        SnapshotTime::new(UnixSeconds::new(0), SubsecondNanos::new(0).unwrap()),
+        VmClockNanos::new(0),
+    );
+    image
+        .create_snapshot_with_state(capture, &mut sink, &mut [0; 3])
+        .unwrap();
+    let mut image = Image::open(image.into_store()).unwrap();
+    let mut snapshot = image
+        .snapshot_view(SnapshotKey::Name(key), ViewSize::Saved)
+        .unwrap();
+    let mut copied = [0; 9];
+    snapshot
+        .read_vm_state(VmStateOffset::ZERO, &mut copied)
+        .unwrap();
+    assert_eq!(copied, sink.bytes);
 }
