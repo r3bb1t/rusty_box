@@ -313,6 +313,19 @@ impl Table {
         self.entries
     }
 
+    /// Keep the L1 entries that address guest data. QEMU places VM state
+    /// after the guest's last L1 window.
+    pub(super) fn guest_prefix(self, capacity: GuestCapacity, layout: Layout) -> Self {
+        let entries = capacity
+            .bytes()
+            .div_ceil(layout.l1_coverage().bytes())
+            .min(u64::from(self.entries.get()));
+        Self {
+            span: FileSpan::new(self.offset(), ByteCount::from_bytes(entries * 8)),
+            entries: TableEntries(entries as u32),
+        }
+    }
+
     pub(super) fn l1(
         offset: FileOffset,
         entries: u32,

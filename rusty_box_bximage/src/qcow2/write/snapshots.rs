@@ -96,7 +96,9 @@ impl<S: WriteStore, C: CompressionDecoder> WritableImage<S, C> {
             .into());
         }
 
-        let table = header.active_l1();
+        let table = header
+            .active_l1()
+            .guest_prefix(header.capacity(), header.layout());
         self.preflight_increment(table)?;
         self.begin_mutation()?;
         let root = self.copy_root(table)?;
@@ -135,8 +137,9 @@ impl<S: WriteStore, C: CompressionDecoder> WritableImage<S, C> {
         self.require_ready()?;
         let entry = self.locate(key)?;
         self.check_bitmap_resize(entry.capacity())?;
-        let old_table = self.image.header().active_l1();
-        let new_table = entry.table;
+        let header = self.image.header();
+        let old_table = header.active_l1();
+        let new_table = entry.table.guest_prefix(entry.capacity(), header.layout());
         self.preflight_increment(new_table)?;
 
         self.begin_mutation()?;

@@ -320,6 +320,27 @@ enum ReadOrigin {
 }
 
 impl<S: ReadStore, A: Auxiliary, C: CompressionDecoder> Image<S, A, C> {
+    fn read_unallocated(
+        &mut self,
+        origin: ReadOrigin,
+        at: GuestOffset,
+        out: &mut [u8],
+    ) -> Result<(), QcowError<S::Error, A::Error>> {
+        let parent = self
+            .auxiliary
+            .backing_capacity()
+            .filter(|_| self.header.backing_name().is_some() && matches!(origin, ReadOrigin::Disk));
+        let inherited = parent.map_or(0, |capacity| capacity.bytes().saturating_sub(at.bytes()));
+        let parent_len = inherited.min(out.len() as u64) as usize;
+        if parent_len != 0 {
+            self.auxiliary
+                .read_backing(at, &mut out[..parent_len])
+                .map_err(|source| QcowError::BackingRead { at, source })?;
+        }
+        out[parent_len..].fill(0);
+        Ok(())
+    }
+
     fn read_data(
         &mut self,
         len: FileLength,
@@ -348,19 +369,7 @@ impl<S: ReadStore, A: Auxiliary, C: CompressionDecoder> Image<S, A, C> {
             let (target, rest) = out.split_at_mut(n);
             match mapped.mapping() {
                 ClusterMapping::Unallocated => {
-                    let parent = self.auxiliary.backing_capacity().filter(|_| {
-                        self.header.backing_name().is_some() && matches!(origin, ReadOrigin::Disk)
-                    });
-                    let inherited =
-                        parent.map_or(0, |capacity| capacity.bytes().saturating_sub(at.bytes()));
-                    let parent_len = inherited.min(n as u64) as usize;
-                    if parent_len != 0 {
-                        let at = GuestOffset::from_bytes(at.bytes());
-                        self.auxiliary
-                            .read_backing(at, &mut target[..parent_len])
-                            .map_err(|source| QcowError::BackingRead { at, source })?;
-                    }
-                    target[parent_len..].fill(0);
+                    self.read_unallocated(origin, GuestOffset::from_bytes(at.bytes()), target)?;
                 }
                 ClusterMapping::ExplicitZero | ClusterMapping::AllocatedZero(_) => target.fill(0),
                 ClusterMapping::Data(offset) => {

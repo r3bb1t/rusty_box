@@ -190,8 +190,31 @@ pub struct FileStore {
 
 #[cfg(feature = "std")]
 impl FileStore {
+    /// Wrap a file for positional I/O. Open the file without append mode
+    /// when it will be used as a [`WriteStore`].
     pub fn new(file: std::fs::File) -> Self {
         Self { file }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    pub(super) fn validate_positional_write(&self) -> std::io::Result<()> {
+        use std::io::{Error, ErrorKind};
+
+        use nix::fcntl::{FcntlArg, OFlag, fcntl};
+
+        let flags = fcntl(&self.file, FcntlArg::F_GETFL)
+            .map(OFlag::from_bits_retain)
+            .map_err(|errno| Error::from_raw_os_error(errno as i32))?;
+        if flags.contains(OFlag::O_APPEND) {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                "an append-mode file cannot provide positional writes",
+            ));
+        }
+        if flags & OFlag::O_ACCMODE == OFlag::O_RDONLY {
+            return Err(Error::from(ErrorKind::PermissionDenied));
+        }
+        Ok(())
     }
 
     pub(super) fn file(&self) -> &std::fs::File {
@@ -232,6 +255,9 @@ impl ReadStore for FileStore {
 #[cfg(feature = "std")]
 impl WriteStore for FileStore {
     fn write_all_at(&mut self, at: FileOffset, data: &[u8]) -> Result<(), Self::Error> {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        self.validate_positional_write()?;
+
         #[cfg(unix)]
         {
             use std::os::unix::fs::FileExt;
@@ -247,6 +273,8 @@ impl WriteStore for FileStore {
     }
 
     fn resize(&mut self, length: FileLength) -> Result<(), Self::Error> {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        self.validate_positional_write()?;
         self.file.set_len(length.0)
     }
 

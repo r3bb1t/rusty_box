@@ -522,7 +522,9 @@ impl Default for AtaController {
     }
 }
 
-use rusty_box_bximage::disk::{Attachment, AttachmentError, GuestOffset, Lba, ReadDisk};
+use rusty_box_bximage::disk::{
+    Attachment, AttachmentError, GuestOffset, Lba, ReadDisk, SectorCount,
+};
 
 /// Host-visible reason an ATA transfer was aborted.
 #[derive(Debug, thiserror::Error)]
@@ -877,7 +879,7 @@ impl AtaDrive {
     #[cfg(feature = "std")]
     fn attach_opened(&mut self, path: &str, image: DiskImage) -> std::io::Result<()> {
         let size = image.size()?;
-        self.geometry.total_sectors = size / SECTOR_SIZE as u64;
+        self.replace_disk_backing(SectorCount::new(size / SECTOR_SIZE as u64));
 
         tracing::debug!(
             "ATA: Attached image '{}' ({} sectors, {} MB)",
@@ -911,39 +913,29 @@ impl AtaDrive {
 
         self.image_path = Some(String::from(path));
         self.image = Some(image);
-        // Bochs harddrv.cc init: next_lsector = 0, curr_lsector = sector
-        // count (one past the last LBA) — seeds the first seek distance.
-        self.next_lsector = 0;
-        self.curr_lsector = self.geometry.total_sectors as i64;
         Ok(())
     }
 
     /// Attach disk data directly (alloc path).
     #[cfg(feature = "alloc")]
     pub fn attach_data(&mut self, data: Vec<u8>) {
-        self.geometry.total_sectors = data.len() as u64 / SECTOR_SIZE as u64;
+        self.replace_disk_backing(SectorCount::new(data.len() as u64 / SECTOR_SIZE as u64));
         tracing::debug!(
             "ATA: Attached disk data ({} sectors, {} KB)",
             self.geometry.total_sectors,
             data.len() / 1024
         );
-        // Bochs harddrv.cc init: next_lsector = 0, curr_lsector = sector count
-        self.next_lsector = 0;
-        self.curr_lsector = self.geometry.total_sectors as i64;
         self.disk_data = Some(data);
     }
 
     /// Attach disk data as a static ref (no-alloc path).
     pub fn attach_data_ref(&mut self, data: &'static [u8]) {
-        self.geometry.total_sectors = data.len() as u64 / SECTOR_SIZE as u64;
+        self.replace_disk_backing(SectorCount::new(data.len() as u64 / SECTOR_SIZE as u64));
         tracing::debug!(
             "ATA: Attached disk data ref ({} sectors, {} KB)",
             self.geometry.total_sectors,
             data.len() / 1024
         );
-        // Bochs harddrv.cc init: next_lsector = 0, curr_lsector = sector count
-        self.next_lsector = 0;
-        self.curr_lsector = self.geometry.total_sectors as i64;
         self.disk_data_ref = Some(data);
     }
 
@@ -1242,10 +1234,28 @@ impl AtaDrive {
         }
     }
 
-    fn install_image_attachment(&mut self, disk: Attachment) {
-        self.geometry.total_sectors = disk.capacity().sectors().count();
-        self.curr_lsector = self.geometry.total_sectors as i64;
+    fn replace_disk_backing(&mut self, sectors: SectorCount) {
+        self.image_attachment = None;
+        self.image_error = None;
+        self.disk_data_ref = None;
+        #[cfg(feature = "alloc")]
+        {
+            self.disk_data = None;
+        }
+        #[cfg(feature = "std")]
+        {
+            self.image = None;
+            self.image_path = None;
+        }
+
+        // Bochs seeds the first seek from one sector past the last LBA.
+        self.geometry.total_sectors = sectors.count();
+        self.curr_lsector = sectors.count() as i64;
         self.next_lsector = 0;
+    }
+
+    fn install_image_attachment(&mut self, disk: Attachment) {
+        self.replace_disk_backing(disk.capacity().sectors());
         self.image_attachment = Some(disk);
     }
 
@@ -2022,8 +2032,9 @@ impl BxHardDriveC {
         spt: u8,
     ) -> std::io::Result<()> {
         let geometry = DriveGeometry::from_chs(cylinders, heads, spt);
-        self.channels[channel].drives[drive] = AtaDrive::create_disk(geometry);
-        self.channels[channel].drives[drive].attach_image(path)?;
+        let mut replacement = AtaDrive::create_disk(geometry);
+        replacement.attach_image(path)?;
+        self.channels[channel].drives[drive] = replacement;
         Ok(())
     }
 
@@ -7643,6 +7654,47 @@ mod tests {
     }
 
     #[test]
+    fn replacing_an_attached_qcow2_disk_uses_the_new_image() {
+        use rusty_box_bximage::disk::{DiskAccess, GuestCapacity};
+        use rusty_box_bximage::files;
+        use rusty_box_bximage::qcow2::write::CreateOptions;
+
+        let dir = tempfile::tempdir().unwrap();
+        let qcow = dir.path().join("previous.qcow2");
+        let raw = dir.path().join("replacement.raw");
+        let capacity = GuestCapacity::from_bytes(1024).unwrap();
+        files::create(&qcow, CreateOptions::new(capacity)).unwrap();
+        fs::write(&raw, [0x62; 1024]).unwrap();
+        let mut drive = AtaDrive::create_disk(DriveGeometry::from_chs(1, 1, 2));
+
+        drive.attach_image(qcow.to_str().unwrap()).unwrap();
+        drive.attach_image(raw.to_str().unwrap()).unwrap();
+        address_lba28(&mut drive, 0);
+        drive.ide_read_sector().unwrap();
+        assert_eq!(&drive.controller.buffer[..SECTOR_SIZE], &[0x62; 512]);
+        assert!(files::open(&qcow, DiskAccess::ReadWrite).is_ok());
+    }
+
+    #[test]
+    fn a_failed_disk_replacement_keeps_the_current_drive() {
+        let dir = tempfile::tempdir().unwrap();
+        let raw = dir.path().join("current.raw");
+        fs::write(&raw, [0x62; 1024]).unwrap();
+        let mut controller = BxHardDriveC::new();
+        controller
+            .attach_disk(0, 0, raw.to_str().unwrap(), 1, 1, 2)
+            .unwrap();
+
+        let missing = dir.path().join("missing.raw");
+        assert!(
+            controller
+                .attach_disk(0, 0, missing.to_str().unwrap(), 1, 1, 2)
+                .is_err()
+        );
+        assert_eq!(first_byte_of(&mut controller, 0), 0x62);
+    }
+
+    #[test]
     fn snapshot_written_sector_bound_is_the_section_ceiling_in_records() {
         assert_eq!(MAX_SNAPSHOT_WRITTEN_SECTORS, 8_259_552);
     }
@@ -7738,6 +7790,7 @@ mod tests {
             .unwrap();
         let mut saved = Vec::new();
         volatile.save(&mut saved).unwrap();
+        drop(volatile);
 
         let mut flat = BxHardDriveC::new();
         flat.attach_disk(0, 0, path.to_str().unwrap(), 1, 1, 2)
@@ -7770,7 +7823,6 @@ mod tests {
                 crate::snapshot::AtaSnapshotFault::FileMediaDoesNotMatchLiveResource
             )))
         ));
-        drop(volatile);
         drop(flat);
         drop(elsewhere);
         fs::remove_file(&path).unwrap();
@@ -7897,7 +7949,7 @@ mod tests {
         assert!(matches!(
             harddrv_section_len(bounds::MAX_SNAPSHOT_SECTION_LEN - 100, 520),
             Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Ata(
-                crate::snapshot::AtaSnapshotFault::VolatileJournalsExceedSectionBound
+                crate::snapshot::AtaSnapshotFault::VolatileJournalsExceedSectionLimit
             )))
         ));
         assert!(matches!(

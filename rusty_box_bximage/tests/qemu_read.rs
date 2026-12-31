@@ -619,6 +619,31 @@ fn verify_saved_generations_after_writes(
         qemu.image(&["check", "-f", "qcow2", path]);
         qemu.io(&["-f", "qcow2", "-c", "read -P 0 0 512", path]);
     }
+
+    // Applying a saved disk view publishes a root sized for guest data.
+    // The original checkpoint remains available to QEMU.
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(qemu.0.join("vm.qcow2"))
+        .unwrap();
+    let mut image = WritableImage::open(FileStore::new(file)).unwrap();
+    image.apply_snapshot(snapshot).unwrap();
+    drop(image);
+
+    let bytes = qemu.bytes("vm.qcow2");
+    let mut image = Image::open(SliceStore::new(&bytes)).unwrap();
+    let header = image.header();
+    let entries = header
+        .capacity()
+        .bytes()
+        .div_ceil(header.layout().l1_coverage().bytes());
+    assert_eq!(u64::from(header.active_l1().entries().get()), entries);
+    let mut view = image.snapshot_view(snapshot, ViewSize::Saved).unwrap();
+    let mut state = vec![0; saved_state.len()];
+    view.read_vm_state(VmStateOffset::ZERO, &mut state).unwrap();
+    assert_eq!(state, saved_state);
+    qemu.image(&["check", "-f", "qcow2", "vm.qcow2"]);
 }
 
 enum SavedDiskRole {
@@ -652,6 +677,39 @@ fn snapshot_saved_and_active_sizes_after_qemu_resize() {
         .read(GuestOffset::from_bytes(12 * 1024 * 1024), &mut data)
         .unwrap();
     assert_eq!(data, [0; 512]);
+}
+
+#[test]
+fn active_size_snapshot_inherits_backing_after_saved_disk_end() {
+    let qemu = Qemu::new();
+    qemu.image(&["create", "-f", "raw", "parent.raw", "16M"]);
+    qemu.io(&["-f", "raw", "-c", "write -P 90 12M 512", "parent.raw"]);
+    qemu.image(&[
+        "create",
+        "-f",
+        "qcow2",
+        "-F",
+        "raw",
+        "-b",
+        "parent.raw",
+        "main.qcow2",
+        "8M",
+    ]);
+    qemu.image(&["snapshot", "-c", "prior", "main.qcow2"]);
+    qemu.image(&["resize", "main.qcow2", "16M"]);
+
+    let key = SnapshotKey::Name(SnapshotName::new(b"prior").unwrap());
+    let mut snapshot = rusty_box_bximage::files::open_snapshot_reader(
+        &qemu.0.join("main.qcow2"),
+        key,
+        ViewSize::Active,
+    )
+    .unwrap();
+    let mut sector = [0; 512];
+    snapshot
+        .read(GuestOffset::from_bytes(12 * 1024 * 1024), &mut sector)
+        .unwrap();
+    assert_eq!(sector, [90; 512]);
 }
 
 #[test]

@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use rusty_box_bximage::disk::{DiskAccess, GuestCapacity, GuestOffset, ReadDisk};
 use rusty_box_bximage::files::{self, DiskFormat, FileImage, FileImageError};
 use rusty_box_bximage::qcow2::write::{self, CreateOptions};
-use rusty_box_bximage::storage::FileStore;
+use rusty_box_bximage::storage::{FileLength, FileOffset, FileStore, WriteStore};
 
 struct Temp(std::path::PathBuf);
 
@@ -60,6 +60,31 @@ fn detects_qcow_and_excludes_another_writer() {
     let mut buffer = [0; 512];
     disk.read(GuestOffset::ZERO, &mut buffer).unwrap();
     assert_eq!(buffer, [0x71; 512]);
+}
+
+#[test]
+fn append_handles_are_refused_before_positional_mutation() {
+    let path = Temp::new();
+    let capacity = GuestCapacity::from_bytes(8 * 1024 * 1024).unwrap();
+    write::create(FileStore::new(path.create()), CreateOptions::new(capacity)).unwrap();
+    let before = std::fs::read(&path.0).unwrap();
+    let append = || {
+        OpenOptions::new()
+            .read(true)
+            .append(true)
+            .open(&path.0)
+            .unwrap()
+    };
+
+    assert!(matches!(
+        files::from_file(&path.0, append(), DiskAccess::ReadWrite),
+        Err(FileImageError::WritableHandle { source })
+            if source.kind() == std::io::ErrorKind::InvalidInput
+    ));
+    let mut store = FileStore::new(append());
+    assert!(store.resize(FileLength::from_bytes(512)).is_err());
+    assert!(store.write_all_at(FileOffset::ZERO, &[0; 512]).is_err());
+    assert_eq!(std::fs::read(&path.0).unwrap(), before);
 }
 
 #[test]
@@ -134,7 +159,15 @@ fn qemu_relative_backing_and_aliases() {
     disk.read(GuestOffset::ZERO, &mut buffer).unwrap();
     assert_eq!(buffer[..512], [0x74; 512]);
     assert_eq!(buffer[512..], [0; 512]);
+    assert!(matches!(
+        files::open(&base, DiskAccess::ReadWrite),
+        Err(FileImageError::Lock { .. })
+    ));
     drop(disk);
+    assert!(matches!(
+        files::open(&base, DiskAccess::ReadWrite),
+        Ok(FileImage::Raw(_))
+    ));
 
     let mid = dir.0.join("mid.qcow2");
     std::fs::remove_file(&mid).unwrap();

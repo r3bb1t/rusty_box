@@ -80,9 +80,14 @@ pub enum FileImageError {
         #[source]
         source: QcowError<io::Error, GraphReadFault>,
     },
-    #[error("could not lock QCOW2 image for {access:?}")]
+    #[error("could not lock disk image for {access:?}")]
     Lock {
         access: DiskAccess,
+        #[source]
+        source: io::Error,
+    },
+    #[error("the disk handle cannot write at file offsets")]
+    WritableHandle {
         #[source]
         source: io::Error,
     },
@@ -219,6 +224,8 @@ pub fn from_file(path: &Path, file: File, access: DiskAccess) -> Result<FileImag
     from_file_as(path, file, access, ImageSelection::Detect)
 }
 
+/// Bind an already opened handle. Match its access mode to `access` and
+/// use an independently opened handle for each writable attachment.
 pub fn from_file_as(
     path: &Path,
     file: File,
@@ -226,10 +233,17 @@ pub fn from_file_as(
     selection: ImageSelection,
 ) -> Result<FileImage, FileImageError> {
     let mut store = FileStore::new(file);
-    match selected(path, &mut store, selection)? {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    if access == DiskAccess::ReadWrite {
+        store
+            .validate_positional_write()
+            .map_err(|source| FileImageError::WritableHandle { source })?;
+    }
+    let format = selected(path, &mut store, selection)?;
+    lock(store.file(), access)?;
+    match format {
         DiskFormat::Raw => Ok(FileImage::Raw(store.into_file())),
         DiskFormat::Qcow2 => {
-            lock(store.file(), access)?;
             let disk = match access {
                 DiskAccess::ReadOnly => {
                     Attachment::own_read_only(QcowReader(graph::resolve(path, store)?))
@@ -356,9 +370,9 @@ pub fn create_with_preallocation(
     write::create_preallocated(FileStore::new(file), options, preallocation)
         .map_err(|source| FileImageError::Create { source })?;
 
-    let result = match policy {
-        crate::ExistingFilePolicy::CreateNew => temporary.persist_noclobber(path),
-        crate::ExistingFilePolicy::Truncate => temporary.persist(path),
+    let result = match &previous {
+        None => temporary.persist_noclobber(path),
+        Some(_) => temporary.persist(path),
     };
     result.map_err(|error| FileImageError::Publish {
         source: error.error,

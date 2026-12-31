@@ -294,7 +294,6 @@ pub enum AtaSnapshotFault {
     UnsupportedATASectionVersion,
     ChannelConfigurationDoesNotMatch,
     DriveSelectionOutRange,
-    VolatileJournalsExceedSectionBound,
     VolatileJournalsExceedSectionLimit,
     UnboundImageAttachment,
 }
@@ -431,9 +430,6 @@ impl core::fmt::Display for AtaSnapshotFault {
             }
             Self::DriveSelectionOutRange => {
                 f.write_str("ATA snapshot drive selection is out of range")
-            }
-            Self::VolatileJournalsExceedSectionBound => {
-                f.write_str("ATA volatile journals exceed the snapshot section bound")
             }
             Self::VolatileJournalsExceedSectionLimit => {
                 f.write_str("volatile journals exceed the snapshot section limit")

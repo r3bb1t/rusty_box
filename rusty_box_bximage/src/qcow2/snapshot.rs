@@ -49,7 +49,10 @@ pub enum SnapshotKey<'a> {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ViewSize {
+    /// Use the capacity recorded when the snapshot was saved.
     Saved,
+    /// Use the current active capacity, treating the region beyond the saved
+    /// disk as unallocated.
     Active,
 }
 
@@ -695,17 +698,14 @@ impl<S: ReadStore, A: Auxiliary, C: CompressionDecoder> ReadDisk for SnapshotVie
 
     fn read(&mut self, at: GuestOffset, out: &mut [u8]) -> Result<(), Self::Error> {
         GuestRange::checked(at, ByteCount::of(out), self.capacity)?;
-        let n = if self.entry.state_length.0 == 0 {
-            out.len()
-        } else {
-            // The active-size view may be wider than the disk that produced
-            // this snapshot. VM state is visible only through read_vm_state.
-            self.entry
-                .state_base
-                .bytes()
-                .saturating_sub(at.bytes())
-                .min(out.len() as u64) as usize
-        };
+        // A disk-only snapshot may come from an active root that still held
+        // mappings above its guest capacity. Those mappings are outside it.
+        let n = self
+            .entry
+            .capacity()
+            .bytes()
+            .saturating_sub(at.bytes())
+            .min(out.len() as u64) as usize;
         let (disk, hidden) = out.split_at_mut(n);
         self.image.read_mapped(
             self.entry.table,
@@ -713,7 +713,10 @@ impl<S: ReadStore, A: Auxiliary, C: CompressionDecoder> ReadDisk for SnapshotVie
             LogicalOffset::from_guest(at),
             disk,
         )?;
-        hidden.fill(0);
-        Ok(())
+        self.image.read_unallocated(
+            ReadOrigin::Disk,
+            GuestOffset::from_bytes(at.bytes() + n as u64),
+            hidden,
+        )
     }
 }
