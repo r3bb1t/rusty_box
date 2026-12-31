@@ -774,6 +774,37 @@ impl<'a, T: Instrumentation, E: SliceEngine<T>> Emulator<T, E> {
         });
     }
 
+    fn apply_hpet_legacy_gates(
+        &mut self,
+        pending: &crate::iodev::hpet::HpetPending,
+        qemu_legacy: bool,
+    ) {
+        if let Some(enabled) = pending.pit_irq_gate {
+            self.with_pit_ctx(self.pc_system.time_ticks(), |pit, ctx| {
+                if qemu_legacy && enabled {
+                    ctx.irq.set_level(rusty_box_devices::api::IrqLine(0), false);
+                }
+                pit.set_irq_gate(enabled, ctx);
+                if qemu_legacy {
+                    if !enabled {
+                        ctx.irq.set_level(rusty_box_devices::api::IrqLine(0), false);
+                    } else if !pit.uses_qemu_timing() {
+                        pit.publish_native_irq0(ctx);
+                    }
+                }
+            });
+        }
+        if let Some(enabled) = pending.cmos_irq_gate {
+            self.device_manager.cmos.enable_irq(enabled);
+            if qemu_legacy {
+                let level = enabled && self.device_manager.cmos.irq_source_asserted();
+                self.device_manager
+                    .irq
+                    .set_isa_level(rusty_box_devices::api::IrqLine(8), level);
+            }
+        }
+    }
+
     /// Comparator deadlines were pre-anchored at the access instant, so the
     /// drain point does not shift them.
     pub(super) fn drain_hpet_pending(&mut self) {
@@ -781,23 +812,10 @@ impl<'a, T: Instrumentation, E: SliceEngine<T>> Emulator<T, E> {
             return;
         }
         let pending = self.device_manager.hpet.take_pending();
-        if let Some(enabled) = pending.pit_irq_gate {
-            self.with_pit_ctx(self.pc_system.time_ticks(), |pit, ctx| {
-                let qemu_timing = pit.uses_qemu_timing();
-                if qemu_timing && enabled {
-                    ctx.irq.set_level(rusty_box_devices::api::IrqLine(0), false);
-                }
-                pit.set_irq_gate(enabled, ctx);
-                if qemu_timing && !enabled {
-                    // Clearing the shared wires lets the next HPET edge reach
-                    // both interrupt controllers.
-                    ctx.irq.set_level(rusty_box_devices::api::IrqLine(0), false);
-                    ctx.irq.set_level(rusty_box_devices::api::IrqLine(8), false);
-                }
-            });
-        }
-        if let Some(enabled) = pending.cmos_irq_gate {
-            self.device_manager.cmos.enable_irq(enabled);
+        let qemu_legacy =
+            self.device_manager.hpet.qemu_mode() || self.device_manager.pit.uses_qemu_timing();
+        if !qemu_legacy {
+            self.apply_hpet_legacy_gates(&pending, false);
         }
         for &(route, level) in &pending.irq_ops[..pending.irq_op_count] {
             if route < 16 {
@@ -865,6 +883,11 @@ impl<'a, T: Instrumentation, E: SliceEngine<T>> Emulator<T, E> {
                     tracing::error!("HPET: FSB message write to {address:#x} failed: {error:?}");
                 }
             }
+        }
+        if qemu_legacy {
+            // QEMU updates comparator routes before handing IRQ0 and IRQ8
+            // between the HPET and the legacy devices.
+            self.apply_hpet_legacy_gates(&pending, true);
         }
         for (index, op) in pending.timer_ops.iter().enumerate() {
             let (Some(op), Some(handle)) =

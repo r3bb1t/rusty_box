@@ -528,6 +528,11 @@ impl BxCmosC {
         self.irq_enabled = enabled;
     }
 
+    /// RTC IRQF remains live when HPET gates the shared IRQ8 wire.
+    pub(crate) fn irq_source_asserted(&self) -> bool {
+        self.ram[REG_STAT_C as usize] & 0x80 != 0
+    }
+
     /// Return the initial owner state after timer handles have been registered.
     pub(crate) fn timer_sync(&self) -> CmosTimerSync {
         CmosTimerSync {

@@ -1000,6 +1000,14 @@ impl BxPitC {
         let _ = ctx;
     }
 
+    /// Publish OUT after legacy HPET stops owning IRQ0. Only the current
+    /// level is visible to the board when the gate reopens.
+    pub(crate) fn publish_native_irq0(&mut self, ctx: &mut rusty_box_devices::api::DeviceCtx<'_>) {
+        self.sync_to_system_ticks(ctx.clock);
+        let (_, level) = self.drain_irq0_events();
+        ctx.irq.set_level(rusty_box_devices::api::IrqLine(0), level);
+    }
+
     /// Initialize icount synchronization for fine-grained PIT timing.
     /// Stores IPS and the initial icount baseline for port-access syncs and
     /// exact owner callbacks.
@@ -1748,7 +1756,7 @@ impl rusty_box_devices::api::PioDevice for BxPitC {
     ) -> u32 {
         #[cfg(feature = "qemu-state")]
         if let Some(timing) = &mut self.qemu_timing {
-            return timing.read(port, ctx.clock);
+            return timing.read(port, len, ctx.clock);
         }
         // Bochs pit.cc runs handle_timer() before reading a register, which
         // can clock counter 0's OUT pin — so the read itself can produce an
@@ -1768,7 +1776,7 @@ impl rusty_box_devices::api::PioDevice for BxPitC {
     ) {
         #[cfg(feature = "qemu-state")]
         if let Some(timing) = &mut self.qemu_timing {
-            timing.write(port, value as u8, ctx, Self::event_timer_key());
+            timing.write(port, value, len, ctx, Self::event_timer_key());
             return;
         }
         self.write(port, value, len.bytes(), ctx.clock);

@@ -112,7 +112,10 @@ impl<T: Instrumentation> Emulator<T> {
         if self.cpu_count() != 1 {
             return Err(IoApicRestoreFault::CpuTopology);
         }
-        self.device_manager.irq.ioapic_mut().restore_qemu(state)
+        let fabric = self.device_manager.irq_mut();
+        fabric.ioapic_mut().restore_qemu(state)?;
+        fabric.pic_mut().use_qemu_inputs();
+        Ok(())
     }
 
     /// Read the active QEMU IOAPIC at a boundary with no unsent messages.

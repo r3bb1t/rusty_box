@@ -268,6 +268,12 @@ impl IrqFabric {
     }
 
     fn drive_isa_level(&mut self, line: IrqLine, level: bool) {
+        // QEMU's external GSI 2 feeds the I/O APIC. The master PIC's IRQ2
+        // input is driven separately by the slave PIC's cascade output.
+        if line.0 == 2 && self.pic.uses_qemu_inputs() {
+            self.set_ioapic_pin(line.0, level);
+            return;
+        }
         match self.pic.set_irq_level(line.0, level) {
             IoApicEdge::NotCrossed if self.ioapic.qemu_mode() && line.0 != 2 => {
                 self.set_ioapic_pin(line.0, level);
@@ -758,6 +764,47 @@ mod tests {
             !fabric.ioapic().pin_state(2).0,
             "IRQ2 is the cascade, not an I/O APIC input"
         );
+    }
+
+    #[cfg(feature = "qemu-state")]
+    #[test]
+    fn qemu_external_gsi2_reaches_the_ioapic_without_asserting_the_cascade() {
+        let mut fabric = IrqFabric::new();
+        fabric.pic_mut().use_qemu_inputs();
+        route_pin(&mut fabric, 2, 0x32);
+
+        fabric.raise(IrqLine(2));
+        fabric.lower(IrqLine(2));
+        assert_eq!(fabric.pic().master.irr & (1 << 2), 0);
+        assert!(!fabric.line_level(IrqLine(2)));
+        let (messages, count) = fabric.ioapic_mut().take_pending_deliveries();
+        assert_eq!(count, 1);
+        assert_eq!(messages[0].vector, 0x32);
+    }
+
+    #[cfg(feature = "qemu-state")]
+    #[test]
+    fn qemu_pic_retains_masked_timer_edges_and_withdraws_level_requests() {
+        use crate::pic::PIC_MASTER_DATA;
+
+        let mut fabric = IrqFabric::new();
+        fabric.pic_mut().use_qemu_inputs();
+        fabric.pic_mut().write(PIC_MASTER_DATA, 1, 1);
+        fabric.raise(IrqLine(0));
+        fabric.lower(IrqLine(0));
+        assert!(!fabric.int_pin_asserted());
+        fabric.pic_mut().write(PIC_MASTER_DATA, 0, 1);
+        assert!(fabric.int_pin_asserted());
+        assert_eq!(fabric.acknowledge(), 8);
+
+        let mut fabric = IrqFabric::new();
+        fabric.pic_mut().use_qemu_inputs();
+        fabric.pic_mut().set_mode(true, 1 << 3);
+        fabric.pic_mut().write(PIC_MASTER_DATA, 0, 1);
+        fabric.raise(IrqLine(3));
+        assert!(fabric.int_pin_asserted());
+        fabric.lower(IrqLine(3));
+        assert!(!fabric.int_pin_asserted());
     }
 
     /// Messages reach the Local APICs in the order the lines moved.

@@ -274,6 +274,58 @@ impl Default for Pic8259State {
 }
 
 impl Pic8259State {
+    #[cfg(feature = "qemu-state")]
+    fn pending_qemu_irq(&self) -> Option<u8> {
+        let requests = self.irr & !self.imr;
+        let mut in_service = self.isr;
+        if self.special_mask {
+            in_service &= !self.imr;
+        }
+        if self.master && self.sfnm {
+            in_service &= !(1 << 2);
+        }
+        for priority in 1..=8 {
+            let irq = (self.lowest_priority + priority) & 7;
+            let bit = 1 << irq;
+            if in_service & bit != 0 {
+                break;
+            }
+            if requests & bit != 0 {
+                return Some(irq);
+            }
+        }
+        None
+    }
+
+    #[cfg(feature = "qemu-state")]
+    fn service_qemu(&mut self) -> PicServiceAction {
+        let pending = self.pending_qemu_irq();
+        if let Some(irq) = pending {
+            self.irq = irq;
+        }
+        let was_asserted = core::mem::replace(&mut self.int_pin, pending.is_some());
+        match (self.master, was_asserted, self.int_pin) {
+            (true, false, true) => PicServiceAction::RaiseIntr,
+            (true, true, false) => PicServiceAction::ClearIntr,
+            (false, false, true) => PicServiceAction::RaiseCascade,
+            (false, true, false) => PicServiceAction::LowerCascade,
+            _ => PicServiceAction::None,
+        }
+    }
+
+    #[cfg(feature = "qemu-state")]
+    fn acknowledge_qemu_irq(&mut self, irq: u8) {
+        let bit = 1 << irq;
+        if self.edge_level & bit == 0 {
+            self.irr &= !bit;
+        }
+        if !self.auto_eoi {
+            self.isr |= bit;
+        } else if self.rotate_on_autoeoi {
+            self.lowest_priority = irq;
+        }
+    }
+
     /// Clear the highest priority in-service interrupt (Bochs `clear_highest_interrupt`).
     ///
     /// Scans ISR from highest priority (lowest_priority + 1) wrapping around,
@@ -381,6 +433,8 @@ impl Pic8259State {
 /// Dual 8259 PIC Controller — Master + Slave (Bochs `bx_pic_c`)
 #[derive(Debug)]
 pub struct BxPicC {
+    #[cfg(feature = "qemu-state")]
+    qemu_inputs: bool,
     pub(crate) trace: crate::vec_diag::Counts<256>,
     /// Master PIC state (ports 0x20-0x21)
     pub(crate) master: Pic8259State,
@@ -418,6 +472,8 @@ impl BxPicC {
         };
 
         Self {
+            #[cfg(feature = "qemu-state")]
+            qemu_inputs: false,
             trace: Default::default(),
             master,
             slave,
@@ -507,20 +563,27 @@ impl BxPicC {
     /// For master: signal CPU via BX_RAISE_INTR / BX_CLEAR_INTR (Bochs pic.cc).
     /// For slave: cascade via `raise_irq(2)` / `lower_irq(2)` on the master.
     fn service_pic_dispatch(&mut self, is_master: bool) {
-        if is_master {
-            let action = self.master.service();
-            match action {
-                PicServiceAction::RaiseIntr => self.raise_intr(),
-                PicServiceAction::ClearIntr => self.clear_intr(),
-                _ => {}
-            }
+        #[cfg(feature = "qemu-state")]
+        let qemu = self.qemu_inputs;
+        let chip = if is_master {
+            &mut self.master
         } else {
-            let action = self.slave.service();
-            match action {
-                PicServiceAction::RaiseCascade => self.set_cascade_line(true),
-                PicServiceAction::LowerCascade => self.set_cascade_line(false),
-                _ => {}
-            }
+            &mut self.slave
+        };
+        #[cfg(feature = "qemu-state")]
+        let action = if qemu {
+            chip.service_qemu()
+        } else {
+            chip.service()
+        };
+        #[cfg(not(feature = "qemu-state"))]
+        let action = chip.service();
+        match action {
+            PicServiceAction::RaiseIntr => self.raise_intr(),
+            PicServiceAction::ClearIntr => self.clear_intr(),
+            PicServiceAction::RaiseCascade => self.set_cascade_line(true),
+            PicServiceAction::LowerCascade => self.set_cascade_line(false),
+            PicServiceAction::None => {}
         }
     }
 
@@ -946,10 +1009,49 @@ impl BxPicC {
     ///
     /// Convenience wrapper used by devices that track IRQ state as a bool.
     pub(crate) fn set_irq_level(&mut self, irq_no: u8, level: bool) -> IoApicEdge {
+        #[cfg(feature = "qemu-state")]
+        if self.qemu_inputs && irq_no < 16 {
+            let master = irq_no < 8;
+            let chip = if master {
+                &mut self.master
+            } else {
+                &mut self.slave
+            };
+            let irq = usize::from(irq_no & 7);
+            let bit = 1 << irq;
+            let previous = core::mem::replace(&mut chip.irq_in[irq], u8::from(level)) != 0;
+            if level && (!previous || chip.edge_level & bit != 0) {
+                chip.irr |= bit;
+            } else if !level && chip.edge_level & bit != 0 {
+                chip.irr &= !bit;
+            }
+            self.service_pic_dispatch(master);
+            return if previous != level && irq_no != 2 {
+                IoApicEdge::Crossed
+            } else {
+                IoApicEdge::NotCrossed
+            };
+        }
         if level {
             self.raise_irq(irq_no)
         } else {
             self.lower_irq(irq_no)
+        }
+    }
+
+    #[cfg(feature = "qemu-state")]
+    pub(crate) fn use_qemu_inputs(&mut self) {
+        self.qemu_inputs = true;
+    }
+
+    pub(crate) const fn uses_qemu_inputs(&self) -> bool {
+        #[cfg(feature = "qemu-state")]
+        {
+            self.qemu_inputs
+        }
+        #[cfg(not(feature = "qemu-state"))]
+        {
+            false
         }
     }
 
@@ -990,6 +1092,27 @@ impl BxPicC {
     /// - Slave cascade via IRQ2
     /// - Re-service after acknowledge
     pub fn iac(&mut self) -> u8 {
+        #[cfg(feature = "qemu-state")]
+        if self.qemu_inputs {
+            let Some(irq) = self.master.pending_qemu_irq() else {
+                return self.master.interrupt_offset + 7;
+            };
+            let vector = if irq == 2 {
+                if let Some(slave_irq) = self.slave.pending_qemu_irq() {
+                    self.slave.acknowledge_qemu_irq(slave_irq);
+                    self.service_pic_dispatch(false);
+                    self.slave.interrupt_offset + slave_irq
+                } else {
+                    self.slave.interrupt_offset + 7
+                }
+            } else {
+                self.master.interrupt_offset + irq
+            };
+            self.master.acknowledge_qemu_irq(irq);
+            self.service_pic_dispatch(true);
+            self.trace.count(usize::from(vector));
+            return vector;
+        }
         // The one place an interrupt is taken off the 8259, and therefore the
         // one place worth watching when a guest reports an interrupt it did
         // not ask for. `RUST_LOG=irq=debug` turns this on with the rest of the

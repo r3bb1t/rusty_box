@@ -213,12 +213,20 @@ impl BxHpetC {
     /// capability defaults, the main counter clears, and the PIT/RTC output
     /// pins are re-enabled.
     pub fn reset(&mut self) {
+        let qemu = self.qemu_mode();
         for index in 0..HPET_NUM_TIMERS {
             self.hpet_del_timer(index);
             let timer = &mut self.timers[index];
             timer.cmp = u64::MAX;
-            timer.period = u64::MAX;
-            timer.config = HPET_TN_PERIODIC_CAP | HPET_TN_SIZE_CAP | (HPET_ROUTING_CAP << 32);
+            if qemu {
+                timer.period = 0;
+                // Firmware can read back the i440FX routing capabilities
+                // after reset, including the saved FSB capability bit.
+                timer.config &= !HPET_TN_CFG_WRITE_MASK;
+            } else {
+                timer.period = u64::MAX;
+                timer.config = HPET_TN_PERIODIC_CAP | HPET_TN_SIZE_CAP | (HPET_ROUTING_CAP << 32);
+            }
             timer.last_checked = 0;
         }
         self.hpet_counter = 0;
@@ -396,7 +404,9 @@ impl BxHpetC {
         };
         let mask = 1u64 << index;
         if !set || !self.enabled() {
-            self.push_irq(route, false);
+            if !self.qemu_mode() || !Self::timer_fsb_route(&timer) {
+                self.push_irq(route, false);
+            }
         } else {
             if timer.config & HPET_TN_TYPE_LEVEL != 0 {
                 // Bochs: level timers latch status even with interrupts
@@ -409,7 +419,7 @@ impl BxHpetC {
                 } else if timer.config & HPET_TN_TYPE_LEVEL != 0 {
                     self.push_irq(route, true);
                 } else {
-                    let first_level = self.qemu_oneshot_64(&timer);
+                    let first_level = self.qemu_mode();
                     self.push_irq(route, first_level);
                     self.push_irq(route, !first_level);
                 }
@@ -458,7 +468,11 @@ impl BxHpetC {
     /// Bochs `hpet_del_timer`.
     fn hpet_del_timer(&mut self, index: usize) {
         self.pending.timer_ops[index] = Some(HpetTimerOp::Deactivate);
-        self.update_irq(index, false);
+        // QEMU only lowers a route the comparator has asserted as a level.
+        // An idle comparator configured for IRQ0 does not own the PIT wire.
+        if !self.qemu_mode() || self.isr & (1 << index) != 0 {
+            self.update_irq(index, false);
+        }
     }
 
     /// Bochs `hpet_timer` — the pc-system one-shot for comparator `index`
@@ -1041,7 +1055,7 @@ mod tests {
         let config = HPET_BASE + u64::from(HPET_CFG);
         hpet.write_aligned(config, 0, true);
         let pending = hpet.take_pending();
-        assert!(pending.irq_ops[..pending.irq_op_count].contains(&(4, false)));
+        assert_eq!(&pending.irq_ops[..pending.irq_op_count], &[(4, false)]);
         assert_eq!(hpet.isr, 1);
         hpet.write_aligned(config, HPET_CFG_ENABLE as u32, true);
         let pending = hpet.take_pending();
@@ -1055,6 +1069,20 @@ mod tests {
         let pending = hpet.take_pending();
         assert_eq!(&pending.irq_ops[..pending.irq_op_count], &[(4, false)]);
         assert_eq!(hpet.isr, 0);
+    }
+
+    #[cfg(feature = "qemu-state")]
+    #[test]
+    fn qemu_hpet_reset_keeps_the_restored_routing_capabilities() {
+        let mut hpet = BxHpetC::new();
+        hpet.use_qemu_11_2_scheduling();
+        let capability = HPET_TN_PERIODIC_CAP | HPET_TN_SIZE_CAP | (4 << 32);
+        let timer = &mut hpet.timers[0];
+        timer.config = capability | HPET_TN_ENABLE | HPET_TN_PERIODIC;
+        timer.period = 60;
+        hpet.reset();
+        assert_eq!(hpet.timers[0].config, capability);
+        assert_eq!(hpet.timers[0].period, 0);
     }
 
     #[test]

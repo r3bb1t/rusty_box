@@ -216,6 +216,7 @@ impl<T: Instrumentation> Emulator<T> {
             target.last_checked = 0;
         }
         hpet.use_qemu_11_2_scheduling();
+        self.device_manager.irq_mut().pic_mut().use_qemu_inputs();
         Ok(())
     }
 }

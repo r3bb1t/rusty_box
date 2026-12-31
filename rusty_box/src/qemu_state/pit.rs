@@ -337,9 +337,44 @@ impl QemuPitRuntime {
         self.arm(ctx, key);
     }
 
-    pub(crate) fn read(&mut self, port: IoPort, clock: VmClock) -> u32 {
+    /// QEMU's PIT window accepts aligned accesses and splits them into byte
+    /// operations. The speaker has its own one-register window.
+    fn byte_ports(
+        port: IoPort,
+        width: rusty_box_devices::api::IoLen,
+    ) -> impl Iterator<Item = IoPort> {
+        let bytes = u16::from(width.bytes());
+        let speaker = port == PIT_SYSTEM_CONTROL_B;
+        let count = if speaker || port.get().is_multiple_of(bytes) {
+            bytes
+        } else {
+            0
+        };
+        (0..count).map(move |offset| {
+            if speaker {
+                port
+            } else {
+                IoPort::new(port.get() + offset)
+            }
+        })
+    }
+
+    pub(crate) fn read(
+        &mut self,
+        port: IoPort,
+        width: rusty_box_devices::api::IoLen,
+        clock: VmClock,
+    ) -> u32 {
         let now = self.now(clock);
-        let value = match port {
+        let mut bytes = [0; 4];
+        for (port, byte) in Self::byte_ports(port, width).zip(&mut bytes) {
+            *byte = self.read_byte(port, now);
+        }
+        u32::from_le_bytes(bytes)
+    }
+
+    fn read_byte(&mut self, port: IoPort, now: PitInstant) -> u8 {
+        match port {
             PIT_COUNTER0 => self.state.channels[0].read_counter(now),
             PIT_COUNTER1 => self.state.channels[1].read_counter(now),
             PIT_COUNTER2 => self.state.channels[2].read_counter(now),
@@ -352,18 +387,31 @@ impl QemuPitRuntime {
                     | (u8::from(self.state.channels[2].output(now)) << 5)
             }
             _ => 0xFF,
-        };
-        value.into()
+        }
     }
 
     pub(crate) fn write(
         &mut self,
         port: IoPort,
-        value: u8,
+        value: u32,
+        width: rusty_box_devices::api::IoLen,
         ctx: &mut DeviceCtx<'_>,
         key: TimerKey,
     ) {
         let now = self.now(ctx.clock);
+        for (port, byte) in Self::byte_ports(port, width).zip(value.to_le_bytes()) {
+            self.write_byte(port, byte, now, ctx, key);
+        }
+    }
+
+    fn write_byte(
+        &mut self,
+        port: IoPort,
+        value: u8,
+        now: PitInstant,
+        ctx: &mut DeviceCtx<'_>,
+        key: TimerKey,
+    ) {
         match port {
             PIT_COUNTER0 => {
                 if self.state.channels[0].write_counter(value, now) && self.state.irq_enabled() {
@@ -517,6 +565,17 @@ impl<T: Instrumentation> Emulator<T> {
         }
         pit.enable_irq(saved.irq_enabled());
         pit.activate_qemu_timing(runtime);
+        self.device_manager.irq_mut().pic_mut().use_qemu_inputs();
+        for port in [
+            PIT_COUNTER0,
+            PIT_COUNTER1,
+            PIT_COUNTER2,
+            PIT_CONTROL,
+            PIT_SYSTEM_CONTROL_B,
+        ] {
+            self.devices
+                .register_io_handler(crate::iodev::DevSlot::PIT, port, "8254 PIT", 0x7);
+        }
         Ok(())
     }
 }

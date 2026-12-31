@@ -250,6 +250,44 @@ fn furnished_machine() -> Box<Emulator<(), SoftwareEngine>> {
     furnished_machine_on::<SoftwareEngine>()
 }
 
+#[cfg(feature = "qemu-state")]
+#[test]
+fn qemu_hpet_finishes_comparator_updates_before_handing_off_irq0() {
+    use rusty_box_devices::api::IrqLine;
+
+    use crate::iodev::hpet::HPET_BASE;
+
+    std::thread::Builder::new()
+        .stack_size(TEST_STACK_SIZE)
+        .spawn(|| {
+            let mut machine = furnished_machine();
+            let hpet = &mut machine.device_manager.hpet;
+            hpet.use_qemu_11_2_scheduling();
+            hpet.write_aligned(HPET_BASE + 0x100, 0x06, true);
+            hpet.isr = 1;
+            hpet.write_aligned(HPET_BASE + 0x10, 3, true);
+            machine.drain_hpet_pending();
+            assert!(!machine.device_manager.irq.line_level(IrqLine(0)));
+
+            machine.device_manager.pit.counters[0].output = true;
+            let hpet = &mut machine.device_manager.hpet;
+            hpet.isr = 1;
+            hpet.write_aligned(HPET_BASE + 0x10, 0, true);
+            machine.drain_hpet_pending();
+            assert!(machine.device_manager.irq.line_level(IrqLine(0)));
+
+            let hpet = &mut machine.device_manager.hpet;
+            hpet.isr = 0;
+            hpet.write_aligned(HPET_BASE + 0x10, 1, true);
+            hpet.write_aligned(HPET_BASE + 0x10, 0, true);
+            machine.drain_hpet_pending();
+            assert!(machine.device_manager.irq.line_level(IrqLine(0)));
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
 /// Program one I/O APIC redirection entry the way a guest does: select the
 /// register through IOREGSEL, then write the data window. Fixed delivery,
 /// physical destination 0, edge triggered, unmasked.
