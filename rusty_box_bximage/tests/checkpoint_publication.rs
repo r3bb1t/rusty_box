@@ -421,6 +421,22 @@ fn embedded_runtime_state_survives_retry_and_independent_export() {
         snapshot: capture(),
     };
     let mut scratch = vec![0; 65536];
+    let long_tag = [b'A'; 256];
+    let too_long = RuntimeCheckpointRequest {
+        snapshot: SnapshotCapture::new(
+            capture().id(),
+            SnapshotName::new(&long_tag).unwrap(),
+            SnapshotTime::new(UnixSeconds::new(17), SubsecondNanos::new(42).unwrap()),
+            VmClockNanos::new(123),
+        ),
+        ..request
+    };
+    assert!(matches!(
+        store.publish_runtime(too_long, &mut machine, &mut scratch),
+        Err(RuntimeCheckpointError::Store(
+            HostedCheckpointError::RuntimeSnapshotTagTooLong { .. }
+        ))
+    ));
     assert!(matches!(
         store.publish_runtime(request, &mut machine, &mut scratch),
         Err(RuntimeCheckpointError::Machine(error)) if error.kind() == io::ErrorKind::WriteZero
@@ -445,10 +461,12 @@ fn embedded_runtime_state_survives_retry_and_independent_export() {
         .unwrap()
         .write_all(b"existing file")
         .unwrap();
+    scratch.fill(0xA5);
     assert!(matches!(
         reopened.export_qcow2_member(BOOT, &target, &mut scratch),
         Err(HostedCheckpointError::Io(error)) if error.kind() == io::ErrorKind::AlreadyExists
     ));
+    assert!(scratch.iter().all(|&byte| byte == 0xA5));
     assert_eq!(fs::read(&target).unwrap(), b"existing file");
     let target = temp.path().join("exported.qcow2");
     reopened

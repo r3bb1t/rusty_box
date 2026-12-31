@@ -12,7 +12,7 @@ use crate::checkpoint::{
     StateLength, StateOffset, validate_state_role,
 };
 use crate::conversion::flatten_qcow2;
-use crate::disk::{Attachment, DiskAccess, ReadDisk, WriteDisk};
+use crate::disk::{Attachment, ByteCount, DiskAccess, ReadDisk, WriteDisk};
 use crate::qcow2::write::{CreateOptions, SnapshotCapture, WritableImage};
 use crate::storage::{FileOffset, FileStore, ReadStore};
 
@@ -120,6 +120,15 @@ impl RuntimeCheckpointStage<'_, '_> {
     ) -> Result<DiskBinding, RuntimeCheckpointError<E>> {
         if self.state.is_some() {
             return Err(HostedCheckpointError::RuntimeStageSealed.into());
+        }
+        let tag = self.snapshot.name().bytes();
+        // QEMU finds the VMState by the listed tag, then compares it to
+        // the complete tag stored in each QCOW2 snapshot table.
+        if tag.len() > u8::MAX as usize {
+            return Err(HostedCheckpointError::RuntimeSnapshotTagTooLong {
+                length: ByteCount::of(tag),
+            }
+            .into());
         }
         let mut output = tempfile::tempfile_in(self.path).map_err(HostedCheckpointError::from)?;
         let disk = capture(&mut RuntimeStateWriter(&mut output))

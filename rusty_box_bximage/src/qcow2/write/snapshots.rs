@@ -56,6 +56,10 @@ impl<'a> SnapshotCapture<'a> {
     pub const fn id(self) -> SnapshotId<'a> {
         self.id
     }
+
+    pub const fn name(self) -> SnapshotName<'a> {
+        self.name
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]

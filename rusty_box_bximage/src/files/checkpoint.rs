@@ -33,8 +33,8 @@ use crate::checkpoint::{
 };
 use crate::conversion::{QcowConversionError, flatten_qcow2};
 use crate::disk::{
-    AttachableDisk, Attachment, AttachmentError, DiskAccess, GuestCapacity, GuestOffset, ReadDisk,
-    WriteDisk,
+    AttachableDisk, Attachment, AttachmentError, ByteCount, DiskAccess, GuestCapacity, GuestOffset,
+    ReadDisk, WriteDisk,
 };
 use crate::qcow2::write::{
     CreateOptions, SnapshotCapture, SnapshotStateWriteError, WritableImage, WriteError,
@@ -129,6 +129,8 @@ pub enum HostedCheckpointError {
     RuntimeStageSealed,
     #[error("runtime checkpoint capture ended without machine state")]
     RuntimeStateMissing,
+    #[error("runtime snapshot tag is {length:?}; QEMU accepts at most 255 bytes")]
+    RuntimeSnapshotTagTooLong { length: ByteCount },
     #[error("checkpoint {id:?} lacks a native runtime capture")]
     NotRuntimeCheckpoint { id: CheckpointId },
     #[error("checkpoint slot {slot:?} has a separate machine-state file")]
@@ -156,6 +158,8 @@ pub enum HostedCheckpointError {
     DirectoryChanged,
     #[error("checkpoint {id:?} was published but its directory could not be synced")]
     SyncPublished { id: CheckpointId, source: io::Error },
+    #[error("QCOW2 export {path:?} was published but its directory could not be synced")]
+    SyncExportedMember { path: PathBuf, source: io::Error },
 }
 
 /// Acquire all source media and record their generations using the inspected
@@ -413,6 +417,10 @@ impl HostedCheckpoint {
     /// Publish an independent QCOW2 copy for another tool to open for writing.
     /// Keeps the internal snapshot and any embedded machine state. For a
     /// multi-disk checkpoint, copy all members before resuming the guest.
+    /// QEMU 11.2.0 requires a snapshot name of at most 255 bytes for
+    /// `snapshot-load`. An exported member keeps its stored snapshot name.
+    /// A [`HostedCheckpointError::SyncExportedMember`] means the complete
+    /// destination is visible, but its directory entry may not be durable.
     pub fn export_qcow2_member(
         &mut self,
         slot: DiskSlot,
@@ -429,6 +437,7 @@ impl HostedCheckpoint {
         if member.state.is_some() {
             return Err(HostedCheckpointError::SeparateStateExport { slot });
         }
+        require_unused_path(destination)?;
         let parent = parent_directory(destination);
         let directory = PublicationDirectory::open(parent)?;
         let mut staged = tempfile::NamedTempFile::new_in(parent)?;
@@ -441,8 +450,12 @@ impl HostedCheckpoint {
         staged
             .persist_noclobber(destination)
             .map_err(|error| error.error)?;
-        directory.sync()?;
-        Ok(())
+        directory
+            .sync()
+            .map_err(|source| HostedCheckpointError::SyncExportedMember {
+                path: destination.to_path_buf(),
+                source,
+            })
     }
 
     /// Stage a private, standalone QCOW2 copy for each leased disk, with
@@ -565,7 +578,11 @@ impl Transaction {
     fn begin(path: PathBuf, destination: PathBuf) -> io::Result<Self> {
         require_unused_path(&destination)?;
         fs::create_dir(&path)?;
-        let directory = PublicationDirectory::open(&path)?;
+        let directory = PublicationDirectory::open(&path).inspect_err(|_| {
+            // Staging has not written anything yet. An empty-directory
+            // removal leaves files intact if another actor used the path.
+            let _ = fs::remove_dir(&path);
+        })?;
         Ok(Self {
             path,
             destination,
