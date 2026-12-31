@@ -53,6 +53,50 @@ impl RefcountGeometry {
         Ok(u64::from_be_bytes(bytes))
     }
 
+    pub(super) fn visit<S, F>(
+        self,
+        store: &mut S,
+        block: FileOffset,
+        first: u64,
+        count: u64,
+        visit: &mut F,
+    ) -> Result<(), WriteError<S::Error>>
+    where
+        S: ReadStore,
+        F: FnMut(&mut S, u64) -> Result<(), WriteError<S::Error>>,
+    {
+        let bits = u64::from(self.width.bits());
+        let end = first + count;
+        let mut index = first;
+        let mut buffer = [0; 1024];
+        while index < end {
+            let byte_start = index * bits / 8;
+            let byte_end = (end * bits)
+                .div_ceil(8)
+                .min(byte_start + buffer.len() as u64);
+            let bytes = &mut buffer[..(byte_end - byte_start) as usize];
+            read_at(store, block.bytes() + byte_start, bytes)?;
+            let chunk_end = end.min(byte_end * 8 / bits);
+            if bits < 8 {
+                let mask = (1_u8 << bits) - 1;
+                while index < chunk_end {
+                    let bit = index * bits;
+                    let value = bytes[(bit / 8 - byte_start) as usize] >> (bit % 8) & mask;
+                    visit(store, u64::from(value))?;
+                    index += 1;
+                }
+            } else {
+                for encoded in bytes.chunks_exact((bits / 8) as usize) {
+                    let mut value = [0; 8];
+                    value[8 - encoded.len()..].copy_from_slice(encoded);
+                    visit(store, u64::from_be_bytes(value))?;
+                    index += 1;
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn first_set_after<S: ReadStore>(
         self,
         store: &mut S,

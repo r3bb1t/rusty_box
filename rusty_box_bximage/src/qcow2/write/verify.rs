@@ -1,4 +1,5 @@
 use core::convert::Infallible;
+use core::ops::Range;
 
 use super::super::snapshot::DirectoryCursor;
 use super::super::{FileSpan, Header, QcowVersion, SnapshotIndex, Table};
@@ -12,6 +13,9 @@ use super::{
 use crate::storage::{FileLength, FileOffset, ReadStore};
 
 const WINDOW_CLUSTERS: usize = 512;
+
+#[cfg(feature = "std")]
+mod indexed;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Owner {
@@ -69,57 +73,85 @@ impl Claim {
     };
 }
 
-struct Window {
-    first: u64,
-    limit: u64,
-    cluster: u64,
-    counts: [u64; WINDOW_CLUSTERS],
-    owners: [Owner; WINDOW_CLUSTERS],
-    active: [ActiveReference; WINDOW_CLUSTERS],
-    last_root: [Option<Root>; WINDOW_CLUSTERS],
+#[derive(Clone, Copy)]
+struct ClusterClaims {
+    count: ReferenceCount,
+    owner: Owner,
+    active: ActiveReference,
+    last_root: Option<Root>,
 }
 
-impl Window {
-    fn record<E>(&mut self, offset: u64, claim: Claim) -> Result<(), WriteError<E>> {
-        let cluster = offset / self.cluster;
-        if !(self.first..self.limit).contains(&cluster) {
-            return Ok(());
-        }
-        let index = (cluster - self.first) as usize;
-        let owner = self.owners[index];
+impl ClusterClaims {
+    const EMPTY: Self = Self {
+        count: ReferenceCount(0),
+        owner: Owner::Unclaimed,
+        active: ActiveReference::None,
+        last_root: None,
+    };
+
+    fn record<E>(&mut self, offset: FileOffset, claim: Claim) -> Result<(), WriteError<E>> {
         // A payload or L2 table can be shared across snapshot roots. Exclusive
         // metadata and different roles must never overlap. A repeated edge in
         // one root requires adjusting copied flags for the other edge when it
         // becomes exclusive. This writer currently accepts sharing across roots.
-        if (owner != Owner::Unclaimed
-            && (owner != claim.owner || owner == Owner::ExclusiveMetadata))
-            || claim
-                .root
-                .is_some_and(|root| self.last_root[index] == Some(root))
+        if (self.owner != Owner::Unclaimed
+            && (self.owner != claim.owner || self.owner == Owner::ExclusiveMetadata))
+            || claim.root.is_some_and(|root| self.last_root == Some(root))
         {
-            return Err(WriteMappingFault::AliasedCluster {
-                offset: FileOffset::from_bytes(offset),
-            }
-            .into());
+            return Err(WriteMappingFault::AliasedCluster { offset }.into());
         }
 
-        self.counts[index] += 1;
-        self.owners[index] = claim.owner;
-        self.last_root[index] = claim.root;
+        self.count.0 += 1;
+        self.owner = claim.owner;
+        self.last_root = claim.root;
         if claim.active != ActiveReference::None {
-            self.active[index] = claim.active;
+            self.active = claim.active;
         }
         Ok(())
     }
 
-    fn reference(&self, cluster: u64, actual: ReferenceCount) -> CountedCluster {
-        let index = (cluster - self.first) as usize;
+    fn reference(self, offset: FileOffset, actual: ReferenceCount) -> CountedCluster {
         CountedCluster {
-            offset: FileOffset::from_bytes(cluster * self.cluster),
-            expected: ReferenceCount(self.counts[index]),
+            offset,
+            expected: self.count,
             actual,
-            active: self.active[index],
+            active: self.active,
         }
+    }
+}
+
+trait ClaimIndex<E> {
+    fn range(&self) -> Range<u64>;
+    fn record(
+        &mut self,
+        cluster: u64,
+        offset: FileOffset,
+        claim: Claim,
+    ) -> Result<(), WriteError<E>>;
+    fn claims(&mut self, cluster: u64) -> Result<ClusterClaims, WriteError<E>>;
+}
+
+struct Window {
+    range: Range<u64>,
+    entries: [ClusterClaims; WINDOW_CLUSTERS],
+}
+
+impl<E> ClaimIndex<E> for Window {
+    fn range(&self) -> Range<u64> {
+        self.range.clone()
+    }
+
+    fn record(
+        &mut self,
+        cluster: u64,
+        offset: FileOffset,
+        claim: Claim,
+    ) -> Result<(), WriteError<E>> {
+        self.entries[(cluster - self.range.start) as usize].record(offset, claim)
+    }
+
+    fn claims(&mut self, cluster: u64) -> Result<ClusterClaims, WriteError<E>> {
+        Ok(self.entries[(cluster - self.range.start) as usize])
     }
 }
 
@@ -182,86 +214,123 @@ impl WriteGeometry {
         S: ReadStore,
         F: FnMut(&mut S, CountedCluster) -> Result<(), WriteError<S::Error>>,
     {
-        let length = store.length().map_err(WriteError::StoreLength)?;
-        let file_bytes = length.bytes();
-        if file_bytes > (OFFSET_MASK | 511) + 1 {
-            return Err(WriteMappingFault::StoreTooLarge { length }.into());
-        }
+        let length = verification_length(store)?;
         let bitmaps = BitmapDirectory::load(store, header, length)?;
-        let clusters = file_bytes.div_ceil(self.cluster);
+        let clusters = length.bytes().div_ceil(self.cluster);
         let mut first = 0;
         while first < clusters {
             let limit = (first + WINDOW_CLUSTERS as u64).min(clusters);
-            let mut window = Window {
-                first,
-                limit,
-                cluster: self.cluster,
-                counts: [0; WINDOW_CLUSTERS],
-                owners: [Owner::Unclaimed; WINDOW_CLUSTERS],
-                active: [ActiveReference::None; WINDOW_CLUSTERS],
-                last_root: [None; WINDOW_CLUSTERS],
+            let mut index = Window {
+                range: first..limit,
+                entries: [ClusterClaims::EMPTY; WINDOW_CLUSTERS],
             };
-            window.record(0, Claim::METADATA)?;
-            self.record_range(
-                &mut window,
-                self.refs,
-                self.ref_entries * 8,
-                file_bytes,
-                Claim::METADATA,
+            self.scan_claims(
+                store, header, snapshots, bitmaps, length, &mut index, &mut visit,
             )?;
-            self.record_range(
-                &mut window,
-                snapshots.offset().bytes(),
-                snapshots.length().bytes(),
-                file_bytes,
-                Claim::METADATA,
-            )?;
-            if let Some(bitmaps) = bitmaps {
-                self.visit_bitmap_storage(store, bitmaps, header, length, &mut window)?;
-            }
-            self.visit_refcount_blocks(store, file_bytes, &mut window, &mut visit)?;
+            self.compare_refcounts(store, &mut index, &mut visit)?;
+            first = limit;
+        }
+        Ok(())
+    }
+
+    fn scan_claims<S, F>(
+        self,
+        store: &mut S,
+        header: Header,
+        snapshots: FileSpan,
+        bitmaps: Option<BitmapDirectory>,
+        length: FileLength,
+        index: &mut impl ClaimIndex<S::Error>,
+        visit: &mut F,
+    ) -> Result<(), WriteError<S::Error>>
+    where
+        S: ReadStore,
+        F: FnMut(&mut S, CountedCluster) -> Result<(), WriteError<S::Error>>,
+    {
+        let file_bytes = length.bytes();
+        self.record_range(index, 0, self.cluster, file_bytes, Claim::METADATA)?;
+        self.record_range(
+            index,
+            self.refs,
+            self.ref_entries * 8,
+            file_bytes,
+            Claim::METADATA,
+        )?;
+        self.record_range(
+            index,
+            snapshots.offset().bytes(),
+            snapshots.length().bytes(),
+            file_bytes,
+            Claim::METADATA,
+        )?;
+        if let Some(bitmaps) = bitmaps {
+            self.visit_bitmap_storage(store, bitmaps, header, length, index)?;
+        }
+        self.visit_refcount_blocks(store, file_bytes, index, visit)?;
+        self.visit_mappings(
+            store,
+            file_bytes,
+            index,
+            header.active_l1(),
+            Root::Active,
+            header.version(),
+        )?;
+
+        let mut cursor = DirectoryCursor::new(header);
+        while let Some(entry) = cursor
+            .next::<S, Infallible>(store, length)
+            .map_err(WriteError::ImageRead)?
+        {
             self.visit_mappings(
                 store,
                 file_bytes,
-                &mut window,
-                header.active_l1(),
-                Root::Active,
+                index,
+                entry.table,
+                Root::Snapshot(entry.index()),
                 header.version(),
             )?;
+        }
+        Ok(())
+    }
 
-            let mut cursor = DirectoryCursor::new(header);
-            while let Some(entry) = cursor
-                .next::<S, Infallible>(store, length)
-                .map_err(WriteError::ImageRead)?
-            {
-                self.visit_mappings(
+    fn compare_refcounts<S, F>(
+        self,
+        store: &mut S,
+        index: &mut impl ClaimIndex<S::Error>,
+        visit: &mut F,
+    ) -> Result<(), WriteError<S::Error>>
+    where
+        S: ReadStore,
+        F: FnMut(&mut S, CountedCluster) -> Result<(), WriteError<S::Error>>,
+    {
+        let range = index.range();
+        let mut cluster = range.start;
+        while cluster < range.end {
+            let slot = self.ref_slot(cluster);
+            let block = self.find_ref_block(store, slot)?;
+            let end = range
+                .end
+                .min(cluster + self.ref_geometry.entries() - slot.index);
+            let count = end - cluster;
+            let mut compare = |store: &mut S, actual| {
+                let offset = FileOffset::from_bytes(cluster * self.cluster);
+                visit(
                     store,
-                    file_bytes,
-                    &mut window,
-                    entry.table,
-                    Root::Snapshot(entry.index()),
-                    header.version(),
+                    index
+                        .claims(cluster)?
+                        .reference(offset, ReferenceCount(actual)),
                 )?;
-            }
-
-            let mut cluster = first;
-            while cluster < limit {
-                let slot = self.ref_slot(cluster);
-                let block = self.find_ref_block(store, slot)?;
-                let entries = self.ref_geometry.entries();
-                let end = limit.min(cluster + entries - slot.index);
-                let mut index = slot.index;
-                while cluster < end {
-                    let actual = match block {
-                        Some(block) => ReferenceCount(self.ref_geometry.get(store, block, index)?),
-                        None => ReferenceCount(0),
-                    };
-                    visit(store, window.reference(cluster, actual))?;
-                    cluster += 1;
-                    index += 1;
+                cluster += 1;
+                Ok(())
+            };
+            if let Some(block) = block {
+                self.ref_geometry
+                    .visit(store, block, slot.index, count, &mut compare)?;
+            } else {
+                for _ in 0..count {
+                    compare(store, 0)?;
                 }
             }
-            first = limit;
         }
         Ok(())
     }
@@ -270,7 +339,7 @@ impl WriteGeometry {
         self,
         store: &mut S,
         file_bytes: u64,
-        window: &mut Window,
+        window: &mut impl ClaimIndex<S::Error>,
         visit: &mut F,
     ) -> Result<(), WriteError<S::Error>>
     where
@@ -291,7 +360,7 @@ impl WriteGeometry {
                         .into());
                     }
                     self.record_range(window, offset, self.cluster, file_bytes, Claim::METADATA)?;
-                    if window.first == 0 {
+                    if window.range().start == 0 {
                         let base = ((entry - self.refs) / 8) * self.ref_geometry.entries();
                         let mut first_outside =
                             file_bytes.div_ceil(self.cluster).saturating_sub(base);
@@ -326,7 +395,7 @@ impl WriteGeometry {
         directory: BitmapDirectory,
         header: Header,
         length: FileLength,
-        window: &mut Window,
+        window: &mut impl ClaimIndex<S::Error>,
     ) -> Result<(), WriteError<S::Error>> {
         self.record_range(
             window,
@@ -362,7 +431,7 @@ impl WriteGeometry {
         self,
         store: &mut S,
         file_bytes: u64,
-        window: &mut Window,
+        window: &mut impl ClaimIndex<S::Error>,
         table: Table,
         root: Root,
         version: QcowVersion,
@@ -411,7 +480,7 @@ impl WriteGeometry {
         entry: u64,
         word: u64,
         file_bytes: u64,
-        window: &mut Window,
+        window: &mut impl ClaimIndex<S::Error>,
         root: Root,
         version: QcowVersion,
     ) -> Result<(), WriteError<S::Error>> {
@@ -429,14 +498,18 @@ impl WriteGeometry {
                     .into());
                 }
                 for offset in payload.clusters(self.cluster) {
-                    window.record(
-                        offset.bytes(),
-                        Claim {
-                            owner: Owner::Compressed,
-                            active: ActiveReference::None,
-                            root: None,
-                        },
-                    )?;
+                    let cluster = offset.bytes() / self.cluster;
+                    if window.range().contains(&cluster) {
+                        window.record(
+                            cluster,
+                            offset,
+                            Claim {
+                                owner: Owner::Compressed,
+                                active: ActiveReference::None,
+                                root: None,
+                            },
+                        )?;
+                    }
                 }
                 return Ok(());
             }
@@ -484,7 +557,7 @@ impl WriteGeometry {
 
     fn record_range<E>(
         self,
-        window: &mut Window,
+        window: &mut impl ClaimIndex<E>,
         start: u64,
         length: u64,
         file_bytes: u64,
@@ -500,13 +573,26 @@ impl WriteGeometry {
             }
             .into());
         }
-        let first = (start / self.cluster).max(window.first);
-        let limit = (start / self.cluster + length.div_ceil(self.cluster)).min(window.limit);
+        let range = window.range();
+        let first = (start / self.cluster).max(range.start);
+        let limit = (start / self.cluster + length.div_ceil(self.cluster)).min(range.end);
         for cluster in first..limit {
-            window.record(cluster * self.cluster, claim)?;
+            window.record(
+                cluster,
+                FileOffset::from_bytes(cluster * self.cluster),
+                claim,
+            )?;
         }
         Ok(())
     }
+}
+
+fn verification_length<S: ReadStore>(store: &S) -> Result<FileLength, WriteError<S::Error>> {
+    let length = store.length().map_err(WriteError::StoreLength)?;
+    if length.bytes() > (OFFSET_MASK | 511) + 1 {
+        return Err(WriteMappingFault::StoreTooLarge { length }.into());
+    }
+    Ok(length)
 }
 
 fn visit_entries<S: ReadStore, F>(

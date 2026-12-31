@@ -5,7 +5,7 @@ use std::io::Write;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use rusty_box_bximage::disk::{DiskAccess, GuestCapacity, GuestOffset, ReadDisk};
-use rusty_box_bximage::files::{self, DiskFormat, FileImage, FileImageError};
+use rusty_box_bximage::files::{self, DiskFormat, FileImage, FileImageError, ImageSelection};
 use rusty_box_bximage::qcow2::write::{self, CreateOptions};
 use rusty_box_bximage::storage::{FileLength, FileOffset, FileStore, WriteStore};
 
@@ -88,6 +88,107 @@ fn append_handles_are_refused_before_positional_mutation() {
 }
 
 #[test]
+fn cloned_handles_cannot_bypass_an_attachment_lock() {
+    let path = Temp::new();
+    let capacity = GuestCapacity::from_bytes(8 * 1024 * 1024).unwrap();
+    let file = write::create(FileStore::new(path.create()), CreateOptions::new(capacity))
+        .unwrap()
+        .into_file();
+
+    let first =
+        files::from_file(&path.0, file.try_clone().unwrap(), DiskAccess::ReadWrite).unwrap();
+    for access in [DiskAccess::ReadWrite, DiskAccess::ReadOnly] {
+        assert!(matches!(
+            files::from_file(&path.0, file.try_clone().unwrap(), access),
+            Err(FileImageError::Lock { .. })
+        ));
+    }
+    drop(first);
+
+    let reader =
+        files::from_file(&path.0, file.try_clone().unwrap(), DiskAccess::ReadOnly).unwrap();
+    assert!(matches!(
+        files::from_file(&path.0, file.try_clone().unwrap(), DiskAccess::ReadWrite),
+        Err(FileImageError::Lock { .. })
+    ));
+    drop(reader);
+    assert!(files::from_file(&path.0, file, DiskAccess::ReadWrite).is_ok());
+}
+
+#[test]
+fn writing_a_headerless_file_requires_raw_opt_in() {
+    let path = Temp::new();
+    path.create().set_len(512).unwrap();
+
+    assert_eq!(files::inspect(&path.0).unwrap().format(), DiskFormat::Raw);
+    assert!(matches!(
+        files::open(&path.0, DiskAccess::ReadOnly),
+        Ok(FileImage::Raw(_))
+    ));
+    assert!(matches!(
+        files::open(&path.0, DiskAccess::ReadWrite),
+        Err(FileImageError::RawFormatRequired)
+    ));
+    for selection in [
+        ImageSelection::Explicit(DiskFormat::Raw),
+        ImageSelection::DetectWithRawFallback,
+    ] {
+        let FileImage::Raw(mut file) =
+            files::open_as(&path.0, DiskAccess::ReadWrite, selection).unwrap()
+        else {
+            panic!("expected a raw disk");
+        };
+        file.write_all(&[0x74; 512]).unwrap();
+    }
+    assert_eq!(std::fs::read(&path.0).unwrap(), [0x74; 512]);
+}
+
+#[test]
+fn a_locked_raw_handle_can_be_transferred_after_its_last_clone() {
+    let path = Temp::new();
+    path.create().set_len(512).unwrap();
+    let selection = ImageSelection::Explicit(DiskFormat::Raw);
+    let FileImage::Raw(file) = files::open_as(&path.0, DiskAccess::ReadWrite, selection).unwrap()
+    else {
+        panic!("expected a raw disk");
+    };
+    assert!(matches!(
+        files::from_file_as(
+            &path.0,
+            file.try_clone().unwrap(),
+            DiskAccess::ReadWrite,
+            selection
+        ),
+        Err(FileImageError::Lock { .. })
+    ));
+    assert!(files::from_file_as(&path.0, file, DiskAccess::ReadWrite, selection).is_ok());
+}
+
+#[test]
+fn hosted_replacement_preserves_live_and_unapproved_destinations() {
+    use rusty_box_bximage::ExistingFilePolicy;
+
+    let path = Temp::new();
+    let capacity = |bytes| CreateOptions::new(GuestCapacity::from_bytes(bytes).unwrap());
+
+    files::create_with(&path.0, capacity(4096), ExistingFilePolicy::Truncate).unwrap();
+    let reader = files::open(&path.0, DiskAccess::ReadOnly).unwrap();
+    assert!(matches!(
+        files::create_with(&path.0, capacity(8192), ExistingFilePolicy::Truncate),
+        Err(FileImageError::Lock { .. })
+    ));
+    assert!(matches!(
+        files::create(&path.0, capacity(8192)),
+        Err(FileImageError::Publish { source }) if source.kind() == std::io::ErrorKind::AlreadyExists
+    ));
+    drop(reader);
+
+    assert_eq!(files::inspect(&path.0).unwrap().capacity().bytes(), 4096);
+    files::create_with(&path.0, capacity(8192), ExistingFilePolicy::Truncate).unwrap();
+    assert_eq!(files::inspect(&path.0).unwrap().capacity().bytes(), 8192);
+}
+
+#[test]
 fn qcow_magic_never_falls_through_to_raw() {
     let path = Temp::new();
     let mut file = path.create();
@@ -160,12 +261,20 @@ fn qemu_relative_backing_and_aliases() {
     assert_eq!(buffer[..512], [0x74; 512]);
     assert_eq!(buffer[512..], [0; 512]);
     assert!(matches!(
-        files::open(&base, DiskAccess::ReadWrite),
+        files::open_as(
+            &base,
+            DiskAccess::ReadWrite,
+            ImageSelection::Explicit(DiskFormat::Raw)
+        ),
         Err(FileImageError::Lock { .. })
     ));
     drop(disk);
     assert!(matches!(
-        files::open(&base, DiskAccess::ReadWrite),
+        files::open_as(
+            &base,
+            DiskAccess::ReadWrite,
+            ImageSelection::Explicit(DiskFormat::Raw)
+        ),
         Ok(FileImage::Raw(_))
     ));
 

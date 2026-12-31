@@ -9,6 +9,7 @@ on:
       - 'rusty_box_bximage/**'
       - 'rusty_box_core/src/snap.rs'
       - 'rusty_box_core/src/snap/**'
+      - 'rusty_box_core/tests/qemu_state.rs'
       - 'rusty_box/Cargo.toml'
       - 'rusty_box/src/emulator/builder.rs'
       - 'rusty_box/src/iodev/harddrv.rs'
@@ -21,6 +22,7 @@ on:
       - 'rusty_box_aarch64/tests/qcow2_boot.*'
       - 'rusty_box_aarch64/tests/support/qemu_virt.rs'
       - 'rusty_box_aarch64/tests/unit/virtio_block.rs'
+      - 'rusty_box_gui/**'
   workflow_dispatch:
 
 jobs:
@@ -38,7 +40,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y build-essential libglib2.0-dev libpixman-1-dev libzstd-dev \
-            ninja-build pkg-config python3-venv libgcrypt20-dev
+            ninja-build pkg-config python3-venv libgcrypt20-dev libwayland-dev libxkbcommon-dev
 
       - name: Build pinned QEMU system emulators and image tools
         run: |
@@ -61,6 +63,9 @@ jobs:
       - name: Exchange QCOW2 images and checkpoints with QEMU
         run: cargo test --locked --release -p rusty_box_bximage --features qemu-interop
 
+      - name: Validate QEMU checkpoint framing and RAM inventory
+        run: cargo test --locked --release -p rusty_box_core --features qemu-state --test qemu_state
+
       - name: Transfer QEMU disk sectors through PC ATA and Arm virtio-blk
         run: |
           cargo test --locked --release -p rusty_box --features qemu-interop --lib qemu_disk_
@@ -70,6 +75,11 @@ jobs:
         run: |
           cargo test --locked --release -p rusty_box --features qemu-interop --test qcow2_boot
           cargo test --locked --release -p rusty_box_aarch64 --features qemu-interop --test qcow2_boot
+
+      - name: Resolve QEMU disk views in Workstation
+        run: >
+          cargo test --locked --release -p rusty_box_gui --no-default-features
+          --features qemu-interop qemu_disk_replacement_keeps_selection_with_its_file
 
       - name: Read authorized LUKS image through a supplied passphrase
         run: >

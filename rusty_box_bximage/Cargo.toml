@@ -16,7 +16,7 @@ path = "src/lib.rs"
 [features]
 default = []
 alloc = ["dep:ruzstd", "miniz_oxide/with-alloc"]
-std = ["alloc", "dep:nix", "dep:tempfile"]
+std = ["alloc", "dep:nix", "dep:same-file", "dep:tempfile"]
 zstd-encoder = ["std", "dep:zstd-safe"]
 luks = ["dep:aes", "dep:pbkdf2", "dep:sha2", "dep:subtle", "dep:xts-mode", "dep:zeroize"]
 qemu-interop = ["std", "zstd-encoder"]
@@ -35,6 +35,9 @@ ruzstd = { version = "0.9.1", default-features = false, features = ["hash"], opt
 
 [target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
 nix = { version = "0.31", default-features = false, features = ["fs"], optional = true }
+
+[target.'cfg(windows)'.dependencies]
+same-file = { version = "1.0.6", optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 zstd-safe = { version = "7.3.0", default-features = false, optional = true }

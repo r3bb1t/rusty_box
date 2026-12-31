@@ -38,8 +38,8 @@ pub use snapshots::{SnapshotCapture, SnapshotMutationFault};
 pub use zero::WriteZeroes;
 
 use super::{
-    ClusterBits, CompressionDecoder, Header, Image, Layout, NoAux, NoCompression, QcowError,
-    RefcountWidth,
+    ClusterBits, CompressionDecoder, FileSpan, Header, Image, Layout, NoAux, NoCompression,
+    QcowError, RefcountWidth,
 };
 use crate::disk::{
     AddressFault, ByteCount, GuestCapacity, GuestOffset, GuestRange, ReadDisk, WriteDisk,
@@ -136,6 +136,18 @@ pub enum WriteError<E> {
     StoreWrite { offset: FileOffset, source: E },
     #[error("QCOW2 durability barrier failed")]
     StoreFlush(#[source] E),
+    #[cfg(feature = "std")]
+    #[error("could not create the QCOW2 verification workspace")]
+    WorkspaceCreate(#[source] E),
+    #[cfg(feature = "std")]
+    #[error("could not size the QCOW2 verification workspace")]
+    WorkspaceResize(#[source] E),
+    #[cfg(feature = "std")]
+    #[error("could not read the QCOW2 verification workspace at {offset:?}")]
+    WorkspaceRead { offset: FileOffset, source: E },
+    #[cfg(feature = "std")]
+    #[error("could not write the QCOW2 verification workspace at {offset:?}")]
+    WorkspaceWrite { offset: FileOffset, source: E },
     #[error("a previous update did not finish and requires reopening and checking the image")]
     WriterNeedsRecovery,
 }
@@ -211,14 +223,36 @@ impl<S: WriteStore> WritableImage<S> {
     }
 }
 
+#[cfg(feature = "std")]
+impl<C: CompressionDecoder> WritableImage<crate::storage::FileStore, C> {
+    pub(crate) fn open_file_with_compression(
+        store: crate::storage::FileStore,
+        codec: C,
+        image_directory: &std::path::Path,
+    ) -> Result<Self, WriteError<std::io::Error>> {
+        Self::open_verified(store, codec, |geometry, store, header, snapshots| {
+            geometry.verify_hosted(store, header, snapshots, image_directory)
+        })
+    }
+}
+
 impl<S: WriteStore, C: CompressionDecoder> WritableImage<S, C> {
     /// Open with an explicit decoder for reading or editing compressed clusters.
     pub fn open_with_compression(store: S, codec: C) -> Result<Self, WriteError<S::Error>> {
+        Self::open_verified(store, codec, WriteGeometry::verify)
+    }
+
+    fn open_verified(
+        store: S,
+        codec: C,
+        verify: impl FnOnce(WriteGeometry, &mut S, Header, FileSpan) -> Result<(), WriteError<S::Error>>,
+    ) -> Result<Self, WriteError<S::Error>> {
         let mut image = Image::open(store)
             .map_err(WriteError::ImageRead)?
             .with_compression(codec);
         let header = image.header();
-        let geometry = WriteGeometry::inspect(&mut image.store, header, image.snapshot_area)?;
+        let geometry =
+            WriteGeometry::inspect(&mut image.store, header, image.snapshot_area, verify)?;
         Ok(Self {
             image,
             geometry,

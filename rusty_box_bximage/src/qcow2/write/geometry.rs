@@ -50,6 +50,7 @@ impl WriteGeometry {
         store: &mut S,
         header: Header,
         snapshots: FileSpan,
+        verify: impl FnOnce(Self, &mut S, Header, FileSpan) -> Result<(), WriteError<S::Error>>,
     ) -> Result<Self, WriteError<S::Error>> {
         let features = header.features();
         let incompatible = features.incompatible();
@@ -60,7 +61,7 @@ impl WriteGeometry {
             return Err(WritableProfileFault::MarkedCorrupt.into());
         }
         let geometry = Self::from_header(header)?;
-        geometry.verify(store, header, snapshots)?;
+        verify(geometry, store, header, snapshots)?;
         let length = store.length().map_err(WriteError::StoreLength)?;
         if let Some(directory) = BitmapDirectory::load(store, header, length)? {
             let mut cursor = directory.entries(header);

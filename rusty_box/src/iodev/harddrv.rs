@@ -826,9 +826,13 @@ impl AtaDrive {
     #[cfg(feature = "std")]
     pub fn attach_image(&mut self, path: &str) -> std::io::Result<()> {
         use rusty_box_bximage::disk::DiskAccess;
-        use rusty_box_bximage::files::{self, FileImage};
-        let image =
-            files::open(Path::new(path), DiskAccess::ReadWrite).map_err(std::io::Error::other)?;
+        use rusty_box_bximage::files::{self, FileImage, ImageSelection};
+        let image = files::open_as(
+            Path::new(path),
+            DiskAccess::ReadWrite,
+            ImageSelection::DetectWithRawFallback,
+        )
+        .map_err(std::io::Error::other)?;
         match image {
             FileImage::Raw(file) => self.attach_opened(path, DiskImage::Flat(file)),
             FileImage::Qcow2(disk) => {

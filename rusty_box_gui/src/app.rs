@@ -20,11 +20,13 @@ use rusty_box::gui::shared_display::SharedDisplay;
 #[cfg(not(target_arch = "wasm32"))]
 use rusty_box::params::{BX_CPU_CORES_LIMIT, BX_CPU_HT_THREADS_LIMIT, BX_CPU_PROCESSORS_LIMIT};
 use rusty_box::params::{BX_MAX_SMP_THREADS_SUPPORTED, BxParams};
+use rusty_box_bximage::FloppyFormat;
 #[cfg(target_arch = "wasm32")]
 use rusty_box_bximage::{CreatedImage as BxCreatedImage, ImageSize};
 #[cfg(not(target_arch = "wasm32"))]
 use rusty_box_bximage::{ExistingFilePolicy, create_floppy};
-use rusty_box_bximage::{FloppyFormat, SectorSize, calculate_hard_disk_geometry};
+#[cfg(target_arch = "wasm32")]
+use rusty_box_bximage::{SectorSize, calculate_hard_disk_geometry};
 
 #[cfg(not(target_arch = "wasm32"))]
 use crate::debugger::control::{DumpOutcome, DumpRequest, Wanted};
@@ -375,6 +377,7 @@ pub struct NativeShellApp {
     floppy_maker_open: bool,
     /// The Hard disk page's new-disk sheet, while it is open.
     new_disk: Option<NewDiskDraft>,
+    disk_capacity: Option<DiskCapacityDisplay>,
     /// The Summary page's file-name editor, while it is open.
     #[cfg(not(target_arch = "wasm32"))]
     file_rename: Option<FileRenameDraft>,
@@ -781,6 +784,16 @@ fn msi_count_field(
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+struct DiskCapacityDisplay {
+    path: PathBuf,
+    source: crate::config::DiskSource,
+    length: rusty_box_bximage::storage::FileLength,
+    modified: Option<std::time::SystemTime>,
+    capacity: Option<rusty_box_bximage::disk::ByteCount>,
+    observed_at: std::time::Instant,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct NativeVmSettings {
     memory_mib: u32,
@@ -801,6 +814,7 @@ struct NativeVmSettings {
     vga_bios_path: String,
     disk_enabled: bool,
     disk_path: String,
+    original_disk: Option<AttachedDiskSource>,
     disk_channel: usize,
     disk_drive: usize,
     disk_chs_override: Option<crate::args::DiskGeometry>,
@@ -833,6 +847,22 @@ struct NativeVmSettings {
     /// do not edit (its processor model, its timing and debug settings). A
     /// VM switched to an Arm board and back gets them from here.
     pc_base: crate::config::PcConfig,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AttachedDiskSource {
+    path: PathBuf,
+    source: crate::config::DiskSource,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn disk_source_at(original: Option<&AttachedDiskSource>, path: &Path) -> crate::config::DiskSource {
+    original
+        .filter(|disk| disk.path == path)
+        .map_or_else(crate::config::DiskSource::default, |disk| {
+            disk.source.clone()
+        })
 }
 
 /// The Arm `virt` board's draft settings, as its Hardware pages edit them.
@@ -873,7 +903,7 @@ struct VirtSettings {
     disk_enabled: bool,
     disk_path: String,
     disk_read_only: bool,
-    original_disk: Option<crate::config::VirtDisk>,
+    original_disk: Option<AttachedDiskSource>,
     /// How many times a second the window shows the picture.
     refresh_hz: u32,
 }
@@ -941,7 +971,10 @@ impl VirtSettings {
                 .disk
                 .as_ref()
                 .is_some_and(|disk| disk.access.is_read_only()),
-            original_disk: config.disk.clone(),
+            original_disk: config.disk.as_ref().map(|disk| AttachedDiskSource {
+                path: disk.path.clone(),
+                source: disk.source.clone(),
+            }),
             refresh_hz: config.refresh.get(),
         };
         match &config.boot {
@@ -1051,13 +1084,7 @@ impl VirtSettings {
             keyboard: self.keyboard,
             tablet: self.tablet,
             disk: attached_disk_path(self.disk_enabled, &self.disk_path)?.map(|path| {
-                let source = self
-                    .original_disk
-                    .as_ref()
-                    .filter(|disk| disk.path == path)
-                    .map_or_else(crate::config::DiskSource::default, |disk| {
-                        disk.source.clone()
-                    });
+                let source = disk_source_at(self.original_disk.as_ref(), &path);
                 crate::config::VirtDisk {
                     access: crate::config::DiskAccess::of_read_only(
                         self.disk_read_only || source.snapshot.is_some(),
@@ -1139,6 +1166,10 @@ impl NativeVmSettings {
                 .map_or_else(String::new, |path| path.display().to_string()),
             disk_enabled: disk.is_some(),
             disk_path: disk.map_or_else(String::new, |disk| disk.path.display().to_string()),
+            original_disk: disk.map(|disk| AttachedDiskSource {
+                path: disk.path.clone(),
+                source: disk.source.clone(),
+            }),
             disk_channel: disk.map_or(0, |disk| disk.channel),
             disk_drive: disk.map_or(0, |disk| disk.drive),
             // The geometry the configuration already resolved, carried rather
@@ -1223,32 +1254,69 @@ impl NativeVmSettings {
         let text = path.display().to_string();
         match self.machine {
             crate::config::MachineKind::Pc => {
+                if self.disk_path != text {
+                    self.original_disk = None;
+                    self.disk_creation = None;
+                    self.disk_chs_override = None;
+                }
                 self.disk_path = text;
                 self.disk_enabled = true;
             }
             crate::config::MachineKind::ArmVirt => {
+                if self.virt.disk_path != text {
+                    self.virt.original_disk = None;
+                }
                 self.virt.disk_path = text;
                 self.virt.disk_enabled = true;
             }
         }
     }
 
-    /// Attaches the image the new-disk sheet made at `path`: a disk the
-    /// guest writes, with no startup creation of its own.
-    fn attach_created_disk(&mut self, path: &Path) {
-        let text = path.display().to_string();
+    /// Attaches a new image and records the format selected in the creator.
+    fn attach_created_disk(&mut self, path: &Path, format: crate::config::DiskFormatName) {
+        self.choose_hard_disk(path);
+        let selected = Some(AttachedDiskSource {
+            path: path.to_owned(),
+            source: crate::config::DiskSource {
+                format: Some(format),
+                snapshot: None,
+            },
+        });
         match self.machine {
             crate::config::MachineKind::Pc => {
-                self.disk_path = text;
-                self.disk_enabled = true;
+                self.original_disk = selected;
+                self.disk_chs_override = None;
                 self.disk_creation = None;
             }
             crate::config::MachineKind::ArmVirt => {
-                self.virt.disk_path = text;
-                self.virt.disk_enabled = true;
                 self.virt.disk_read_only = false;
-                self.virt.original_disk = None;
+                self.virt.original_disk = selected;
             }
+        }
+    }
+
+    fn disk_source(&self, path: &Path) -> crate::config::DiskSource {
+        let original = match self.machine {
+            crate::config::MachineKind::Pc => self.original_disk.as_ref(),
+            crate::config::MachineKind::ArmVirt => self.virt.original_disk.as_ref(),
+        };
+        disk_source_at(original, path)
+    }
+
+    fn set_disk_format(&mut self, path: &Path, format: Option<crate::config::DiskFormatName>) {
+        let selection = Some(AttachedDiskSource {
+            path: path.to_owned(),
+            source: crate::config::DiskSource {
+                format,
+                snapshot: None,
+            },
+        });
+        match self.machine {
+            crate::config::MachineKind::Pc => {
+                self.original_disk = selection;
+                self.disk_chs_override = None;
+            }
+            crate::config::MachineKind::ArmVirt => self.virt.original_disk = selection,
         }
     }
 
@@ -1260,15 +1328,24 @@ impl NativeVmSettings {
         }
     }
 
-    /// Whether the guest may write the shown machine's hard disk: a PC's IDE
-    /// disk always, an Arm board's unless it is read-only.
+    /// Whether the guest may write the shown machine's hard disk.
     fn disk_access(&self) -> crate::config::DiskAccess {
-        match self.machine {
-            crate::config::MachineKind::Pc => crate::config::DiskAccess::ReadWrite,
-            crate::config::MachineKind::ArmVirt => {
-                crate::config::DiskAccess::of_read_only(self.virt.disk_read_only)
+        let saved = |original: Option<&AttachedDiskSource>, path: &str| {
+            original.is_some_and(|disk| {
+                disk.path == Path::new(path.trim()) && disk.source.snapshot.is_some()
+            })
+        };
+        let read_only = match self.machine {
+            crate::config::MachineKind::Pc => {
+                self.disk_mode == crate::config::DiskModeName::Flat
+                    && saved(self.original_disk.as_ref(), &self.disk_path)
             }
-        }
+            crate::config::MachineKind::ArmVirt => {
+                self.virt.disk_read_only
+                    || saved(self.virt.original_disk.as_ref(), &self.virt.disk_path)
+            }
+        };
+        crate::config::DiskAccess::of_read_only(read_only)
     }
 
     fn apply_to_pc(&self, config: &mut crate::config::PcConfig) -> Result<(), String> {
@@ -1304,6 +1381,7 @@ impl NativeVmSettings {
         config.vga_bios = trimmed_optional_path(&self.vga_bios_path);
 
         if let Some(path) = attached_disk_path(self.disk_enabled, &self.disk_path)? {
+            let source = disk_source_at(self.original_disk.as_ref(), &path);
             let creation = self
                 .disk_creation
                 .as_ref()
@@ -1318,17 +1396,22 @@ impl NativeVmSettings {
                 }
                 override_chs
             } else if let Some(creation) = &creation {
-                let geometry = calculate_hard_disk_geometry(creation.size, SectorSize::Bytes512)
-                    .map_err(|error| format!("Failed to inspect hard disk: {error}"))?;
-                // `calculate_hard_disk_geometry` already caps cylinders at BOCHS_MAX_CYLINDERS
-                // (2^24), which fits the u32 geometry field — no extra limit needed.
-                crate::args::DiskGeometry {
-                    cylinders: geometry.cylinders as u32,
-                    heads: geometry.heads as u8,
-                    sectors_per_track: geometry.sectors_per_track as u8,
-                }
+                crate::config::disk_creation_geometry(&path, creation.size, creation.format)
+                    .map_err(|error| format!("Failed to inspect hard disk: {error}"))?
             } else {
-                crate::config::detect_disk_geometry(&path)
+                crate::config::detect_disk_geometry(&path, &source)
+                    .or_else(|error| match error {
+                        crate::error::RunError::DiskImage {
+                            source: rusty_box_bximage::files::FileImageError::Lock { .. },
+                            ..
+                        } => config
+                            .disk
+                            .as_ref()
+                            .filter(|disk| disk.path == path && disk.source == source)
+                            .map(|disk| disk.geometry)
+                            .ok_or(error),
+                        _ => Err(error),
+                    })
                     .map_err(|error| format!("Failed to inspect hard disk: {error}"))?
             };
             let mode = match self.disk_mode {
@@ -1348,13 +1431,6 @@ impl NativeVmSettings {
                     crate::config::DiskMode::Volatile { journal }
                 }
             };
-            let source = config
-                .disk
-                .as_ref()
-                .filter(|disk| disk.path == path)
-                .map_or_else(crate::config::DiskSource::default, |disk| {
-                    disk.source.clone()
-                });
             config.disk = Some(crate::config::ResolvedDisk {
                 source,
                 path,
@@ -1929,7 +2005,7 @@ struct CreatedImage {
 enum CreatedImageKind {
     /// A native shell attaches a hard disk it made; a browser downloads it.
     #[cfg(not(target_arch = "wasm32"))]
-    HardDisk,
+    HardDisk(crate::config::DiskFormatName),
     Floppy,
 }
 
@@ -2486,6 +2562,7 @@ impl NativeShellApp {
             floppy_maker: FloppyMaker::default(),
             floppy_maker_open: false,
             new_disk: None,
+            disk_capacity: None,
             #[cfg(not(target_arch = "wasm32"))]
             file_rename: None,
             profiles: opening.profiles,
@@ -4882,6 +4959,7 @@ impl NativeShellApp {
                 });
             }
             crate::hard_disk::HardDiskState::Attached { path } => {
+                let capacity = self.hard_disk_capacity(&path);
                 shell_card_frame().show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     let name = path.file_name().map_or_else(
@@ -4895,17 +4973,23 @@ impl NativeShellApp {
                                 .strong()
                                 .color(TEXT_PRIMARY),
                         );
-                        match std::fs::metadata(&path) {
-                            Ok(metadata) => ui.label(
+                        match capacity {
+                            Ok(Some(capacity)) => ui.label(
                                 RichText::new(format!(
                                     "· {}",
-                                    crate::hard_disk::format_disk_bytes(metadata.len())
+                                    crate::hard_disk::format_disk_bytes(capacity.bytes())
                                 ))
                                 .color(TEXT_MUTED),
                             ),
-                            Err(_) => {
+                            Ok(None) => {
+                                ui.label(RichText::new("· size unavailable").color(TEXT_MUTED))
+                            }
+                            Err(std::io::ErrorKind::NotFound) => {
                                 ui.label(RichText::new("· the file is missing").color(ACCENT_RED))
                             }
+                            Err(_) => ui.label(
+                                RichText::new("· could not read the file").color(ACCENT_RED),
+                            ),
                         };
                         match self.settings.disk_access() {
                             crate::config::DiskAccess::ReadWrite => {}
@@ -4941,6 +5025,7 @@ impl NativeShellApp {
                 egui::CollapsingHeader::new("Advanced")
                     .default_open(false)
                     .show(ui, |ui| {
+                        changed |= self.draw_disk_format(ui, &path);
                         changed |= match self.settings.machine {
                             crate::config::MachineKind::Pc => self.draw_disk_advanced(ui),
                             crate::config::MachineKind::ArmVirt => self.draw_virt_disk_advanced(ui),
@@ -4952,6 +5037,93 @@ impl NativeShellApp {
             self.open_new_disk_sheet();
         }
         changed
+    }
+
+    fn draw_disk_format(&mut self, ui: &mut egui::Ui, path: &Path) -> bool {
+        use crate::config::DiskFormatName::{Qcow2, Raw};
+
+        let source = self.settings.disk_source(path);
+        if source.snapshot.is_some()
+            || self.settings.machine == crate::config::MachineKind::Pc
+                && self
+                    .settings
+                    .disk_creation
+                    .as_ref()
+                    .is_some_and(|disk| disk.path == path)
+        {
+            return false;
+        }
+
+        let label = |format| match format {
+            None => "Detect",
+            Some(Qcow2) => "QCOW2",
+            Some(Raw) => "Raw",
+        };
+        let mut format = source.format;
+        field_row(ui, "Image format", |ui| {
+            egui::ComboBox::from_id_salt("disk-image-format")
+                .selected_text(label(format))
+                .show_ui(ui, |ui| {
+                    for choice in [None, Some(Qcow2), Some(Raw)] {
+                        ui.selectable_value(&mut format, choice, label(choice));
+                    }
+                });
+        });
+        if format == source.format {
+            return false;
+        }
+        let mut settings = self.settings.clone();
+        settings.set_disk_format(path, format);
+        self.set_disk_settings(settings)
+    }
+
+    fn set_disk_settings(&mut self, settings: NativeVmSettings) -> bool {
+        let mut config = self.config.clone();
+        if let Err(message) = settings.apply_to_config(&mut config) {
+            self.notify(ShellNotice::error(message));
+            return false;
+        }
+        self.settings = settings;
+        true
+    }
+
+    fn hard_disk_capacity(
+        &mut self,
+        path: &Path,
+    ) -> Result<Option<rusty_box_bximage::disk::ByteCount>, std::io::ErrorKind> {
+        let metadata = std::fs::metadata(path).map_err(|error| error.kind())?;
+        let source = self.settings.disk_source(path);
+        let running_capacity = self
+            .sessions
+            .get(&self.shown_vm())
+            .filter(|session| session.is_live())
+            .and_then(|session| session.control().disk_capacity(path, &source));
+        if let Some(capacity) = running_capacity {
+            return Ok(Some(capacity));
+        }
+        let length = rusty_box_bximage::storage::FileLength::from_bytes(metadata.len());
+        let modified = metadata.modified().ok();
+        let cached = self
+            .disk_capacity
+            .as_ref()
+            .filter(|cached| cached.path == path && cached.source == source);
+        if let Some(cached) = cached {
+            let recent = cached.observed_at.elapsed() < std::time::Duration::from_secs(1);
+            let unchanged = cached.length == length && cached.modified == modified;
+            if unchanged && (cached.capacity.is_some() || recent) {
+                return Ok(cached.capacity);
+            }
+        }
+        let capacity = crate::config::disk_capacity(path, &source).ok();
+        self.disk_capacity = Some(DiskCapacityDisplay {
+            path: path.to_owned(),
+            source,
+            length,
+            modified,
+            capacity,
+            observed_at: std::time::Instant::now(),
+        });
+        Ok(capacity)
     }
 
     /// Where the guest's writes to the attached disk go (Bochs `mode=`) and,
@@ -5158,7 +5330,7 @@ impl NativeShellApp {
                 self.new_disk = None;
                 self.handle_created_image(CreatedImage {
                     path,
-                    kind: CreatedImageKind::HardDisk,
+                    kind: CreatedImageKind::HardDisk(format),
                 });
             }
             Err(message) => {
@@ -5171,7 +5343,7 @@ impl NativeShellApp {
 
     fn handle_created_image(&mut self, created: CreatedImage) {
         match created.kind {
-            CreatedImageKind::HardDisk => {
+            CreatedImageKind::HardDisk(format) => {
                 let status = self.runtime_status();
                 if status.running || status.start_pending {
                     self.notify(ShellNotice::warning(
@@ -5179,7 +5351,7 @@ impl NativeShellApp {
                     ));
                     return;
                 }
-                self.attach_created_image_to_selected_profile(created.path);
+                self.attach_created_image_to_selected_profile(created.path, format);
             }
             CreatedImageKind::Floppy => {
                 self.notify(ShellNotice::info(
@@ -5189,8 +5361,13 @@ impl NativeShellApp {
         }
     }
 
-    fn attach_created_image_to_selected_profile(&mut self, path: std::path::PathBuf) {
-        self.settings.attach_created_disk(&path);
+    fn attach_created_image_to_selected_profile(
+        &mut self,
+        path: PathBuf,
+        format: crate::config::DiskFormatName,
+    ) {
+        self.disk_capacity = None;
+        self.settings.attach_created_disk(&path, format);
         match self.apply_pending_settings() {
             Ok(()) => {
                 self.notify(ShellNotice::info(format!(
@@ -6358,8 +6535,9 @@ impl NativeShellApp {
         let text = path.display().to_string();
         match target {
             BrowseTarget::HardDisk => {
-                self.settings.choose_hard_disk(&path);
-                true
+                let mut settings = self.settings.clone();
+                settings.choose_hard_disk(&path);
+                self.set_disk_settings(settings)
             }
             BrowseTarget::Cdrom => {
                 self.settings.cdrom_path = text;
@@ -10348,10 +10526,11 @@ mod tests {
         assert_eq!(disk.source, source);
         assert_eq!(disk.access, DiskAccess::ReadOnly);
 
-        settings.attach_created_disk(Path::new("base.qcow2"));
+        settings.attach_created_disk(Path::new("base.qcow2"), DiskFormatName::Qcow2);
         settings.apply_to_config(&mut config).unwrap();
         let disk = config.arm_virt().unwrap().disk.as_ref().unwrap();
-        assert_eq!(disk.source, DiskSource::default());
+        assert_eq!(disk.source.format, Some(DiskFormatName::Qcow2));
+        assert_eq!(disk.source.snapshot, None);
         assert_eq!(disk.access, DiskAccess::ReadWrite);
     }
 
@@ -10370,7 +10549,7 @@ mod tests {
             (settings.hard_disk_path(), settings.disk_access()),
             ("other.img", ReadOnly)
         );
-        settings.attach_created_disk(Path::new("new.img"));
+        settings.attach_created_disk(Path::new("new.img"), crate::config::DiskFormatName::Raw);
         assert_eq!(
             (settings.hard_disk_path(), settings.disk_access()),
             ("new.img", ReadWrite)
@@ -12534,24 +12713,57 @@ mod tests {
     #[test]
     fn created_image_hard_disk_attaches_to_stopped_profile() {
         let (mut app, _command_rx, _library) = native_test_app();
-        let disk = unique_temp_path("rusty-box-gui-created-attach");
+        let disk = unique_temp_path("rusty-box-gui-created-attach").with_extension("qcow2");
         write_test_disk(&disk);
+
+        let pc = app.config.pc_mut().unwrap();
+        pc.disk = Some(crate::config::ResolvedDisk {
+            source: crate::config::DiskSource {
+                format: Some(crate::config::DiskFormatName::Qcow2),
+                snapshot: Some(crate::config::SavedDiskName::try_from("old".to_owned()).unwrap()),
+            },
+            path: disk.clone(),
+            geometry: crate::args::DiskGeometry {
+                cylinders: 99,
+                heads: 16,
+                sectors_per_track: 63,
+            },
+            channel: 0,
+            drive: 0,
+            mode: crate::config::DiskMode::Flat,
+            creation: None,
+        });
+        app.settings = NativeVmSettings::from_config(&app.config);
+        let previous_settings = app.settings.clone();
+        assert!(!app.set_browsed_path(
+            BrowseTarget::HardDisk,
+            unique_temp_path("rusty-box-gui-missing-disk"),
+        ));
+        assert_eq!(app.settings, previous_settings);
+        app.begin_frame();
 
         app.handle_created_image(CreatedImage {
             path: disk.clone(),
-            kind: CreatedImageKind::HardDisk,
+            kind: CreatedImageKind::HardDisk(crate::config::DiskFormatName::Raw),
         });
 
         assert!(app.settings.disk_enabled);
         assert_eq!(app.settings.disk_path, disk.display().to_string());
+        let attached = app.config.pc().unwrap().disk.as_ref().unwrap();
+        assert_eq!(attached.path, disk);
         assert_eq!(
-            app.config
-                .pc()
-                .expect("a PC")
-                .disk
-                .as_ref()
-                .map(|disk| disk.path.as_path()),
-            Some(disk.as_path())
+            attached.source.format,
+            Some(crate::config::DiskFormatName::Raw)
+        );
+        assert_eq!(attached.source.snapshot, None);
+        assert_eq!(
+            attached.geometry,
+            crate::config::detect_disk_geometry(&disk, &attached.source).unwrap()
+        );
+        assert_ne!(attached.geometry.cylinders, 99);
+        assert_eq!(
+            app.hard_disk_capacity(&disk).unwrap().unwrap().bytes(),
+            fs::metadata(&disk).unwrap().len(),
         );
         assert_eq!(
             app.shell_notice,
@@ -12564,6 +12776,40 @@ mod tests {
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
+    fn qcow2_capacity_and_geometry_stay_available_during_a_run() {
+        use rusty_box_bximage::disk::{DiskAccess, GuestCapacity};
+        use rusty_box_bximage::files;
+        use rusty_box_bximage::qcow2::write::CreateOptions;
+
+        let (mut app, _command_rx, _library) = native_test_app();
+        let disk = unique_temp_path("rusty-box-gui-live-qcow2").with_extension("qcow2");
+        let capacity = GuestCapacity::from_bytes(8 * 1024 * 1024).unwrap();
+        files::create(&disk, CreateOptions::new(capacity)).unwrap();
+        app.handle_created_image(CreatedImage {
+            path: disk.clone(),
+            kind: CreatedImageKind::HardDisk(crate::config::DiskFormatName::Qcow2),
+        });
+        let source = app.settings.disk_source(&disk);
+        let vm = app.shown_vm();
+        let session = app.sessions.open(&vm);
+        session.control().record_disk_capacity(&disk, &source);
+        let writer = files::open(&disk, DiskAccess::ReadWrite).unwrap();
+        app.shown_display().lock().unwrap().emu_running = true;
+
+        app.settings.console_stretch = true;
+        app.apply_pending_settings().unwrap();
+        assert!(app.config.console_stretch);
+        assert_eq!(
+            app.hard_disk_capacity(&disk).unwrap().unwrap().bytes(),
+            capacity.bytes(),
+        );
+
+        drop(writer);
+        remove_test_file(&disk);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
     fn created_image_hard_disk_warns_while_running() {
         let (mut app, _command_rx, _library) = native_test_app();
         let original_disk_path = app.settings.disk_path.clone();
@@ -12571,7 +12817,7 @@ mod tests {
 
         app.handle_created_image(CreatedImage {
             path: std::path::PathBuf::from("created.img"),
-            kind: CreatedImageKind::HardDisk,
+            kind: CreatedImageKind::HardDisk(crate::config::DiskFormatName::Raw),
         });
 
         assert_eq!(app.settings.disk_path, original_disk_path);

@@ -21,11 +21,12 @@ cd first-guest
 
 ## x86
 
-Use `CpuEmulator` when you want a processor with its own RAM. The `std` feature
-includes the allocator. Disabling default features leaves the graphical frontend out.
+Use `CpuEmulator` when you want a processor with its own RAM. By default the x86
+crate uses caller-provided storage. Enable `std` for this example to allocate RAM
+on the host.
 
 ```sh
-cargo add --path ../rusty_box/rusty_box --no-default-features --features std
+cargo add --path ../rusty_box/rusty_box --features std
 ```
 
 Replace `src/main.rs` with the following program and run `cargo run`.
@@ -77,7 +78,8 @@ Replace `src/main.rs` with the following program and run `cargo run`.
 ```rust
 use rusty_box_aarch64::board::address_space::{AddressSpace, Ram};
 use rusty_box_aarch64::{
-    Aarch64Machine, ClockHz, Cpu, CpuConfig, CpuModel, NoEl2, PhysAddr, Reg, RunBudget,
+    Aarch64Machine, ClockHz, Cpu, CpuConfig, CpuModel, InstructionCount, NoEl2, PhysAddr, Reg,
+    RunBudget,
 };
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -95,7 +97,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut machine = Aarch64Machine::new(cpu, board);
     machine.reg_write(Reg::X0, 39);
 
-    let run = machine.step(RunBudget::Instructions(rusty_box::emulator::InstructionCount::new(1)))?;
+    let run = machine.step(RunBudget::Instructions(InstructionCount::new(1)))?;
     println!("X0 = {}, stop = {:?}", machine.reg_read(Reg::X0), run.stop);
     Ok(())
 }

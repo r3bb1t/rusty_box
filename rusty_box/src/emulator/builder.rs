@@ -399,36 +399,45 @@ struct Settings<'r> {
 }
 
 /// A powered-off PC, and the only way to reach a running one.
-///
-/// ```no_run
-/// use rusty_box::emulator::{
-///     AtaSlot, BootDevice, BootOrder, DiskGeometry, EmulatorConfig, MachineBuilder, RunBudget,
-/// };
-///
-/// # fn main() -> rusty_box::Result<()> {
-/// # let bios: &[u8] = &[]; let vga_bios: &[u8] = &[];
-/// let mut machine = MachineBuilder::new(EmulatorConfig::default())
-///     .bios(bios)
-///     .vga_bios(vga_bios)
-///     .boot_order(BootOrder::just(BootDevice::Disk))
-///     .disk_file(
-///         AtaSlot::PRIMARY_MASTER,
-///         "disk.img",
-///         DiskGeometry::decode(rusty_box::emulator::EncodedChs {
-///             cylinders: 306,
-///             heads: 4,
-///             sectors_per_track: 17,
-///         })
-///         .unwrap(),
-///     )
-///     .build()?;
-/// let outcome = machine.step(RunBudget::Instructions(
-///     rusty_box_core::InstructionCount::new(100_000),
-/// ))?;
-/// # let _ = outcome;
-/// # Ok(())
-/// # }
-/// ```
+#[cfg_attr(
+    not(feature = "alloc"),
+    doc = "Use [`MachineBuilder::build_at`] to assemble a machine in caller-provided storage."
+)]
+#[cfg_attr(
+    feature = "std",
+    doc = r#"
+With the `std` feature, the builder can attach a disk file directly.
+
+```no_run
+use rusty_box::emulator::{
+    AtaSlot, BootDevice, BootOrder, DiskGeometry, EmulatorConfig, EncodedChs,
+    InstructionCount, MachineBuilder, RunBudget,
+};
+
+# fn main() -> rusty_box::Result<()> {
+# let bios: &[u8] = &[]; let vga_bios: &[u8] = &[];
+let mut machine = MachineBuilder::new(EmulatorConfig::default())
+    .bios(bios)
+    .vga_bios(vga_bios)
+    .boot_order(BootOrder::just(BootDevice::Disk))
+    .disk_file(
+        AtaSlot::PRIMARY_MASTER,
+        "disk.img",
+        DiskGeometry::decode(EncodedChs {
+            cylinders: 306,
+            heads: 4,
+            sectors_per_track: 17,
+        })
+        .unwrap(),
+    )
+    .build()?;
+let outcome = machine.step(RunBudget::Instructions(InstructionCount::new(100_000)))?;
+# let _ = outcome;
+# Ok(())
+# }
+```
+"#
+)]
 pub struct MachineBuilder<'r, T: Instrumentation = ()> {
     config: EmulatorConfig,
     tracers: Tracers<T>,

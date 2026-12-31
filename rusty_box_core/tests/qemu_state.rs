@@ -2,6 +2,9 @@
 
 use std::convert::Infallible;
 
+use rusty_box_core::snap::qemu::ram::{
+    RamBlockName, RamCursor, RamFault, RamPageOffset, RamPageSize, RamRecord,
+};
 use rusty_box_core::snap::qemu::*;
 use rusty_box_core::snap::{SnapError, SnapWrite, StreamError, StreamResult};
 
@@ -69,17 +72,15 @@ fn rejects_bad_framing_with_structured_errors() {
 
 #[test]
 fn captures_ram_records_with_block_identity() {
-    use rusty_box_core::snap::qemu::ram::{
-        RamBlockName, RamCursor, RamPageOffset, RamPageSize, RamRecord,
-    };
     let mut bytes = Vec::new();
-    bytes.extend_from_slice(&0x1004_u64.to_be_bytes());
+    bytes.extend_from_slice(&0x2004_u64.to_be_bytes());
     bytes.extend_from_slice(b"\x03ram");
-    bytes.extend_from_slice(&0x1000_u64.to_be_bytes());
+    bytes.extend_from_slice(&0x2000_u64.to_be_bytes());
     bytes.extend_from_slice(&0x8_u64.to_be_bytes());
     bytes.extend_from_slice(b"\x03ram");
     bytes.extend_from_slice(&[0x91; 4096]);
-    bytes.extend_from_slice(&0x22_u64.to_be_bytes());
+    bytes.extend_from_slice(&0x10_u64.to_be_bytes());
+    bytes.extend_from_slice(&0x1022_u64.to_be_bytes());
     bytes.push(0);
     bytes.extend_from_slice(&0x10_u64.to_be_bytes());
 
@@ -91,21 +92,137 @@ fn captures_ram_records_with_block_identity() {
         panic!("RAM block definition");
     };
     assert_eq!(block.name(), &name);
-    assert_eq!(block.length().bytes(), 4096);
+    assert_eq!(block.length().bytes(), 8192);
     let RamRecord::Page(record) = cursor.next(&mut input, &mut page).unwrap() else {
         panic!("RAM page");
     };
     assert_eq!(record.name(), &name);
     assert_eq!(record.offset(), RamPageOffset::from_bytes(0));
     assert_eq!(record.data(), &[0x91; 4096]);
+    assert!(matches!(
+        cursor.next(&mut input, &mut page),
+        Ok(RamRecord::End)
+    ));
     let RamRecord::Page(record) = cursor.next(&mut input, &mut page).unwrap() else {
         panic!("zero RAM page");
     };
     assert_eq!(record.name(), &name);
+    assert_eq!(record.offset(), RamPageOffset::from_bytes(4096));
     assert_eq!(record.data(), &[0; 4096]);
     assert!(matches!(
         cursor.next(&mut input, &mut page),
         Ok(RamRecord::End)
+    ));
+}
+
+#[test]
+fn ram_inventory_rejects_duplicate_names_and_excess_entries() {
+    let mut bytes = 0x2004_u64.to_be_bytes().to_vec();
+    for _ in 0..2 {
+        bytes.extend_from_slice(b"\x03ram");
+        bytes.extend_from_slice(&0x1000_u64.to_be_bytes());
+    }
+    let mut input = bytes.as_slice();
+    let mut cursor = RamCursor::new(RamPageSize::Kib4);
+    let mut page = [0; 4096];
+    assert!(matches!(
+        cursor.next(&mut input, &mut page),
+        Ok(RamRecord::Block(_))
+    ));
+    assert!(matches!(
+        cursor.next(&mut input, &mut page),
+        Err(SnapError::Rejected(RamFault::DuplicateBlock { name })) if name.as_bytes() == b"ram"
+    ));
+
+    let mut bytes = (33 * 4096_u64 | 4).to_be_bytes().to_vec();
+    for n in 1..=33 {
+        bytes.extend_from_slice(&[1, n]);
+        bytes.extend_from_slice(&4096_u64.to_be_bytes());
+    }
+    let mut input = bytes.as_slice();
+    let mut cursor = RamCursor::new(RamPageSize::Kib4);
+    for _ in 0..32 {
+        assert!(matches!(
+            cursor.next(&mut input, &mut page),
+            Ok(RamRecord::Block(_))
+        ));
+    }
+    assert!(matches!(
+        cursor.next(&mut input, &mut page),
+        Err(SnapError::Rejected(RamFault::InventoryFull { limit })) if limit.items() == 32
+    ));
+}
+
+#[test]
+fn ram_page_requires_a_declared_block_and_valid_low_bits() {
+    let mut bytes = 0x1004_u64.to_be_bytes().to_vec();
+    bytes.extend_from_slice(b"\x03ram");
+    bytes.extend_from_slice(&4096_u64.to_be_bytes());
+    let inventory_end = bytes.len();
+    bytes.extend_from_slice(&2_u64.to_be_bytes());
+    bytes.extend_from_slice(b"\x05other\0");
+    let mut input = bytes.as_slice();
+    let mut cursor = RamCursor::new(RamPageSize::Kib4);
+    let mut page = [0; 4096];
+    assert!(matches!(
+        cursor.next(&mut input, &mut page),
+        Ok(RamRecord::Block(_))
+    ));
+    assert!(matches!(
+        cursor.next(&mut input, &mut page),
+        Err(SnapError::Rejected(RamFault::UnknownBlock { name })) if name.as_bytes() == b"other"
+    ));
+
+    bytes.truncate(inventory_end);
+    bytes.extend_from_slice(&0x1008_u64.to_be_bytes());
+    bytes.extend_from_slice(b"\x03ram");
+    let mut input = bytes.as_slice();
+    let mut cursor = RamCursor::new(RamPageSize::Kib4);
+    assert!(matches!(
+        cursor.next(&mut input, &mut page),
+        Ok(RamRecord::Block(_))
+    ));
+    assert!(matches!(
+        cursor.next(&mut input, &mut page),
+        Err(SnapError::Rejected(RamFault::PageOutsideBlock { offset, .. })) if offset.bytes() == 4096
+    ));
+    // Address bits below the target page size are reserved for record flags.
+    bytes[inventory_end + 7] = 9;
+    let mut input = bytes.as_slice();
+    let mut cursor = RamCursor::new(RamPageSize::Kib4);
+    assert!(matches!(
+        cursor.next(&mut input, &mut page),
+        Ok(RamRecord::Block(_))
+    ));
+    assert!(matches!(
+        cursor.next(&mut input, &mut page),
+        Err(SnapError::Rejected(RamFault::UnsupportedRecord { flags, .. })) if flags.wire() == 9
+    ));
+}
+
+#[test]
+fn checkpoint_inspection_rejects_a_continued_page_outside_its_block() {
+    use rusty_box_core::snap::qemu::configuration::{
+        CheckpointFault, CheckpointPrefix, MachineProfile,
+    };
+
+    let mut bytes = b"QEVM\0\0\0\x03\x07\0\0\0\x0epc-i440fx-11.2".to_vec();
+    bytes.extend_from_slice(b"\x01\0\0\0\x01\x03ram\0\0\0\0\0\0\0\x04");
+    bytes.extend_from_slice(&0x1004_u64.to_be_bytes());
+    bytes.extend_from_slice(b"\x06pc.ram");
+    bytes.extend_from_slice(&4096_u64.to_be_bytes());
+    bytes.extend_from_slice(&0x10_u64.to_be_bytes());
+    bytes.extend_from_slice(b"\x7e\0\0\0\x01\x03\0\0\0\x01");
+    bytes.extend_from_slice(&2_u64.to_be_bytes());
+    bytes.extend_from_slice(b"\x06pc.ram\0");
+    bytes.extend_from_slice(&0x1022_u64.to_be_bytes());
+
+    let mut input = bytes.as_slice();
+    let prefix = CheckpointPrefix::read(&mut input, MachineProfile::PcI440FxV11_2).unwrap();
+    assert!(matches!(
+        prefix.inspect(&mut input, &mut [0; 4096]),
+        Err(SnapError::Rejected(CheckpointFault::Ram(RamFault::PageOutsideBlock { block, offset })))
+            if block.name().as_bytes() == b"pc.ram" && offset.bytes() == 4096
     ));
 }
 

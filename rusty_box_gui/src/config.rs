@@ -677,6 +677,37 @@ impl DiskSource {
         }
     }
 
+    pub fn attachment_selection(&self, path: &Path) -> rusty_box_bximage::files::ImageSelection {
+        use rusty_box_bximage::files::ImageSelection;
+
+        if self.format.is_none()
+            && path.extension().is_some_and(|ext| {
+                ext.eq_ignore_ascii_case("img") || ext.eq_ignore_ascii_case("raw")
+            })
+        {
+            // Legacy Workstation disk names allow raw writes after signature detection.
+            ImageSelection::DetectWithRawFallback
+        } else {
+            self.selection()
+        }
+    }
+
+    fn from_args(
+        args: &Args,
+        file_format: Option<DiskFormatName>,
+        file_snapshot: Option<&SavedDiskName>,
+    ) -> Self {
+        let (file_format, file_snapshot) = if args.disk.is_some() {
+            (None, None)
+        } else {
+            (file_format, file_snapshot)
+        };
+        Self {
+            format: args.disk_format.or(file_format),
+            snapshot: args.disk_snapshot.as_ref().or(file_snapshot).cloned(),
+        }
+    }
+
     fn validate(&self) -> Result<(), RunError> {
         if self.snapshot.is_some() && self.format == Some(DiskFormatName::Raw) {
             return Err(RunError::SnapshotRequiresQcow);
@@ -882,13 +913,19 @@ impl ResolvedConfig {
         }
     }
 
-    /// The hard-disk image a run opens, whatever the machine: a PC's IDE
-    /// disk, which its guest writes, or an Arm board's virtio-blk disk.
+    /// The hard-disk image a run opens and the access the shell reserves for it.
     pub fn hard_disk(&self) -> Option<HardDiskUse<'_>> {
         match &self.machine {
             MachineConfig::Pc(pc) => pc.disk.as_ref().map(|disk| HardDiskUse {
                 path: &disk.path,
-                access: DiskAccess::ReadWrite,
+                access: if disk.creation.is_none()
+                    && disk.source.snapshot.is_some()
+                    && matches!(disk.mode, DiskMode::Flat)
+                {
+                    DiskAccess::ReadOnly
+                } else {
+                    DiskAccess::ReadWrite
+                },
             }),
             MachineConfig::ArmVirt(virt) => virt.disk.as_ref().map(|disk| HardDiskUse {
                 path: &disk.path,
@@ -898,7 +935,7 @@ impl ResolvedConfig {
     }
 }
 
-/// A hard-disk image a run opens, and whether its guest may write it.
+/// A hard-disk image and the access a run must reserve for it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HardDiskUse<'a> {
     pub path: &'a Path,
@@ -1079,6 +1116,23 @@ pub struct ResolvedDisk {
     /// Where the guest's writes go.
     pub mode: DiskMode,
     pub creation: Option<ResolvedDiskCreation>,
+}
+
+impl ResolvedDisk {
+    pub fn attachment_selection(&self) -> rusty_box_bximage::files::ImageSelection {
+        use rusty_box_bximage::files::ImageSelection;
+
+        if self.source.format.is_none()
+            && self
+                .creation
+                .as_ref()
+                .is_some_and(|creation| creation.format == DiskFormatName::Raw)
+        {
+            ImageSelection::DetectWithRawFallback
+        } else {
+            self.source.attachment_selection(&self.path)
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1396,10 +1450,7 @@ fn resolve_arm_virt(
         None => RefreshHz::DEFAULT,
         Some(hz) => RefreshHz::new(hz).ok_or(RunError::InvalidRefreshRate { hz })?,
     };
-    let source = DiskSource {
-        format: args.disk_format.or(virt.disk_format),
-        snapshot: args.disk_snapshot.clone().or(virt.disk_snapshot.clone()),
-    };
+    let source = DiskSource::from_args(args, virt.disk_format, virt.disk_snapshot.as_ref());
     source.validate()?;
     let access = match &source.snapshot {
         Some(_) => DiskAccess::ReadOnly,
@@ -2012,15 +2063,11 @@ fn resolve_existing_disk(
     args: &Args,
     config_dir: Option<&Path>,
 ) -> Result<Option<ResolvedDisk>, RunError> {
-    let source = DiskSource {
-        format: args
-            .disk_format
-            .or_else(|| disk_toml.and_then(|disk| disk.format)),
-        snapshot: args
-            .disk_snapshot
-            .clone()
-            .or_else(|| disk_toml.and_then(|disk| disk.snapshot.clone())),
-    };
+    let source = DiskSource::from_args(
+        args,
+        disk_toml.and_then(|disk| disk.format),
+        disk_toml.and_then(|disk| disk.snapshot.as_ref()),
+    );
     source.validate()?;
     let path = if let Some(path) = args.disk.clone() {
         path
@@ -2033,15 +2080,15 @@ fn resolve_existing_disk(
         return Ok(None);
     };
 
-    let geometry = match args
-        .disk_chs
-        .or_else(|| disk_toml.and_then(|disk| disk.chs))
-    {
+    let file_chs = disk_toml
+        .filter(|_| args.disk.is_none())
+        .and_then(|disk| disk.chs);
+    let geometry = match args.disk_chs.or(file_chs) {
         Some(geometry) => {
             validate_disk_geometry(geometry)?;
             geometry
         }
-        None => auto_detect_chs_as(&path, &source)?,
+        None => detect_disk_geometry(&path, &source)?,
     };
     let channel = disk_toml.and_then(|disk| disk.channel).unwrap_or(0);
     let drive = disk_toml.and_then(|disk| disk.drive).unwrap_or(0);
@@ -2171,29 +2218,9 @@ fn resolve_created_disk(
             .and_then(|create| create.overwrite)
             .unwrap_or(false);
 
-    let geometry = match format {
-        DiskFormatName::Raw => rusty_box_bximage::calculate_hard_disk_geometry(
-            size,
-            rusty_box_bximage::SectorSize::Bytes512,
-        ),
-        DiskFormatName::Qcow2 => {
-            let capacity = rusty_box_bximage::disk::GuestCapacity::from_bytes(size.bytes())
-                .map_err(|source| RunError::DiskImage {
-                    path: path.clone(),
-                    source: rusty_box_bximage::files::FileImageError::Capacity(source),
-                })?;
-            rusty_box_bximage::qcow2_geometry(capacity)
-        }
-    }
-    .map_err(|source| RunError::DiskCreateSize { source })?;
-
+    let geometry = disk_creation_geometry(&path, size, format)?;
     let channel = disk_toml.and_then(|disk| disk.channel).unwrap_or(0);
     let drive = disk_toml.and_then(|disk| disk.drive).unwrap_or(0);
-    let geometry = DiskGeometry {
-        cylinders: geometry.cylinders as u32,
-        heads: geometry.heads as u8,
-        sectors_per_track: geometry.sectors_per_track as u8,
-    };
     // Disk format and the guest's write policy are independent.
     let mode = resolve_disk_mode(disk_toml, args, config_dir)?;
 
@@ -2214,6 +2241,34 @@ fn resolve_created_disk(
             overwrite,
         }),
     }))
+}
+
+pub(crate) fn disk_creation_geometry(
+    path: &Path,
+    size: rusty_box_bximage::ImageSize,
+    format: DiskFormatName,
+) -> Result<DiskGeometry, RunError> {
+    let geometry = match format {
+        DiskFormatName::Raw => rusty_box_bximage::calculate_hard_disk_geometry(
+            size,
+            rusty_box_bximage::SectorSize::Bytes512,
+        ),
+        DiskFormatName::Qcow2 => {
+            let capacity = rusty_box_bximage::disk::GuestCapacity::from_bytes(size.bytes())
+                .map_err(|source| RunError::DiskImage {
+                    path: path.to_owned(),
+                    source: rusty_box_bximage::files::FileImageError::Capacity(source),
+                })?;
+            rusty_box_bximage::qcow2_geometry(capacity)
+        }
+    }
+    .map_err(|source| RunError::DiskCreateSize { source })?;
+
+    Ok(DiskGeometry {
+        cylinders: geometry.cylinders as u32,
+        heads: geometry.heads as u8,
+        sectors_per_track: geometry.sectors_per_track as u8,
+    })
 }
 
 fn resolve_cdrom(
@@ -2339,11 +2394,34 @@ fn ensure_nonzero(field: &'static str, value: u32) -> Result<(), RunError> {
     }
 }
 
-fn auto_detect_chs(path: &Path) -> Result<DiskGeometry, RunError> {
-    auto_detect_chs_as(path, &DiskSource::default())
+pub(crate) fn disk_capacity(
+    path: &Path,
+    disk: &DiskSource,
+) -> Result<rusty_box_bximage::disk::ByteCount, RunError> {
+    use rusty_box_bximage::disk::{ByteCount, ReadDisk};
+    use rusty_box_bximage::files;
+    let image_error = |source| RunError::DiskImage {
+        path: path.to_owned(),
+        source,
+    };
+    match &disk.snapshot {
+        Some(snapshot) => {
+            let key = snapshot.key().map_err(RunError::SnapshotSelector)?;
+            let capacity = files::open_snapshot(path, key)
+                .map_err(image_error)?
+                .capacity();
+            Ok(ByteCount::from_bytes(capacity.bytes()))
+        }
+        None => Ok(files::inspect_as(path, disk.selection())
+            .map_err(image_error)?
+            .capacity()),
+    }
 }
 
-fn auto_detect_chs_as(path: &Path, disk: &DiskSource) -> Result<DiskGeometry, RunError> {
+pub(crate) fn detect_disk_geometry(
+    path: &Path,
+    disk: &DiskSource,
+) -> Result<DiskGeometry, RunError> {
     const SECTOR_SIZE: u64 = 512;
     const HEADS: u64 = 16;
     const SECTORS_PER_TRACK: u64 = 63;
@@ -2352,26 +2430,7 @@ fn auto_detect_chs_as(path: &Path, disk: &DiskSource) -> Result<DiskGeometry, Ru
     // only when the physical cylinder count would exceed the emulator's limit (2^24).
     const MAX_CYLINDERS: u64 = rusty_box_bximage::BOCHS_MAX_CYLINDERS - 1;
 
-    use rusty_box_bximage::disk::ReadDisk;
-    let len = match &disk.snapshot {
-        Some(snapshot) => {
-            let key = snapshot.key().map_err(RunError::SnapshotSelector)?;
-            rusty_box_bximage::files::open_snapshot(path, key)
-                .map_err(|source| RunError::DiskImage {
-                    path: path.to_owned(),
-                    source,
-                })?
-                .capacity()
-                .bytes()
-        }
-        None => rusty_box_bximage::files::inspect_as(path, disk.selection())
-            .map_err(|source| RunError::DiskImage {
-                path: path.to_owned(),
-                source,
-            })?
-            .capacity()
-            .bytes(),
-    };
+    let len = disk_capacity(path, disk)?.bytes();
     if len == 0 || len % SECTOR_SIZE != 0 {
         return Err(RunError::InvalidDiskSize {
             path: path.to_owned(),
@@ -2453,11 +2512,6 @@ fn host_xsave_components() -> u64 {
 #[cfg(all(not(target_arch = "x86_64"), not(target_arch = "wasm32")))]
 fn host_xsave_components() -> u64 {
     0
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn detect_disk_geometry(path: &Path) -> Result<DiskGeometry, RunError> {
-    auto_detect_chs(path)
 }
 
 #[cfg(test)]
@@ -4258,6 +4312,92 @@ chs = { cylinders = 306, heads = 4, sectors_per_track = 17 }
                 machine: MachineKind::ArmVirt
             })
         ));
+    }
+
+    #[cfg(feature = "qemu-interop")]
+    #[test]
+    fn qemu_disk_replacement_keeps_selection_with_its_file() {
+        use std::process::Command;
+
+        let folder = unique_temp_dir("rusty-box-workstation-qcow2");
+        fs::create_dir(&folder).unwrap();
+        let original = folder.join("original.qcow2");
+        let replacement = folder.join("replacement.qcow2");
+        let qemu = std::env::var_os("QEMU_IMG").unwrap_or_else(|| "qemu-img".into());
+        let run = |arguments: &[&str]| {
+            let output = Command::new(&qemu).args(arguments).output().unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        let original_path = original.to_str().unwrap();
+        let replacement_path = replacement.to_str().unwrap();
+        run(&["create", "-f", "qcow2", original_path, "8M"]);
+        run(&["snapshot", "-c", "ready", original_path]);
+        run(&["resize", original_path, "48M"]);
+        run(&["create", "-f", "qcow2", replacement_path, "16M"]);
+
+        let mut file = config("[rom]\nbios = \"bios.bin\"\n");
+        let snapshot = SavedDiskName::try_from("ready".to_owned()).unwrap();
+        file.disk = Some(DiskToml {
+            path: Some(original.clone()),
+            format: Some(DiskFormatName::Qcow2),
+            snapshot: Some(snapshot.clone()),
+            ..DiskToml::default()
+        });
+        let saved = resolve_config(file.clone(), &args(["rusty_box_gui"])).unwrap();
+        let saved_disk = saved.pc().unwrap().disk.as_ref().unwrap();
+        assert_eq!(
+            disk_capacity(&original, &saved_disk.source)
+                .unwrap()
+                .bytes(),
+            8 << 20
+        );
+        assert_eq!(saved_disk.geometry.cylinders, 17);
+        assert_eq!(saved.hard_disk().unwrap().access, DiskAccess::ReadOnly);
+        assert_eq!(
+            disk_capacity(&original, &DiskSource::default())
+                .unwrap()
+                .bytes(),
+            48 << 20
+        );
+
+        file.disk.as_mut().unwrap().chs = Some(saved_disk.geometry);
+        let replaced =
+            resolve_config(file, &args(["rusty_box_gui", "--disk", replacement_path])).unwrap();
+        let replaced_disk = replaced.pc().unwrap().disk.as_ref().unwrap();
+        assert_eq!(replaced_disk.path, replacement);
+        assert_eq!(replaced_disk.source, DiskSource::default());
+        assert_eq!(replaced_disk.geometry.cylinders, 33);
+        assert_eq!(replaced.hard_disk().unwrap().access, DiskAccess::ReadWrite);
+
+        let bios = folder.join("bios.bin");
+        fs::write(&bios, [0xEA]).unwrap();
+        for mut resolved in [saved, replaced] {
+            resolved.display = DisplayBackend::Headless;
+            let pc = resolved.pc_mut().unwrap();
+            pc.bios.clone_from(&bios);
+            pc.max_instructions = 0;
+            crate::runner::run_resolved(resolved).unwrap();
+        }
+        run(&["check", "-f", "qcow2", original_path]);
+        run(&["check", "-f", "qcow2", replacement_path]);
+
+        let mut file = config("[vm]\nmachine = \"arm-virt\"\n[virt]\n");
+        let virt = file.virt.as_mut().unwrap();
+        virt.disk = Some(original);
+        virt.disk_format = Some(DiskFormatName::Qcow2);
+        virt.disk_snapshot = Some(snapshot);
+        let replaced =
+            resolve_config(file, &args(["rusty_box_gui", "--disk", replacement_path])).unwrap();
+        let disk = replaced.arm_virt().unwrap().disk.as_ref().unwrap();
+        assert_eq!(disk.path, replacement);
+        assert_eq!(disk.source, DiskSource::default());
+        assert_eq!(disk.access, DiskAccess::ReadWrite);
+
+        fs::remove_dir_all(folder).unwrap();
     }
 
     /// The flags every machine reads apply to an Arm board too; `--disk`

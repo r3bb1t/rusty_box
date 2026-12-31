@@ -151,9 +151,9 @@ pub use emulator_api::StopHandle;
 /// crate-private (doctrine R3).
 pub use emulator_api::{DebugPort, PostCodes, Serial};
 
-/// The automation guide's Rust blocks are compiled by `cargo test --doc`, so
-/// the guide cannot promise a signature the crate does not have.
-#[cfg(doctest)]
+/// The hosted automation guide's Rust blocks are compiled with the `std`
+/// feature, as used in the guide's setup.
+#[cfg(all(doctest, feature = "std"))]
 #[doc = include_str!("../../docs/automation.md")]
 struct AutomationGuide;
 #[cfg(feature = "alloc")]

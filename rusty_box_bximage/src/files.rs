@@ -19,6 +19,9 @@ mod conversion;
 pub use conversion::{FileConversionSourceFault, FileConvertError, convert_file, convert_snapshot};
 mod graph;
 pub use graph::{ChainDepth, GraphEdge, GraphFault, GraphReadFault};
+mod publication;
+
+use publication::{PublicationDirectory, parent_directory, replacement_matches, same_file};
 
 use crate::storage::{FileOffset, FileStore, ReadStore};
 
@@ -33,8 +36,11 @@ pub enum DiskFormat {
 /// How to identify the format of an existing disk.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ImageSelection {
+    /// Detect QCOW2, requiring explicit consent before writing a headerless file.
     #[default]
     Detect,
+    /// Preserve format detection for an existing configuration that permits raw writes.
+    DetectWithRawFallback,
     Explicit(DiskFormat),
 }
 
@@ -73,6 +79,8 @@ pub enum FileImageError {
     },
     #[error("a .qcow2 path must contain a QCOW2 image")]
     MissingQcowSignature,
+    #[error("specify the raw disk format to enable writes to this headerless image")]
+    RawFormatRequired,
     #[error("selecting a snapshot requires a QCOW2 image")]
     SnapshotRequiresQcow,
     #[error("could not select the QCOW2 snapshot")]
@@ -88,6 +96,11 @@ pub enum FileImageError {
     },
     #[error("the disk handle cannot write at file offsets")]
     WritableHandle {
+        #[source]
+        source: io::Error,
+    },
+    #[error("could not acquire an independent handle for the supplied disk image")]
+    Reopen {
         #[source]
         source: io::Error,
     },
@@ -121,8 +134,15 @@ pub enum FileImageError {
         #[source]
         source: io::Error,
     },
+    #[error("the destination changed while the disk image was being staged")]
+    DestinationChanged,
     #[error("could not publish the disk image")]
     Publish {
+        #[source]
+        source: io::Error,
+    },
+    #[error("the disk image was published but its parent directory could not be synced")]
+    SyncDirectory {
         #[source]
         source: io::Error,
     },
@@ -170,7 +190,7 @@ fn selected(
     selection: ImageSelection,
 ) -> Result<DiskFormat, FileImageError> {
     match selection {
-        ImageSelection::Detect => detect(path, store),
+        ImageSelection::Detect | ImageSelection::DetectWithRawFallback => detect(path, store),
         ImageSelection::Explicit(format) => Ok(format),
     }
 }
@@ -211,12 +231,8 @@ pub fn open_as(
     access: DiskAccess,
     selection: ImageSelection,
 ) -> Result<FileImage, FileImageError> {
-    let file = OpenOptions::new()
-        .read(true)
-        .write(access == DiskAccess::ReadWrite)
-        .open(path)
-        .map_err(|source| FileImageError::Open { source })?;
-    from_file_as(path, file, access, selection)
+    let file = open_handle(path, access).map_err(|source| FileImageError::Open { source })?;
+    attach(path, file, access, selection)
 }
 
 /// Open an image on an already acquired file handle.
@@ -224,23 +240,72 @@ pub fn from_file(path: &Path, file: File, access: DiskAccess) -> Result<FileImag
     from_file_as(path, file, access, ImageSelection::Detect)
 }
 
-/// Bind an already opened handle. Match its access mode to `access` and
-/// use an independently opened handle for each writable attachment.
+/// Bind the supplied image with independent locking and the requested access.
+/// Linux and Android prefer reopening the same inode through `/proc/self/fd`.
+/// When the named path is used, it must still identify the supplied file.
 pub fn from_file_as(
     path: &Path,
     file: File,
     access: DiskAccess,
     selection: ImageSelection,
 ) -> Result<FileImage, FileImageError> {
-    let mut store = FileStore::new(file);
+    let supplied = FileStore::new(file);
     #[cfg(any(target_os = "linux", target_os = "android"))]
     if access == DiskAccess::ReadWrite {
-        store
+        supplied
             .validate_positional_write()
             .map_err(|source| FileImageError::WritableHandle { source })?;
     }
-    let format = selected(path, &mut store, selection)?;
+    let file = reopen_handle(path, supplied.file(), access)
+        .map_err(|source| FileImageError::Reopen { source })?;
+    drop(supplied);
+    attach(path, file, access, selection)
+}
+
+fn open_handle(path: &Path, access: DiskAccess) -> io::Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .write(access == DiskAccess::ReadWrite)
+        .open(path)
+}
+
+fn reopen_handle(path: &Path, supplied: &File, access: DiskAccess) -> io::Result<File> {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let file = {
+        // A duplicate descriptor would retain the same open-file-description
+        // lock. Opening the descriptor path creates a separate description.
+        use std::os::fd::AsRawFd;
+
+        let descriptor_path = std::format!("/proc/self/fd/{}", supplied.as_raw_fd());
+        open_handle(Path::new(&descriptor_path), access).or_else(|_| open_handle(path, access))?
+    };
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    let file = open_handle(path, access)?;
+
+    if !same_file(supplied, &file)? {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "the reopened file is a different disk image",
+        ));
+    }
+    Ok(file)
+}
+
+fn attach(
+    path: &Path,
+    file: File,
+    access: DiskAccess,
+    selection: ImageSelection,
+) -> Result<FileImage, FileImageError> {
+    let mut store = FileStore::new(file);
     lock(store.file(), access)?;
+    let format = selected(path, &mut store, selection)?;
+    if access == DiskAccess::ReadWrite
+        && format == DiskFormat::Raw
+        && selection == ImageSelection::Detect
+    {
+        return Err(FileImageError::RawFormatRequired);
+    }
     match format {
         DiskFormat::Raw => Ok(FileImage::Raw(store.into_file())),
         DiskFormat::Qcow2 => {
@@ -249,8 +314,12 @@ pub fn from_file_as(
                     Attachment::own_read_only(QcowReader(graph::resolve(path, store)?))
                 }
                 DiskAccess::ReadWrite => Attachment::own_writable(QcowWriter(
-                    WritableImage::open_with_compression(store, OwnedCompression::new())
-                        .map_err(|source| FileImageError::Writer { source })?,
+                    WritableImage::open_file_with_compression(
+                        store,
+                        OwnedCompression::new(),
+                        parent_directory(path),
+                    )
+                    .map_err(|source| FileImageError::Writer { source })?,
                 )),
             };
             Ok(FileImage::Qcow2(disk))
@@ -271,7 +340,7 @@ pub fn open_snapshot_reader(
     size: ViewSize,
 ) -> Result<QcowSnapshot, FileImageError> {
     let file = File::open(path).map_err(|source| FileImageError::Open { source })?;
-    snapshot_from_file(path, file, key, size)
+    attach_snapshot(path, file, key, size)
 }
 
 /// Resolve a snapshot on a handle already opened by the caller.
@@ -281,11 +350,22 @@ pub fn snapshot_from_file(
     key: SnapshotKey<'_>,
     size: ViewSize,
 ) -> Result<QcowSnapshot, FileImageError> {
+    let file = reopen_handle(path, &file, DiskAccess::ReadOnly)
+        .map_err(|source| FileImageError::Reopen { source })?;
+    attach_snapshot(path, file, key, size)
+}
+
+fn attach_snapshot(
+    path: &Path,
+    file: File,
+    key: SnapshotKey<'_>,
+    size: ViewSize,
+) -> Result<QcowSnapshot, FileImageError> {
     let mut store = FileStore::new(file);
+    lock(store.file(), DiskAccess::ReadOnly)?;
     if detect(path, &mut store)? != DiskFormat::Qcow2 {
         return Err(FileImageError::SnapshotRequiresQcow);
     }
-    lock(store.file(), DiskAccess::ReadOnly)?;
     let snapshot = graph::resolve(path, store)?
         .into_snapshot(key, size)
         .map_err(|source| FileImageError::Snapshot { source })?;
@@ -329,6 +409,9 @@ pub fn create(path: &Path, options: CreateOptions) -> Result<(), FileImageError>
 }
 
 /// Stage creation before publishing so failure cannot truncate an existing image.
+/// Replacement holds the existing image's lock and rechecks the name before
+/// rename. Coordinate external renames of the destination during replacement.
+/// On Unix, success includes syncing the parent directory after publication.
 pub fn create_with(
     path: &Path,
     options: CreateOptions,
@@ -346,21 +429,19 @@ pub fn create_with_preallocation(
 ) -> Result<(), FileImageError> {
     let previous = match policy {
         crate::ExistingFilePolicy::CreateNew => None,
-        crate::ExistingFilePolicy::Truncate => {
-            match OpenOptions::new().read(true).write(true).open(path) {
-                Ok(file) => {
-                    lock(&file, DiskAccess::ReadWrite)?;
-                    Some(file)
-                }
-                Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-                Err(source) => return Err(FileImageError::Open { source }),
+        crate::ExistingFilePolicy::Truncate => match open_handle(path, DiskAccess::ReadWrite) {
+            Ok(file) => {
+                lock(&file, DiskAccess::ReadWrite)?;
+                ensure_destination(path, &file)?;
+                Some(file)
             }
-        }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(source) => return Err(FileImageError::Open { source }),
+        },
     };
-    let folder = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
+    let folder = parent_directory(path);
+    let directory =
+        PublicationDirectory::open(folder).map_err(|source| FileImageError::Stage { source })?;
     let temporary = tempfile::NamedTempFile::new_in(folder)
         .map_err(|source| FileImageError::Stage { source })?;
     let file = temporary
@@ -370,14 +451,34 @@ pub fn create_with_preallocation(
     write::create_preallocated(FileStore::new(file), options, preallocation)
         .map_err(|source| FileImageError::Create { source })?;
 
+    lock(temporary.as_file(), DiskAccess::ReadWrite)?;
+    if !directory
+        .matches(folder)
+        .map_err(|source| FileImageError::Publish { source })?
+    {
+        return Err(FileImageError::DestinationChanged);
+    }
     let result = match &previous {
         None => temporary.persist_noclobber(path),
-        Some(_) => temporary.persist(path),
+        Some(file) => {
+            ensure_destination(path, file)?;
+            temporary.persist(path)
+        }
     };
-    result.map_err(|error| FileImageError::Publish {
+    let published = result.map_err(|error| FileImageError::Publish {
         source: error.error,
     })?;
-    drop(previous);
+    directory
+        .sync()
+        .map_err(|source| FileImageError::SyncDirectory { source })?;
+    drop((published, previous));
+    Ok(())
+}
+
+fn ensure_destination(path: &Path, file: &File) -> Result<(), FileImageError> {
+    if !replacement_matches(path, file).map_err(|source| FileImageError::Publish { source })? {
+        return Err(FileImageError::DestinationChanged);
+    }
     Ok(())
 }
 
@@ -460,7 +561,7 @@ fn lock(file: &File, access: DiskAccess) -> Result<(), FileImageError> {
 /// and unshared permissions. A Rusty Box writer excludes all QEMU users
 /// conservatively. A reader requests consistent read permission and
 /// refuses an existing user that denies sharing it.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn lock_file(file: &File, access: DiskAccess) -> io::Result<()> {
     use nix::fcntl::{FcntlArg, fcntl};
     use nix::libc::{F_RDLCK, F_UNLCK, F_WRLCK, SEEK_SET, flock};
@@ -502,7 +603,7 @@ fn lock_file(file: &File, access: DiskAccess) -> io::Result<()> {
     Ok(())
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
 fn lock_file(file: &File, access: DiskAccess) -> io::Result<()> {
     let result = match access {
         DiskAccess::ReadOnly => file.try_lock_shared(),

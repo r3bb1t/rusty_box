@@ -251,7 +251,8 @@ impl CheckpointPrefix {
         self.page_bits
     }
 
-    /// Check RAM record framing through the first complete device header.
+    /// Validate RAM framing, block names and page ranges through the first
+    /// complete device header.
     /// A returned inspection identifies an unsupported body at the cursor.
     /// RAM is discarded after parsing and no machine is constructed.
     pub fn inspect<R: SnapRead>(
@@ -260,18 +261,20 @@ impl CheckpointPrefix {
         scratch: &mut [u8],
     ) -> Result<CheckpointInspection, SnapError<CheckpointFault, R::Error>> {
         let mut cursor = RamCursor::new(RamPageSize::Kib4);
+        let primary_name = self.profile.primary_ram_name();
         let mut primary_ram = None;
         loop {
-            match cursor
-                .next(source, scratch)
-                .map_err(|error| error.map_fault(CheckpointFault::Ram))?
-            {
-                RamRecord::Block(block)
-                    if block.name().as_bytes() == self.profile.primary_ram_name() =>
-                {
-                    if primary_ram.replace(block).is_some() {
-                        return Err(SnapError::Rejected(CheckpointFault::DuplicatePrimaryRam));
+            let record = cursor.next(source, scratch).map_err(|error| {
+                error.map_fault(|fault| match fault {
+                    RamFault::DuplicateBlock { name } if name.as_bytes() == primary_name => {
+                        CheckpointFault::DuplicatePrimaryRam
                     }
+                    _ => CheckpointFault::Ram(fault),
+                })
+            })?;
+            match record {
+                RamRecord::Block(block) if block.name().as_bytes() == primary_name => {
+                    primary_ram = Some(block);
                 }
                 RamRecord::Block(_) => {}
                 RamRecord::Page(_) => {

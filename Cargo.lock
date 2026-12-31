@@ -4128,6 +4128,7 @@ dependencies = [
  "pbkdf2",
  "rusty_box_core",
  "ruzstd",
+ "same-file",
  "sha2",
  "subtle",
  "tempfile",

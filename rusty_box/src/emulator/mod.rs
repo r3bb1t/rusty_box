@@ -459,34 +459,39 @@ impl Default for SlowdownTimerState {
 /// Each `Emulator` instance is `Send` and can be moved to a different thread.
 /// Multiple instances can run concurrently without any shared state.
 ///
-/// # Example
+/// # Construction
 ///
-/// A machine is assembled by [`MachineBuilder`] and arrives at its reset
-/// vector; the only way to get one is to build one.
+/// [`MachineBuilder`] assembles the machine and leaves it at its reset vector.
+#[cfg_attr(
+    feature = "alloc",
+    doc = r#"
+# Example
+
+With the `alloc` feature, the builder allocates the machine's storage.
+
+```no_run
+use rusty_box::emulator::{EmulatorConfig, InstructionCount, MachineBuilder, RunBudget};
+
+# fn main() -> rusty_box::Result<()> {
+# let bios_data: &[u8] = &[];
+let mut machine = MachineBuilder::new(EmulatorConfig::default())
+    .bios(bios_data)
+    .build()?;
+let outcome = machine.step(RunBudget::Instructions(InstructionCount::new(100_000)))?;
+println!("{:?}, stopped: {:?}", outcome.progress, outcome.stop);
+# Ok(())
+# }
+```
+"#
+)]
+/// The emulator keeps its memory backing private.
 ///
-/// ```no_run
-/// use rusty_box::emulator::{EmulatorConfig, MachineBuilder, RunBudget};
+/// ```compile_fail,E0616
+/// use rusty_box::Emulator;
 ///
-/// # fn main() -> rusty_box::Result<()> {
-/// # let bios_data: &[u8] = &[];
-/// let mut machine = MachineBuilder::new(EmulatorConfig::default())
-///     .bios(bios_data)
-///     .build()?;
-/// let outcome = machine.step(RunBudget::Instructions(
-///     rusty_box_core::InstructionCount::new(100_000),
-/// ))?;
-/// println!("{:?}, stopped: {:?}", outcome.progress, outcome.stop);
-/// # Ok(())
-/// # }
-/// ```
-///
-/// The memory backing is intentionally not publicly replaceable:
-///
-/// ```compile_fail
-/// use rusty_box::emulator::{EmulatorConfig, MachineBuilder, RunBudget};
-///
-/// let mut machine = MachineBuilder::new(EmulatorConfig::default()).build().unwrap();
-/// let _ = &mut machine.memory;
+/// fn replace_backing(machine: &mut Emulator) {
+///     let _ = &mut machine.memory;
+/// }
 /// ```
 pub struct Emulator<T: Instrumentation = (), E = SoftwareEngine> {
     /// Every CPU this machine has, boot processor at index 0 — Bochs

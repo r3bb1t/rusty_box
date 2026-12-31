@@ -4,6 +4,8 @@
 //! is never taken for a pause, and a resume never lowers a stop.
 
 use std::collections::VecDeque;
+#[cfg(feature = "gui-egui")]
+use std::path::Path;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -221,6 +223,15 @@ struct ControlState {
     /// What the variables panes ask of each read: the picked frame, the
     /// watches, the expansions.
     inspect: InspectRequest,
+    #[cfg(feature = "gui-egui")]
+    disk_capacity: Option<AttachedDiskCapacity>,
+}
+
+#[cfg(feature = "gui-egui")]
+struct AttachedDiskCapacity {
+    path: PathBuf,
+    source: crate::config::DiskSource,
+    capacity: rusty_box_bximage::disk::ByteCount,
 }
 
 /// One VM's run control, shared by the shell and the VM's run thread.
@@ -271,6 +282,8 @@ impl RunControl {
                 applied: Vec::new(),
                 symbols: None,
                 inspect: InspectRequest::default(),
+                #[cfg(feature = "gui-egui")]
+                disk_capacity: None,
             }),
             changed: Condvar::new(),
             discovery: Mutex::new(WindowsDiscovery::default()),
@@ -345,7 +358,32 @@ impl RunControl {
         state.ending = false;
         state.serve_requested = false;
         state.wanted = Wanted::Run;
+        state.disk_capacity = None;
         self.stop_flag.store(false, Ordering::Relaxed);
+    }
+
+    #[cfg(feature = "gui-egui")]
+    pub(crate) fn record_disk_capacity(&self, path: &Path, source: &crate::config::DiskSource) {
+        if let Ok(capacity) = crate::config::disk_capacity(path, source) {
+            self.lock().disk_capacity = Some(AttachedDiskCapacity {
+                path: path.to_owned(),
+                source: source.clone(),
+                capacity,
+            });
+        }
+    }
+
+    #[cfg(feature = "gui-egui")]
+    pub(crate) fn disk_capacity(
+        &self,
+        path: &Path,
+        source: &crate::config::DiskSource,
+    ) -> Option<rusty_box_bximage::disk::ByteCount> {
+        self.lock()
+            .disk_capacity
+            .as_ref()
+            .filter(|disk| disk.path == path && &disk.source == source)
+            .map(|disk| disk.capacity)
     }
 
     #[cfg(feature = "gui-egui")]

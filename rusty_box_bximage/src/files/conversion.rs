@@ -2,6 +2,7 @@ use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
 
+use super::publication::{PublicationDirectory, parent_directory};
 use super::{DiskFormat, FileImage, FileImageError, ImageSelection, open_as, open_snapshot};
 use crate::conversion::{
     CopyReport, QcowConversionError, RawConversionError, flatten_qcow2, flatten_raw,
@@ -44,11 +45,16 @@ pub enum FileConvertError {
     Qcow2(#[from] QcowConversionError<FileConversionSourceFault, io::Error>),
     #[error("could not publish converted disk at {path:?}")]
     Publish { path: PathBuf, source: io::Error },
+    #[error("the destination directory changed while conversion was being staged at {path:?}")]
+    DestinationChanged { path: PathBuf },
+    #[error("the converted disk was published at {path:?} but its directory could not be synced")]
+    SyncDirectory { path: PathBuf, source: io::Error },
 }
 
 /// Copy the active guest view from a read-only source into a new raw or
 /// standalone QCOW2 image. Existing destinations are refused. Publish the
 /// staged file only after all guest bytes and metadata have been synced.
+/// On Unix, success includes syncing the parent directory after publication.
 pub fn convert_file(
     path: &Path,
     selection: ImageSelection,
@@ -116,17 +122,27 @@ fn publish_conversion(
     format: DiskFormat,
     scratch: &mut [u8],
 ) -> Result<CopyReport, FileConvertError> {
-    let directory = destination
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let temporary = tempfile::NamedTempFile::new_in(directory)
+    let folder = parent_directory(destination);
+    let directory =
+        PublicationDirectory::open(folder).map_err(|source| FileConvertError::Stage { source })?;
+    let temporary = tempfile::NamedTempFile::new_in(folder)
         .map_err(|source| FileConvertError::Stage { source })?;
     let file = temporary
         .as_file()
         .try_clone()
         .map_err(|source| FileConvertError::Stage { source })?;
     let report = convert_to_file(&mut source, file, format, scratch)?;
+    if !directory
+        .matches(folder)
+        .map_err(|source| FileConvertError::InspectDestination {
+            path: destination.to_path_buf(),
+            source,
+        })?
+    {
+        return Err(FileConvertError::DestinationChanged {
+            path: destination.to_path_buf(),
+        });
+    }
     temporary.persist_noclobber(destination).map_err(|error| {
         if error.error.kind() == io::ErrorKind::AlreadyExists {
             FileConvertError::DestinationExists {
@@ -139,6 +155,12 @@ fn publish_conversion(
             }
         }
     })?;
+    directory
+        .sync()
+        .map_err(|source| FileConvertError::SyncDirectory {
+            path: destination.to_path_buf(),
+            source,
+        })?;
     Ok(report)
 }
 

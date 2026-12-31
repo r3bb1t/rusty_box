@@ -543,6 +543,47 @@ fn resize_trims_active_mappings_and_leaves_snapshot_geometry_intact() {
 }
 
 #[test]
+fn hosted_writer_verifies_a_large_image_with_shared_snapshot_clusters() {
+    use rusty_box_bximage::disk::DiskAccess;
+    use rusty_box_bximage::files::{self, FileImage};
+
+    let image = TempImage::new();
+    // 512-byte clusters put this image beyond the hosted in-memory index.
+    image.qemu(
+        "QEMU_IMG",
+        "qemu-img",
+        &[
+            "create",
+            "-f",
+            "qcow2",
+            "-o",
+            "cluster_size=512,preallocation=full,size=24M",
+        ],
+    );
+    image.qemu("QEMU_IMG", "qemu-img", &["snapshot", "-c", "original"]);
+    let FileImage::Qcow2(mut disk) = files::open(&image.0, DiskAccess::ReadWrite).unwrap() else {
+        panic!("expected QCOW2");
+    };
+    let sector = GuestOffset::from_bytes(20 * 1024 * 1024);
+    disk.write(sector, &[0x96; 512]).unwrap();
+    disk.flush().unwrap();
+    drop(disk);
+
+    image.check();
+    image.qemu(
+        "QEMU_IO",
+        "qemu-io",
+        &["-f", "qcow2", "-c", "read -P 150 20M 512"],
+    );
+    image.qemu("QEMU_IMG", "qemu-img", &["snapshot", "-a", "original"]);
+    image.qemu(
+        "QEMU_IO",
+        "qemu-io",
+        &["-f", "qcow2", "-c", "read -P 0 20M 512"],
+    );
+}
+
+#[test]
 #[cfg(target_os = "linux")]
 fn hosted_writer_excludes_qemu_until_released() {
     use rusty_box_bximage::disk::DiskAccess;

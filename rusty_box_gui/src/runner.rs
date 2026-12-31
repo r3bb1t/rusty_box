@@ -382,7 +382,7 @@ where
                 None => match files::open_as(
                     &disk.path,
                     ImageAccess::ReadWrite,
-                    disk.source.selection(),
+                    disk.attachment_selection(),
                 )
                 .map_err(image_error)?
                 {
@@ -1374,6 +1374,9 @@ fn run_one_vm(start: crate::app::StartRun, provisioned: &Mutex<HashSet<PathBuf>>
             // An Arm board's disk has no volatile mode, so its run hands no
             // disk on to the next.
             MachineConfig::ArmVirt(virt) => {
+                if let Some(disk) = &virt.disk {
+                    control.record_disk_capacity(&disk.path, &disk.source);
+                }
                 crate::virt_runner::run_in_shell(virt, &display, &control).map(|summary| RunEnd {
                     summary,
                     volatile_disk: None,
@@ -1456,6 +1459,9 @@ fn run_pc_in_shell(
     }
     let bridge = BridgeGui::new(Arc::clone(display));
     let prepared = prepare_run(config.clone(), create_startup_disks, epoch)?;
+    if let Some(disk) = &config.disk {
+        control.record_disk_capacity(&disk.path, &disk.source);
+    }
     // The disk is provisioned once `prepare_run` returns, and the run after
     // it can still fail, so an overwrite path is recorded here and not after
     // the run: a later power-on must not erase the file a second time.

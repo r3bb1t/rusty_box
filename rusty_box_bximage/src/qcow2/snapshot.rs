@@ -57,7 +57,7 @@ pub enum ViewSize {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct SnapshotIndex(u32);
+pub struct SnapshotIndex(pub(super) u32);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct UnixSeconds(u32);

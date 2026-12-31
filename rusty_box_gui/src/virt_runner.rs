@@ -298,8 +298,12 @@ fn open_disk(disk: &VirtDisk) -> Result<Disk, RunError> {
         DiskAccess::ReadWrite => ImageAccess::ReadWrite,
         DiskAccess::ReadOnly => ImageAccess::ReadOnly,
     };
-    let opened =
-        files::open_as(&disk.path, access, disk.source.selection()).map_err(image_error)?;
+    let opened = files::open_as(
+        &disk.path,
+        access,
+        disk.source.attachment_selection(&disk.path),
+    )
+    .map_err(image_error)?;
     let opened = match opened {
         FileImage::Raw(file) => Disk::file(file).map_err(|source| RunError::MediaAttach {
             kind: MediaKind::Disk,

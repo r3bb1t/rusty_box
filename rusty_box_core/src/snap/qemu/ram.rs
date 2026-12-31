@@ -1,16 +1,20 @@
 //! RAM section records for ordinary single-channel QEMU savevm streams.
-//! Callers associate block names with their own memory map and validate
-//! block lengths and page offsets before installing state.
+//! The cursor checks page ranges against the declared inventory. A caller
+//! installing state must also match those blocks to its own memory map.
 
 use core::fmt;
 
-use crate::snap::{ByteCount, SnapError, SnapRead, StreamResult};
+use crate::snap::{ByteCount, ItemCount, SnapError, SnapRead, StreamResult};
 
 const ZERO: u64 = 0x02;
 const MEM_SIZE: u64 = 0x04;
 const PAGE: u64 = 0x08;
 const EOS: u64 = 0x10;
 const CONTINUE: u64 = 0x20;
+
+/// Bound the storage used for RAM block names and lengths independently of
+/// the stream. The supported PC and Arm fixture profiles fit this inventory.
+const MAX_RAM_BLOCKS: usize = 32;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RamPageSize {
@@ -142,8 +146,22 @@ pub enum RamFault {
         found: ByteCount,
         inventory_remaining: ByteCount,
     },
+    MissingInventory,
     RepeatedInventory,
+    DuplicateBlock {
+        name: RamBlockName,
+    },
+    InventoryFull {
+        limit: ItemCount,
+    },
+    UnknownBlock {
+        name: RamBlockName,
+    },
     MissingInitialBlock,
+    PageOutsideBlock {
+        block: RamBlock,
+        offset: RamPageOffset,
+    },
     ScratchTooShort {
         required: RamPageSize,
         supplied: ByteCount,
@@ -166,14 +184,16 @@ impl fmt::Display for RamFault {
 impl core::error::Error for RamFault {}
 
 /// Carries the current block between START, PART and END sections.
-/// Full and zero pages use the caller's scratch buffer.
+/// The inventory holds up to 32 blocks. Full and zero pages use the caller's
+/// scratch buffer.
 pub struct RamCursor {
     page_size: RamPageSize,
-    active: Option<RamBlockName>,
-    inventory: RamInventory,
+    active: Option<RamBlock>,
+    inventory: InventoryState,
+    blocks: [Option<RamBlock>; MAX_RAM_BLOCKS],
 }
 
-enum RamInventory {
+enum InventoryState {
     Pending,
     Reading(ByteCount),
     Finished,
@@ -184,8 +204,30 @@ impl RamCursor {
         Self {
             page_size,
             active: None,
-            inventory: RamInventory::Pending,
+            inventory: InventoryState::Pending,
+            blocks: [None; MAX_RAM_BLOCKS],
         }
+    }
+
+    fn block(&self, name: &RamBlockName) -> Option<RamBlock> {
+        self.blocks
+            .iter()
+            .flatten()
+            .find(|block| block.name() == name)
+            .copied()
+    }
+
+    fn register(&mut self, block: RamBlock) -> Result<(), RamFault> {
+        if self.block(block.name()).is_some() {
+            return Err(RamFault::DuplicateBlock { name: block.name });
+        }
+        let entry = self.blocks.iter_mut().find(|entry| entry.is_none()).ok_or(
+            RamFault::InventoryFull {
+                limit: ItemCount::new(MAX_RAM_BLOCKS),
+            },
+        )?;
+        *entry = Some(block);
+        Ok(())
     }
 
     pub fn next<'a, R: SnapRead>(
@@ -203,7 +245,7 @@ impl RamCursor {
             }))?;
 
         loop {
-            if let RamInventory::Reading(remaining) = self.inventory {
+            if let InventoryState::Reading(remaining) = self.inventory {
                 let name = RamBlockName::read(source)?;
                 let length = be64(source)?;
                 if length == 0 || length & (page_size - 1) != 0 || length > remaining.bytes() {
@@ -212,38 +254,58 @@ impl RamCursor {
                         inventory_remaining: remaining,
                     }));
                 }
-                self.inventory = if length == remaining.bytes() {
-                    RamInventory::Finished
-                } else {
-                    RamInventory::Reading(ByteCount::new(remaining.bytes() - length))
-                };
-                return Ok(RamRecord::Block(RamBlock {
+                let block = RamBlock {
                     name,
                     length: ByteCount::new(length),
-                }));
+                };
+                self.register(block).map_err(SnapError::Rejected)?;
+                self.inventory = if length == remaining.bytes() {
+                    InventoryState::Finished
+                } else {
+                    InventoryState::Reading(ByteCount::new(remaining.bytes() - length))
+                };
+                return Ok(RamRecord::Block(block));
             }
 
             let word = be64(source)?;
+            // The wire puts flags in the low bits of an aligned page address.
+            // The exact flag combinations below reject unrecognized low bits.
             let flags = word & (page_size - 1);
             let offset = RamPageOffset(word & !(page_size - 1));
             match flags & !CONTINUE {
                 MEM_SIZE if flags == MEM_SIZE => {
-                    if !matches!(self.inventory, RamInventory::Pending) {
+                    if !matches!(self.inventory, InventoryState::Pending) {
                         return Err(SnapError::Rejected(RamFault::RepeatedInventory));
                     }
                     self.inventory = if offset.0 == 0 {
-                        RamInventory::Finished
+                        InventoryState::Finished
                     } else {
-                        RamInventory::Reading(ByteCount::new(offset.0))
+                        InventoryState::Reading(ByteCount::new(offset.0))
                     };
                 }
+                ZERO | PAGE | EOS if matches!(self.inventory, InventoryState::Pending) => {
+                    return Err(SnapError::Rejected(RamFault::MissingInventory));
+                }
                 ZERO | PAGE => {
-                    let name = if flags & CONTINUE == 0 {
-                        RamBlockName::read(source)?
+                    let block = if flags & CONTINUE == 0 {
+                        let name = RamBlockName::read(source)?;
+                        self.block(&name)
+                            .ok_or(SnapError::Rejected(RamFault::UnknownBlock { name }))?
                     } else {
                         self.active
                             .ok_or(SnapError::Rejected(RamFault::MissingInitialBlock))?
                     };
+
+                    if offset
+                        .bytes()
+                        .checked_add(page_size)
+                        .is_none_or(|end| end > block.length().bytes())
+                    {
+                        return Err(SnapError::Rejected(RamFault::PageOutsideBlock {
+                            block,
+                            offset,
+                        }));
+                    }
 
                     if flags & ZERO != 0 {
                         let found = source.read_u8()?;
@@ -257,9 +319,9 @@ impl RamCursor {
                         source.read_bytes(page)?;
                     }
 
-                    self.active = Some(name);
+                    self.active = Some(block);
                     return Ok(RamRecord::Page(RamPage {
-                        name,
+                        name: block.name,
                         offset,
                         data: page,
                     }));

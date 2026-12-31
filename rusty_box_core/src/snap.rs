@@ -179,16 +179,20 @@ impl<E: fmt::Display> fmt::Display for StreamError<E> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Truncated {
+                at,
                 requested,
                 available,
-                ..
             } => {
                 write!(
                     f,
                     "snapshot ended mid-record: needed {} bytes, found {}",
                     requested.bytes(),
                     available.bytes()
-                )
+                )?;
+                if let Some(at) = at {
+                    write!(f, " (read started at byte {})", at.bytes())?;
+                }
+                Ok(())
             }
             Self::TrailingBytes { section, remaining } => {
                 write!(
@@ -628,6 +632,27 @@ fn check_wire_bound(found: u64, limit: u64) -> Result<u64, LengthFault> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn truncation_display_includes_the_read_offset_when_known() {
+        extern crate std;
+
+        let error = StreamError::<Infallible>::Truncated {
+            at: Some(StreamOffset::new(12)),
+            requested: ByteCount::new(4),
+            available: ByteCount::new(1),
+        };
+        assert_eq!(
+            std::format!("{error}"),
+            "snapshot ended mid-record: needed 4 bytes, found 1 (read started at byte 12)"
+        );
+        let mut bytes = &[0][..];
+        let error = bytes.read_u32().unwrap_err();
+        assert_eq!(
+            std::format!("{error}"),
+            "snapshot ended mid-record: needed 4 bytes, found 1"
+        );
+    }
 
     struct Buffer {
         bytes: [u8; 64],

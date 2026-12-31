@@ -814,7 +814,9 @@ type, so a machine that observes nothing pays nothing.
 
 ```rust
 use rusty_box_aarch64::instrumentation::{ExceptionTaken, MemoryAccess};
-use rusty_box_aarch64::{Instrumentation, MachineBuilder, MemoryLoan, RamSize, VirtConfig};
+use rusty_box_aarch64::{
+    InstructionCount, Instrumentation, MachineBuilder, MemoryLoan, RamSize, RunBudget, VirtConfig,
+};
 
 #[derive(Default)]
 struct Counter {
@@ -847,8 +849,9 @@ fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             ram: &mut ram,
             vars: &mut [],
         })?;
-    let outcome = machine.step(rusty_box_aarch64::RunBudget::Instructions(rusty_box_aarch64::InstructionCount::new(8)));
-    assert_eq!(outcome.progress.instructions(), Some(8));
+    let budget = InstructionCount::new(8);
+    let outcome = machine.step(RunBudget::Instructions(budget));
+    assert_eq!(outcome.progress.instructions(), Some(budget));
     println!("{} instructions", machine.instrumentation().executed);
     Ok(())
 }
