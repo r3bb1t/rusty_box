@@ -246,6 +246,8 @@ fn preallocated_images_map_zero_payloads_and_pass_qemu_check() {
     for (name, mode, options) in [
         ("v2-metadata.qcow2", Preallocation::Metadata, v2),
         ("v3-metadata.qcow2", Preallocation::Metadata, v3),
+        #[cfg(target_os = "linux")]
+        ("fallocate.qcow2", Preallocation::Fallocate, v3),
         ("full.qcow2", Preallocation::Full, ext),
     ] {
         let path = folder.path().join(name);
@@ -255,9 +257,16 @@ fn preallocated_images_map_zero_payloads_and_pass_qemu_check() {
         assert_eq!(length, measured.file_length().bytes());
         assert!(length > capacity.bytes());
         match mode {
-            Preallocation::Metadata => assert!(measured.initialized().bytes() < capacity.bytes()),
+            Preallocation::Metadata | Preallocation::Fallocate => {
+                assert!(measured.initialized().bytes() < capacity.bytes());
+            }
             Preallocation::Full => assert_eq!(measured.initialized().bytes(), length),
             Preallocation::Sparse => panic!("test requires preallocation"),
+        }
+        #[cfg(target_os = "linux")]
+        if mode == Preallocation::Fallocate {
+            use std::os::unix::fs::MetadataExt;
+            assert!(fs::metadata(&path).unwrap().blocks() * 512 >= length);
         }
         qemu_img(|command| {
             command.args(["check", "-f", "qcow2"]).arg(&path);

@@ -505,6 +505,40 @@ fn commits_only_to_the_leased_direct_parent() {
 }
 
 #[test]
+fn commit_extends_a_short_parent() {
+    use rusty_box_bximage::files;
+
+    let qemu = Qemu::new();
+    let base = qemu.0.join("short.raw");
+    let top = qemu.0.join("overlay.qcow2");
+    fs::write(&base, [49; 512]).unwrap();
+    qemu.image(&[
+        "create",
+        "-f",
+        "qcow2",
+        "-F",
+        "raw",
+        "-b",
+        "short.raw",
+        "overlay.qcow2",
+        "1M",
+    ]);
+    qemu.io(&[
+        "-f",
+        "qcow2",
+        "-c",
+        "write -P 90 524288 512",
+        "overlay.qcow2",
+    ]);
+    qemu.image(&["convert", "-O", "raw", "overlay.qcow2", "expected.raw"]);
+    files::commit_qcow2(&top, &base, &mut [0; 4096]).unwrap();
+    assert_eq!(fs::metadata(&base).unwrap().len(), 1024 * 1024);
+    qemu.image(&["compare", "short.raw", "expected.raw"]);
+    qemu.image(&["compare", "overlay.qcow2", "expected.raw"]);
+    qemu.image(&["check", "overlay.qcow2"]);
+}
+
+#[test]
 fn growing_backed_disk_masks_bytes_beyond_its_old_end() {
     use rusty_box_bximage::disk::GuestCapacity;
     use rusty_box_bximage::files;

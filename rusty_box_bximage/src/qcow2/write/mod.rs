@@ -161,6 +161,8 @@ pub enum WriteError<E> {
     DataFileFlush(#[source] E),
     #[error("could not write committed backing data at {offset:?}")]
     BackingWrite { offset: GuestOffset, source: E },
+    #[error("could not grow the commit target to {capacity:?}")]
+    BackingGrow { capacity: GuestCapacity, source: E },
     #[error("could not sync committed backing data")]
     BackingFlush(#[source] E),
     #[error("could not verify the disk paths before clearing the committed overlay")]
@@ -169,6 +171,11 @@ pub enum WriteError<E> {
     StoreLength(#[source] E),
     #[error("could not resize QCOW2 store to {length:?}")]
     StoreResize { length: FileLength, source: E },
+    #[error("could not reserve physical QCOW2 storage to {length:?}")]
+    StoreReserve {
+        length: FileLength,
+        source: crate::storage::ReserveError<E>,
+    },
     #[error("QCOW2 store read failed at {offset:?}")]
     StoreRead { offset: FileOffset, source: E },
     #[error("QCOW2 store write failed at {offset:?}")]

@@ -6,6 +6,12 @@ use crate::storage::WriteStore;
 /// A graph whose direct parent is leased for exclusive writes.
 pub trait CommitAuxiliary<E>: WritableAuxiliary<E> {
     fn writable_backing_capacity(&self) -> Option<GuestCapacity>;
+    fn grow_backing(&mut self, overlay: GuestCapacity) -> Result<(), WriteError<E>> {
+        let backing = self
+            .writable_backing_capacity()
+            .ok_or(CommitFault::BackingUnavailable)?;
+        Err(CommitFault::ShortBacking { backing, overlay }.into())
+    }
     fn write_backing(&mut self, at: GuestOffset, bytes: &[u8]) -> Result<(), WriteError<E>>;
     fn flush_backing(&mut self) -> Result<(), WriteError<E>>;
 }
@@ -53,11 +59,11 @@ impl<S: WriteStore, C: CompressionDecoder, A: CommitAuxiliary<S::Error>> Writabl
             .writable_backing_capacity()
             .filter(|_| header.backing_name().is_some())
             .ok_or(CommitFault::BackingUnavailable)?;
-        if backing < overlay {
-            return Err(CommitFault::ShortBacking { backing, overlay }.into());
-        }
         if scratch.is_empty() && overlay.bytes() != 0 {
             return Err(CommitFault::WorkspaceEmpty.into());
+        }
+        if backing < overlay {
+            self.image.auxiliary.grow_backing(overlay)?;
         }
 
         let mut cursor = 0;

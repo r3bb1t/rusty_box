@@ -46,6 +46,22 @@ pub trait WriteStore: ReadStore {
     /// Change the logical length. Newly added bytes must read as zeros.
     fn resize(&mut self, length: FileLength) -> Result<(), Self::Error>;
     fn flush(&mut self) -> Result<(), Self::Error>;
+
+    /// Reserve physical storage through `length`, keeping existing bytes.
+    /// Newly added bytes must read as zeros.
+    fn reserve(&mut self, _length: FileLength) -> Result<(), ReserveError<Self::Error>> {
+        Err(ReserveError::Unsupported)
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ReserveError<E> {
+    #[error("the store cannot reserve physical storage")]
+    Unsupported,
+    #[error("the store cannot represent a reservation of {length:?}")]
+    Length { length: FileLength },
+    #[error("the store could not reserve physical storage")]
+    Store(#[source] E),
 }
 
 impl<S: ReadStore + ?Sized> ReadStore for &mut S {
@@ -71,6 +87,10 @@ impl<S: WriteStore + ?Sized> WriteStore for &mut S {
 
     fn flush(&mut self) -> Result<(), Self::Error> {
         S::flush(self)
+    }
+
+    fn reserve(&mut self, length: FileLength) -> Result<(), ReserveError<Self::Error>> {
+        S::reserve(self, length)
     }
 }
 
@@ -280,6 +300,16 @@ impl WriteStore for FileStore {
 
     fn flush(&mut self) -> Result<(), Self::Error> {
         self.file.sync_all()
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn reserve(&mut self, length: FileLength) -> Result<(), ReserveError<Self::Error>> {
+        self.validate_positional_write()
+            .map_err(ReserveError::Store)?;
+        let bytes = nix::libc::off_t::try_from(length.bytes())
+            .map_err(|_| ReserveError::Length { length })?;
+        nix::fcntl::posix_fallocate(&self.file, 0, bytes)
+            .map_err(|source| ReserveError::Store(source.into()))
     }
 }
 

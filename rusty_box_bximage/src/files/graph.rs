@@ -311,6 +311,28 @@ impl CommitAuxiliary<io::Error> for HostedAux {
         }
     }
 
+    fn grow_backing(&mut self, capacity: GuestCapacity) -> Result<(), WriteError<io::Error>> {
+        match self.backing.as_mut() {
+            Some(Backing::Raw(raw)) if raw.access == DiskAccess::ReadWrite => {
+                let length = FileLength::from_bytes(capacity.bytes());
+                raw.store
+                    .resize(length)
+                    .map_err(|source| WriteError::BackingGrow { capacity, source })?;
+                raw.length = length;
+                raw.capacity = capacity;
+                Ok(())
+            }
+            Some(Backing::WritableQcow(disk)) => {
+                disk.resize(capacity)
+                    .map_err(|source| WriteError::BackingGrow {
+                        capacity,
+                        source: io::Error::other(source),
+                    })
+            }
+            _ => Err(CommitFault::BackingUnavailable.into()),
+        }
+    }
+
     fn write_backing(
         &mut self,
         offset: GuestOffset,

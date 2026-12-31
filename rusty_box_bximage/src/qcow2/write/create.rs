@@ -81,6 +81,8 @@ pub enum Preallocation {
     Sparse,
     /// Map guest clusters to zero-filled sparse storage.
     Metadata,
+    /// Map guest clusters and reserve their physical storage in the backend.
+    Fallocate,
     /// Map guest clusters and explicitly write all payload zeros.
     Full,
 }
@@ -184,13 +186,13 @@ impl InitialGeometry {
 
         let data_clusters = match preallocation {
             Preallocation::Sparse => 0,
-            Preallocation::Metadata | Preallocation::Full => {
+            Preallocation::Metadata | Preallocation::Fallocate | Preallocation::Full => {
                 options.capacity.bytes().div_ceil(cluster_size)
             }
         };
         let l2_tables = match preallocation {
             Preallocation::Sparse => 0,
-            Preallocation::Metadata | Preallocation::Full => l1_entries,
+            Preallocation::Metadata | Preallocation::Fallocate | Preallocation::Full => l1_entries,
         };
 
         let l1_clusters = (l1_entries * 8).div_ceil(cluster_size);
@@ -245,7 +247,9 @@ impl InitialGeometry {
         let metadata_bytes = self.metadata_clusters * self.cluster_size;
         let file_bytes = metadata_bytes + self.data_clusters * self.cluster_size;
         let initialized = match preallocation {
-            Preallocation::Sparse | Preallocation::Metadata => metadata_bytes,
+            Preallocation::Sparse | Preallocation::Metadata | Preallocation::Fallocate => {
+                metadata_bytes
+            }
             Preallocation::Full => file_bytes,
         };
         CreationMeasure {
@@ -396,9 +400,15 @@ pub fn create_preallocated<S: WriteStore>(
     let initial = InitialGeometry::new(options, preallocation)?;
     let measured = initial.measure(preallocation);
     let length = measured.file_length();
-    store
-        .resize(length)
-        .map_err(|source| WriteError::StoreResize { length, source })?;
+    if preallocation == Preallocation::Fallocate {
+        store
+            .reserve(length)
+            .map_err(|source| WriteError::StoreReserve { length, source })?;
+    } else {
+        store
+            .resize(length)
+            .map_err(|source| WriteError::StoreResize { length, source })?;
+    }
     zero_at(&mut store, 0, measured.initialized().bytes())?;
 
     let mut remaining = initial.metadata_clusters + initial.data_clusters;
