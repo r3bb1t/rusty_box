@@ -89,6 +89,16 @@ pub struct I440FxState {
     unused_smm: u8,
 }
 
+pub(super) struct ConventionalPciState {
+    pub(super) config: [u8; 256],
+    pub(super) interrupts: [bool; 4],
+}
+
+pub(super) struct PciIdentity {
+    pub(super) vendor: u16,
+    pub(super) device: u16,
+}
+
 impl I440FxState {
     pub const fn config(&self) -> &[u8; 256] {
         &self.config
@@ -96,6 +106,31 @@ impl I440FxState {
 
     pub(super) fn read<R: SnapRead>(
         source: &mut SectionReader<R>,
+    ) -> PcStateResult<Self, R::Error> {
+        let ConventionalPciState { config, interrupts } = ConventionalPciState::read(
+            source,
+            PciIdentity {
+                vendor: 0x8086,
+                device: 0x1237,
+            },
+        )?;
+        Ok(Self {
+            config,
+            interrupts,
+            unused_smm: source.read_u8()?,
+        })
+    }
+
+    pub fn write_body<W: SnapWrite>(&self, target: &mut W) -> StreamResult<W::Error> {
+        write_conventional_pci(target, &self.config, self.interrupts)?;
+        target.write_u8(self.unused_smm)
+    }
+}
+
+impl ConventionalPciState {
+    pub(super) fn read<R: SnapRead>(
+        source: &mut SectionReader<R>,
+        expected: PciIdentity,
     ) -> PcStateResult<Self, R::Error> {
         let found = MigrationSectionVersion::from_wire(source.read_be_u32()?);
         if found.wire() != 2 {
@@ -107,7 +142,7 @@ impl I440FxState {
         source.read_bytes(&mut config)?;
         let vendor = u16::from_le_bytes([config[0], config[1]]);
         let device = u16::from_le_bytes([config[2], config[3]]);
-        if (vendor, device) != (0x8086, 0x1237) {
+        if vendor != expected.vendor || device != expected.device {
             return Err(SnapError::Rejected(PcStateFault::PciDeviceIdentity {
                 vendor,
                 device,
@@ -126,21 +161,21 @@ impl I440FxState {
                 }
             };
         }
-        Ok(Self {
-            config,
-            interrupts,
-            unused_smm: source.read_u8()?,
-        })
+        Ok(Self { config, interrupts })
     }
+}
 
-    pub fn write_body<W: SnapWrite>(&self, target: &mut W) -> StreamResult<W::Error> {
-        2_u32.write(target)?;
-        target.write_bytes(&self.config)?;
-        for level in self.interrupts {
-            u32::from(level).write(target)?;
-        }
-        target.write_u8(self.unused_smm)
+pub(super) fn write_conventional_pci<W: SnapWrite>(
+    target: &mut W,
+    config: &[u8; 256],
+    interrupts: [bool; 4],
+) -> StreamResult<W::Error> {
+    2_u32.write(target)?;
+    target.write_bytes(config)?;
+    for level in interrupts {
+        u32::from(level).write(target)?;
     }
+    Ok(())
 }
 
 wire_state! {

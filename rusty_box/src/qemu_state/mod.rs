@@ -9,6 +9,7 @@ mod wire;
 mod chipset;
 mod cpu;
 mod dma;
+mod ide;
 mod platform;
 mod registers;
 mod rtc;
@@ -25,6 +26,11 @@ pub use cpu::{
     X86CpuState, X87Environment, X87Register,
 };
 pub use dma::{DmaChannelState, DmaController, DmaState};
+pub use ide::{
+    IdeBusError, IdeBusState, IdeChannel, IdeChs, IdeDmaProgress, IdeDmaState, IdeDriveState,
+    IdeFault, IdeMediaEvents, IdePioState, IdeRecovery, IdeRetryRange, IdeTaskFile, IdeTransferEnd,
+    IdeTrayState, IdeUnit, PiixIdeState,
+};
 pub use platform::{ApicSipi, CpuCommonState, LocalApicBody, LocalApicState, TimerState};
 pub use registers::{RegisterImageFault, SegmentName};
 pub use rtc::{RtcClockInstant, RtcClockProjection, RtcInterpolationFault, RtcState, RtcTimer};
@@ -104,6 +110,7 @@ pub enum PcStateFault {
         timer: RtcTimer,
         found: i64,
     },
+    Ide(IdeFault),
 }
 
 impl fmt::Display for PcStateFault {
@@ -139,6 +146,7 @@ pub struct PcCheckpointSections {
     /// Eight-bit and sixteen-bit ISA controllers, in stream instance order.
     pub dma: [Option<DmaState>; 2],
     pub rtc: Option<RtcState>,
+    pub ide: Option<PiixIdeState>,
 }
 
 impl PcCheckpointSections {
@@ -211,6 +219,10 @@ impl PcCheckpointSections {
             b"mc146818rtc" => {
                 check_section(section, 3, self.rtc.is_some())?;
                 self.rtc = Some(RtcState::read(source)?);
+            }
+            b"0000:00:01.1/ide" => {
+                check_section(section, 3, self.ide.is_some())?;
+                self.ide = Some(PiixIdeState::read(source)?);
             }
             _ => {
                 return Err(SnapError::Rejected(PcStateFault::UnsupportedSection {
