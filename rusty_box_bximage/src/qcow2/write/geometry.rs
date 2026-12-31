@@ -1,10 +1,12 @@
 use super::super::{DataFile, Encryption, FileSpan, Header, Layout, QcowVersion};
 use super::bitmap::BitmapDirectory;
+use super::compressed::PayloadClusters;
 use super::refcount::RefcountGeometry;
 use super::{
     DIRTY, OFFSET_MASK, REFCOUNT_OFFSET_MASK, ReferenceCount, WritableProfileFault, WriteError,
     WriteMappingFault, read_word, write_at, zero_at,
 };
+use crate::disk::GuestCapacity;
 use crate::storage::{FileLength, FileOffset, ReadStore, WriteStore};
 
 #[derive(Clone, Copy)]
@@ -36,6 +38,9 @@ impl WriteLayout {
 
 #[derive(Clone, Copy)]
 pub(super) struct WriteGeometry {
+    pub(super) data_file: DataFile,
+    pub(super) external_length: Option<FileLength>,
+    pub(super) guest_capacity: GuestCapacity,
     pub(super) dirty_bit: DirtyBit,
     pub(super) layout: WriteLayout,
     pub(super) cluster: u64,
@@ -50,6 +55,7 @@ impl WriteGeometry {
         store: &mut S,
         header: Header,
         snapshots: FileSpan,
+        external_length: Option<FileLength>,
         verify: impl FnOnce(Self, &mut S, Header, FileSpan) -> Result<(), WriteError<S::Error>>,
     ) -> Result<Self, WriteError<S::Error>> {
         let features = header.features();
@@ -60,7 +66,8 @@ impl WriteGeometry {
         if incompatible.corrupt() {
             return Err(WritableProfileFault::MarkedCorrupt.into());
         }
-        let geometry = Self::from_header(header)?;
+        let mut geometry = Self::from_header(header)?;
+        geometry.external_length = external_length;
         verify(geometry, store, header, snapshots)?;
         let length = store.length().map_err(WriteError::StoreLength)?;
         if let Some(directory) = BitmapDirectory::load(store, header, length)? {
@@ -70,10 +77,15 @@ impl WriteGeometry {
             }
         }
         let autoclear = features.autoclear().bits();
-        if autoclear & !1 != 0 {
+        let known_autoclear = if geometry.data_file == DataFile::Raw {
+            3
+        } else {
+            1
+        };
+        if autoclear & !known_autoclear != 0 {
             // Known autoclear features requiring more capabilities were rejected
             // above. Clear the remaining unknown bits as part of opening.
-            write_at(store, 88, &(autoclear & 1).to_be_bytes())?;
+            write_at(store, 88, &(autoclear & known_autoclear).to_be_bytes())?;
             store.flush().map_err(WriteError::StoreFlush)?;
         }
         Ok(geometry)
@@ -82,14 +94,8 @@ impl WriteGeometry {
     pub(super) fn from_header<E>(header: Header) -> Result<Self, WriteError<E>> {
         let features = header.features();
         let incompatible = features.incompatible();
-        if header.backing_name().is_some() {
-            return Err(WritableProfileFault::BackedImage.into());
-        }
         if header.encryption() != Encryption::Unencrypted {
             return Err(WritableProfileFault::Encrypted.into());
-        }
-        if header.data_file() != DataFile::Embedded {
-            return Err(WritableProfileFault::ExternalData.into());
         }
         let dirty_bit = match header.version() {
             QcowVersion::V2 => DirtyBit::Unavailable,
@@ -104,6 +110,9 @@ impl WriteGeometry {
         let cluster = header.layout().cluster_size().bytes();
         let refs = header.refcount_table();
         Ok(Self {
+            data_file: header.data_file(),
+            external_length: None,
+            guest_capacity: header.capacity(),
             dirty_bit,
             layout,
             cluster,
@@ -112,6 +121,18 @@ impl WriteGeometry {
             ref_entries: refs.span().length().bytes() / 8,
             ref_geometry: RefcountGeometry::new(cluster, header.refcount_width()),
         })
+    }
+
+    pub(super) fn embedded_payload<E>(
+        self,
+        word: u64,
+        entry: FileOffset,
+    ) -> Result<PayloadClusters, WriteError<E>> {
+        if self.data_file == DataFile::Embedded {
+            Ok(PayloadClusters::decode(word, entry, self.cluster)?)
+        } else {
+            Ok(PayloadClusters::Absent)
+        }
     }
 
     pub(super) fn set_dirty<S: WriteStore>(

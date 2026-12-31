@@ -121,6 +121,36 @@ pub enum CreationFault {
     OversizedRefcountTable { capacity: GuestCapacity },
     #[error("capacity {capacity:?} requires file offsets outside the QCOW2 mapping range")]
     FileTooLarge { capacity: GuestCapacity },
+    #[error("the backing filename must contain 1 to 1023 bytes without NUL")]
+    BackingName { length: ByteCount },
+    #[error("the backing filename and its format extension exceed the header cluster")]
+    BackingHeaderSpace {
+        required: ByteCount,
+        cluster: ByteCount,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BackingFormat {
+    Raw,
+    Qcow2,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BackingFile<'a> {
+    name: &'a [u8],
+    format: BackingFormat,
+}
+
+impl<'a> BackingFile<'a> {
+    pub fn new(name: &'a [u8], format: BackingFormat) -> Result<Self, CreationFault> {
+        if name.is_empty() || name.len() > 1023 || name.contains(&0) {
+            return Err(CreationFault::BackingName {
+                length: ByteCount::of(name),
+            });
+        }
+        Ok(Self { name, format })
+    }
 }
 
 struct InitialGeometry {
@@ -307,6 +337,48 @@ impl InitialGeometry {
 /// the caller can discard.
 pub fn create<S: WriteStore>(store: S, options: CreateOptions) -> Result<S, WriteError<S::Error>> {
     create_preallocated(store, options, Preallocation::Sparse)
+}
+
+/// Create a sparse overlay in an empty store using a local or caller-resolved
+/// backing filename. The referenced bytes do not need to be copied into it.
+pub fn create_backed<S: WriteStore>(
+    store: S,
+    options: CreateOptions,
+    backing: BackingFile<'_>,
+) -> Result<S, WriteError<S::Error>> {
+    let extension_start = match options.format {
+        CreationFormat::V2(_) => 72u64,
+        CreationFormat::V3 { .. } => 112,
+    };
+    let name_start = extension_start + 24;
+    let cluster = options.layout().cluster_size().bytes();
+    let required = name_start + backing.name.len() as u64;
+    if required > cluster {
+        return Err(CreationFault::BackingHeaderSpace {
+            required: ByteCount::from_bytes(required),
+            cluster: ByteCount::from_bytes(cluster),
+        }
+        .into());
+    }
+    let mut store = create(store, options)?;
+    let format: &[u8] = match backing.format {
+        BackingFormat::Raw => b"raw",
+        BackingFormat::Qcow2 => b"qcow2",
+    };
+    // The aligned format payload is followed by the empty extension header.
+    let mut extension = [0; 24];
+    extension[..4].copy_from_slice(&0xE279_2ACAu32.to_be_bytes());
+    extension[4..8].copy_from_slice(&(format.len() as u32).to_be_bytes());
+    extension[8..8 + format.len()].copy_from_slice(format);
+    write_at(&mut store, extension_start, &extension)?;
+    write_at(&mut store, name_start, backing.name)?;
+    store.flush().map_err(WriteError::StoreFlush)?;
+    let mut link = [0; 12];
+    link[..8].copy_from_slice(&name_start.to_be_bytes());
+    link[8..].copy_from_slice(&(backing.name.len() as u32).to_be_bytes());
+    write_at(&mut store, 8, &link)?;
+    store.flush().map_err(WriteError::StoreFlush)?;
+    Ok(store)
 }
 
 /// Initialize a new image and its selected logical allocation layout.

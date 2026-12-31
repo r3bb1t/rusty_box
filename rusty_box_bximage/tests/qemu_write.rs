@@ -599,6 +599,148 @@ fn one_bit_snapshot_refusal_leaves_source_clean() {
 }
 
 #[test]
+fn backed_zero_and_discard_mask_the_parent() {
+    use rusty_box_bximage::disk::{ByteCount, GuestRange};
+    use rusty_box_bximage::qcow2::write::{WritableAuxiliary, WriteZeroes};
+    use rusty_box_bximage::qcow2::{Auxiliary, NoCompression};
+
+    struct Backing(FileStore);
+
+    impl Auxiliary for Backing {
+        type Error = io::Error;
+
+        fn backing_capacity(&self) -> Option<GuestCapacity> {
+            GuestCapacity::from_bytes(32 * 1024).ok()
+        }
+
+        fn external_length(&self) -> Option<FileLength> {
+            None
+        }
+
+        fn read_backing(&mut self, at: GuestOffset, out: &mut [u8]) -> io::Result<()> {
+            self.0
+                .read_exact_at(FileOffset::from_bytes(at.bytes()), out)
+        }
+
+        fn read_external(&mut self, _: FileOffset, _: &mut [u8]) -> io::Result<()> {
+            Err(io::ErrorKind::Unsupported.into())
+        }
+    }
+
+    impl WritableAuxiliary<io::Error> for Backing {
+        fn storage_error(error: io::Error) -> io::Error {
+            error
+        }
+    }
+
+    let parent = TempImage::new();
+    fs::write(&parent.0, [0x73; 32 * 1024]).unwrap();
+    for (options, cluster_bytes) in [
+        ("cluster_size=512", 512),
+        ("cluster_size=16384,extended_l2=on", 16384),
+    ] {
+        let overlay = TempImage::new();
+        overlay.qemu(
+            "QEMU_IMG",
+            "qemu-img",
+            &[
+                "create",
+                "-f",
+                "qcow2",
+                "-o",
+                options,
+                "-F",
+                "raw",
+                "-b",
+                parent.0.to_str().unwrap(),
+            ],
+        );
+        let read_parent = || Backing(FileStore(File::open(&parent.0).unwrap()));
+        let mut disk =
+            WritableImage::open_with_auxiliary(overlay.open(), read_parent(), NoCompression)
+                .unwrap();
+        let whole_cluster = GuestRange::checked(
+            GuestOffset::ZERO,
+            ByteCount::from_bytes(cluster_bytes),
+            disk.capacity(),
+        )
+        .unwrap();
+        disk.write_zeroes(whole_cluster, WriteZeroes::AllowUnmap)
+            .unwrap();
+        let mut bytes = [0xFF; 512];
+        disk.read(GuestOffset::ZERO, &mut bytes).unwrap();
+        assert_eq!(bytes, [0; 512]);
+        disk.make_empty().unwrap();
+        disk.read(GuestOffset::ZERO, &mut bytes).unwrap();
+        assert_eq!(bytes, [0x73; 512]);
+        disk.discard(whole_cluster).unwrap();
+        drop(disk);
+        overlay.check();
+        overlay.qemu(
+            "QEMU_IO",
+            "qemu-io",
+            &["-f", "qcow2", "-c", "read -P 0 0 512"],
+        );
+        assert_eq!(fs::read(&parent.0).unwrap(), [0x73; 32 * 1024]);
+    }
+}
+
+#[test]
+fn amends_lazy_refcounts_without_changing_guest_data() {
+    use rusty_box_bximage::qcow2::Header;
+    use rusty_box_bximage::qcow2::write::{AmendFault, RefcountMode, WriteError};
+
+    let capacity = GuestCapacity::from_bytes(1024 * 1024).unwrap();
+    let v2 = TempImage::new();
+    let mut image = WritableImage::open(
+        create(
+            v2.create(),
+            CreateOptions::v2(capacity, ClusterBits::DEFAULT),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(matches!(
+        image.amend_refcount_mode(RefcountMode::Lazy),
+        Err(WriteError::Amend(AmendFault::LazyNeedsVersion3))
+    ));
+    drop(image);
+    v2.check();
+
+    let v3 = TempImage::new();
+    let mut image =
+        WritableImage::open(create(v3.create(), CreateOptions::new(capacity)).unwrap()).unwrap();
+    image.amend_refcount_mode(RefcountMode::Lazy).unwrap();
+    image.write(GuestOffset::ZERO, &[0x63; 512]).unwrap();
+    drop(image);
+    assert!(
+        Header::read(&mut v3.open())
+            .unwrap()
+            .features()
+            .compatible()
+            .lazy_refcounts()
+    );
+    v3.qemu(
+        "QEMU_IMG",
+        "qemu-img",
+        &["amend", "-o", "lazy_refcounts=off"],
+    );
+    assert!(
+        !Header::read(&mut v3.open())
+            .unwrap()
+            .features()
+            .compatible()
+            .lazy_refcounts()
+    );
+    v3.qemu(
+        "QEMU_IO",
+        "qemu-io",
+        &["-f", "qcow2", "-c", "read -P 99 0 512"],
+    );
+    v3.check();
+}
+
+#[test]
 fn zero_discard_and_overlap_copy_preserve_boundaries() {
     use rusty_box_bximage::disk::{ByteCount, GuestRange};
     use rusty_box_bximage::qcow2::write::WriteZeroes;

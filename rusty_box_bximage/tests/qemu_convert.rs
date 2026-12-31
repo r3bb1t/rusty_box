@@ -66,6 +66,42 @@ fn copies_zero_bytes_into_an_existing_disk() {
 }
 
 #[test]
+fn copies_unaligned_ranges_and_checks_both_ends() {
+    use rusty_box_bximage::conversion::{CopyRange, copy_range};
+    use rusty_box_bximage::disk::GuestOffset;
+
+    let mut source = [0; 512];
+    source[5..8].copy_from_slice(&[0x54, 0, 0x37]);
+    let mut destination = [0x51; 1024];
+    let mut reader = RawDisk::open(SliceStore::new(&source)).unwrap();
+    let mut writer = RawDisk::open(SliceStoreMut::new(&mut destination)).unwrap();
+    let range = |start, end| {
+        CopyRange::new(
+            GuestOffset::from_bytes(start),
+            GuestOffset::from_bytes(end),
+            ByteCount::from_bytes(3),
+        )
+    };
+    assert!(matches!(
+        copy_range(&mut reader, &mut writer, range(510, 5), &mut [0; 3]),
+        Err(CopyError::SourceRange(_))
+    ));
+    assert!(matches!(
+        copy_range(&mut reader, &mut writer, range(5, 1022), &mut [0; 3]),
+        Err(CopyError::DestinationRange(_))
+    ));
+    assert_eq!(
+        copy_range(&mut reader, &mut writer, range(5, 513), &mut [0; 3])
+            .unwrap()
+            .bytes(),
+        3
+    );
+    assert_eq!(destination[..513], [0x51; 513]);
+    assert_eq!(destination[513..516], [0x54, 0, 0x37]);
+    assert_eq!(destination[516..], [0x51; 508]);
+}
+
+#[test]
 fn flattens_qemu_raw_backing_without_touching_source_files() {
     let folder = tempfile::tempdir().unwrap();
     let backing = folder.path().join("base.raw");

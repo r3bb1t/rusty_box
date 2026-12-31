@@ -1,14 +1,16 @@
 use std::boxed::Box;
-#[cfg(not(target_os = "linux"))]
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::vec::Vec;
 
-use super::{DiskFormat, FileImageError, detect, lock};
-use crate::disk::{ByteCount, DiskAccess, GuestCapacity, GuestOffset, ReadDisk};
+use super::{
+    DiskFormat, FileImageError, QcowFileWriter, detect, lock, parent_directory, same_file,
+};
+use crate::disk::{ByteCount, DiskAccess, GuestCapacity, GuestOffset, ReadDisk, WriteDisk};
+use crate::qcow2::write::{CommitAuxiliary, CommitFault, WritableImage, WriteError};
 use crate::qcow2::{Auxiliary, DataFile, FileSpan, Header, Image, OwnedCompression, QcowError};
-use crate::storage::{FileLength, FileOffset, FileStore, ReadStore};
+use crate::storage::{FileLength, FileOffset, FileStore, ReadStore, WriteStore};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GraphEdge {
@@ -80,6 +82,10 @@ pub enum GraphFault {
     Depth { limit: ChainDepth },
     #[error("the disk chain references the same file twice at {}", path.display())]
     Alias { path: PathBuf },
+    #[error("the selected commit target is not the backing file at {}", path.display())]
+    CommitTargetMismatch { path: PathBuf },
+    #[error("the path {} no longer refers to the leased disk file", path.display())]
+    FileReplaced { path: PathBuf },
     #[error("could not read image reference for {edge:?}")]
     ReadReference {
         edge: GraphEdge,
@@ -123,6 +129,8 @@ pub enum GraphReadFault {
     },
     #[error("could not read a QCOW2 backing image")]
     QcowBacking(#[source] Box<QcowError<io::Error, Self>>),
+    #[error("could not read the QCOW2 commit target")]
+    WritableBacking(#[source] Box<WriteError<io::Error>>),
 }
 
 #[cfg(unix)]
@@ -132,7 +140,10 @@ struct FileIdentity {
     inode: u64,
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+type FileIdentity = same_file::Handle;
+
+#[cfg(not(any(unix, windows)))]
 #[derive(PartialEq, Eq)]
 struct FileIdentity(PathBuf);
 
@@ -151,7 +162,14 @@ fn identity(store: &FileStore, path: &Path) -> Result<FileIdentity, GraphFault> 
         })
     }
 
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    return store
+        .file()
+        .try_clone()
+        .and_then(same_file::Handle::from_file)
+        .map_err(source_fault);
+
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = store;
         path.canonicalize().map(FileIdentity).map_err(source_fault)
@@ -164,16 +182,18 @@ type ReadError = QcowError<io::Error, GraphReadFault>;
 enum Backing {
     Raw(RawBacking),
     Qcow(Box<HostedImage>),
+    WritableQcow(Box<QcowFileWriter>),
 }
 
 struct RawBacking {
     store: FileStore,
     length: FileLength,
     capacity: GuestCapacity,
+    access: DiskAccess,
 }
 
 impl RawBacking {
-    fn new(store: FileStore, path: &Path) -> Result<Self, GraphFault> {
+    fn new(store: FileStore, path: &Path, access: DiskAccess) -> Result<Self, GraphFault> {
         let length = store.length().map_err(|source| GraphFault::Identity {
             path: path.to_path_buf(),
             source,
@@ -187,6 +207,7 @@ impl RawBacking {
             store,
             length,
             capacity,
+            access,
         })
     }
 
@@ -212,11 +233,121 @@ impl RawBacking {
 struct DataFileSource {
     store: FileStore,
     length: FileLength,
+    access: DiskAccess,
 }
 
-pub(super) struct HostedAux {
+pub struct HostedAux {
     backing: Option<Backing>,
     data_file: Option<DataFileSource>,
+}
+
+impl crate::qcow2::write::WritableAuxiliary<io::Error> for HostedAux {
+    fn storage_error(error: Self::Error) -> io::Error {
+        io::Error::other(error)
+    }
+
+    fn external_access(&self) -> DiskAccess {
+        self.data_file
+            .as_ref()
+            .map_or(DiskAccess::ReadOnly, |source| source.access)
+    }
+
+    fn write_external(
+        &mut self,
+        offset: FileOffset,
+        data: &[u8],
+    ) -> Result<(), WriteError<io::Error>> {
+        let data_file = self.data_writer()?;
+        data_file
+            .store
+            .write_all_at(offset, data)
+            .map_err(|source| WriteError::DataFileWrite { offset, source })?;
+        data_file.length = data_file
+            .length
+            .max(FileLength::from_bytes(offset.bytes() + data.len() as u64));
+        Ok(())
+    }
+
+    fn resize_external(&mut self, length: FileLength) -> Result<(), WriteError<io::Error>> {
+        let data = self.data_writer()?;
+        data.store
+            .resize(length)
+            .map_err(|source| WriteError::DataFileResize { length, source })?;
+        data.length = length;
+        Ok(())
+    }
+
+    fn flush_external(&mut self) -> Result<(), WriteError<io::Error>> {
+        self.data_writer()?
+            .store
+            .flush()
+            .map_err(WriteError::DataFileFlush)
+    }
+}
+
+impl HostedAux {
+    pub(super) fn matches_direct_backing(&self, expected: &File) -> io::Result<bool> {
+        match &self.backing {
+            Some(Backing::Raw(parent)) => same_file(parent.store.file(), expected),
+            Some(Backing::Qcow(parent)) => same_file(parent.store.file(), expected),
+            Some(Backing::WritableQcow(_)) | None => Ok(false),
+        }
+    }
+
+    fn data_writer(&mut self) -> Result<&mut DataFileSource, WriteError<io::Error>> {
+        self.data_file
+            .as_mut()
+            .filter(|source| source.access == DiskAccess::ReadWrite)
+            .ok_or(crate::qcow2::write::WritableProfileFault::ExternalData.into())
+    }
+}
+
+impl CommitAuxiliary<io::Error> for HostedAux {
+    fn writable_backing_capacity(&self) -> Option<GuestCapacity> {
+        match self.backing.as_ref()? {
+            Backing::Raw(raw) if raw.access == DiskAccess::ReadWrite => Some(raw.capacity),
+            Backing::WritableQcow(disk) => Some(disk.capacity()),
+            Backing::Raw(_) | Backing::Qcow(_) => None,
+        }
+    }
+
+    fn write_backing(
+        &mut self,
+        offset: GuestOffset,
+        bytes: &[u8],
+    ) -> Result<(), WriteError<io::Error>> {
+        match self.backing.as_mut() {
+            Some(Backing::Raw(raw)) if raw.access == DiskAccess::ReadWrite => {
+                raw.store
+                    .write_all_at(FileOffset::from_bytes(offset.bytes()), bytes)
+                    .map_err(|source| WriteError::BackingWrite { offset, source })?;
+                raw.length = raw
+                    .length
+                    .max(FileLength::from_bytes(offset.bytes() + bytes.len() as u64));
+                Ok(())
+            }
+            Some(Backing::WritableQcow(disk)) => {
+                disk.write(offset, bytes)
+                    .map_err(|source| WriteError::BackingWrite {
+                        offset,
+                        source: io::Error::other(source),
+                    })
+            }
+            _ => Err(CommitFault::BackingUnavailable.into()),
+        }
+    }
+
+    fn flush_backing(&mut self) -> Result<(), WriteError<io::Error>> {
+        match self.backing.as_mut() {
+            Some(Backing::Raw(raw)) if raw.access == DiskAccess::ReadWrite => {
+                raw.store.flush().map_err(WriteError::BackingFlush)
+            }
+            Some(Backing::WritableQcow(disk)) => disk
+                .flush()
+                .map_err(|source| WriteError::BackingFlush(io::Error::other(source))),
+            _ => Err(CommitFault::BackingUnavailable.into()),
+        }
+    }
 }
 
 impl Auxiliary for HostedAux {
@@ -226,6 +357,7 @@ impl Auxiliary for HostedAux {
         self.backing.as_ref().map(|backing| match backing {
             Backing::Raw(raw) => raw.capacity,
             Backing::Qcow(image) => image.capacity(),
+            Backing::WritableQcow(image) => image.capacity(),
         })
     }
 
@@ -239,6 +371,9 @@ impl Auxiliary for HostedAux {
             Backing::Qcow(image) => image
                 .read(at, out)
                 .map_err(|source: ReadError| GraphReadFault::QcowBacking(Box::new(source))),
+            Backing::WritableQcow(image) => image
+                .read(at, out)
+                .map_err(|source| GraphReadFault::WritableBacking(Box::new(source))),
         }
     }
 
@@ -254,7 +389,63 @@ impl Auxiliary for HostedAux {
 /// Resolve local backing and external data files before lending the image
 /// to the guest. The chain is bounded and retains each inspected handle.
 pub(super) fn resolve(path: &Path, store: FileStore) -> Result<HostedImage, FileImageError> {
-    resolve_from(path, path, store).map(|(image, _)| image)
+    resolve_from(path, path, store, DiskAccess::ReadOnly).map(|(image, _)| image)
+}
+
+pub(super) fn resolve_writable(
+    path: &Path,
+    store: FileStore,
+) -> Result<HostedImage, FileImageError> {
+    resolve_from(path, path, store, DiskAccess::ReadWrite).map(|(image, _)| image)
+}
+
+pub(super) struct BoundHostedImage {
+    pub(super) image: HostedImage,
+    pub(super) paths: ImagePaths,
+}
+
+#[derive(Default)]
+pub(super) struct ImagePaths(Vec<OpenedPath>);
+
+struct OpenedPath {
+    path: PathBuf,
+    handle: File,
+}
+
+impl ImagePaths {
+    pub(super) fn verify(&self) -> io::Result<()> {
+        for binding in &self.0 {
+            let current = open_regular(&binding.path, DiskAccess::ReadOnly)?;
+            if !same_file(&binding.handle, &current)? {
+                return Err(io::Error::other(GraphFault::FileReplaced {
+                    path: binding.path.clone(),
+                }));
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn resolve_bound(
+    path: &Path,
+    store: FileStore,
+    commit_target: Option<&File>,
+) -> Result<BoundHostedImage, FileImageError> {
+    let mut paths = ImagePaths::default();
+    let mut files = ResolvedFiles {
+        paths: Some(&mut paths),
+        ..ResolvedFiles::default()
+    };
+    files.register(&store, path, None, DiskAccess::ReadWrite)?;
+    let image = resolve_qcow(
+        path,
+        store,
+        ChainDepth(1),
+        &mut files,
+        DiskAccess::ReadWrite,
+        commit_target,
+    )?;
+    Ok(BoundHostedImage { image, paths })
 }
 
 pub(super) fn inspect(
@@ -263,11 +454,18 @@ pub(super) fn inspect(
 ) -> Result<(HostedImage, Vec<HostedGraphFile>), FileImageError> {
     let mut report = Vec::new();
     let mut files = ResolvedFiles {
-        identities: Vec::new(),
         report: Some(&mut report),
+        ..ResolvedFiles::default()
     };
-    files.register(&store, path, None)?;
-    let image = resolve_qcow(path, store, ChainDepth(1), &mut files)?;
+    files.register(&store, path, None, DiskAccess::ReadOnly)?;
+    let image = resolve_qcow(
+        path,
+        store,
+        ChainDepth(1),
+        &mut files,
+        DiskAccess::ReadOnly,
+        None,
+    )?;
     Ok((image, report))
 }
 
@@ -275,10 +473,18 @@ fn resolve_from(
     opened_path: &Path,
     reference_base: &Path,
     store: FileStore,
+    data_access: DiskAccess,
 ) -> Result<(HostedImage, Vec<FileIdentity>), FileImageError> {
     let mut files = ResolvedFiles::default();
-    files.register(&store, opened_path, None)?;
-    let image = resolve_qcow(reference_base, store, ChainDepth(1), &mut files)?;
+    files.register(&store, opened_path, None, data_access)?;
+    let image = resolve_qcow(
+        reference_base,
+        store,
+        ChainDepth(1),
+        &mut files,
+        data_access,
+        None,
+    )?;
     Ok((image, files.identities))
 }
 
@@ -289,8 +495,9 @@ pub(super) fn resolve_relocation(
     original: FileStore,
     candidate: FileStore,
 ) -> Result<Option<(HostedImage, HostedImage)>, FileImageError> {
-    let (original, current) = resolve_from(source, source, original)?;
-    let (candidate, relocated) = resolve_from(source, destination, candidate)?;
+    let (original, current) = resolve_from(source, source, original, DiskAccess::ReadOnly)?;
+    let (candidate, relocated) =
+        resolve_from(source, destination, candidate, DiskAccess::ReadOnly)?;
     // Both traversals start with the same root. Every later element identifies
     // a backing or external data file reached from its respective location.
     Ok((current[1..] == relocated[1..]).then_some((original, candidate)))
@@ -303,7 +510,7 @@ pub(super) fn contains_file(
     target_store: &FileStore,
 ) -> Result<bool, FileImageError> {
     let target = identity(target_store, target)?;
-    let (_image, files) = resolve_from(path, path, store)?;
+    let (_image, files) = resolve_from(path, path, store, DiskAccess::ReadOnly)?;
     Ok(files.contains(&target))
 }
 
@@ -311,6 +518,7 @@ pub(super) fn contains_file(
 struct ResolvedFiles<'a> {
     identities: Vec<FileIdentity>,
     report: Option<&'a mut Vec<HostedGraphFile>>,
+    paths: Option<&'a mut ImagePaths>,
 }
 
 impl ResolvedFiles<'_> {
@@ -319,6 +527,7 @@ impl ResolvedFiles<'_> {
         store: &FileStore,
         path: &Path,
         edge: Option<GraphEdge>,
+        access: DiskAccess,
     ) -> Result<(), FileImageError> {
         let id = identity(store, path)?;
         if self.identities.contains(&id) {
@@ -329,7 +538,17 @@ impl ResolvedFiles<'_> {
         }
         self.identities.push(id);
         if edge.is_some() {
-            lock(store.file(), DiskAccess::ReadOnly)?;
+            lock(store.file(), access)?;
+        }
+        if let Some(paths) = &mut self.paths {
+            let handle = store
+                .file()
+                .try_clone()
+                .map_err(|source| FileImageError::Reopen { source })?;
+            paths.0.push(OpenedPath {
+                path: path.to_path_buf(),
+                handle,
+            });
         }
         if let Some(report) = &mut self.report {
             let metadata = store
@@ -365,8 +584,15 @@ fn resolve_qcow(
     mut store: FileStore,
     depth: ChainDepth,
     files: &mut ResolvedFiles<'_>,
+    data_access: DiskAccess,
+    commit_target: Option<&File>,
 ) -> Result<HostedImage, FileImageError> {
     let header = Header::read(&mut store).map_err(|source| FileImageError::Inspect { source })?;
+    if commit_target.is_some() && header.snapshot_count().get() != 0 {
+        return Err(FileImageError::Commit {
+            source: CommitFault::OverlayHasSnapshots.into(),
+        });
+    }
 
     let data_file = if header.data_file() != DataFile::Embedded {
         let span = header
@@ -374,7 +600,7 @@ fn resolve_qcow(
             .ok_or(GraphFault::ExternalNameMissing)?;
         let edge = GraphEdge::ExternalData;
         let target = referenced_path(path, &read_reference(&mut store, span, edge)?, edge)?;
-        let data = open_reference(&target, edge, files)?;
+        let data = open_reference(&target, edge, files, data_access)?;
         let length = data.length().map_err(|source| GraphFault::Identity {
             path: target,
             source,
@@ -382,6 +608,7 @@ fn resolve_qcow(
         Some(DataFileSource {
             store: data,
             length,
+            access: data_access,
         })
     } else {
         None
@@ -401,7 +628,19 @@ fn resolve_qcow(
                 _ => Err(GraphFault::BackingFormat { name }),
             })
             .transpose()?;
-        let mut parent = open_reference(&target, edge, files)?;
+        let parent_access = if commit_target.is_some() {
+            DiskAccess::ReadWrite
+        } else {
+            DiskAccess::ReadOnly
+        };
+        let mut parent = open_reference(&target, edge, files, parent_access)?;
+        if let Some(expected) = commit_target {
+            if !same_file(expected, parent.file())
+                .map_err(|source| FileImageError::Reopen { source })?
+            {
+                return Err(GraphFault::CommitTargetMismatch { path: target }.into());
+            }
+        }
         let format = match expected {
             Some(DiskFormat::Raw) => DiskFormat::Raw,
             Some(DiskFormat::Qcow2) | None => detect(&target, &mut parent)?,
@@ -421,9 +660,16 @@ fn resolve_qcow(
         })?;
         Some(match format {
             DiskFormat::Qcow2 => {
-                Backing::Qcow(Box::new(resolve_qcow(&target, parent, next, files)?))
+                let image = resolve_qcow(&target, parent, next, files, parent_access, None)?;
+                if parent_access == DiskAccess::ReadWrite {
+                    let writer = WritableImage::open_file_image(image, parent_directory(&target))
+                        .map_err(|source| FileImageError::Writer { source })?;
+                    Backing::WritableQcow(Box::new(writer))
+                } else {
+                    Backing::Qcow(Box::new(image))
+                }
             }
-            DiskFormat::Raw => Backing::Raw(RawBacking::new(parent, &target)?),
+            DiskFormat::Raw => Backing::Raw(RawBacking::new(parent, &target, parent_access)?),
         })
     } else {
         None
@@ -477,6 +723,7 @@ fn open_reference(
     path: &Path,
     edge: GraphEdge,
     files: &mut ResolvedFiles<'_>,
+    access: DiskAccess,
 ) -> Result<FileStore, FileImageError> {
     let fail = |source| GraphFault::OpenReference {
         edge,
@@ -486,21 +733,57 @@ fn open_reference(
     if !path.metadata().map_err(fail)?.is_file() {
         return Err(GraphFault::NonFileName { edge }.into());
     }
-    #[cfg(target_os = "linux")]
-    let file = {
-        use std::os::unix::fs::OpenOptionsExt;
-        std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(nix::libc::O_NONBLOCK)
-            .open(path)
-            .map_err(fail)?
-    };
-    #[cfg(not(target_os = "linux"))]
-    let file = File::open(path).map_err(fail)?;
-    if !file.metadata().map_err(fail)?.is_file() {
-        return Err(GraphFault::NonFileName { edge }.into());
-    }
+    let file = open_regular(path, access).map_err(fail)?;
     let store = FileStore::new(file);
-    files.register(&store, path, Some(edge))?;
+    files.register(&store, path, Some(edge), access)?;
     Ok(store)
+}
+
+pub(super) fn open_regular(path: &Path, access: DiskAccess) -> io::Result<File> {
+    if !path.metadata()?.is_file() {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let mut options = OpenOptions::new();
+    options.read(true).write(access == DiskAccess::ReadWrite);
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(nix::libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    Ok(file)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_path_must_still_name_its_leased_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let overlay = directory.path().join("overlay.qcow2");
+        let ancestor = directory.path().join("ancestor.raw");
+        std::fs::write(&overlay, [0; 512]).unwrap();
+        std::fs::write(&ancestor, [0; 512]).unwrap();
+        let paths = ImagePaths(std::vec![
+            OpenedPath {
+                handle: File::open(&overlay).unwrap(),
+                path: overlay
+            },
+            OpenedPath {
+                handle: File::open(&ancestor).unwrap(),
+                path: ancestor.clone()
+            },
+        ]);
+        paths.verify().unwrap();
+        std::fs::rename(&ancestor, directory.path().join("old.raw")).unwrap();
+        std::fs::write(&ancestor, [0; 512]).unwrap();
+        let error = paths.verify().unwrap_err();
+        assert!(
+            matches!(error.get_ref().and_then(|error| error.downcast_ref::<GraphFault>()), Some(GraphFault::FileReplaced { path }) if path == &ancestor)
+        );
+    }
 }

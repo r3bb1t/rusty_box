@@ -361,6 +361,30 @@ fn qemu_relative_backing_and_aliases() {
     ));
 
     let mid = dir.0.join("mid.qcow2");
+    let parent_before = std::fs::read(&mid).unwrap();
+    let FileImage::Qcow2(mut disk) = files::open(&top, DiskAccess::ReadWrite).unwrap() else {
+        panic!("expected a writable QCOW2 overlay");
+    };
+    disk.write(GuestOffset::from_bytes(129), &[0xC9; 271])
+        .unwrap();
+    disk.read(GuestOffset::ZERO, &mut buffer).unwrap();
+    assert_eq!(buffer[..129], [0x74; 129]);
+    assert_eq!(buffer[129..400], [0xC9; 271]);
+    assert_eq!(buffer[400..512], [0x74; 112]);
+    assert_eq!(buffer[512..], [0; 512]);
+    assert!(matches!(
+        files::open(&mid, DiskAccess::ReadWrite),
+        Err(FileImageError::Lock { .. })
+    ));
+    disk.flush().unwrap();
+    drop(disk);
+    invoke(&["check", "top.qcow2"]);
+    invoke(&["convert", "-O", "raw", "top.qcow2", "flattened.raw"]);
+    let flattened = std::fs::read(dir.0.join("flattened.raw")).unwrap();
+    assert_eq!(&flattened[..buffer.len()], &buffer);
+    assert_eq!(std::fs::read(&mid).unwrap(), parent_before);
+    assert_eq!(std::fs::read(&base).unwrap(), [0x74; 512]);
+
     std::fs::remove_file(&mid).unwrap();
     std::fs::hard_link(&top, &mid).unwrap();
     assert!(matches!(

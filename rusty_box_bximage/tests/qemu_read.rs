@@ -352,6 +352,289 @@ fn external_data_physical_offset_zero() {
 }
 
 #[test]
+fn stages_a_sparse_rebase_against_a_different_parent() {
+    use rusty_box_bximage::files::{
+        self, DiskFormat, FileConvertError, FileRebaseError, ImageSelection,
+    };
+
+    let qemu = Qemu::new();
+    let source = qemu.0.join("source.qcow2");
+    let old_parent = qemu.0.join("old.raw");
+    let new_parent = qemu.0.join("new.raw");
+    let destination = qemu.0.join("rebased.qcow2");
+    const CLUSTER: usize = 65536;
+    let original = vec![17; 4 * CLUSTER];
+    fs::write(&old_parent, &original).unwrap();
+    let mut replacement = original.clone();
+    replacement[CLUSTER..2 * CLUSTER].fill(99);
+    fs::write(&new_parent, &replacement).unwrap();
+    qemu.image(&[
+        "create",
+        "-f",
+        "qcow2",
+        "-F",
+        "raw",
+        "-b",
+        "old.raw",
+        "source.qcow2",
+    ]);
+    qemu.io(&["-f", "qcow2", "-c", "write -z 0 65536", "source.qcow2"]);
+    qemu.image(&["snapshot", "-c", "history", "source.qcow2"]);
+    let old_overlay = qemu.bytes("source.qcow2");
+
+    let mut buffer = vec![0; 3 * CLUSTER / 2];
+    let written = files::rebase_qcow2_to(
+        &source,
+        ImageSelection::Detect,
+        &destination,
+        &new_parent,
+        DiskFormat::Raw,
+        &mut buffer,
+    )
+    .unwrap();
+    assert_eq!(written.bytes(), 2 * CLUSTER as u64);
+    assert!(matches!(
+        files::rebase_qcow2_to(
+            &source,
+            ImageSelection::Detect,
+            &destination,
+            &new_parent,
+            DiskFormat::Raw,
+            &mut buffer
+        ),
+        Err(FileRebaseError::Conversion(
+            FileConvertError::DestinationExists { .. }
+        ))
+    ));
+    qemu.image(&["check", "rebased.qcow2"]);
+    qemu.image(&["compare", "source.qcow2", "rebased.qcow2"]);
+    assert_eq!(qemu.bytes("source.qcow2"), old_overlay);
+    assert_eq!(qemu.bytes("old.raw"), original);
+    assert_eq!(qemu.bytes("new.raw"), replacement);
+    qemu.io(&["-f", "raw", "-c", "write -P 55 131072 512", "new.raw"]);
+    qemu.io(&[
+        "-f",
+        "qcow2",
+        "-c",
+        "read -P 55 131072 512",
+        "rebased.qcow2",
+    ]);
+}
+
+#[test]
+fn commits_only_to_the_leased_direct_parent() {
+    use rusty_box_bximage::files::{self, FileImageError, GraphFault};
+    use rusty_box_bximage::qcow2::write::{CommitFault, WriteError};
+
+    let qemu = Qemu::new();
+    let base = qemu.0.join("base.raw");
+    let mid = qemu.0.join("mid.qcow2");
+    let top = qemu.0.join("top.qcow2");
+    fs::write(&base, vec![49; 1024 * 1024]).unwrap();
+    qemu.image(&[
+        "create",
+        "-f",
+        "qcow2",
+        "-F",
+        "raw",
+        "-b",
+        "base.raw",
+        "mid.qcow2",
+    ]);
+    qemu.image(&["snapshot", "-c", "before", "mid.qcow2"]);
+    qemu.image(&[
+        "create",
+        "-f",
+        "qcow2",
+        "-F",
+        "qcow2",
+        "-b",
+        "mid.qcow2",
+        "top.qcow2",
+    ]);
+    qemu.io(&[
+        "-f",
+        "qcow2",
+        "-c",
+        "write -P 90 512 512",
+        "-c",
+        "write -z 65536 65536",
+        "top.qcow2",
+    ]);
+
+    let before = fs::read(&mid).unwrap();
+    assert!(matches!(
+        files::commit_qcow2(&top, &base, &mut [0; 4096]),
+        Err(FileImageError::Graph(
+            GraphFault::CommitTargetMismatch { .. }
+        ))
+    ));
+    qemu.image(&["snapshot", "-c", "protect", "top.qcow2"]);
+    assert!(matches!(
+        files::commit_qcow2(&top, &mid, &mut [0; 4096]),
+        Err(FileImageError::Commit {
+            source: WriteError::Commit(CommitFault::OverlayHasSnapshots)
+        })
+    ));
+    assert_eq!(fs::read(&mid).unwrap(), before);
+    qemu.image(&["snapshot", "-d", "protect", "top.qcow2"]);
+    qemu.image(&["convert", "-O", "raw", "top.qcow2", "expected.raw"]);
+
+    files::commit_qcow2(&top, &mid, &mut [0; 4096]).unwrap();
+    qemu.image(&["compare", "mid.qcow2", "expected.raw"]);
+    qemu.image(&["compare", "top.qcow2", "expected.raw"]);
+    qemu.image(&["check", "top.qcow2"]);
+    qemu.image(&["check", "mid.qcow2"]);
+    qemu.image(&[
+        "convert",
+        "-l",
+        "snapshot.name=before",
+        "-O",
+        "raw",
+        "mid.qcow2",
+        "saved.raw",
+    ]);
+    qemu.image(&["compare", "saved.raw", "base.raw"]);
+    qemu.image(&["snapshot", "-d", "before", "mid.qcow2"]);
+    files::commit_qcow2(&mid, &base, &mut [0; 4096]).unwrap();
+    qemu.image(&["compare", "base.raw", "expected.raw"]);
+    qemu.image(&["compare", "top.qcow2", "expected.raw"]);
+
+    qemu.io(&["-f", "raw", "-c", "write -P 105 0 512", "base.raw"]);
+    qemu.io(&["-f", "qcow2", "-c", "read -P 105 0 512", "top.qcow2"]);
+}
+
+#[test]
+fn growing_backed_disk_masks_bytes_beyond_its_old_end() {
+    use rusty_box_bximage::disk::GuestCapacity;
+    use rusty_box_bximage::files;
+
+    let qemu = Qemu::new();
+    fs::write(qemu.0.join("long.raw"), vec![0x59; 256 * 1024]).unwrap();
+    qemu.image(&[
+        "create",
+        "-f",
+        "qcow2",
+        "-F",
+        "raw",
+        "-b",
+        "long.raw",
+        "overlay.qcow2",
+        "66048",
+    ]);
+    fs::copy(qemu.0.join("overlay.qcow2"), qemu.0.join("reference.qcow2")).unwrap();
+    qemu.image(&["resize", "reference.qcow2", "192K"]);
+    let mut overlay = files::open_writable_qcow2(&qemu.0.join("overlay.qcow2")).unwrap();
+    overlay
+        .resize(GuestCapacity::from_bytes(192 * 1024).unwrap())
+        .unwrap();
+    drop(overlay);
+    qemu.image(&["check", "overlay.qcow2"]);
+    qemu.image(&["compare", "overlay.qcow2", "reference.qcow2"]);
+    qemu.io(&[
+        "-f",
+        "qcow2",
+        "-c",
+        "read -P 89 65536 512",
+        "-c",
+        "read -P 0 66048 130560",
+        "overlay.qcow2",
+    ]);
+}
+
+#[test]
+fn writes_raw_and_mapped_external_data_files() {
+    use rusty_box_bximage::disk::{ByteCount, DiskAccess, GuestCapacity, GuestRange, WriteDisk};
+    use rusty_box_bximage::files::{self, DiskFormat, FileImageError, ImageSelection};
+    use rusty_box_bximage::qcow2::write::WriteZeroes;
+
+    for (options, raw) in [
+        ("data_file=external.raw,data_file_raw=on", true),
+        (
+            "data_file=external.raw,data_file_raw=off,extended_l2=on",
+            false,
+        ),
+    ] {
+        let qemu = Qemu::new();
+        qemu.image(&["create", "-f", "qcow2", "-o", options, "image.qcow2", "2M"]);
+        if !raw {
+            let file = std::fs::OpenOptions::new()
+                .write(true)
+                .open(qemu.0.join("external.raw"))
+                .unwrap();
+            file.set_len(0).unwrap();
+        }
+        qemu.io(&["-f", "qcow2", "-c", "write -P 67 0 512", "image.qcow2"]);
+        let mut disk = files::open_writable_qcow2(&qemu.0.join("image.qcow2")).unwrap();
+        #[cfg(target_os = "linux")]
+        assert!(matches!(
+            files::open_as(
+                &qemu.0.join("external.raw"),
+                DiskAccess::ReadOnly,
+                ImageSelection::Explicit(DiskFormat::Raw)
+            ),
+            Err(FileImageError::Lock { .. })
+        ));
+        disk.write(GuestOffset::from_bytes(128), &[0xC8; 128])
+            .unwrap();
+        disk.write(GuestOffset::from_bytes(65536), &[0x96; 512])
+            .unwrap();
+        let range = |at, count, capacity| {
+            GuestRange::checked(
+                GuestOffset::from_bytes(at),
+                ByteCount::from_bytes(count),
+                capacity,
+            )
+            .unwrap()
+        };
+        disk.write_zeroes(range(384, 128, disk.capacity()), WriteZeroes::AllowUnmap)
+            .unwrap();
+        disk.discard(range(65536, 65536, disk.capacity())).unwrap();
+        let size = 1024 * 1024 + 512;
+        disk.resize(GuestCapacity::from_bytes(size).unwrap())
+            .unwrap();
+        assert_eq!(
+            fs::metadata(qemu.0.join("external.raw")).unwrap().len(),
+            size
+        );
+        drop(disk);
+        qemu.image(&["check", "image.qcow2"]);
+        qemu.io(&[
+            "-f",
+            "qcow2",
+            "-c",
+            "read -P 67 0 128",
+            "-c",
+            "read -P 200 128 128",
+            "-c",
+            "read -P 67 256 128",
+            "-c",
+            "read -P 0 384 128",
+            "-c",
+            "read -P 0 65536 512",
+            "image.qcow2",
+        ]);
+        if raw {
+            let contents = qemu.bytes("external.raw");
+            assert_eq!(contents[128..256], [0xC8; 128]);
+            assert_eq!(contents[65536..66048], [0; 512]);
+        }
+        let mut disk = files::open_writable_qcow2(&qemu.0.join("image.qcow2")).unwrap();
+        disk.make_empty().unwrap();
+        disk.resize(GuestCapacity::from_bytes(2 * 1024 * 1024).unwrap())
+            .unwrap();
+        drop(disk);
+        qemu.image(&["check", "image.qcow2"]);
+        qemu.io(&["-f", "qcow2", "-c", "read -P 0 0 512", "image.qcow2"]);
+        if raw {
+            assert!(qemu.bytes("external.raw").iter().all(|&byte| byte == 0));
+            qemu.io(&["-f", "raw", "-c", "write -P 70 1572864 512", "external.raw"]);
+            qemu.io(&["-f", "qcow2", "-c", "read -P 70 1572864 512", "image.qcow2"]);
+        }
+    }
+}
+
+#[test]
 fn compressed_deflate_reads_cross_packed_clusters() {
     compressed_reads_cross_packed_clusters("compression_type=zlib");
 }

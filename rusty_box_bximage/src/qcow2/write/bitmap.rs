@@ -367,7 +367,9 @@ pub fn bitmap_bit<S: ReadStore>(
     }
 }
 
-impl<S: WriteStore, C: CompressionDecoder> WritableImage<S, C> {
+impl<S: WriteStore, C: CompressionDecoder, A: super::WritableAuxiliary<S::Error>>
+    WritableImage<S, C, A>
+{
     /// Enable or disable tracking without altering existing dirty bits.
     pub fn set_bitmap_tracking(
         &mut self,
@@ -562,7 +564,9 @@ fn dirty_page<S: WriteStore>(
     Ok(())
 }
 
-impl<S: WriteStore, C: CompressionDecoder> WritableImage<S, C> {
+impl<S: WriteStore, C: CompressionDecoder, A: super::WritableAuxiliary<S::Error>>
+    WritableImage<S, C, A>
+{
     /// Add a zero-filled persistent dirty bitmap.
     pub fn add_bitmap(
         &mut self,

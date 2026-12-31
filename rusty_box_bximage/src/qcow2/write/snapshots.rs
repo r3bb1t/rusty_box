@@ -98,7 +98,9 @@ struct SnapshotRoot {
     state_data: FileOffset,
 }
 
-impl<S: WriteStore, C: CompressionDecoder> WritableImage<S, C> {
+impl<S: WriteStore, C: CompressionDecoder, A: super::WritableAuxiliary<S::Error>>
+    WritableImage<S, C, A>
+{
     pub fn snapshot_metadata(
         &mut self,
         key: SnapshotKey<'_>,
@@ -153,6 +155,9 @@ impl<S: WriteStore, C: CompressionDecoder> WritableImage<S, C> {
         self.validate_identity(SnapshotKey::Name(capture.name))?;
 
         let header = self.image.header();
+        if header.data_file() != super::DataFile::Embedded {
+            return Err(WriteError::from(super::WritableProfileFault::ExternalSnapshots).into());
+        }
         let count = header.snapshot_count().get();
         if count == MAX_SNAPSHOTS {
             return Err(WriteError::from(SnapshotMutationFault::DirectoryEntryLimit).into());
@@ -357,8 +362,8 @@ impl<S: WriteStore, C: CompressionDecoder> WritableImage<S, C> {
         self.complete_snapshot_mutation()
     }
 
-    /// Drop the mappings of a standalone image's active disk, keeping its
-    /// capacity and all internal snapshots. The active disk then reads as zero.
+    /// Drop the active mappings, keeping the capacity and internal snapshots.
+    /// The active disk then reads from its backing image or as zeros.
     pub fn make_empty(&mut self) -> Result<(), WriteError<S::Error>> {
         self.require_ready()?;
         let header = self.image.header();
@@ -372,6 +377,12 @@ impl<S: WriteStore, C: CompressionDecoder> WritableImage<S, C> {
         )?;
 
         self.begin_mutation()?;
+        if header.data_file() == super::DataFile::Raw {
+            // Keep the positional mappings used by readers of the raw file.
+            self.zero_payload(0, capacity.bytes())?;
+            self.track_guest_range(changed)?;
+            return self.finish_mutation();
+        }
         let root = self.claim_extent(guest_table.span().length())?;
         self.publish_active_root(capacity, guest_table.entries().get(), root)?;
         self.change_root_refs(old_table, ReferenceUpdate::Decrease)?;
@@ -435,7 +446,7 @@ impl<S: WriteStore, C: CompressionDecoder> WritableImage<S, C> {
             Ok(_) | Err(super::QcowError::Snapshot(SnapshotFault::Ambiguous { .. })) => {
                 Err(SnapshotMutationFault::DuplicateIdentity { identity }.into())
             }
-            Err(error) => Err(WriteError::ImageRead(error)),
+            Err(error) => Err(Self::read_error(error)),
         }
     }
 
@@ -443,7 +454,7 @@ impl<S: WriteStore, C: CompressionDecoder> WritableImage<S, C> {
         let view = self
             .image
             .snapshot_view(key, ViewSize::Saved)
-            .map_err(WriteError::ImageRead)?;
+            .map_err(Self::read_error)?;
         Ok(view.metadata())
     }
 
@@ -565,7 +576,7 @@ where
             let position = target + entry * stride;
             let encoding = read_word(store, position)?;
             let position = FileOffset::from_bytes(position);
-            let payload = PayloadClusters::decode(encoding, position, geometry.cluster)?;
+            let payload = geometry.embedded_payload(encoding, position)?;
             let kind = match payload {
                 PayloadClusters::Absent | PayloadClusters::Standard(_) => EdgeKind::Standard,
                 PayloadClusters::Compressed(_) => EdgeKind::Compressed,
@@ -608,7 +619,9 @@ pub(super) fn refresh_copied_flags<S: WriteStore>(
     })
 }
 
-impl<S: WriteStore, C: CompressionDecoder> WritableImage<S, C> {
+impl<S: WriteStore, C: CompressionDecoder, A: super::WritableAuxiliary<S::Error>>
+    WritableImage<S, C, A>
+{
     fn preflight_increment(&mut self, table: Table) -> Result<(), WriteError<S::Error>> {
         let geometry = self.geometry;
         let width = self.image.header().refcount_width();

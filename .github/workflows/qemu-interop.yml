@@ -61,7 +61,7 @@ jobs:
           echo "QEMU_BIOS_DIR=$RUNNER_TEMP/qemu-$QEMU_VERSION/pc-bios" >> "$GITHUB_ENV"
 
       - name: Exchange QCOW2 images and checkpoints with QEMU
-        run: cargo test --locked --release -p rusty_box_bximage --features qemu-interop
+        run: cargo test --locked --release -p rusty_box_bximage --features qemu-interop -- --test-threads=1
 
       - name: Validate QEMU checkpoint framing and RAM inventory
         run: cargo test --locked --release -p rusty_box_core --features qemu-state --test qemu_state

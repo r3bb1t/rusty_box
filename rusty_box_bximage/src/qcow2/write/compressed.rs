@@ -165,7 +165,9 @@ impl CompressionEncoder for ZstandardEncoder {
     }
 }
 
-impl<S: WriteStore, C: CompressionDecoder> WritableImage<S, C> {
+impl<S: WriteStore, C: CompressionDecoder, A: super::WritableAuxiliary<S::Error>>
+    WritableImage<S, C, A>
+{
     /// Write one complete cluster in the image's configured compression format.
     /// If the encoder cannot reduce its size, publish an ordinary data cluster.
     pub fn write_compressed<E: CompressionEncoder>(
@@ -176,6 +178,9 @@ impl<S: WriteStore, C: CompressionDecoder> WritableImage<S, C> {
         encoder: &mut E,
     ) -> Result<CompressedWrite, WriteError<S::Error>> {
         self.require_ready()?;
+        if self.geometry.data_file != super::DataFile::Embedded {
+            return Err(super::WritableProfileFault::ExternalCompression.into());
+        }
         let cluster = self.geometry.cluster;
         let length = ByteCount::of(input);
         let range = GuestRange::checked(at, length, self.capacity())?;

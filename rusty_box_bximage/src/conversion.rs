@@ -3,7 +3,9 @@
 //! Fresh outputs can omit all-zero regions. Copying into an existing disk
 //! writes every byte, including zeros.
 
-use crate::disk::{ByteCount, GuestCapacity, GuestOffset, ReadDisk, WriteDisk};
+use crate::disk::{
+    AddressFault, ByteCount, GuestCapacity, GuestOffset, GuestRange, ReadDisk, WriteDisk,
+};
 use crate::qcow2::ClusterSize;
 use crate::qcow2::write::{self, CreateOptions, WritableImage, WriteError};
 use crate::raw::{RawDisk, RawError};
@@ -16,6 +18,31 @@ pub struct CopyReport {
     capacity: GuestCapacity,
     written: ByteCount,
     unmapped: ByteCount,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CopyRange {
+    source: GuestOffset,
+    destination: GuestOffset,
+    length: ByteCount,
+}
+
+impl CopyRange {
+    pub const fn new(source: GuestOffset, destination: GuestOffset, length: ByteCount) -> Self {
+        Self {
+            source,
+            destination,
+            length,
+        }
+    }
+
+    fn whole(capacity: GuestCapacity) -> Self {
+        Self::new(
+            GuestOffset::ZERO,
+            GuestOffset::ZERO,
+            ByteCount::from_bytes(capacity.bytes()),
+        )
+    }
 }
 
 impl CopyReport {
@@ -49,6 +76,10 @@ impl<S> Converted<S> {
 
 #[derive(Debug, thiserror::Error)]
 pub enum CopyError<S, D> {
+    #[error("source range is outside the disk")]
+    SourceRange(#[source] AddressFault),
+    #[error("destination range is outside the disk")]
+    DestinationRange(#[source] AddressFault),
     #[error(
         "source capacity {source_capacity:?} differs from destination capacity {destination:?}"
     )]
@@ -112,8 +143,40 @@ pub fn copy_disk<R: ReadDisk, W: WriteDisk>(
     let source_capacity = source.capacity();
     let destination_capacity = destination.capacity();
     check_capacity(source_capacity, destination_capacity)?;
-    let width = copy_width(scratch, source_capacity, Chunking::Sectors)?;
-    transfer(source, destination, scratch, width, Destination::Existing)
+    let written = copy_range(
+        source,
+        destination,
+        CopyRange::whole(source_capacity),
+        scratch,
+    )?;
+    Ok(CopyReport {
+        capacity: source_capacity,
+        written,
+        unmapped: ByteCount::from_bytes(0),
+    })
+}
+
+/// Copy a range between independently held disks. Validate both ends before
+/// writing any data, and flush the destination after the last write.
+pub fn copy_range<R: ReadDisk, W: WriteDisk>(
+    source: &mut R,
+    destination: &mut W,
+    range: CopyRange,
+    scratch: &mut [u8],
+) -> Result<ByteCount, CopyError<R::Error, W::Error>> {
+    GuestRange::checked(range.source, range.length, source.capacity())
+        .map_err(CopyError::SourceRange)?;
+    GuestRange::checked(range.destination, range.length, destination.capacity())
+        .map_err(CopyError::DestinationRange)?;
+    let width = copy_width(scratch, range.length, Chunking::Sectors)?;
+    transfer(
+        source,
+        destination,
+        range,
+        scratch,
+        width,
+        Destination::Existing,
+    )
 }
 
 /// Flatten a disk or selected snapshot view into a new standalone QCOW2
@@ -129,14 +192,14 @@ pub fn flatten_qcow2<R: ReadDisk, S: WriteStore>(
     check_capacity(capacity, options.capacity())?;
     let width = copy_width(
         scratch,
-        capacity,
+        ByteCount::from_bytes(capacity.bytes()),
         Chunking::Cluster(options.layout().cluster_size()),
     )?;
     let store =
         write::create(store, options).map_err(|source| QcowConversionError::Create { source })?;
     let mut image =
         WritableImage::open(store).map_err(|source| QcowConversionError::Open { source })?;
-    let report = transfer(source, &mut image, scratch, width, Destination::Fresh)?;
+    let report = transfer_fresh(source, &mut image, capacity, scratch, width)?;
     Ok(Converted {
         store: image.into_store(),
         report,
@@ -151,7 +214,11 @@ pub fn flatten_raw<R: ReadDisk, S: WriteStore>(
     scratch: &mut [u8],
 ) -> Result<Converted<S>, RawConversionError<R::Error, S::Error>> {
     let capacity = source.capacity();
-    let width = copy_width(scratch, capacity, Chunking::Sectors)?;
+    let width = copy_width(
+        scratch,
+        ByteCount::from_bytes(capacity.bytes()),
+        Chunking::Sectors,
+    )?;
     let previous = store
         .length()
         .map_err(|source| RawConversionError::Length { source })?;
@@ -163,7 +230,7 @@ pub fn flatten_raw<R: ReadDisk, S: WriteStore>(
         .resize(length)
         .map_err(|source| RawConversionError::Resize { length, source })?;
     let mut image = RawDisk::open(store).map_err(|source| RawConversionError::Open { source })?;
-    let report = transfer(source, &mut image, scratch, width, Destination::Fresh)?;
+    let report = transfer_fresh(source, &mut image, capacity, scratch, width)?;
     Ok(Converted {
         store: image.into_store(),
         report,
@@ -195,14 +262,14 @@ enum Chunking {
 
 fn copy_width<S, D>(
     scratch: &[u8],
-    capacity: GuestCapacity,
+    length: ByteCount,
     chunking: Chunking,
 ) -> Result<usize, CopyError<S, D>> {
     let minimum = match chunking {
         Chunking::Sectors => SECTOR_SIZE,
         Chunking::Cluster(cluster) => cluster.bytes() as usize,
     };
-    let required = capacity.bytes().min(minimum as u64);
+    let required = length.bytes().min(minimum as u64);
     if ByteCount::of(scratch).bytes() < required {
         return Err(CopyError::Workspace {
             required: ByteCount::from_bytes(required),
@@ -216,22 +283,44 @@ fn copy_width<S, D>(
         Chunking::Sectors => scratch.len() / SECTOR_SIZE * SECTOR_SIZE,
         Chunking::Cluster(_) => minimum,
     };
-    Ok(width)
+    Ok(if width == 0 { scratch.len() } else { width })
+}
+
+fn transfer_fresh<R: ReadDisk, W: WriteDisk>(
+    source: &mut R,
+    writer: &mut W,
+    capacity: GuestCapacity,
+    scratch: &mut [u8],
+    width: usize,
+) -> Result<CopyReport, CopyError<R::Error, W::Error>> {
+    let written = transfer(
+        source,
+        writer,
+        CopyRange::whole(capacity),
+        scratch,
+        width,
+        Destination::Fresh,
+    )?;
+    Ok(CopyReport {
+        capacity,
+        written,
+        unmapped: ByteCount::from_bytes(capacity.bytes() - written.bytes()),
+    })
 }
 
 fn transfer<R: ReadDisk, W: WriteDisk>(
     source: &mut R,
     writer: &mut W,
+    range: CopyRange,
     scratch: &mut [u8],
     width: usize,
     destination: Destination,
-) -> Result<CopyReport, CopyError<R::Error, W::Error>> {
-    let capacity = source.capacity();
+) -> Result<ByteCount, CopyError<R::Error, W::Error>> {
     let mut copied = 0;
     let mut written = 0;
-    while copied != capacity.bytes() {
-        let offset = GuestOffset::from_bytes(copied);
-        let count = (capacity.bytes() - copied).min(width as u64);
+    while copied != range.length.bytes() {
+        let offset = GuestOffset::from_bytes(range.source.bytes() + copied);
+        let count = (range.length.bytes() - copied).min(width as u64);
         let bytes = &mut scratch[..count as usize];
         source
             .read(offset, bytes)
@@ -241,6 +330,7 @@ fn transfer<R: ReadDisk, W: WriteDisk>(
             Destination::Fresh => bytes.iter().any(|byte| *byte != 0),
         };
         if write {
+            let offset = GuestOffset::from_bytes(range.destination.bytes() + copied);
             writer
                 .write(offset, bytes)
                 .map_err(|source| CopyError::Write { offset, source })?;
@@ -252,9 +342,5 @@ fn transfer<R: ReadDisk, W: WriteDisk>(
     writer
         .flush()
         .map_err(|source| CopyError::Flush { source })?;
-    Ok(CopyReport {
-        capacity,
-        written: ByteCount::from_bytes(written),
-        unmapped: ByteCount::from_bytes(capacity.bytes() - written),
-    })
+    Ok(ByteCount::from_bytes(written))
 }

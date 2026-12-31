@@ -1,8 +1,9 @@
 use super::super::{CompressionDecoder, QcowVersion, Table};
-use super::compressed::PayloadClusters;
-use super::{COPIED, ClusterPatch, OFFSET_MASK, WritableImage, WriteError, read_word, write_at};
+use super::{
+    COPIED, ClusterPatch, OFFSET_MASK, Replacement, WritableImage, WriteError, read_word, write_at,
+};
 use crate::disk::{ByteCount, GuestCapacity, GuestOffset, ReadDisk};
-use crate::storage::{FileOffset, WriteStore};
+use crate::storage::{FileLength, FileOffset, WriteStore};
 
 const MAX_L1_ENTRIES: u64 = 32 * 1024 * 1024 / 8;
 
@@ -19,7 +20,9 @@ struct RetainedMappings {
     partial_entries: u64,
 }
 
-impl<S: WriteStore, C: CompressionDecoder> WritableImage<S, C> {
+impl<S: WriteStore, C: CompressionDecoder, A: super::WritableAuxiliary<S::Error>>
+    WritableImage<S, C, A>
+{
     /// Resize the active disk. Saved snapshots retain their own capacity and
     /// data, and a later grow exposes zeros over the discarded area.
     pub fn resize(&mut self, capacity: GuestCapacity) -> Result<(), WriteError<S::Error>> {
@@ -53,6 +56,21 @@ impl<S: WriteStore, C: CompressionDecoder> WritableImage<S, C> {
         };
 
         self.begin_mutation()?;
+        let external = header.data_file() != super::DataFile::Embedded;
+        if external && capacity > current {
+            let prior_length = FileLength::from_bytes(current.bytes());
+            if self
+                .image
+                .auxiliary
+                .external_length()
+                .is_some_and(|length| length > prior_length)
+            {
+                self.image.auxiliary.resize_external(prior_length)?;
+            }
+            self.image
+                .auxiliary
+                .resize_external(FileLength::from_bytes(capacity.bytes()))?;
+        }
         if cutoff % cluster != 0 {
             let tail_end = current.bytes().min(cutoff.next_multiple_of(cluster));
             self.write_clipped(
@@ -70,10 +88,53 @@ impl<S: WriteStore, C: CompressionDecoder> WritableImage<S, C> {
             retained.complete_tables * 8,
         )?;
         self.copy_partial_l2(previous, new_root, &retained)?;
+        self.flush_payload()?;
         self.publish_active_root(capacity, new_entries as u32, new_root)?;
+        if external && capacity < current {
+            self.image
+                .auxiliary
+                .resize_external(FileLength::from_bytes(capacity.bytes()))?;
+        }
         self.retire_truncated(previous, &retained)?;
         self.retire_span(previous.span())?;
+        if capacity > current {
+            self.map_grown_disk(header, current, capacity)?;
+        }
         self.complete_snapshot_mutation()
+    }
+
+    fn map_grown_disk(
+        &mut self,
+        header: super::Header,
+        current: GuestCapacity,
+        capacity: GuestCapacity,
+    ) -> Result<(), WriteError<S::Error>> {
+        let inherited = self
+            .image
+            .auxiliary
+            .backing_capacity()
+            .filter(|_| header.backing_name().is_some())
+            .map_or(0, |parent| parent.bytes().min(capacity.bytes()));
+        let raw = header.data_file() == super::DataFile::Raw;
+        let limit = if raw { capacity.bytes() } else { inherited };
+        let cluster = self.geometry.cluster;
+        let start = current.bytes().next_multiple_of(cluster);
+        if start >= limit {
+            return Ok(());
+        }
+        self.refresh_header()?;
+        for at in (start..limit).step_by(cluster as usize) {
+            let guest = GuestOffset::from_bytes(at);
+            if raw {
+                self.publish_mapping(guest, Replacement::Data(FileOffset::from_bytes(at)))?;
+            } else if header.version() == QcowVersion::V3 {
+                self.publish_mapping(guest, Replacement::Zero)?;
+            } else {
+                let length = cluster.min(capacity.bytes() - at);
+                self.write_clipped(guest, ClusterPatch::Zero(ByteCount::from_bytes(length)))?;
+            }
+        }
+        Ok(())
     }
 
     fn copy_partial_l2(
@@ -125,8 +186,7 @@ impl<S: WriteStore, C: CompressionDecoder> WritableImage<S, C> {
             for entry in preserved..geometry.cluster / stride {
                 let at = l2 + entry * stride;
                 let word = read_word(&mut self.image.store, at)?;
-                let payload =
-                    PayloadClusters::decode(word, FileOffset::from_bytes(at), geometry.cluster)?;
+                let payload = geometry.embedded_payload(word, FileOffset::from_bytes(at))?;
                 for offset in payload.clusters(geometry.cluster) {
                     geometry.release(&mut self.image.store, offset)?;
                 }

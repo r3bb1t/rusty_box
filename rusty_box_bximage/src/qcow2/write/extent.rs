@@ -16,7 +16,9 @@ impl Reservation {
     }
 }
 
-impl<S: WriteStore, C: CompressionDecoder> WritableImage<S, C> {
+impl<S: WriteStore, C: CompressionDecoder, A: super::WritableAuxiliary<S::Error>>
+    WritableImage<S, C, A>
+{
     /// Reserve a contiguous span for metadata, optionally with newly allocated
     /// refcount blocks before the span. All bytes in the span start at zero.
     pub(super) fn claim_extent(

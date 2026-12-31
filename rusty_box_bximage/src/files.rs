@@ -19,8 +19,8 @@ use crate::qcow2::{
 
 mod conversion;
 pub use conversion::{
-    FileConversionSourceFault, FileConvertError, convert_file, convert_open_snapshot,
-    convert_snapshot,
+    FileConversionSourceFault, FileConvertError, FileRebaseError, convert_file,
+    convert_open_snapshot, convert_snapshot, rebase_qcow2_to,
 };
 mod graph;
 pub use graph::{ChainDepth, GraphEdge, GraphFault, GraphReadFault, HostedGraphFile};
@@ -136,6 +136,11 @@ pub enum FileImageError {
     },
     #[error("QCOW2 image could not be opened for writing")]
     Writer {
+        #[source]
+        source: WriteError<io::Error>,
+    },
+    #[error("could not commit the QCOW2 overlay")]
+    Commit {
         #[source]
         source: WriteError<io::Error>,
     },
@@ -357,7 +362,7 @@ fn attach(
                     Attachment::own_read_only(QcowReader(graph::resolve(path, store)?))
                 }
                 DiskAccess::ReadWrite => {
-                    Attachment::own_writable(QcowWriter(writable_qcow(path, store)?))
+                    Attachment::own_writable(QcowWriter(writable_qcow_graph(path, store)?))
                 }
             };
             Ok(FileImage::Qcow2(disk))
@@ -365,27 +370,60 @@ fn attach(
     }
 }
 
-/// Open the full standalone QCOW2 writer with the same exclusive host lock
-/// and verification used for a writable disk attachment.
-pub fn open_writable_qcow2(
-    path: &Path,
-) -> Result<WritableImage<FileStore, OwnedCompression>, FileImageError> {
+/// A QCOW2 writer that retains the leases on its hosted storage graph.
+pub type QcowFileWriter = WritableImage<FileStore, OwnedCompression, graph::HostedAux>;
+
+/// Open the QCOW2 writer with the same leases and metadata verification used
+/// for a writable disk attachment.
+pub fn open_writable_qcow2(path: &Path) -> Result<QcowFileWriter, FileImageError> {
     let file = open_handle(path, DiskAccess::ReadWrite)
         .map_err(|source| FileImageError::Open { source })?;
     let store = qcow_snapshot_store(path, file, DiskAccess::ReadWrite)?;
-    writable_qcow(path, store)
+    writable_qcow_graph(path, store)
+}
+
+fn writable_qcow_graph(path: &Path, store: FileStore) -> Result<QcowFileWriter, FileImageError> {
+    let image = graph::resolve_writable(path, store)?;
+    WritableImage::open_file_image(image, parent_directory(path))
+        .map_err(|source| FileImageError::Writer { source })
+}
+
+/// Commit an overlay to the explicitly selected direct backing file.
+/// Both files are held under exclusive leases during the operation.
+/// Other overlays sharing the parent will see the committed bytes.
+/// Coordinate external renames of any graph member for the duration.
+pub fn commit_qcow2(
+    overlay: &Path,
+    backing: &Path,
+    scratch: &mut [u8],
+) -> Result<(), FileImageError> {
+    let file = open_handle(overlay, DiskAccess::ReadWrite)
+        .map_err(|source| FileImageError::Open { source })?;
+    let store = qcow_snapshot_store(overlay, file, DiskAccess::ReadWrite)?;
+    let expected = graph::open_regular(backing, DiskAccess::ReadOnly)
+        .map_err(|source| FileImageError::Open { source })?;
+    let graph::BoundHostedImage { image, paths } =
+        graph::resolve_bound(overlay, store, Some(&expected))?;
+    let mut writer = WritableImage::open_file_image(image, parent_directory(overlay))
+        .map_err(|source| FileImageError::Writer { source })?;
+    writer
+        .commit_backing_checked(scratch, || {
+            paths.verify().map_err(WriteError::BackingBinding)
+        })
+        .map_err(|source| FileImageError::Commit { source })
 }
 
 fn writable_qcow(
     path: &Path,
     store: FileStore,
 ) -> Result<WritableImage<FileStore, OwnedCompression>, FileImageError> {
-    WritableImage::open_file_with_compression(
-        store,
-        OwnedCompression::new(),
-        parent_directory(path),
-    )
-    .map_err(|source| FileImageError::Writer { source })
+    let open = || {
+        let image = crate::qcow2::Image::open(store)
+            .map_err(WriteError::ImageRead)?
+            .with_compression(OwnedCompression::new());
+        WritableImage::open_file_image(image, parent_directory(path))
+    };
+    open().map_err(|source| FileImageError::Writer { source })
 }
 
 /// One hosted catalog entry, including identifiers exactly as QEMU stored them.
@@ -731,7 +769,7 @@ impl ReadDisk for QcowReader {
     }
 }
 
-struct QcowWriter(WritableImage<FileStore, OwnedCompression>);
+struct QcowWriter(QcowFileWriter);
 
 impl ReadDisk for QcowWriter {
     type Error = AttachmentError;

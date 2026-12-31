@@ -99,11 +99,12 @@ For a raw image without an `.img` or `.raw` extension, choose **Raw** under
 file before opening it for writing.
 
 New disks default to **QCOW2**. From the command line, use
-`--create-disk guest.qcow2 --create-disk-size 8G`. Standalone
-QCOW2 images can be opened for writing. Large images use a temporary index to
+`--create-disk guest.qcow2 --create-disk-size 8G`. Unencrypted QCOW2 disks can be
+opened for writing, including images with a local backing chain or external
+data file. Writes to a backed disk go to the top image. Its backing files
+remain read-only. Large images use a temporary index to
 speed up verification. When temporary storage is unavailable, the writer uses
-bounded verification. Backing chains and external data images can be opened
-read-only. A saved disk view can boot from firmware, while
+bounded verification. A saved disk view can boot from firmware, while
 continuing a suspended QEMU guest with its CPU and device state requires QEMU.
 Rusty Box's own machine checkpoints need disk-generation binding before they
 can save or restore a machine with a QCOW2 attachment.

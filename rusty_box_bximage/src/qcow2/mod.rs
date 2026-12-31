@@ -248,6 +248,11 @@ impl<S: ReadStore, A: Auxiliary, C> Image<S, A, C> {
         self.header
     }
 
+    #[cfg(feature = "std")]
+    pub(crate) const fn auxiliary(&self) -> &A {
+        &self.auxiliary
+    }
+
     pub fn into_store(self) -> S {
         self.store
     }

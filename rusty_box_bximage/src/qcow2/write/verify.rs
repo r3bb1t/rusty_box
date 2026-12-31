@@ -2,13 +2,13 @@ use core::convert::Infallible;
 use core::ops::Range;
 
 use super::super::snapshot::DirectoryCursor;
-use super::super::{FileSpan, Header, QcowVersion, SnapshotIndex, Table};
+use super::super::{DataFile, FileSpan, Header, QcowVersion, SnapshotIndex, Table};
 use super::bitmap::{BitmapDirectory, BitmapPage};
 use super::compressed::PayloadClusters;
 use super::geometry::{WriteGeometry, WriteLayout};
 use super::{
-    COMPRESSED, COPIED, OFFSET_MASK, REFCOUNT_OFFSET_MASK, ReferenceCount, WriteError,
-    WriteMappingFault, ZERO, read_at,
+    COMPRESSED, COPIED, OFFSET_MASK, REFCOUNT_OFFSET_MASK, ReferenceCount, WritableProfileFault,
+    WriteError, WriteMappingFault, ZERO, read_at,
 };
 use crate::storage::{FileLength, FileOffset, ReadStore};
 
@@ -462,13 +462,24 @@ impl WriteGeometry {
                 },
             )?;
             let entry_bytes = self.layout.entry_bytes();
+            let first_guest_cluster = (entry - table_at) / 8 * (self.cluster / entry_bytes);
             visit_entries(
                 store,
                 l2,
                 self.cluster,
                 entry_bytes,
                 |store, entry, word| {
-                    self.verify_mapping(store, entry, word, file_bytes, window, root, version)
+                    let guest_cluster = first_guest_cluster + (entry - l2) / entry_bytes;
+                    self.verify_mapping(
+                        store,
+                        entry,
+                        word,
+                        file_bytes,
+                        window,
+                        root,
+                        version,
+                        guest_cluster,
+                    )
                 },
             )
         })
@@ -483,9 +494,16 @@ impl WriteGeometry {
         window: &mut impl ClaimIndex<S::Error>,
         root: Root,
         version: QcowVersion,
+        guest_cluster: u64,
     ) -> Result<(), WriteError<S::Error>> {
         let entry_offset = FileOffset::from_bytes(entry);
         if word & COMPRESSED != 0 {
+            if self.data_file != DataFile::Embedded {
+                return Err(WriteMappingFault::Entry {
+                    entry: entry_offset,
+                }
+                .into());
+            }
             let payload = PayloadClusters::decode(word, entry_offset, self.cluster)?;
             if let PayloadClusters::Compressed(span) = payload {
                 span.checked(crate::storage::FileLength::from_bytes(file_bytes))?;
@@ -515,12 +533,16 @@ impl WriteGeometry {
             }
         }
         let data = word & OFFSET_MASK;
+        let copied = word & COPIED != 0;
+        let embedded = self.data_file == DataFile::Embedded;
+        let allocated = data != 0 || (!embedded && copied);
         let allowed_flags = match (self.layout, version) {
             (WriteLayout::Standard, QcowVersion::V3) => COPIED | ZERO,
             (WriteLayout::Standard, QcowVersion::V2) | (WriteLayout::Extended, _) => COPIED,
         };
         if word & !(OFFSET_MASK | allowed_flags) != 0
-            || (data == 0 && word & COPIED != 0)
+            || (embedded && data == 0 && copied)
+            || (!embedded && allocated && (!copied || data != guest_cluster * self.cluster))
             || data % self.cluster != 0
         {
             return Err(WriteMappingFault::Entry {
@@ -528,18 +550,37 @@ impl WriteGeometry {
             }
             .into());
         }
-        if let WriteLayout::Extended = self.layout {
+        let mapped_bytes = if let WriteLayout::Extended = self.layout {
             let bitmaps = super::read_word(store, entry + 8)?;
             let allocated = bitmaps as u32;
             let zero = (bitmaps >> 32) as u32;
-            if (data == 0 && allocated != 0) || allocated & zero != 0 {
+            if (data == 0 && (embedded || !copied) && allocated != 0) || allocated & zero != 0 {
                 return Err(WriteMappingFault::Entry {
                     entry: entry_offset,
                 }
                 .into());
             }
+            u64::from(u32::BITS - allocated.leading_zeros()) * (self.cluster / 32)
+        } else if word & ZERO == 0 {
+            self.cluster
+        } else {
+            0
+        };
+        if !embedded && allocated && mapped_bytes != 0 {
+            if let Some(length) = self.external_length {
+                let guest = guest_cluster * self.cluster;
+                let mapped = mapped_bytes.min(self.guest_capacity.bytes().saturating_sub(guest));
+                let required = FileLength::from_bytes(data + mapped);
+                if mapped != 0 && required > length {
+                    return Err(WritableProfileFault::TruncatedExternalMapping {
+                        required,
+                        length,
+                    }
+                    .into());
+                }
+            }
         }
-        if data != 0 {
+        if embedded && data != 0 {
             self.record_range(
                 window,
                 data,

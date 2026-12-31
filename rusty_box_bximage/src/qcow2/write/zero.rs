@@ -1,6 +1,8 @@
-use super::super::CompressionDecoder;
+use super::super::{CompressionDecoder, DataFile, QcowVersion};
 use super::bitmap::BitmapUpdate;
-use super::{ClusterPatch, MutationStatus, Replacement, WritableImage, WriteError};
+use super::{
+    ClusterPatch, MutationStatus, Replacement, WritableImage, WritableProfileFault, WriteError,
+};
 use crate::disk::{ByteCount, GuestOffset, GuestRange, ReadDisk};
 use crate::storage::WriteStore;
 
@@ -8,11 +10,13 @@ use crate::storage::WriteStore;
 pub enum WriteZeroes {
     /// Write zeros into allocated data clusters.
     Materialize,
-    /// Release whole clusters when unallocated ranges already read as zero.
+    /// Release whole clusters where the image can represent zeros sparsely.
     AllowUnmap,
 }
 
-impl<S: WriteStore, C: CompressionDecoder> WritableImage<S, C> {
+impl<S: WriteStore, C: CompressionDecoder, A: super::WritableAuxiliary<S::Error>>
+    WritableImage<S, C, A>
+{
     /// Zero exactly the requested guest byte range.
     pub fn write_zeroes(
         &mut self,
@@ -27,6 +31,9 @@ impl<S: WriteStore, C: CompressionDecoder> WritableImage<S, C> {
             return Ok(());
         }
         let cluster = self.geometry.cluster;
+        let header = self.image.header();
+        let backed = header.backing_name().is_some();
+        let raw_external = header.data_file() == DataFile::Raw;
         let limit = start.checked_add(range.len())?.bytes();
         let mut cursor = start.bytes();
         self.begin_mutation()?;
@@ -36,8 +43,13 @@ impl<S: WriteStore, C: CompressionDecoder> WritableImage<S, C> {
             let end = limit.min(cluster_end);
             let covers_cluster = cursor % cluster == 0 && end == cluster_end;
             match mode {
-                WriteZeroes::AllowUnmap if covers_cluster => {
+                WriteZeroes::AllowUnmap if covers_cluster && !backed && !raw_external => {
                     self.publish_mapping(at, Replacement::Hole)?
+                }
+                WriteZeroes::AllowUnmap
+                    if covers_cluster && !raw_external && header.version() == QcowVersion::V3 =>
+                {
+                    self.publish_mapping(at, Replacement::Zero)?
                 }
                 WriteZeroes::AllowUnmap | WriteZeroes::Materialize => {
                     self.write_clipped(
@@ -65,6 +77,11 @@ impl<S: WriteStore, C: CompressionDecoder> WritableImage<S, C> {
         if at >= end || next > end {
             return Ok(());
         }
+        let header = self.image.header();
+        let backed = header.backing_name().is_some();
+        if backed && header.version() == QcowVersion::V2 {
+            return Err(WritableProfileFault::BackedDiscardNeedsV3.into());
+        }
         let first = at;
         self.begin_mutation()?;
         while at < end {
@@ -72,7 +89,19 @@ impl<S: WriteStore, C: CompressionDecoder> WritableImage<S, C> {
             if next > end {
                 break;
             }
-            self.publish_mapping(GuestOffset::from_bytes(at), Replacement::Hole)?;
+            if header.data_file() == DataFile::Raw {
+                self.write_clipped(
+                    GuestOffset::from_bytes(at),
+                    ClusterPatch::Zero(ByteCount::from_bytes(next - at)),
+                )?;
+            } else {
+                let replacement = if backed {
+                    Replacement::Zero
+                } else {
+                    Replacement::Hole
+                };
+                self.publish_mapping(GuestOffset::from_bytes(at), replacement)?;
+            }
             at = next;
         }
         let changed = GuestRange::checked(
@@ -138,6 +167,7 @@ impl<S: WriteStore, C: CompressionDecoder> WritableImage<S, C> {
     }
 
     pub(super) fn finish_mutation(&mut self) -> Result<(), WriteError<S::Error>> {
+        self.flush_payload()?;
         self.image.store.flush().map_err(WriteError::StoreFlush)?;
         self.set_bitmap_update(BitmapUpdate::Finish)?;
         self.geometry
