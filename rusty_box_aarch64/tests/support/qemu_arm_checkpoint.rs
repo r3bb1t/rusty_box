@@ -6,15 +6,19 @@ use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant, SystemTime};
 use std::{fs, thread};
 
+use rusty_box_aarch64::board::{FLASH_BANK_SIZE, FLASH1_BASE};
 use rusty_box_aarch64::bus::{BusFault, PhysAddr, PhysBus, RegOffset, Writes};
 use rusty_box_aarch64::cpu::Step;
+use rusty_box_aarch64::devices::cfi_flash::{CfiFlash, FlashArray};
 use rusty_box_aarch64::devices::gicv2::GicV2;
+use rusty_box_aarch64::identity::FlashIdentity;
 use rusty_box_aarch64::qemu_state::{
-    ArmGedFault, ArmGedSection, ArmGicFault, ArmGicSection, ArmPciBusSection, ArmPciFault,
-    ArmPciHostSection, ArmPciRootSection, ArmRtcFault, ArmRtcSection, ArmUartFault, ArmUartSection,
-    ArmVirtioBlockFault, BlockFeatures, BlockGeometry, BlockProfile, GedEvent, GicCpuField,
-    GuestRam, QemuRtcClocks, QemuRtcInstant, QemuVirtGed, QemuVirtPci, QemuVirtRtc, QemuVirtUart,
-    QemuVirtioBlock, SplitQueueRestoreFault, inspect_arm_checkpoint_with_ram,
+    ArmFlashRestoreFault, ArmGedFault, ArmGedSection, ArmGicFault, ArmGicSection, ArmPciBusSection,
+    ArmPciFault, ArmPciHostSection, ArmPciRootSection, ArmRtcFault, ArmRtcSection, ArmUartFault,
+    ArmUartSection, ArmVirtioBlockFault, BlockFeatures, BlockGeometry, BlockProfile, FlashSection,
+    GedEvent, GicCpuField, GuestRam, QemuRtcClocks, QemuRtcInstant, QemuVirtGed, QemuVirtPci,
+    QemuVirtRtc, QemuVirtUart, QemuVirtioBlock, SplitQueueRestoreFault,
+    inspect_arm_checkpoint_with_ram,
 };
 use rusty_box_aarch64::snapshot::QueueCapacity;
 use rusty_box_aarch64::{
@@ -54,8 +58,44 @@ const SECTOR_SIZE: usize = 512;
 const FIRST_DATA: u32 = 0x5413;
 const SECOND_DATA: u32 = 0xB426;
 
+#[test]
+fn a_qemu_single_word_flash_command_can_open_its_buffer_after_restore() {
+    let mut bank = CfiFlash::new(FLASH_BANK_SIZE, FlashIdentity::NONE);
+    let mut backing = [0xFF; PAGE_SIZE];
+    let restored = FlashSection {
+        cycle: 2,
+        command: 0xE8,
+        status: 0x80,
+        counter: 0,
+        write_buffer: None,
+    };
+    bank.restore_qemu_commands(&restored).unwrap();
+    let missing_buffer = FlashSection {
+        cycle: 3,
+        ..restored
+    };
+    assert_eq!(
+        bank.restore_qemu_commands(&missing_buffer),
+        Err(ArmFlashRestoreFault::BufferedCommandState)
+    );
+    for value in [0x1234_5678, 0xD0, 0xFF] {
+        bank.write(
+            FlashArray::Writable(&mut backing),
+            RegOffset::new(0),
+            AccessWidth::Word,
+            value,
+        );
+    }
+    assert_eq!(
+        bank.read(&backing, RegOffset::new(0), AccessWidth::Word),
+        0x1234_5678
+    );
+}
+
 struct AnchorBus {
     flash: [u8; PAGE_SIZE],
+    flash_vars: [u8; PAGE_SIZE],
+    flash_commands: CfiFlash,
     ram: Vec<u8>,
     uart: QemuVirtUart,
     rtc: QemuVirtRtc,
@@ -101,6 +141,9 @@ impl PhysBus for AnchorBus {
         }
         if let Some(offset) = addr.checked_sub(GED_BASE).filter(|&offset| offset < 4) {
             return self.ged.read(RegOffset::new(offset), width);
+        }
+        if let Some(offset) = PhysAddr::new(addr).offset_in(FLASH1_BASE, FLASH_BANK_SIZE) {
+            return Ok(self.flash_commands.read(&self.flash_vars, offset, width));
         }
         if let Some(offset) = addr
             .checked_sub(BLOCK_BASE)
@@ -186,6 +229,15 @@ impl PhysBus for AnchorBus {
         }
         if let Some(offset) = addr.checked_sub(GED_BASE).filter(|&offset| offset < 4) {
             return self.ged.write(RegOffset::new(offset), width, value);
+        }
+        if let Some(offset) = PhysAddr::new(addr).offset_in(FLASH1_BASE, FLASH_BANK_SIZE) {
+            self.flash_commands.write(
+                FlashArray::Writable(&mut self.flash_vars),
+                offset,
+                width,
+                value,
+            );
+            return Ok(());
         }
         if let Some(offset) = addr
             .checked_sub(BLOCK_BASE)
@@ -406,7 +458,7 @@ fn bios() -> Vec<u8> {
     // qemu_arm_anchor.S with CHECKPOINT_ACTIVE_FLASH, CHECKPOINT_ACTIVE_GIC,
     // CHECKPOINT_ACTIVE_UART, CHECKPOINT_ACTIVE_GPEX, CHECKPOINT_ACTIVE_GED
     // and CHECKPOINT_ACTIVE_BLOCK.
-    let words: [u32; 316] = [
+    let words: [u32; 333] = [
         0xD288A540, 0xF2A14AE0, 0xD284C6E1, 0xD2A80002, 0x91100042, 0x9100005F, 0xD5184101,
         0xD2A00603, 0xD5181043, 0xD5033FDF, 0x4E080C04, 0xD2A02005, 0xD51B4405, 0xD2A10005,
         0xD51B4425, 0xD2824685, 0xD518D085, 0xD28007E5, 0xD518E105, 0xD2800025, 0xD3440CA5,
@@ -440,19 +492,21 @@ fn bios() -> Vec<u8> {
         0x91100354, 0xF900035D, 0xF9000B58, 0xF9001354, 0x52800214, 0xB9000B54, 0x52800034,
         0x79001B54, 0x79001F54, 0x52804014, 0xB9001B54, 0x52800074, 0x79003B54, 0x52800054,
         0x79003F54, 0x79005B54, 0x52800034, 0xB9002B54, 0x528001F4, 0xB9007334, 0x52800034,
-        0x1400002F, 0xD5387414, 0xF9428B55, 0xEB15029F, 0x540009C1, 0xD538C034, 0xB5000994,
-        0xD538D094, 0xD2824695, 0xEB15029F, 0x54000901, 0xD53BE014, 0x52959415, 0x72A07735,
-        0xEB15029F, 0x54000861, 0xD53BE334, 0x36000834, 0x528000F4, 0xB9001734, 0xB9401334,
-        0xB9450755, 0x6B15029F, 0x54000761, 0x52808014, 0xB9003334, 0xB9403734, 0xB9450B55,
-        0x6B15029F, 0x540006A1, 0xB9410334, 0x7140229F, 0x54000641, 0xB9411334, 0x52800415,
-        0x72A7E215, 0x6B15029F, 0x540005A1, 0xB9411734, 0x7108029F, 0x54000541, 0xB9406334,
-        0x36000514, 0x52800034, 0xB9006734, 0x52800054, 0x14000007, 0x52801FF5, 0x39100355,
-        0xB9020355, 0xD50332BF, 0x79000774, 0xD50332BF, 0xB900533F, 0x79400795, 0x6B1402BF,
-        0x54FFFFC1, 0xD50331BF, 0x39500355, 0x350002F5, 0xB9420355, 0x7100069F, 0x540000E0,
-        0x529684D4, 0x6B1402BF, 0x54000221, 0x52800887, 0xB90000C7, 0xD65F03C0, 0x528A8274,
-        0x6B1402BF, 0x54000161, 0x52800034, 0xF90007B4, 0x52801FF5, 0x39100355, 0xB9020355,
-        0xD50332BF, 0x52800054, 0x79000774, 0xD50332BF, 0xD65F03C0, 0x528007E7, 0xB90000C7,
-        0xD65F03C0,
+        0x14000040, 0xD5387414, 0xF9428B55, 0xEB15029F, 0x54000BE1, 0xD538C034, 0xB5000BB4,
+        0xD538D094, 0xD2824695, 0xEB15029F, 0x54000B21, 0xD53BE014, 0x52959415, 0x72A07735,
+        0xEB15029F, 0x54000A81, 0xD53BE334, 0x36000A54, 0x528CF134, 0x72BDE034, 0xB9000514,
+        0x52801A14, 0xB9000114, 0x52801FF4, 0xB9000114, 0xB9400114, 0x52824695, 0x72B579B5,
+        0x6B15029F, 0x540008C1, 0xB9400514, 0x528CF135, 0x72BDE035, 0x6B15029F, 0x54000821,
+        0x528000F4, 0xB9001734, 0xB9401334, 0xB9450755, 0x6B15029F, 0x54000761, 0x52808014,
+        0xB9003334, 0xB9403734, 0xB9450B55, 0x6B15029F, 0x540006A1, 0xB9410334, 0x7140229F,
+        0x54000641, 0xB9411334, 0x52800415, 0x72A7E215, 0x6B15029F, 0x540005A1, 0xB9411734,
+        0x7108029F, 0x54000541, 0xB9406334, 0x36000514, 0x52800034, 0xB9006734, 0x52800054,
+        0x14000007, 0x52801FF5, 0x39100355, 0xB9020355, 0xD50332BF, 0x79000774, 0xD50332BF,
+        0xB900533F, 0x79400795, 0x6B1402BF, 0x54FFFFC1, 0xD50331BF, 0x39500355, 0x350002F5,
+        0xB9420355, 0x7100069F, 0x540000E0, 0x529684D4, 0x6B1402BF, 0x54000221, 0x52800887,
+        0xB90000C7, 0xD65F03C0, 0x528A8274, 0x6B1402BF, 0x54000161, 0x52800034, 0xF90007B4,
+        0x52801FF5, 0x39100355, 0xB9020355, 0xD50332BF, 0x52800054, 0x79000774, 0xD50332BF,
+        0xD65F03C0, 0x528007E7, 0xB90000C7, 0xD65F03C0,
     ];
     words.into_iter().flat_map(u32::to_le_bytes).collect()
 }
@@ -524,6 +578,7 @@ fn arm_checkpoint_from_qmp() {
     let mut ram = vec![0; RAM_SAMPLE];
     let mut ram_pages = [false; RAM_SAMPLE / PAGE_SIZE];
     let mut firmware = None;
+    let mut variables = None;
     let inspection = inspect_arm_checkpoint_with_ram(source, &mut [0; PAGE_SIZE], |page| {
         if page.name().as_bytes() == b"mach-virt.ram" && page.offset().bytes() < RAM_SAMPLE as u64 {
             let start = page.offset().bytes() as usize;
@@ -534,6 +589,9 @@ fn arm_checkpoint_from_qmp() {
             match page.name().as_bytes() {
                 b"virt.flash0" => {
                     firmware = Some(<[u8; PAGE_SIZE]>::try_from(page.data()).unwrap())
+                }
+                b"virt.flash1" => {
+                    variables = Some(<[u8; PAGE_SIZE]>::try_from(page.data()).unwrap())
                 }
                 _ => {}
             }
@@ -822,8 +880,14 @@ fn arm_checkpoint_from_qmp() {
             profile,
         )
         .unwrap();
+    let mut flash_commands = CfiFlash::new(FLASH_BANK_SIZE, FlashIdentity::NONE);
+    flash_commands.restore_qemu_commands(flash).unwrap();
+    let flash_vars = variables.unwrap();
+    assert_ne!(&flash_vars[..4], &0xABCD_1234_u32.to_le_bytes());
     let mut bus = AnchorBus {
         flash: firmware.unwrap(),
+        flash_vars,
+        flash_commands,
         ram,
         uart: inspection.uart.restore(),
         rtc: inspection.rtc.restore(rtc_clocks).unwrap(),

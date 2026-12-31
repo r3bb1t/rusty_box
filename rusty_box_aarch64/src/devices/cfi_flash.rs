@@ -8,8 +8,7 @@
 //! `pflash_blk_write_start/flush/abort`. Its behaviour, including its
 //! departures from real parts that EDK2's `VirtNorFlashDxe` is validated
 //! against (erase happens when the setup command is written; programming
-//! stores the value rather than AND-ing it into the array; a buffered write of
-//! a single word reports a programming error), is QEMU's.
+//! stores the value rather than AND-ing it into the array), is QEMU's.
 //!
 //! What a device says of itself is the board's. Its Read Identifier space
 //! gives the identity's manufacturer and device codes ([`FlashIdentity`],
@@ -236,6 +235,51 @@ impl CfiFlash {
         self.blk_offset = None;
     }
 
+    /// Install the command state of a matching QEMU 11.2 `virt` flash bank.
+    /// The caller loads the separately migrated flash array into its backing
+    /// storage and configures the destination bank's identity and size.
+    #[cfg(feature = "qemu-state")]
+    pub fn restore_qemu_commands(
+        &mut self,
+        checkpoint: &crate::qemu_state::FlashSection,
+    ) -> Result<(), crate::qemu_state::ArmFlashRestoreFault> {
+        use crate::qemu_state::ArmFlashRestoreFault;
+
+        if checkpoint.cycle > 3 {
+            return Err(ArmFlashRestoreFault::CommandCycle);
+        }
+        let counter =
+            u16::try_from(checkpoint.counter).map_err(|_| ArmFlashRestoreFault::CounterWidth)?;
+        let offset = checkpoint
+            .write_buffer
+            .as_ref()
+            .map(|buffer| u64::from(buffer.offset));
+        if (offset.is_some() && (checkpoint.command != 0xE8 || checkpoint.cycle < 2))
+            || (checkpoint.cycle == 3 && (offset.is_none() || counter != 0))
+        {
+            return Err(ArmFlashRestoreFault::BufferedCommandState);
+        }
+        if let Some(at) = offset {
+            let size = WRITEBLOCK_SIZE as u64;
+            if !at.is_multiple_of(size) || self.len.saturating_sub(at) < size {
+                return Err(ArmFlashRestoreFault::BufferedBlock {
+                    at: RegOffset::new(at),
+                });
+            }
+        }
+
+        self.cmd = checkpoint.command;
+        self.wcycle = checkpoint.cycle;
+        self.status = checkpoint.status;
+        self.counter = u32::from(counter);
+        self.blk_offset = offset;
+        self.blk_bytes = checkpoint
+            .write_buffer
+            .as_ref()
+            .map_or([0; WRITEBLOCK_SIZE], |buffer| buffer.bytes);
+        Ok(())
+    }
+
     fn set_read_array(&mut self) {
         self.wcycle = 0;
         self.cmd = 0;
@@ -417,7 +461,7 @@ impl CfiFlash {
             },
             2 => match self.cmd {
                 0xE8 => {
-                    if self.blk_offset.is_none() && self.counter != 0 {
+                    if self.blk_offset.is_none() {
                         let start = offset & !(WRITEBLOCK_SIZE as u64 - 1);
                         let store = array.bytes();
                         for (i, b) in self.blk_bytes.iter_mut().enumerate() {

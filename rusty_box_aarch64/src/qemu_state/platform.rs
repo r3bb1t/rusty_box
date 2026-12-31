@@ -149,6 +149,22 @@ pub struct FlashWriteBuffer {
     pub bytes: [u8; WRITE_BLOCK],
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ArmFlashRestoreFault {
+    CommandCycle,
+    CounterWidth,
+    BufferedCommandState,
+    BufferedBlock { at: crate::bus::RegOffset },
+}
+
+impl fmt::Display for ArmFlashRestoreFault {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(out, "QEMU Arm flash restore: {self:?}")
+    }
+}
+
+impl core::error::Error for ArmFlashRestoreFault {}
+
 /// Read the QEMU Arm stream through the CPU and early board state using real
 /// section boundaries. `scratch` holds a 4 KiB migration RAM page.
 pub fn inspect_arm_checkpoint<R: SnapRead>(

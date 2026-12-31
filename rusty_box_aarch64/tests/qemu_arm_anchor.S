@@ -292,6 +292,23 @@ _start:
     b.ne 16f
     mrs x20, cntv_ctl_el0
     tbz x20, #0, 16f
+    mov w20, #0x6789
+    movk w20, #0xef01, lsl #16
+    str w20, [x8, #4]
+    mov w20, #0xd0
+    str w20, [x8]
+    mov w20, #0xff
+    str w20, [x8]
+    ldr w20, [x8]
+    mov w21, #0x1234
+    movk w21, #0xabcd, lsl #16
+    cmp w20, w21
+    b.ne 16f
+    ldr w20, [x8, #4]
+    mov w21, #0x6789
+    movk w21, #0xef01, lsl #16
+    cmp w20, w21
+    b.ne 16f
     mov w20, #7
     str w20, [x25, #0x14]
     ldr w20, [x25, #0x10]

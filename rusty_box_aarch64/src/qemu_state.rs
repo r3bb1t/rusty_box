@@ -28,8 +28,9 @@ pub use gpex::{ArmPciBusSection, ArmPciFault, ArmPciHostSection, ArmPciRootSecti
 pub use pl011::{ArmUartFault, ArmUartSection, QemuVirtUart};
 pub use pl031::{ArmRtcFault, ArmRtcSection, QemuRtcClocks, QemuRtcInstant, QemuVirtRtc};
 pub use platform::{
-    ArmCheckpointFault, ArmCheckpointInspection, ArmClockState, ArmExecutionState, FlashSection,
-    FlashWriteBuffer, IcountState, inspect_arm_checkpoint, inspect_arm_checkpoint_with_ram,
+    ArmCheckpointFault, ArmCheckpointInspection, ArmClockState, ArmExecutionState,
+    ArmFlashRestoreFault, FlashSection, FlashWriteBuffer, IcountState, inspect_arm_checkpoint,
+    inspect_arm_checkpoint_with_ram,
 };
 pub use virtio_blk::{
     ArmVirtioBlockFault, ArmVirtioBlockSection, AvailableRingIndex, BlockFeatures, BlockGeometry,
