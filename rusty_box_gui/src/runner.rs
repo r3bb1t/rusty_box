@@ -163,7 +163,8 @@ pub(crate) fn create_configured_disk_images(
                         capacity.bytes(),
                     );
                     if disk.geometry_override().is_none() {
-                        return crate::config::geometry_for_disk_capacity(&path, capacity).map(Some);
+                        return crate::config::geometry_for_disk_capacity(&path, capacity)
+                            .map(Some);
                     }
                 }
             }
