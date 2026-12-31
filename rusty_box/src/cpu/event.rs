@@ -1644,7 +1644,11 @@ mod tests {
         let mut cpu = BxCpuBuilder::new_with_model(qemu64_cpu_model())
             .build()
             .unwrap();
+        cpu.configure_smp(0, Default::default());
         cpu.reset(ResetReason::Hardware);
+        // This CPU-only fixture has no scheduled LAPIC timer to cancel.
+        assert!(cpu.lapic.timer_handle.is_none());
+        cpu.lapic.timer_deactivate_request = false;
         LocalApicState {
             body: LocalApicBody {
                 base: 0xFEE0_0900,
