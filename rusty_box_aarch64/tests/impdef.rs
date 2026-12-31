@@ -85,7 +85,9 @@ fn run<L: Levels>(machine: &mut VirtMachine<LentStorage<'_>, L>) -> Ran {
     machine
         .sysreg_write(vbar, VECTORS)
         .expect("the vector base is writable");
-    let out = machine.step(RunBudget::Instructions(1_000));
+    let out = machine.step(RunBudget::Instructions(
+        rusty_box_core::InstructionCount::new(1_000),
+    ));
     assert_eq!(out.stop, StopReason::BudgetExhausted);
     let read = |reg| machine.sysreg_read(reg).expect("the register is readable");
     match machine.reg_read(Reg::Pc) {

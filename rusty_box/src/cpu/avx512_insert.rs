@@ -6,7 +6,7 @@
 //! Mirrors Bochs `cpu/avx/avx512.cc` extract/insert operations.
 
 use super::cpu::BxCpuC;
-use super::decoder::{BxSegregs, Instruction};
+use super::decoder::Instruction;
 use super::xmm::BxPackedZmmRegister;
 
 /// Byte size for vector length
@@ -138,7 +138,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         } else {
             // Memory form — write 16 bytes with per-qword masking
             let eaddr = self.resolve_addr(instr);
-            let seg = BxSegregs::from(instr.seg());
+            let seg = instr.segment_reg();
             let mask = read_opmask_for_write(self, instr);
             for i in 0..2u64 {
                 if (mask >> i) & 1 != 0 {
@@ -180,7 +180,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         } else {
             // Memory form — write 32 bytes with per-dword masking
             let eaddr = self.resolve_addr(instr);
-            let seg = BxSegregs::from(instr.seg());
+            let seg = instr.segment_reg();
             let mask = read_opmask_for_write(self, instr);
             for i in 0..8u64 {
                 if (mask >> i) & 1 != 0 {
@@ -222,7 +222,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         } else {
             // Memory form — write 32 bytes with per-qword masking
             let eaddr = self.resolve_addr(instr);
-            let seg = BxSegregs::from(instr.seg());
+            let seg = instr.segment_reg();
             let mask = read_opmask_for_write(self, instr);
             for i in 0..4u64 {
                 if (mask >> i) & 1 != 0 {
@@ -361,7 +361,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         } else {
             // Memory form — write 4 bytes
             let eaddr = self.resolve_addr(instr);
-            let seg = BxSegregs::from(instr.seg());
+            let seg = instr.segment_reg();
             self.v_write_dword(seg, eaddr, val)?;
         }
         Ok(())

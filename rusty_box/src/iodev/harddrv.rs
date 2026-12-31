@@ -522,6 +522,48 @@ impl Default for AtaController {
     }
 }
 
+use rusty_box_bximage::disk::{Attachment, AttachmentError, GuestOffset, Lba, ReadDisk};
+
+/// Host-visible reason an ATA transfer was aborted.
+#[derive(Debug, thiserror::Error)]
+pub enum AtaTransferFault {
+    #[error("ATA request for {lba:?} exceeds {capacity:?}")]
+    OutsideDisk {
+        lba: Lba,
+        capacity: rusty_box_bximage::disk::SectorCount,
+    },
+    #[error("ATA transfer has no attached hard disk")]
+    MissingDisk,
+    #[error(transparent)]
+    Image(#[from] AttachmentError),
+    #[cfg(feature = "std")]
+    #[error("could not read ATA sector {lba:?}")]
+    FileRead {
+        lba: Lba,
+        #[source]
+        source: std::io::Error,
+    },
+    #[cfg(feature = "std")]
+    #[error("could not write ATA sector {lba:?}")]
+    FileWrite {
+        lba: Lba,
+        #[source]
+        source: std::io::Error,
+    },
+    #[cfg(feature = "std")]
+    #[error("could not flush ATA image file")]
+    FileFlush {
+        #[source]
+        source: std::io::Error,
+    },
+}
+
+#[derive(Clone, Copy)]
+enum ImageTransfer {
+    Read,
+    Write,
+}
+
 /// ATA Drive
 #[derive(Debug)]
 pub struct AtaDrive {
@@ -550,6 +592,8 @@ pub struct AtaDrive {
     /// the drive.
     #[cfg(feature = "std")]
     image: Option<DiskImage>,
+    image_attachment: Option<Attachment>,
+    image_error: Option<AtaTransferFault>,
     /// Raw disk/CD-ROM data for in-memory I/O (alloc path).
     #[cfg(feature = "alloc")]
     disk_data: Option<Vec<u8>>,
@@ -602,6 +646,8 @@ impl AtaDrive {
             image_path: None,
             #[cfg(feature = "std")]
             image: None,
+            image_attachment: None,
+            image_error: None,
             #[cfg(feature = "alloc")]
             disk_data: None,
             disk_data_ref: None,
@@ -635,6 +681,8 @@ impl AtaDrive {
             image_path: None,
             #[cfg(feature = "std")]
             image: None,
+            image_attachment: None,
+            image_error: None,
             #[cfg(feature = "alloc")]
             disk_data: None,
             disk_data_ref: None,
@@ -672,6 +720,8 @@ impl AtaDrive {
             image_path: None,
             #[cfg(feature = "std")]
             image: None,
+            image_attachment: None,
+            image_error: None,
             #[cfg(feature = "alloc")]
             disk_data: None,
             disk_data_ref: None,
@@ -773,8 +823,17 @@ impl AtaDrive {
     /// Attach a disk image file the guest writes in place (Bochs `flat`).
     #[cfg(feature = "std")]
     pub fn attach_image(&mut self, path: &str) -> std::io::Result<()> {
-        let image = DiskImage::open_flat(Path::new(path))?;
-        self.attach_opened(path, image)
+        use rusty_box_bximage::disk::DiskAccess;
+        use rusty_box_bximage::files::{self, FileImage};
+        let image =
+            files::open(Path::new(path), DiskAccess::ReadWrite).map_err(std::io::Error::other)?;
+        match image {
+            FileImage::Raw(file) => self.attach_opened(path, DiskImage::Flat(file)),
+            FileImage::Qcow2(disk) => {
+                self.install_image_attachment(disk);
+                Ok(())
+            }
+        }
     }
 
     /// Attach a disk image file the guest can write but never changes (Bochs
@@ -1183,12 +1242,93 @@ impl AtaDrive {
         }
     }
 
+    fn install_image_attachment(&mut self, disk: Attachment) {
+        self.geometry.total_sectors = disk.capacity().sectors().count();
+        self.curr_lsector = self.geometry.total_sectors as i64;
+        self.next_lsector = 0;
+        self.image_attachment = Some(disk);
+    }
+
+    #[cfg(feature = "std")]
+    pub(crate) fn uses_image_attachment(&self) -> bool {
+        self.image_attachment.is_some()
+            || matches!(&self.image, Some(DiskImage::Volatile(disk)) if disk.is_qcow2())
+    }
+
+    fn out_of_disk(&self) -> AtaTransferFault {
+        AtaTransferFault::OutsideDisk {
+            lba: Lba::new(self.current_lba()),
+            capacity: rusty_box_bximage::disk::SectorCount::new(self.geometry.total_sectors),
+        }
+    }
+
+    fn transfer_attached(&mut self, transfer: ImageTransfer) -> Result<(), AtaTransferFault> {
+        let sector_count = self.controller.buffer_size / SECTOR_SIZE;
+        for index in 0..sector_count {
+            let lba = self
+                .calculate_logical_address()
+                .and_then(|sector| u64::try_from(sector).ok())
+                .ok_or_else(|| self.out_of_disk())?;
+            let at = GuestOffset::from_lba(Lba::new(lba)).map_err(AttachmentError::Address)?;
+            let disk = self
+                .image_attachment
+                .as_mut()
+                .ok_or(AtaTransferFault::MissingDisk)?;
+            let start = index * SECTOR_SIZE;
+            let sector = &mut self.controller.buffer[start..start + SECTOR_SIZE];
+            match transfer {
+                ImageTransfer::Read => disk.read(at, sector)?,
+                ImageTransfer::Write => disk.write(at, sector)?,
+            }
+            self.increment_address();
+            self.next_lsector = lba as i64 + i64::from(self.controller.lba_mode);
+        }
+        Ok(())
+    }
+
+    fn flush_disk(&mut self) -> Result<(), AtaTransferFault> {
+        if let Some(disk) = self.image_attachment.as_mut() {
+            disk.flush()?;
+        }
+
+        #[cfg(feature = "std")]
+        if let Some(image) = self.image.as_mut() {
+            image
+                .sync()
+                .map_err(|source| AtaTransferFault::FileFlush { source })?;
+        }
+        Ok(())
+    }
+
+    // Retain the host fault and return the guest command's completion status.
+    fn transfer_for_guest(&mut self, transfer: ImageTransfer) -> bool {
+        let result = match transfer {
+            ImageTransfer::Read => self.ide_read_sector(),
+            ImageTransfer::Write => self.ide_write_sector(),
+        };
+        self.record_disk_result(result)
+    }
+
+    fn record_disk_result(&mut self, result: Result<(), AtaTransferFault>) -> bool {
+        match result {
+            Ok(()) => true,
+            Err(fault) => {
+                self.image_error = Some(fault);
+                false
+            }
+        }
+    }
+
     /// Read one or more sectors into the controller buffer from the disk image.
     ///
     /// Matches Bochs `ide_read_sector()` (harddrv.cc).
     ///
     /// Prefers in-memory data if available, falls back to file I/O.
-    fn ide_read_sector(&mut self) -> bool {
+    fn ide_read_sector(&mut self) -> Result<(), AtaTransferFault> {
+        if self.image_attachment.is_some() {
+            return self.transfer_attached(ImageTransfer::Read);
+        }
+
         let sector_count = self.controller.buffer_size / SECTOR_SIZE;
         let mut buf_offset = 0;
 
@@ -1197,11 +1337,14 @@ impl AtaDrive {
             for _ in 0..sector_count {
                 let lba = self.current_lba();
                 let Some(disk_offset) = Self::memory_disk_offset(lba) else {
-                    return false;
+                    return Err(self.out_of_disk());
                 };
 
-                if disk_offset + SECTOR_SIZE > data.len() {
-                    return false;
+                if disk_offset
+                    .checked_add(SECTOR_SIZE)
+                    .is_none_or(|end| end > data.len())
+                {
+                    return Err(self.out_of_disk());
                 }
 
                 self.controller.buffer[buf_offset..buf_offset + SECTOR_SIZE]
@@ -1225,7 +1368,7 @@ impl AtaDrive {
                 sector_count,
                 self.controller.num_sectors
             );
-            return true;
+            return Ok(());
         }
 
         // Alloc in-memory path — Vec<u8>
@@ -1234,17 +1377,20 @@ impl AtaDrive {
             for _ in 0..sector_count {
                 let lba = self.current_lba();
                 let Some(disk_offset) = Self::memory_disk_offset(lba) else {
-                    return false;
+                    return Err(self.out_of_disk());
                 };
                 // Re-borrowed each iteration because the loop mutates `self`
                 // between them; a read with no image behind it fails the same
                 // way a short one does.
                 let Some(data) = self.disk_data.as_ref() else {
-                    return false;
+                    return Err(AtaTransferFault::MissingDisk);
                 };
 
-                if disk_offset + SECTOR_SIZE > data.len() {
-                    return false;
+                if disk_offset
+                    .checked_add(SECTOR_SIZE)
+                    .is_none_or(|end| end > data.len())
+                {
+                    return Err(self.out_of_disk());
                 }
 
                 self.controller.buffer[buf_offset..buf_offset + SECTOR_SIZE]
@@ -1268,7 +1414,7 @@ impl AtaDrive {
                 sector_count,
                 self.controller.num_sectors
             );
-            return true;
+            return Ok(());
         }
 
         // File I/O path
@@ -1282,19 +1428,21 @@ impl AtaDrive {
                     .calculate_logical_address()
                     .and_then(|sector| u64::try_from(sector).ok())
                 else {
-                    return false;
+                    return Err(self.out_of_disk());
                 };
                 let Some(image) = self.image.as_mut() else {
-                    return false;
+                    return Err(AtaTransferFault::MissingDisk);
                 };
                 match image.read_sector(
                     lba,
                     &mut self.controller.buffer[buf_offset..buf_offset + SECTOR_SIZE],
                 ) {
                     Ok(()) => {}
-                    Err(error) => {
-                        tracing::error!("ATA: ide_read_sector: read failed at LBA {lba}: {error}");
-                        return false;
+                    Err(source) => {
+                        return Err(AtaTransferFault::FileRead {
+                            lba: Lba::new(lba),
+                            source,
+                        });
                     }
                 }
 
@@ -1317,18 +1465,22 @@ impl AtaDrive {
                 sector_count,
                 self.controller.num_sectors
             );
-            return true;
+            return Ok(());
         }
 
         #[cfg(not(feature = "std"))]
-        false
+        Err(AtaTransferFault::MissingDisk)
     }
 
     /// Write buffer_size/512 sectors from controller buffer to disk at current register position.
     /// Matches Bochs ide_write_sector() (harddrv.cc).
     ///
     /// Prefers in-memory data if available, falls back to file I/O.
-    fn ide_write_sector(&mut self) -> bool {
+    fn ide_write_sector(&mut self) -> Result<(), AtaTransferFault> {
+        if self.image_attachment.is_some() {
+            return self.transfer_attached(ImageTransfer::Write);
+        }
+
         let sector_count = self.controller.buffer_size / SECTOR_SIZE;
         #[cfg(any(feature = "alloc", feature = "std"))]
         let mut buf_offset = 0;
@@ -1339,17 +1491,20 @@ impl AtaDrive {
             for _ in 0..sector_count {
                 let lba = self.current_lba();
                 let Some(disk_offset) = Self::memory_disk_offset(lba) else {
-                    return false;
+                    return Err(self.out_of_disk());
                 };
                 // Re-borrowed each iteration because the loop mutates `self`
                 // between them; a write with no image behind it fails the
                 // same way one past the end does.
                 let Some(data) = self.disk_data.as_mut() else {
-                    return false;
+                    return Err(AtaTransferFault::MissingDisk);
                 };
 
-                if disk_offset + SECTOR_SIZE > data.len() {
-                    return false;
+                if disk_offset
+                    .checked_add(SECTOR_SIZE)
+                    .is_none_or(|end| end > data.len())
+                {
+                    return Err(self.out_of_disk());
                 }
 
                 data[disk_offset..disk_offset + SECTOR_SIZE]
@@ -1367,7 +1522,7 @@ impl AtaDrive {
                 buf_offset += SECTOR_SIZE;
             }
 
-            return true;
+            return Ok(());
         }
 
         // Read-only ref path — silently succeed without persisting
@@ -1382,7 +1537,7 @@ impl AtaDrive {
                     lba as i64
                 };
             }
-            return true;
+            return Ok(());
         }
 
         // File I/O path
@@ -1396,10 +1551,10 @@ impl AtaDrive {
                     .calculate_logical_address()
                     .and_then(|sector| u64::try_from(sector).ok())
                 else {
-                    return false;
+                    return Err(self.out_of_disk());
                 };
                 let Some(image) = self.image.as_mut() else {
-                    return false;
+                    return Err(AtaTransferFault::MissingDisk);
                 };
                 // A volatile image routes the write to its journal; nothing
                 // here reaches the image file itself.
@@ -1408,11 +1563,11 @@ impl AtaDrive {
                     &self.controller.buffer[buf_offset..buf_offset + SECTOR_SIZE],
                 ) {
                     Ok(()) => {}
-                    Err(error) => {
-                        tracing::error!(
-                            "ATA: ide_write_sector: write failed at LBA {lba}: {error}"
-                        );
-                        return false;
+                    Err(source) => {
+                        return Err(AtaTransferFault::FileWrite {
+                            lba: Lba::new(lba),
+                            source,
+                        });
                     }
                 }
 
@@ -1429,19 +1584,15 @@ impl AtaDrive {
             }
 
             let Some(image) = self.image.as_mut() else {
-                return false;
+                return Err(AtaTransferFault::MissingDisk);
             };
-            return match image.flush() {
-                Ok(()) => true,
-                Err(error) => {
-                    tracing::error!("ATA: ide_write_sector: flush failed: {error}");
-                    false
-                }
-            };
+            return image
+                .flush()
+                .map_err(|source| AtaTransferFault::FileFlush { source });
         }
 
         #[cfg(not(feature = "std"))]
-        false
+        Err(AtaTransferFault::MissingDisk)
     }
 
     /// Fill identify buffer
@@ -1925,6 +2076,50 @@ impl BxHardDriveC {
             .take_volatile()
     }
 
+    #[cfg(feature = "std")]
+    pub(crate) fn attach_open_raw_disk(
+        &mut self,
+        slot: crate::emulator::AtaSlot,
+        file: File,
+        path: &str,
+        geometry: crate::emulator::DiskGeometry,
+    ) -> std::io::Result<()> {
+        let geometry = DriveGeometry::from_chs(
+            geometry.cylinders().get(),
+            geometry.heads().get(),
+            geometry.sectors_per_track().get(),
+        );
+        let mut drive = AtaDrive::create_disk(geometry);
+        drive.attach_opened(path, DiskImage::Flat(file))?;
+        self.channels[slot.channel()].drives[slot.drive()] = drive;
+        Ok(())
+    }
+
+    pub(crate) fn attach_disk_image(
+        &mut self,
+        slot: crate::emulator::AtaSlot,
+        disk: Attachment,
+        geometry: crate::emulator::DiskGeometry,
+    ) {
+        let geometry = DriveGeometry::from_chs(
+            geometry.cylinders().get(),
+            geometry.heads().get(),
+            geometry.sectors_per_track().get(),
+        );
+        let mut drive = AtaDrive::create_disk(geometry);
+        drive.install_image_attachment(disk);
+        self.channels[slot.channel()].drives[slot.drive()] = drive;
+    }
+
+    pub(crate) fn take_disk_error(
+        &mut self,
+        slot: crate::emulator::AtaSlot,
+    ) -> Option<AtaTransferFault> {
+        self.channels[slot.channel()].drives[slot.drive()]
+            .image_error
+            .take()
+    }
+
     /// Attach disk data to a drive (alloc path).
     #[cfg(feature = "alloc")]
     pub fn attach_disk_data(
@@ -2107,7 +2302,7 @@ impl BxHardDriveC {
             // — exactly one sector per callback; buffer_size may hold a stale
             // count from a previous PIO/ATAPI command.
             drive.controller.buffer_size = SECTOR_SIZE;
-            if !drive.ide_read_sector() {
+            if !drive.transfer_for_guest(ImageTransfer::Read) {
                 return false;
             }
             let bs = drive.controller.buffer_size.min(buffer.len());
@@ -2211,7 +2406,7 @@ impl BxHardDriveC {
         let copy_len = buffer.len().min(drive.controller.buffer.len());
         drive.controller.buffer[..copy_len].copy_from_slice(&buffer[..copy_len]);
         drive.controller.buffer_size = SECTOR_SIZE;
-        if !drive.ide_write_sector() {
+        if !drive.transfer_for_guest(ImageTransfer::Write) {
             return false;
         }
         true
@@ -2658,7 +2853,7 @@ impl BxHardDriveC {
                             } else {
                                 drive.controller.status.insert(AtaStatus::DRQ);
 
-                                if drive.ide_read_sector() {
+                                if drive.transfer_for_guest(ImageTransfer::Read) {
                                     drive.controller.buffer_index = 0;
                                     need_raise_irq = true;
                                 } else {
@@ -2942,7 +3137,7 @@ impl BxHardDriveC {
                             break;
                         } else {
                             drive.controller.status.insert(AtaStatus::DRQ);
-                            if drive.ide_read_sector() {
+                            if drive.transfer_for_guest(ImageTransfer::Read) {
                                 drive.controller.buffer_index = 0;
                                 need_raise_irq = true;
                                 // Scalar data-port reads raise an interrupt at
@@ -3160,7 +3355,7 @@ impl BxHardDriveC {
                         | 0x39 => {
                             // Bochs harddrv.cc
                             // Write sector(s) to disk
-                            if drive.ide_write_sector() {
+                            if drive.transfer_for_guest(ImageTransfer::Write) {
                                 // Recalculate buffer_size for WRITE MULTIPLE
                                 if current_command == ATA_CMD_WRITE_MULTIPLE
                                     || current_command == 0x39
@@ -4686,7 +4881,7 @@ impl BxHardDriveC {
                 drive.controller.buffer_index = 0;
                 self.start_seek(channel_num);
                 let drive = self.channels[channel_num].selected_drive_mut();
-                if !drive.ide_read_sector() {
+                if !drive.transfer_for_guest(ImageTransfer::Read) {
                     // Bochs harddrv.cc: deactivate the seek timer and abort.
                     // The arm request has not reached pc_system yet (it is
                     // drained after this dispatch), so clearing it is the
@@ -4749,7 +4944,7 @@ impl BxHardDriveC {
                 drive.controller.buffer_index = 0;
                 self.start_seek(channel_num);
                 let drive = self.channels[channel_num].selected_drive_mut();
-                if !drive.ide_read_sector() {
+                if !drive.transfer_for_guest(ImageTransfer::Read) {
                     // Bochs harddrv.cc: deactivate the seek timer and abort
                     // (arm not yet drained to pc_system — clearing ≡ deactivate).
                     let device = self.channels[channel_num].drive_select as usize;
@@ -5168,12 +5363,13 @@ impl BxHardDriveC {
             0xE1 => {
                 drive.controller.interrupt_pending = true;
             }
-            // Bochs harddrv.cc: FLUSH CACHE — no-op
-            0xE7 => {
-                drive.controller.interrupt_pending = true;
-            }
-            // Bochs harddrv.cc: FLUSH CACHE EXT — no-op (LBA48 variant)
-            0xEA => {
+            // FLUSH CACHE and FLUSH CACHE EXT have the same cache barrier.
+            0xE7 | 0xEA => {
+                let flushed = drive.flush_disk();
+                if !drive.record_disk_result(flushed) {
+                    self.command_aborted(channel_num, command, irq, pci_ide);
+                    return;
+                }
                 drive.controller.interrupt_pending = true;
             }
             ATA_CMD_IDENTIFY_PACKET => {
@@ -5355,9 +5551,6 @@ const MAX_SNAPSHOT_WRITTEN_SECTORS: u64 = (bounds::MAX_SNAPSHOT_SECTION_LEN
     / SNAPSHOT_WRITTEN_SECTOR_LEN;
 /// Why a save is refused when the volatile journals are what overflows the
 /// HARDDRV section.
-#[cfg(feature = "std")]
-const VOLATILE_JOURNALS_TOO_LONG: &str = "ATA volatile journals exceed the snapshot section bound";
-
 /// One drive's part of the HARDDRV section: its state and media record, and
 /// the journal sectors that record carries.
 #[cfg(feature = "std")]
@@ -5376,9 +5569,11 @@ fn harddrv_section_len(fixed: u64, journals: u64) -> SnapResult<u64> {
     match fixed.checked_add(journals) {
         Some(len) if len <= bounds::MAX_SNAPSHOT_SECTION_LEN => Ok(len),
         Some(_) | None if fixed > bounds::MAX_SNAPSHOT_SECTION_LEN || journals == 0 => {
-            Err(SnapError::LengthOutOfRange)
+            Ok(crate::snapshot::checked_snapshot_len_add(fixed, journals)?)
         }
-        Some(_) | None => Err(snapshot_invalid(VOLATILE_JOURNALS_TOO_LONG)),
+        Some(_) | None => Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Ata(
+            crate::snapshot::AtaSnapshotFault::VolatileJournalsExceedSectionLimit,
+        ))),
     }
 }
 
@@ -5433,11 +5628,6 @@ struct SnapshotDriveState {
 }
 
 #[cfg(feature = "std")]
-fn snapshot_invalid(message: &'static str) -> SnapError {
-    SnapError::Invalid(message)
-}
-
-#[cfg(feature = "std")]
 fn snapshot_add_len(total: &mut u64, part: u64) -> SnapResult<()> {
     *total = checked_snapshot_len_add(*total, part)?;
     Ok(())
@@ -5445,23 +5635,35 @@ fn snapshot_add_len(total: &mut u64, part: u64) -> SnapResult<()> {
 
 #[cfg(feature = "std")]
 fn snapshot_usize_to_u64(value: usize) -> SnapResult<u64> {
-    u64::try_from(value).map_err(|_| snapshot_invalid("ATA snapshot length does not fit u64"))
+    u64::try_from(value).map_err(|_| {
+        SnapError::Rejected(crate::snapshot::PcSnapshotFault::Ata(
+            crate::snapshot::AtaSnapshotFault::LengthDoesNotFitU64,
+        ))
+    })
 }
 
 #[cfg(feature = "std")]
 fn snapshot_u64_to_usize(value: u64, maximum: usize) -> SnapResult<usize> {
-    let value = usize::try_from(value)
-        .map_err(|_| snapshot_invalid("ATA snapshot index does not fit usize"))?;
+    let value = usize::try_from(value).map_err(|_| {
+        SnapError::Rejected(crate::snapshot::PcSnapshotFault::Ata(
+            crate::snapshot::AtaSnapshotFault::IndexDoesNotFitUsize,
+        ))
+    })?;
     if value > maximum {
-        return Err(snapshot_invalid("ATA snapshot index exceeds fixed buffer"));
+        return Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Ata(
+            crate::snapshot::AtaSnapshotFault::IndexExceedsFixedBuffer,
+        )));
     }
     Ok(value)
 }
 
 #[cfg(feature = "std")]
-fn snapshot_read_i32<R: SnapRead>(reader: &mut R) -> SnapResult<i32> {
-    i32::try_from(reader.read_i64()?)
-        .map_err(|_| snapshot_invalid("ATA snapshot signed value does not fit i32"))
+fn snapshot_read_i32<R: SnapRead>(reader: &mut R) -> SnapResult<i32, R::Error> {
+    i32::try_from(reader.read_i64()?).map_err(|_| {
+        SnapError::Rejected(crate::snapshot::PcSnapshotFault::Ata(
+            crate::snapshot::AtaSnapshotFault::SignedValueDoesNotFitI32,
+        ))
+    })
 }
 
 #[cfg(feature = "std")]
@@ -5470,7 +5672,9 @@ fn snapshot_device_type(value: u8) -> SnapResult<DeviceType> {
         0 => Ok(DeviceType::None),
         1 => Ok(DeviceType::Disk),
         2 => Ok(DeviceType::Cdrom),
-        _ => Err(snapshot_invalid("ATA snapshot has an invalid device type")),
+        _ => Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Ata(
+            crate::snapshot::AtaSnapshotFault::InvalidDeviceType,
+        ))),
     }
 }
 
@@ -5521,13 +5725,18 @@ fn snapshot_file_identity(metadata: &std::fs::Metadata, path: &str) -> SnapResul
 
 #[cfg(feature = "std")]
 impl SnapshotDriveState {
-    fn read<R: SnapRead>(reader: &mut R) -> SnapResult<Self> {
+    fn read<R: SnapRead>(reader: &mut R) -> SnapResult<Self, R::Error> {
         let status_bits = reader.read_u8()?;
-        let status = AtaStatus::from_bits(status_bits)
-            .ok_or_else(|| snapshot_invalid("ATA snapshot has invalid status flags"))?;
+        let status = AtaStatus::from_bits(status_bits).ok_or_else(|| {
+            SnapError::Rejected(crate::snapshot::PcSnapshotFault::Ata(
+                crate::snapshot::AtaSnapshotFault::InvalidStatusFlags,
+            ))
+        })?;
         let error_bits = reader.read_u8()?;
         if error_bits & !0x77 != 0 {
-            return Err(snapshot_invalid("ATA snapshot has invalid error flags"));
+            return Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Ata(
+                crate::snapshot::AtaSnapshotFault::InvalidErrorFlags,
+            )));
         }
 
         let controller = SnapshotControllerState {
@@ -5543,9 +5752,11 @@ impl SnapshotDriveState {
             interrupt_pending: reader.read_bool()?,
             current_command: reader.read_u8()?,
             multiple_sectors: reader.read_u8()?,
-            buffer_index: snapshot_u64_to_usize(reader.read_u64()?, CONTROLLER_BUFFER_SIZE)?,
+            buffer_index: snapshot_u64_to_usize(reader.read_u64()?, CONTROLLER_BUFFER_SIZE)
+                .map_err(crate::snapshot::SnapError::with_transport)?,
             drq_index: reader.read_u32()?,
-            buffer_size: snapshot_u64_to_usize(reader.read_u64()?, CONTROLLER_BUFFER_SIZE)?,
+            buffer_size: snapshot_u64_to_usize(reader.read_u64()?, CONTROLLER_BUFFER_SIZE)
+                .map_err(crate::snapshot::SnapError::with_transport)?,
             num_sectors: reader.read_u32()?,
             lba48: reader.read_bool()?,
             reset_in_progress: reader.read_bool()?,
@@ -5602,90 +5813,112 @@ impl SnapshotDriveState {
             curr_lsector: reader.read_i64()?,
             next_lsector: reader.read_i64()?,
         };
-        state.validate()?;
+        state
+            .validate()
+            .map_err(crate::snapshot::SnapError::with_transport)?;
         Ok(state)
     }
 
     fn validate(&self) -> SnapResult<()> {
         let controller = &self.controller;
         if controller.buffer_index > controller.buffer_size {
-            return Err(snapshot_invalid(
-                "ATA snapshot buffer index exceeds buffer size",
-            ));
+            return Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Ata(
+                crate::snapshot::AtaSnapshotFault::BufferIndexExceedsBufferSize,
+            )));
         }
         if controller.control & !0x86 != 0 {
-            return Err(snapshot_invalid(
-                "ATA snapshot has reserved control bits set",
-            ));
+            return Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Ata(
+                crate::snapshot::AtaSnapshotFault::ReservedControlBitsSet,
+            )));
         }
         if controller.head_no > 0x0F {
-            return Err(snapshot_invalid(
-                "ATA snapshot head number exceeds taskfile width",
-            ));
+            return Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Ata(
+                crate::snapshot::AtaSnapshotFault::HeadNumberExceedsTaskfileWidth,
+            )));
         }
         if controller.multiple_sectors != 0
             && (!controller.multiple_sectors.is_power_of_two()
                 || controller.multiple_sectors as usize > MAX_MULTIPLE_SECTORS)
         {
-            return Err(snapshot_invalid(
-                "ATA snapshot has invalid multiple-sector count",
-            ));
+            return Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Ata(
+                crate::snapshot::AtaSnapshotFault::InvalidMultipleSectorCount,
+            )));
         }
         if controller.index_pulse_count >= 10 {
-            return Err(snapshot_invalid(
-                "ATA snapshot index pulse counter is out of range",
-            ));
+            return Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Ata(
+                crate::snapshot::AtaSnapshotFault::IndexPulseCounterOutRange,
+            )));
         }
         if (controller.mdma_mode != 0 && !controller.mdma_mode.is_power_of_two())
             || (controller.udma_mode != 0 && !controller.udma_mode.is_power_of_two())
         {
-            return Err(snapshot_invalid("ATA snapshot has invalid DMA mode bits"));
+            return Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Ata(
+                crate::snapshot::AtaSnapshotFault::InvalidDMAModeBits,
+            )));
         }
         if self.atapi.drq_bytes < 0 || self.atapi.total_bytes_remaining < 0 {
-            return Err(snapshot_invalid(
-                "ATA snapshot has negative ATAPI transfer state",
-            ));
+            return Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Ata(
+                crate::snapshot::AtaSnapshotFault::NegativeATAPITransferState,
+            )));
         }
-        let atapi_drq_len = usize::try_from(self.atapi.drq_bytes)
-            .map_err(|_| snapshot_invalid("ATA snapshot ATAPI DRQ length is invalid"))?;
+        let atapi_drq_len = usize::try_from(self.atapi.drq_bytes).map_err(|_| {
+            SnapError::Rejected(crate::snapshot::PcSnapshotFault::Ata(
+                crate::snapshot::AtaSnapshotFault::ATAPIDRQLengthInvalid,
+            ))
+        })?;
         if atapi_drq_len > SECTOR_SIZE * 256 {
-            return Err(snapshot_invalid(
-                "ATA snapshot ATAPI DRQ length exceeds buffer",
-            ));
+            return Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Ata(
+                crate::snapshot::AtaSnapshotFault::ATAPIDRQLengthExceedsBuffer,
+            )));
         }
-        let atapi_drq_cursor = u32::try_from(self.atapi.drq_bytes)
-            .map_err(|_| snapshot_invalid("ATA snapshot ATAPI DRQ cursor is invalid"))?;
+        let atapi_drq_cursor = u32::try_from(self.atapi.drq_bytes).map_err(|_| {
+            SnapError::Rejected(crate::snapshot::PcSnapshotFault::Ata(
+                crate::snapshot::AtaSnapshotFault::ATAPIDRQCursorInvalid,
+            ))
+        })?;
         if controller.current_command == ATA_CMD_PACKET && controller.drq_index > atapi_drq_cursor {
-            return Err(snapshot_invalid(
-                "ATA snapshot ATAPI DRQ cursor exceeds cycle",
-            ));
+            return Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Ata(
+                crate::snapshot::AtaSnapshotFault::ATAPIDRQCursorExceedsCycle,
+            )));
         }
         if self.cdrom.remaining_blocks < 0 {
-            return Err(snapshot_invalid("ATA snapshot has negative CD block count"));
+            return Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Ata(
+                crate::snapshot::AtaSnapshotFault::NegativeCDBlockCount,
+            )));
         }
         let max_cursor_lba = self.cdrom.max_lba.saturating_add(1);
         if self.cdrom.curr_lba > max_cursor_lba || self.cdrom.next_lba > max_cursor_lba {
-            return Err(snapshot_invalid("ATA snapshot CD LBA cursor exceeds media"));
+            return Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Ata(
+                crate::snapshot::AtaSnapshotFault::CDLBACursorExceedsMedia,
+            )));
         }
         if !matches!(self.status_changed, -1..=1) {
-            return Err(snapshot_invalid(
-                "ATA snapshot media-change state is invalid",
-            ));
+            return Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Ata(
+                crate::snapshot::AtaSnapshotFault::MediaChangeStateInvalid,
+            )));
         }
         if !matches!(self.sense.sense_key, 0 | 2 | 3 | 5 | 6) {
-            return Err(snapshot_invalid("ATA snapshot has invalid SCSI sense key"));
+            return Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Ata(
+                crate::snapshot::AtaSnapshotFault::InvalidSCSISenseKey,
+            )));
         }
         if !matches!(self.sense.asc, 0 | 0x11 | 0x20 | 0x21 | 0x24 | 0x28 | 0x3A) {
-            return Err(snapshot_invalid("ATA snapshot has invalid SCSI ASC"));
+            return Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Ata(
+                crate::snapshot::AtaSnapshotFault::InvalidSCSIASC,
+            )));
         }
         if self.sense.ascq > 1 {
-            return Err(snapshot_invalid("ATA snapshot has invalid SCSI ASCQ"));
+            return Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Ata(
+                crate::snapshot::AtaSnapshotFault::InvalidSCSIASCQ,
+            )));
         }
         // Seek-model positions: non-negative; the upper bound (one past the
         // last LBA, Bochs harddrv.cc media init) is checked against the live
         // geometry by the caller since geometry is not part of this state.
         if self.curr_lsector < 0 || self.next_lsector < 0 {
-            return Err(snapshot_invalid("ATA snapshot has negative seek position"));
+            return Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Ata(
+                crate::snapshot::AtaSnapshotFault::NegativeSeekPosition,
+            )));
         }
         Ok(())
     }
@@ -5732,7 +5965,9 @@ impl AtaDrive {
         match &self.image {
             Some(DiskImage::Volatile(volatile)) => Ok(volatile),
             Some(DiskImage::Flat(_)) | None => {
-                Err(snapshot_invalid("ATA volatile media disappeared"))
+                Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Ata(
+                    crate::snapshot::AtaSnapshotFault::VolatileMediaDisappeared,
+                )))
             }
         }
     }
@@ -5741,7 +5976,9 @@ impl AtaDrive {
         match &mut self.image {
             Some(DiskImage::Volatile(volatile)) => Ok(volatile),
             Some(DiskImage::Flat(_)) | None => {
-                Err(snapshot_invalid("ATA volatile media disappeared"))
+                Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Ata(
+                    crate::snapshot::AtaSnapshotFault::VolatileMediaDisappeared,
+                )))
             }
         }
     }
@@ -5751,10 +5988,19 @@ impl AtaDrive {
         u64::try_from(self.volatile_image()?.written_count())
             .ok()
             .and_then(|count| count.checked_mul(SNAPSHOT_WRITTEN_SECTOR_LEN))
-            .ok_or_else(|| snapshot_invalid(VOLATILE_JOURNALS_TOO_LONG))
+            .ok_or_else(|| {
+                SnapError::Rejected(crate::snapshot::PcSnapshotFault::Ata(
+                    crate::snapshot::AtaSnapshotFault::VolatileJournalsExceedSectionLimit,
+                ))
+            })
     }
 
     fn snapshot_media_descriptor(&self) -> SnapResult<SnapshotMediaDescriptor> {
+        if self.uses_image_attachment() {
+            return Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Ata(
+                crate::snapshot::AtaSnapshotFault::UnboundImageAttachment,
+            )));
+        }
         #[cfg(feature = "alloc")]
         let owned = self.disk_data.as_deref();
         #[cfg(not(feature = "alloc"))]
@@ -5767,18 +6013,20 @@ impl AtaDrive {
             + usize::from(u8::from(has_disk_file))
             + usize::from(u8::from(has_cdrom_file));
         if media_count > 1 {
-            return Err(snapshot_invalid(
-                "ATA drive has multiple live media backings",
-            ));
+            return Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Ata(
+                crate::snapshot::AtaSnapshotFault::DriveMultipleLiveMediaBackings,
+            )));
         }
         if self.device_type == DeviceType::None && media_count != 0 {
-            return Err(snapshot_invalid("ATA absent drive has live media"));
+            return Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Ata(
+                crate::snapshot::AtaSnapshotFault::AbsentDriveLiveMedia,
+            )));
         }
         if media_count == 0 {
             if self.image_path.is_some() {
-                return Err(snapshot_invalid(
-                    "ATA drive path exists without an open media resource",
-                ));
+                return Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Ata(
+                    crate::snapshot::AtaSnapshotFault::DrivePathExistsWithoutOpenMediaResource,
+                )));
             }
             return Ok(SnapshotMediaDescriptor {
                 tag: SNAPSHOT_MEDIA_NONE,
@@ -5814,11 +6062,17 @@ impl AtaDrive {
             .image_path
             .as_deref()
             .filter(|path| !path.is_empty())
-            .ok_or_else(|| snapshot_invalid("ATA file media has no configured identity"))?;
+            .ok_or_else(|| {
+                SnapError::Rejected(crate::snapshot::PcSnapshotFault::Ata(
+                    crate::snapshot::AtaSnapshotFault::FileMediaNoConfiguredIdentity,
+                ))
+            })?;
         let (tag, file) = match (&self.image, &self.cdrom_file) {
             (Some(image), _) => {
                 if self.device_type != DeviceType::Disk {
-                    return Err(snapshot_invalid("ATA disk file does not match drive type"));
+                    return Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Ata(
+                        crate::snapshot::AtaSnapshotFault::DiskFileDoesNotMatchDriveType,
+                    )));
                 }
                 let tag = match image {
                     DiskImage::Flat(_) => SNAPSHOT_MEDIA_DISK_FILE,
@@ -5828,17 +6082,23 @@ impl AtaDrive {
             }
             (None, Some(file)) => {
                 if self.device_type != DeviceType::Cdrom {
-                    return Err(snapshot_invalid(
-                        "ATA CD-ROM file does not match drive type",
-                    ));
+                    return Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Ata(
+                        crate::snapshot::AtaSnapshotFault::CDROMFileDoesNotMatchDriveType,
+                    )));
                 }
                 (SNAPSHOT_MEDIA_CDROM_FILE, file)
             }
-            (None, None) => return Err(snapshot_invalid("ATA file backing disappeared")),
+            (None, None) => {
+                return Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Ata(
+                    crate::snapshot::AtaSnapshotFault::FileBackingDisappeared,
+                )));
+            }
         };
-        let metadata = file
-            .metadata()
-            .map_err(|_| snapshot_invalid("ATA cannot inspect live file media"))?;
+        let metadata = file.metadata().map_err(|_| {
+            SnapError::Rejected(crate::snapshot::PcSnapshotFault::Ata(
+                crate::snapshot::AtaSnapshotFault::CannotInspectLiveFileMedia,
+            ))
+        })?;
         let len = metadata.len();
         let (identity_scheme, identity_a, identity_b) = snapshot_file_identity(&metadata, path)?;
         Ok(SnapshotMediaDescriptor {
@@ -5870,14 +6130,20 @@ impl AtaDrive {
             SNAPSHOT_MEDIA_NONE => 1,
             SNAPSHOT_MEDIA_OWNED => {
                 if media.len > bounds::MAX_SNAPSHOT_SECTION_LEN.saturating_sub(9) {
-                    return Err(snapshot_invalid("ATA owned media exceeds snapshot bound"));
+                    return Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Ata(
+                        crate::snapshot::AtaSnapshotFault::OwnedMediaExceedsBound,
+                    )));
                 }
                 checked_snapshot_len_add(9, media.len)?
             }
             SNAPSHOT_MEDIA_STATIC => 17,
             SNAPSHOT_MEDIA_DISK_FILE | SNAPSHOT_MEDIA_CDROM_FILE => 26,
             SNAPSHOT_MEDIA_VOLATILE_DISK_FILE => SNAPSHOT_VOLATILE_MEDIA_FIXED,
-            _ => return Err(snapshot_invalid("ATA drive has invalid live media tag")),
+            _ => {
+                return Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Ata(
+                    crate::snapshot::AtaSnapshotFault::DriveInvalidLiveMediaTag,
+                )));
+            }
         };
         snapshot_add_len(&mut len, media_len)?;
         let journal = match media.tag {
@@ -5890,15 +6156,17 @@ impl AtaDrive {
         })
     }
 
-    fn save<W: SnapWrite>(&self, writer: &mut W) -> SnapResult<()> {
-        let media = self.snapshot_media_descriptor()?;
+    fn save<W: SnapWrite>(&self, writer: &mut W) -> SnapResult<(), W::Error> {
+        let media = self
+            .snapshot_media_descriptor()
+            .map_err(crate::snapshot::SnapError::with_transport)?;
         if usize::from(self.model_len) > self.model.len()
             || usize::from(self.serial_len) > self.serial.len()
             || usize::from(self.firmware_len) > self.firmware.len()
         {
-            return Err(snapshot_invalid(
-                "ATA drive identity length exceeds fixed field",
-            ));
+            return Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Ata(
+                crate::snapshot::AtaSnapshotFault::DriveIdentityLengthExceedsFixedField,
+            )));
         }
         writer.write_u8(snapshot_device_type_tag(self.device_type))?;
         writer.write_u32(self.geometry.cylinders)?;
@@ -5926,9 +6194,15 @@ impl AtaDrive {
         writer.write_bool(controller.interrupt_pending)?;
         writer.write_u8(controller.current_command)?;
         writer.write_u8(controller.multiple_sectors)?;
-        writer.write_u64(snapshot_usize_to_u64(controller.buffer_index)?)?;
+        writer.write_u64(
+            snapshot_usize_to_u64(controller.buffer_index)
+                .map_err(crate::snapshot::SnapError::with_transport)?,
+        )?;
         writer.write_u32(controller.drq_index)?;
-        writer.write_u64(snapshot_usize_to_u64(controller.buffer_size)?)?;
+        writer.write_u64(
+            snapshot_usize_to_u64(controller.buffer_size)
+                .map_err(crate::snapshot::SnapError::with_transport)?,
+        )?;
         writer.write_u32(controller.num_sectors)?;
         writer.write_bool(controller.lba48)?;
         writer.write_bool(controller.reset_in_progress)?;
@@ -5973,40 +6247,43 @@ impl AtaDrive {
         &self,
         writer: &mut W,
         media: SnapshotMediaDescriptor,
-    ) -> SnapResult<()> {
+    ) -> SnapResult<(), W::Error> {
         writer.write_u8(media.tag)?;
         match media.tag {
             SNAPSHOT_MEDIA_NONE => Ok(()),
             SNAPSHOT_MEDIA_OWNED => {
                 if media.len > bounds::MAX_SNAPSHOT_SECTION_LEN.saturating_sub(9) {
-                    return Err(snapshot_invalid("ATA owned media exceeds snapshot bound"));
+                    return Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Ata(
+                        crate::snapshot::AtaSnapshotFault::OwnedMediaExceedsBound,
+                    )));
                 }
                 checked_snapshot_len_add(9, media.len)?;
                 writer.write_u64(media.len)?;
                 #[cfg(feature = "alloc")]
                 {
-                    let data = self
-                        .disk_data
-                        .as_deref()
-                        .ok_or_else(|| snapshot_invalid("ATA owned media disappeared"))?;
-                    writer.write_bytes(data)
+                    let data = self.disk_data.as_deref().ok_or_else(|| {
+                        SnapError::Rejected(crate::snapshot::PcSnapshotFault::Ata(
+                            crate::snapshot::AtaSnapshotFault::OwnedMediaDisappeared,
+                        ))
+                    })?;
+                    Ok(writer.write_bytes(data)?)
                 }
                 #[cfg(not(feature = "alloc"))]
                 {
-                    Err(snapshot_invalid(
-                        "ATA owned media is unavailable without allocation",
-                    ))
+                    Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Ata(
+                        crate::snapshot::AtaSnapshotFault::OwnedMediaUnavailableWithoutAllocation,
+                    )))
                 }
             }
             SNAPSHOT_MEDIA_STATIC => {
                 writer.write_u64(media.len)?;
-                writer.write_u64(media.identity_a)
+                Ok(writer.write_u64(media.identity_a)?)
             }
             SNAPSHOT_MEDIA_DISK_FILE | SNAPSHOT_MEDIA_CDROM_FILE => {
                 writer.write_u64(media.len)?;
                 writer.write_u8(media.identity_scheme)?;
                 writer.write_u64(media.identity_a)?;
-                writer.write_u64(media.identity_b)
+                Ok(writer.write_u64(media.identity_b)?)
             }
             SNAPSHOT_MEDIA_VOLATILE_DISK_FILE => {
                 writer.write_u64(media.len)?;
@@ -6016,26 +6293,39 @@ impl AtaDrive {
                 // Bochs hdimage.cc volatile_image_t::save_state: the journal,
                 // here as its sectors rather than a copy of its file (D23),
                 // each read as it is written so one is in memory at a time.
-                let volatile = self.volatile_image()?;
+                let volatile = self
+                    .volatile_image()
+                    .map_err(crate::snapshot::SnapError::with_transport)?;
                 let modified = volatile.image_modified();
                 writer.write_u64(modified.seconds)?;
                 writer.write_u32(modified.nanos)?;
-                let count = u64::try_from(volatile.written_count())
-                    .map_err(|_| snapshot_invalid("ATA snapshot length does not fit u64"))?;
+                let count = u64::try_from(volatile.written_count()).map_err(|_| {
+                    SnapError::Rejected(crate::snapshot::PcSnapshotFault::Ata(
+                        crate::snapshot::AtaSnapshotFault::LengthDoesNotFitU64,
+                    ))
+                })?;
                 writer.write_u64(count)?;
                 for sector in volatile.written() {
-                    let sector = sector.map_err(|_| SnapError::Host)?;
+                    let sector = sector.map_err(|source| {
+                        SnapError::Rejected(crate::snapshot::PcSnapshotFault::Journal {
+                            operation: crate::snapshot::JournalSnapshotOperation::ReadSector,
+                            source,
+                        })
+                    })?;
                     writer.write_u64(sector.lba)?;
                     writer.write_bytes(&sector.bytes)?;
                 }
                 Ok(())
             }
-            _ => Err(snapshot_invalid("ATA drive has invalid live media tag")),
+            _ => Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Ata(
+                crate::snapshot::AtaSnapshotFault::DriveInvalidLiveMediaTag,
+            ))),
         }
     }
 
-    fn restore<R: SnapRead>(&mut self, reader: &mut R) -> SnapResult<()> {
-        let device_type = snapshot_device_type(reader.read_u8()?)?;
+    fn restore<R: SnapRead>(&mut self, reader: &mut R) -> SnapResult<(), R::Error> {
+        let device_type = snapshot_device_type(reader.read_u8()?)
+            .map_err(crate::snapshot::SnapError::with_transport)?;
         let geometry = DriveGeometry {
             cylinders: reader.read_u32()?,
             heads: reader.read_u8()?,
@@ -6044,25 +6334,25 @@ impl AtaDrive {
         };
         let model_len = reader.read_u8()?;
         if usize::from(model_len) > self.model.len() {
-            return Err(snapshot_invalid(
-                "ATA snapshot model length exceeds fixed field",
-            ));
+            return Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Ata(
+                crate::snapshot::AtaSnapshotFault::ModelLengthExceedsFixedField,
+            )));
         }
         let mut model = [0u8; 40];
         reader.read_bytes(&mut model)?;
         let serial_len = reader.read_u8()?;
         if usize::from(serial_len) > self.serial.len() {
-            return Err(snapshot_invalid(
-                "ATA snapshot serial length exceeds fixed field",
-            ));
+            return Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Ata(
+                crate::snapshot::AtaSnapshotFault::SerialLengthExceedsFixedField,
+            )));
         }
         let mut serial = [0u8; 20];
         reader.read_bytes(&mut serial)?;
         let firmware_len = reader.read_u8()?;
         if usize::from(firmware_len) > self.firmware.len() {
-            return Err(snapshot_invalid(
-                "ATA snapshot firmware length exceeds fixed field",
-            ));
+            return Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Ata(
+                crate::snapshot::AtaSnapshotFault::FirmwareLengthExceedsFixedField,
+            )));
         }
         let mut firmware = [0u8; 8];
         reader.read_bytes(&mut firmware)?;
@@ -6080,9 +6370,9 @@ impl AtaDrive {
             || firmware != self.firmware
             || device_num != self.device_num
         {
-            return Err(snapshot_invalid(
-                "ATA snapshot drive identity does not match live configuration",
-            ));
+            return Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Ata(
+                crate::snapshot::AtaSnapshotFault::DriveIdentityDoesNotMatchLiveConfiguration,
+            )));
         }
 
         let state = SnapshotDriveState::read(reader)?;
@@ -6090,7 +6380,9 @@ impl AtaDrive {
         // past the last LBA (Bochs harddrv.cc media init parks the heads there).
         let seek_bound = self.geometry.total_sectors as i64;
         if state.curr_lsector > seek_bound || state.next_lsector > seek_bound {
-            return Err(snapshot_invalid("ATA snapshot seek position exceeds media"));
+            return Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Ata(
+                crate::snapshot::AtaSnapshotFault::SeekPositionExceedsMedia,
+            )));
         }
         reader.read_bytes(&mut self.controller.buffer)?;
         for word in &mut self.id_drive {
@@ -6101,45 +6393,48 @@ impl AtaDrive {
         Ok(())
     }
 
-    fn restore_snapshot_media<R: SnapRead>(&mut self, reader: &mut R) -> SnapResult<()> {
+    fn restore_snapshot_media<R: SnapRead>(&mut self, reader: &mut R) -> SnapResult<(), R::Error> {
         let saved_tag = reader.read_u8()?;
-        let live = self.snapshot_media_descriptor()?;
+        let live = self
+            .snapshot_media_descriptor()
+            .map_err(crate::snapshot::SnapError::with_transport)?;
         if saved_tag != live.tag {
-            return Err(snapshot_invalid(
-                "ATA snapshot media backing does not match live media",
-            ));
+            return Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Ata(
+                crate::snapshot::AtaSnapshotFault::MediaBackingDoesNotMatchLiveMedia,
+            )));
         }
         match saved_tag {
             SNAPSHOT_MEDIA_NONE => Ok(()),
             SNAPSHOT_MEDIA_OWNED => {
                 let saved_len = reader.read_u64()?;
                 if saved_len != live.len {
-                    return Err(snapshot_invalid(
-                        "ATA snapshot owned media length does not match",
-                    ));
+                    return Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Ata(
+                        crate::snapshot::AtaSnapshotFault::OwnedMediaLengthDoesNotMatch,
+                    )));
                 }
                 #[cfg(feature = "alloc")]
                 {
-                    let data = self
-                        .disk_data
-                        .as_deref_mut()
-                        .ok_or_else(|| snapshot_invalid("ATA owned media disappeared"))?;
-                    reader.read_bytes(data)
+                    let data = self.disk_data.as_deref_mut().ok_or_else(|| {
+                        SnapError::Rejected(crate::snapshot::PcSnapshotFault::Ata(
+                            crate::snapshot::AtaSnapshotFault::OwnedMediaDisappeared,
+                        ))
+                    })?;
+                    Ok(reader.read_bytes(data)?)
                 }
                 #[cfg(not(feature = "alloc"))]
                 {
-                    Err(snapshot_invalid(
-                        "ATA owned media is unavailable without allocation",
-                    ))
+                    Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Ata(
+                        crate::snapshot::AtaSnapshotFault::OwnedMediaUnavailableWithoutAllocation,
+                    )))
                 }
             }
             SNAPSHOT_MEDIA_STATIC => {
                 let saved_len = reader.read_u64()?;
                 let saved_hash = reader.read_u64()?;
                 if saved_len != live.len || saved_hash != live.identity_a {
-                    return Err(snapshot_invalid(
-                        "ATA snapshot static media does not match live media",
-                    ));
+                    return Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Ata(
+                        crate::snapshot::AtaSnapshotFault::StaticMediaDoesNotMatchLiveMedia,
+                    )));
                 }
                 Ok(())
             }
@@ -6153,9 +6448,9 @@ impl AtaDrive {
                     || saved_a != live.identity_a
                     || saved_b != live.identity_b
                 {
-                    return Err(snapshot_invalid(
-                        "ATA snapshot file media does not match live resource",
-                    ));
+                    return Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Ata(
+                        crate::snapshot::AtaSnapshotFault::FileMediaDoesNotMatchLiveResource,
+                    )));
                 }
                 Ok(())
             }
@@ -6174,103 +6469,129 @@ impl AtaDrive {
                     || saved_a != live.identity_a
                     || saved_b != live.identity_b
                 {
-                    return Err(snapshot_invalid(
-                        "ATA snapshot file media does not match live resource",
-                    ));
+                    return Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Ata(
+                        crate::snapshot::AtaSnapshotFault::FileMediaDoesNotMatchLiveResource,
+                    )));
                 }
                 let saved_modified = ImageModified {
                     seconds: reader.read_u64()?,
                     nanos: reader.read_u32()?,
                 };
                 if saved_modified != ImageModified::UNKNOWN
-                    && saved_modified != self.volatile_image()?.image_modified()
+                    && saved_modified
+                        != self
+                            .volatile_image()
+                            .map_err(crate::snapshot::SnapError::with_transport)?
+                            .image_modified()
                 {
-                    return Err(snapshot_invalid(
-                        "ATA snapshot volatile journal belongs to an image modified since it was saved",
-                    ));
+                    return Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Ata(crate::snapshot::AtaSnapshotFault::VolatileJournalBelongsImageModifiedSinceItSaved)));
                 }
                 let count = reader.read_u64()?;
                 if count > MAX_SNAPSHOT_WRITTEN_SECTORS {
-                    return Err(snapshot_invalid(
-                        "ATA snapshot volatile journal exceeds bound",
-                    ));
+                    return Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Ata(
+                        crate::snapshot::AtaSnapshotFault::VolatileJournalExceedsBound,
+                    )));
                 }
                 // Each record is a different sector of the image, so no more
                 // of them than the image has sectors.
                 if count > self.geometry.total_sectors {
-                    return Err(snapshot_invalid(
-                        "ATA snapshot volatile journal holds more sectors than its image",
-                    ));
+                    return Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Ata(
+                        crate::snapshot::AtaSnapshotFault::VolatileJournalHoldsMoreSectorsImage,
+                    )));
                 }
                 // The records go into a new journal beside the live one, which
                 // takes over only once every record is read and checked: a
                 // refused snapshot leaves the live journal as it was, and no
                 // record is held in memory past its own write.
                 let mut refill = self
-                    .volatile_image()?
+                    .volatile_image()
+                    .map_err(crate::snapshot::SnapError::with_transport)?
                     .begin_refill()
-                    .map_err(|_| SnapError::Host)?;
+                    .map_err(|source| {
+                        SnapError::Rejected(crate::snapshot::PcSnapshotFault::Journal {
+                            operation: crate::snapshot::JournalSnapshotOperation::CreateReplacement,
+                            source,
+                        })
+                    })?;
                 let mut previous: Option<u64> = None;
                 for _ in 0..count {
                     let lba = reader.read_u64()?;
                     if lba >= self.geometry.total_sectors {
-                        return Err(snapshot_invalid(
-                            "ATA snapshot volatile journal names a sector past the image",
-                        ));
+                        return Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Ata(
+                            crate::snapshot::AtaSnapshotFault::VolatileJournalNamesSectorPastImage,
+                        )));
                     }
                     if previous.is_some_and(|previous| previous >= lba) {
-                        return Err(snapshot_invalid(
-                            "ATA snapshot volatile journal is not in sector order",
-                        ));
+                        return Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Ata(
+                            crate::snapshot::AtaSnapshotFault::VolatileJournalNotSectorOrder,
+                        )));
                     }
                     previous = Some(lba);
                     let mut bytes = [0u8; SECTOR_SIZE];
                     reader.read_bytes(&mut bytes)?;
-                    refill.write(lba, &bytes).map_err(|_| SnapError::Host)?;
+                    refill.write(lba, &bytes).map_err(|source| {
+                        SnapError::Rejected(crate::snapshot::PcSnapshotFault::Journal {
+                            operation: crate::snapshot::JournalSnapshotOperation::WriteSector,
+                            source,
+                        })
+                    })?;
                 }
-                self.volatile_image_mut()?.adopt(refill);
+                self.volatile_image_mut()
+                    .map_err(crate::snapshot::SnapError::with_transport)?
+                    .adopt(refill);
                 Ok(())
             }
-            _ => Err(snapshot_invalid("ATA snapshot has invalid media tag")),
+            _ => Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Ata(
+                crate::snapshot::AtaSnapshotFault::InvalidMediaTag,
+            ))),
         }
     }
 }
 
 #[cfg(feature = "std")]
 impl crate::snapshot::SnapshotSection for BxHardDriveC {
+    type Fault = crate::snapshot::PcSnapshotFault;
     type Restored = ();
 
-    const TAG: u32 = crate::snapshot::SEC_HARDDRV;
+    const TAG: rusty_box_core::snap::SectionTag =
+        rusty_box_core::snap::SectionTag::new(crate::snapshot::SEC_HARDDRV);
 
     /// Exact payload length for the HARDDRV v3 section, including its version.
-    fn snapshot_len(&self) -> SnapResult<u64> {
-        let mut len = 4u64;
-        let mut journals = 0u64;
-        for channel in &self.channels {
-            snapshot_add_len(&mut len, 6)?;
-            for drive in &channel.drives {
-                let drive_len = drive.snapshot_len()?;
-                snapshot_add_len(&mut len, drive_len.fixed)?;
-                journals = journals
-                    .checked_add(drive_len.journal)
-                    .ok_or_else(|| snapshot_invalid(VOLATILE_JOURNALS_TOO_LONG))?;
+    fn snapshot_len(&self) -> SnapResult<rusty_box_core::snap::SectionLength> {
+        let len = (|| -> SnapResult<u64> {
+            let mut len = 4u64;
+            let mut journals = 0u64;
+            for channel in &self.channels {
+                snapshot_add_len(&mut len, 6)?;
+                for drive in &channel.drives {
+                    let drive_len = drive.snapshot_len()?;
+                    snapshot_add_len(&mut len, drive_len.fixed)?;
+                    journals = journals.checked_add(drive_len.journal).ok_or_else(|| {
+                        SnapError::Rejected(crate::snapshot::PcSnapshotFault::Ata(
+                            crate::snapshot::AtaSnapshotFault::VolatileJournalsExceedSectionLimit,
+                        ))
+                    })?;
+                }
             }
-        }
-        // Seek-arm latches: presence bool per slot, plus 4 bytes when armed.
-        for channel_arms in &self.pending_seek_arm_usec {
-            for arm in channel_arms {
-                snapshot_add_len(&mut len, if arm.is_some() { 5 } else { 1 })?;
+            // Seek-arm latches: presence bool per slot, plus 4 bytes when armed.
+            for channel_arms in &self.pending_seek_arm_usec {
+                for arm in channel_arms {
+                    snapshot_add_len(&mut len, if arm.is_some() { 5 } else { 1 })?;
+                }
             }
-        }
-        harddrv_section_len(len, journals)
+            harddrv_section_len(len, journals)
+        })()?;
+        Ok(rusty_box_core::snap::SectionLength::new(len))
     }
 
     /// Streams the complete HARDDRV v3 section without staging its fixed buffers or media.
-    fn save<W: SnapWrite>(&self, writer: &mut W) -> SnapResult<()> {
+    fn save<W: SnapWrite>(&self, writer: &mut W) -> SnapResult<(), W::Error> {
         writer.write_u32(SNAPSHOT_SECTION_VERSION)?;
         for channel in &self.channels {
             if usize::from(channel.drive_select) >= channel.drives.len() {
-                return Err(snapshot_invalid("ATA live drive selection is out of range"));
+                return Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Ata(
+                    crate::snapshot::AtaSnapshotFault::LiveDriveSelectionOutRange,
+                )));
             }
             writer.write_u16(channel.ioaddr1.get())?;
             writer.write_u16(channel.ioaddr2.get())?;
@@ -6298,9 +6619,11 @@ impl crate::snapshot::SnapshotSection for BxHardDriveC {
     }
 
     /// Restores the HARDDRV v3 section while retaining the live media resources.
-    fn restore<R: SnapRead>(&mut self, reader: &mut R) -> SnapResult<()> {
+    fn restore<R: SnapRead>(&mut self, reader: &mut R) -> SnapResult<(), R::Error> {
         if reader.read_u32()? != SNAPSHOT_SECTION_VERSION {
-            return Err(snapshot_invalid("unsupported ATA snapshot section version"));
+            return Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Ata(
+                crate::snapshot::AtaSnapshotFault::UnsupportedATASectionVersion,
+            )));
         }
         for channel in &mut self.channels {
             let ioaddr1 = IoPort::new(reader.read_u16()?);
@@ -6308,14 +6631,14 @@ impl crate::snapshot::SnapshotSection for BxHardDriveC {
             let irq = reader.read_u8()?;
             let drive_select = reader.read_u8()?;
             if ioaddr1 != channel.ioaddr1 || ioaddr2 != channel.ioaddr2 || irq != channel.irq {
-                return Err(snapshot_invalid(
-                    "ATA snapshot channel configuration does not match",
-                ));
+                return Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Ata(
+                    crate::snapshot::AtaSnapshotFault::ChannelConfigurationDoesNotMatch,
+                )));
             }
             if usize::from(drive_select) >= channel.drives.len() {
-                return Err(snapshot_invalid(
-                    "ATA snapshot drive selection is out of range",
-                ));
+                return Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Ata(
+                    crate::snapshot::AtaSnapshotFault::DriveSelectionOutRange,
+                )));
             }
             for drive in &mut channel.drives {
                 drive.restore(reader)?;
@@ -6335,7 +6658,7 @@ impl crate::snapshot::SnapshotSection for BxHardDriveC {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "std"))]
 mod tests {
     use std::fs::{self, File};
     use std::io::{Read, Seek, SeekFrom, Write};
@@ -6344,6 +6667,153 @@ mod tests {
 
     use super::*;
     use crate::snapshot::{SnapError, SnapshotReader, SnapshotSection};
+
+    #[cfg(feature = "alloc")]
+    #[test]
+    fn ata_flush_failure_reports_a_typed_error_and_aborts() {
+        use rusty_box_bximage::disk::{GuestCapacity, StorageStatus, WriteDisk};
+
+        use crate::emulator::{AtaSlot, DiskGeometry, EncodedChs};
+
+        struct DiskWithFailedFlush;
+
+        impl ReadDisk for DiskWithFailedFlush {
+            type Error = AttachmentError;
+
+            fn capacity(&self) -> GuestCapacity {
+                GuestCapacity::from_bytes(512).unwrap()
+            }
+
+            fn read(&mut self, _: GuestOffset, out: &mut [u8]) -> Result<(), Self::Error> {
+                out.fill(0);
+                Ok(())
+            }
+        }
+
+        impl WriteDisk for DiskWithFailedFlush {
+            fn write(&mut self, _: GuestOffset, _: &[u8]) -> Result<(), Self::Error> {
+                Ok(())
+            }
+
+            fn flush(&mut self) -> Result<(), Self::Error> {
+                Err(AttachmentError::DeviceFlush {
+                    status: StorageStatus::from_code(5),
+                })
+            }
+        }
+
+        let geometry = DiskGeometry::decode(EncodedChs {
+            cylinders: 1,
+            heads: 1,
+            sectors_per_track: 1,
+        })
+        .unwrap();
+        let slot = AtaSlot::PRIMARY_MASTER;
+        let mut controller = BxHardDriveC::new();
+        controller.attach_disk_image(
+            slot,
+            Attachment::own_writable(DiskWithFailedFlush),
+            geometry,
+        );
+        let mut irq = crate::iodev::irq::IrqFabric::new();
+        let mut pci_ide = crate::iodev::pci_ide::BxPciIde::new();
+        for flush in [0xE7, 0xEA] {
+            controller.execute_command(0, flush, &mut irq, &mut pci_ide);
+            let drive = &controller.channels[0].drives[0];
+            assert!(drive.controller.status.contains(AtaStatus::ERR));
+            assert!(drive.controller.error.contains(AtaError::ABRT));
+            assert!(matches!(
+                controller.take_disk_error(slot),
+                Some(AtaTransferFault::Image(AttachmentError::DeviceFlush { status }))
+                    if status == StorageStatus::from_code(5)
+            ));
+        }
+    }
+
+    #[cfg(feature = "qemu-interop")]
+    #[test]
+    fn qemu_disk_uses_guest_capacity_for_pio_and_dma() {
+        use std::process::Command;
+
+        let dir = tempfile::tempdir().unwrap();
+        let image = dir.path().join("ata.qcow2");
+        let qemu_img = std::env::var_os("QEMU_IMG").unwrap_or_else(|| "qemu-img".into());
+        let qemu_io = std::env::var_os("QEMU_IO").unwrap_or_else(|| "qemu-io".into());
+        let create = Command::new(&qemu_img)
+            .args(["create", "-f", "qcow2"])
+            .arg(&image)
+            .arg("8M")
+            .output()
+            .unwrap();
+        assert!(create.status.success(), "{:?}", create);
+        let write = Command::new(&qemu_io)
+            .args(["-f", "qcow2", "-c", "write -P 90 8388096 512"])
+            .arg(&image)
+            .output()
+            .unwrap();
+        assert!(write.status.success(), "{:?}", write);
+
+        let mut controller = BxHardDriveC::new();
+        let mut irq = crate::iodev::irq::IrqFabric::new();
+        let mut pci_ide = crate::iodev::pci_ide::BxPciIde::new();
+        controller
+            .attach_disk(0, 0, image.to_str().unwrap(), 17, 16, 63)
+            .unwrap();
+        let drive = &mut controller.channels[0].drives[0];
+        drive.fill_identify_buffer(true);
+        assert_eq!(
+            &drive.controller.buffer[200..208],
+            &16_384_u64.to_le_bytes()
+        );
+        for (port, value) in [
+            (0x1F2, 1),
+            (0x1F3, 0xFF),
+            (0x1F4, 0x3F),
+            (0x1F5, 0),
+            (0x1F6, 0xE0),
+            (0x1F7, u32::from(ATA_CMD_READ_SECTORS)),
+        ] {
+            controller.write(IoPort::new(port), value, 1, &mut irq, &mut pci_ide);
+        }
+        let _seek = controller.take_pending_seek_arm(0, 0);
+        controller.seek_timer(0, &mut irq, &mut pci_ide);
+
+        for _ in 0..256 {
+            assert_eq!(
+                controller.read(IoPort::new(0x1F0), 2, &mut irq, &mut pci_ide),
+                0x5A5A
+            );
+        }
+
+        let drive = &mut controller.channels[0].drives[0];
+        drive.controller.lba_mode = true;
+        drive.controller.cylinder_no = 0x3F;
+        drive.controller.sector_no = 0xFF;
+        drive.controller.num_sectors = 1;
+        drive.controller.current_command = 0xCA;
+        assert!(controller.bmdma_write_sector(0, &[0x79; 512], &mut irq, &mut pci_ide));
+        controller.execute_command(0, 0xE7, &mut irq, &mut pci_ide);
+        assert!(
+            !controller.channels[0].drives[0]
+                .controller
+                .status
+                .contains(AtaStatus::ERR)
+        );
+        drop(controller);
+
+        let read = Command::new(qemu_io)
+            .args(["-f", "qcow2", "-c", "read -P 121 8388096 512"])
+            .arg(&image)
+            .output()
+            .unwrap();
+        assert!(read.status.success(), "{:?}", read);
+        let check = Command::new(qemu_img)
+            .arg("check")
+            .arg(&image)
+            .output()
+            .unwrap();
+        assert!(check.status.success(), "{:?}", check);
+    }
 
     fn unique_temp_path(name: &str) -> std::path::PathBuf {
         let nanos = std::time::SystemTime::now()
@@ -6477,7 +6947,7 @@ mod tests {
         drive.controller.buffer_size = SECTOR_SIZE;
         drive.controller.num_sectors = 1;
 
-        assert!(drive.ide_read_sector());
+        assert!(drive.ide_read_sector().is_ok());
         assert_eq!(
             &drive.controller.buffer[..SECTOR_SIZE],
             &[0xA5; SECTOR_SIZE]
@@ -6490,7 +6960,7 @@ mod tests {
         drive.controller.num_sectors = 1;
         drive.controller.buffer[..SECTOR_SIZE].fill(0x5A);
 
-        assert!(drive.ide_write_sector());
+        assert!(drive.ide_write_sector().is_ok());
         drop(drive);
 
         let mut file = File::open(&path).unwrap();
@@ -6987,7 +7457,7 @@ mod tests {
             0x3131
         );
 
-        let saved_len = hd.snapshot_len().unwrap();
+        let saved_len = hd.snapshot_len().unwrap().bytes();
         let mut saved = Vec::with_capacity(saved_len as usize);
         hd.save(&mut saved).unwrap();
         assert_eq!(saved.len() as u64, saved_len);
@@ -7043,7 +7513,7 @@ mod tests {
         let mut reader = SnapshotReader::new(saved.as_slice(), saved.len() as u64).unwrap();
         let error = target.restore(&mut reader).unwrap_err();
         assert!(
-            matches!(error, SnapError::Invalid(_)),
+            matches!(error, SnapError::Rejected(_)),
             "a rejected device state names what was wrong: {error:?}"
         );
     }
@@ -7115,17 +7585,17 @@ mod tests {
         );
         address_lba28(drive, 1);
         drive.controller.buffer[..SECTOR_SIZE].fill(0xAA);
-        assert!(drive.ide_write_sector());
+        assert!(drive.ide_write_sector().is_ok());
         address_lba28(drive, 1);
         drive.controller.buffer[..SECTOR_SIZE].fill(0);
-        assert!(drive.ide_read_sector());
+        assert!(drive.ide_read_sector().is_ok());
         assert_eq!(
             &drive.controller.buffer[..SECTOR_SIZE],
             &[0xAA; SECTOR_SIZE][..],
             "the journal's copy"
         );
         address_lba28(drive, 2);
-        assert!(drive.ide_read_sector());
+        assert!(drive.ide_read_sector().is_ok());
         assert_eq!(
             &drive.controller.buffer[..SECTOR_SIZE],
             &[2u8; SECTOR_SIZE][..],
@@ -7152,9 +7622,9 @@ mod tests {
             .attach_volatile_image(path.to_str().unwrap(), &Journal::BesideImage)
             .unwrap();
         address_lba28(&mut drive, 2);
-        assert!(!drive.ide_write_sector());
+        assert!(drive.ide_write_sector().is_err());
         address_lba28(&mut drive, 2);
-        assert!(!drive.ide_read_sector());
+        assert!(drive.ide_read_sector().is_err());
         drop(drive);
         fs::remove_file(&path).unwrap();
     }
@@ -7166,7 +7636,7 @@ mod tests {
         drive.attach_image(path.to_str().unwrap()).unwrap();
         address_lba28(&mut drive, 1);
         drive.controller.buffer[..SECTOR_SIZE].fill(0xAA);
-        assert!(drive.ide_write_sector());
+        assert!(drive.ide_write_sector().is_ok());
         drop(drive);
         assert_eq!(fs::read(&path).unwrap()[SECTOR_SIZE], 0xAA);
         fs::remove_file(&path).unwrap();
@@ -7182,7 +7652,7 @@ mod tests {
         let drive = &mut hd.channels[0].drives[0];
         address_lba28(drive, lba);
         drive.controller.buffer[..SECTOR_SIZE].fill(byte);
-        assert!(drive.ide_write_sector());
+        assert!(drive.ide_write_sector().is_ok());
     }
 
     /// The first byte the guest reads back from sector `lba` of the primary
@@ -7190,7 +7660,7 @@ mod tests {
     fn first_byte_of(hd: &mut BxHardDriveC, lba: u32) -> u8 {
         let drive = &mut hd.channels[0].drives[0];
         address_lba28(drive, lba);
-        assert!(drive.ide_read_sector());
+        assert!(drive.ide_read_sector().is_ok());
         drive.controller.buffer[0]
     }
 
@@ -7202,7 +7672,7 @@ mod tests {
             .unwrap();
         write_sector_of(&mut hd, 3, 0xBB);
         write_sector_of(&mut hd, 0, 0xAA);
-        let saved_len = hd.snapshot_len().unwrap();
+        let saved_len = hd.snapshot_len().unwrap().bytes();
         let mut saved = Vec::new();
         hd.save(&mut saved).unwrap();
         assert_eq!(saved.len() as u64, saved_len);
@@ -7248,12 +7718,12 @@ mod tests {
         let count_at = SNAPSHOT_VOLATILE_MEDIA_FIXED as usize - 8;
         media[count_at..].copy_from_slice(&(MAX_SNAPSHOT_WRITTEN_SECTORS + 1).to_le_bytes());
         let mut reader = media.as_slice();
-        assert_eq!(
+        assert!(matches!(
             drive.restore_snapshot_media(&mut reader),
-            Err(SnapError::Invalid(
-                "ATA snapshot volatile journal exceeds bound"
-            ))
-        );
+            Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Ata(
+                crate::snapshot::AtaSnapshotFault::VolatileJournalExceedsBound
+            )))
+        ));
         drop(drive);
         fs::remove_file(&path).unwrap();
     }
@@ -7273,12 +7743,12 @@ mod tests {
         flat.attach_disk(0, 0, path.to_str().unwrap(), 1, 1, 2)
             .unwrap();
         let mut reader = SnapshotReader::new(saved.as_slice(), saved.len() as u64).unwrap();
-        assert_eq!(
+        assert!(matches!(
             flat.restore(&mut reader),
-            Err(SnapError::Invalid(
-                "ATA snapshot media backing does not match live media"
-            ))
-        );
+            Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Ata(
+                crate::snapshot::AtaSnapshotFault::MediaBackingDoesNotMatchLiveMedia
+            )))
+        ));
 
         // The same size and geometry, so the drive identity passes; a different file.
         let mut elsewhere = BxHardDriveC::new();
@@ -7294,12 +7764,12 @@ mod tests {
             )
             .unwrap();
         let mut reader = SnapshotReader::new(saved.as_slice(), saved.len() as u64).unwrap();
-        assert_eq!(
+        assert!(matches!(
             elsewhere.restore(&mut reader),
-            Err(SnapError::Invalid(
-                "ATA snapshot file media does not match live resource"
-            ))
-        );
+            Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Ata(
+                crate::snapshot::AtaSnapshotFault::FileMediaDoesNotMatchLiveResource
+            )))
+        ));
         drop(volatile);
         drop(flat);
         drop(elsewhere);
@@ -7336,9 +7806,8 @@ mod tests {
         same.attach_volatile_disk(0, 0, image, &Journal::BesideImage, 1, 1, 2)
             .unwrap();
         let mut reader = SnapshotReader::new(saved.as_slice(), saved.len() as u64).unwrap();
-        assert_eq!(
-            same.restore(&mut reader),
-            Ok(()),
+        assert!(
+            same.restore(&mut reader).is_ok(),
             "the image as it was saved over"
         );
         drop(same);
@@ -7349,12 +7818,12 @@ mod tests {
             .attach_volatile_disk(0, 0, image, &Journal::BesideImage, 1, 1, 2)
             .unwrap();
         let mut reader = SnapshotReader::new(saved.as_slice(), saved.len() as u64).unwrap();
-        assert_eq!(
+        assert!(matches!(
             changed.restore(&mut reader),
-            Err(SnapError::Invalid(
-                "ATA snapshot volatile journal belongs to an image modified since it was saved"
-            ))
-        );
+            Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Ata(
+                crate::snapshot::AtaSnapshotFault::VolatileJournalBelongsImageModifiedSinceItSaved
+            )))
+        ));
         drop(changed);
         fs::remove_file(&path).unwrap();
     }
@@ -7368,7 +7837,10 @@ mod tests {
         drive.attach_image(path.to_str().unwrap()).unwrap();
         address_lba28(&mut drive, 2);
         drive.controller.buffer[..SECTOR_SIZE].fill(0xAA);
-        assert!(!drive.ide_write_sector(), "one sector past the disk");
+        assert!(
+            drive.ide_write_sector().is_err(),
+            "one sector past the disk"
+        );
         assert_eq!(
             fs::read(&path).unwrap(),
             bytes,
@@ -7380,7 +7852,10 @@ mod tests {
         drive.controller.num_sectors = 2;
         drive.controller.buffer[..SECTOR_SIZE].fill(0xAA);
         drive.controller.buffer[SECTOR_SIZE..2 * SECTOR_SIZE].fill(0xBB);
-        assert!(!drive.ide_write_sector(), "a batch that runs off the disk");
+        assert!(
+            drive.ide_write_sector().is_err(),
+            "a batch that runs off the disk"
+        );
         drop(drive);
         let after = fs::read(&path).unwrap();
         assert_eq!(after.len(), 2 * SECTOR_SIZE, "the image does not grow");
@@ -7406,29 +7881,31 @@ mod tests {
         let count_at = SNAPSHOT_VOLATILE_MEDIA_FIXED as usize - 8;
         media[count_at..].copy_from_slice(&3u64.to_le_bytes());
         let mut reader = media.as_slice();
-        assert_eq!(
+        assert!(matches!(
             drive.restore_snapshot_media(&mut reader),
-            Err(SnapError::Invalid(
-                "ATA snapshot volatile journal holds more sectors than its image"
-            ))
-        );
+            Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Ata(
+                crate::snapshot::AtaSnapshotFault::VolatileJournalHoldsMoreSectorsImage
+            )))
+        ));
         drop(drive);
         fs::remove_file(&path).unwrap();
     }
 
     #[test]
     fn a_harddrv_section_too_long_names_the_journals_when_they_are_why() {
-        assert_eq!(harddrv_section_len(100, 520), Ok(620));
-        assert_eq!(
+        assert_eq!(harddrv_section_len(100, 520).unwrap(), 620);
+        assert!(matches!(
             harddrv_section_len(bounds::MAX_SNAPSHOT_SECTION_LEN - 100, 520),
-            Err(SnapError::Invalid(
-                "ATA volatile journals exceed the snapshot section bound"
-            ))
-        );
-        assert_eq!(
+            Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Ata(
+                crate::snapshot::AtaSnapshotFault::VolatileJournalsExceedSectionBound
+            )))
+        ));
+        assert!(matches!(
             harddrv_section_len(bounds::MAX_SNAPSHOT_SECTION_LEN + 1, 0),
-            Err(SnapError::LengthOutOfRange)
-        );
+            Err(SnapError::Stream(
+                rusty_box_core::snap::StreamError::Length(_)
+            ))
+        ));
     }
 
     /// A front end that builds a new machine for a restart hands the same

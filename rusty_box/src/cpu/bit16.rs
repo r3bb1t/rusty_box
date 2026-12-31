@@ -1,6 +1,6 @@
 //! 16-bit bit scan and bit test instructions
 //! Matching Bochs bit16.cc
-use super::decoder::{BxSegregs, Instruction};
+use super::decoder::Instruction;
 
 impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::ExecCtx<'_, T> {
     // =========================================================================
@@ -14,7 +14,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             self.get_gpr16(instr.src() as usize) as u32
         } else {
             let eaddr = self.resolve_addr(instr);
-            let seg = BxSegregs::from(instr.seg());
+            let seg = instr.segment_reg();
             self.v_read_word(seg, eaddr)? as u32
         };
         if op2 == 0 {
@@ -37,7 +37,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             self.get_gpr16(instr.src() as usize) as u32
         } else {
             let eaddr = self.resolve_addr(instr);
-            let seg = BxSegregs::from(instr.seg());
+            let seg = instr.segment_reg();
             self.v_read_word(seg, eaddr)? as u32
         };
         if op2 == 0 {

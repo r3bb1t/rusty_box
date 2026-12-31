@@ -3,6 +3,7 @@
 
 use core::mem::MaybeUninit;
 use core::panic::PanicInfo;
+mod disks;
 
 use rusty_box::config::BxPhyAddress;
 use rusty_box::cpu::BxCpuC;
@@ -171,6 +172,12 @@ fn publish_app(input: u8) -> u8 {
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
     consume(rusty_box::EmulatorConfig::default());
+    let mut image_storage = [0; 32 * 1024];
+    disks::exercise_image(core::hint::black_box(&mut image_storage));
+    consume(core::hint::black_box(disks::attach_arm as fn(_, _)));
+    consume(core::hint::black_box(disks::attach_pc as fn(_, _, _, _)));
+    #[cfg(feature = "qemu-state")]
+    disks::exercise_qemu();
     let mut bytes = [0; 4097];
     let mut stamps = [0; 2];
     let mut ram = rusty_box::memory::flat::FlatMemory::new(&mut bytes, &mut stamps).unwrap();

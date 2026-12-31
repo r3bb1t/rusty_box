@@ -58,7 +58,9 @@ use rusty_box::cpu::instrumentation::Instrumentation;
 use rusty_box::cpu::{CpuError, HardwareEvent, ResetReason, Result};
 use rusty_box::emulator::{DeviceTime, Emulator, PcIo, Processor, ProcessorParts, StopReason};
 use rusty_box::params::OnTripleFault;
-use rusty_box_core::{EngineFault, EngineFaultKind};
+use rusty_box_core::{
+    EncodedExitReason, EngineExit, EngineFault, EngineFaultKind, EngineOperation,
+};
 use rusty_box_whp::{
     ApicStatePage, ApicWriteType, Canceller, Exit, ExitReason, InternalActivity, InterruptedKind,
     IoPortAccess, PendingExtIntEvent, PendingInterruptionRead, Reg, Vcpu, WhpError, WhpResult,
@@ -138,7 +140,7 @@ impl Parked {
             | StopReason::BudgetExhausted
             | StopReason::Breakpoint(_) => Self::Fault(EngineFault::new(
                 EngineFaultKind::Host,
-                "the machine stopped its own devices",
+                EngineOperation::StopDevices,
             )),
         }
     }
@@ -747,7 +749,7 @@ impl<T: Instrumentation + Send + 'static> VcpuThread<T> {
             .map_err(|_| {
                 CpuError::EngineFault(EngineFault::new(
                     EngineFaultKind::Host,
-                    "machine lock poisoned by a panicking peer thread",
+                    EngineOperation::AcquireMachine,
                 ))
             })?
             .engine()
@@ -791,7 +793,7 @@ impl<T: Instrumentation + Send + 'static> VcpuThread<T> {
                 tracing::error!("a vCPU thread could not be started: {error}");
                 CpuError::EngineFault(EngineFault::new(
                     EngineFaultKind::Host,
-                    "spawning a vCPU thread",
+                    EngineOperation::StartProcessorWorker,
                 ))
             })?;
         Ok((join, control))
@@ -928,7 +930,7 @@ impl<T: Instrumentation + Send + 'static> VcpuThread<T> {
             Err(_) => {
                 return Staged::Park(Parked::Fault(EngineFault::new(
                     EngineFaultKind::Host,
-                    "machine lock poisoned by a panicking peer thread",
+                    EngineOperation::AcquireMachine,
                 )));
             }
         };
@@ -1044,7 +1046,7 @@ impl<T: Instrumentation + Send + 'static> VcpuThread<T> {
             Err(_) => {
                 return Continue::Park(Parked::Fault(EngineFault::new(
                     EngineFaultKind::Host,
-                    "machine lock poisoned by a panicking peer thread",
+                    EngineOperation::AcquireMachine,
                 )));
             }
         };
@@ -1336,10 +1338,7 @@ impl<T: Instrumentation + Send + 'static> VcpuThread<T> {
             ..
         } = self;
         let mut guard = machine.lock().map_err(|_| {
-            EngineFault::new(
-                EngineFaultKind::Host,
-                "machine lock poisoned by a panicking peer thread",
-            )
+            EngineFault::new(EngineFaultKind::Host, EngineOperation::AcquireMachine)
         })?;
         let mut processor = guard.processor(*index);
         let cpu = processor.cpu_mut();
@@ -1632,7 +1631,7 @@ impl Servicer<'_> {
             // Running on would look like a working machine and deliver nothing.
             ExitReason::Halt => Ok(Continue::Park(Parked::Fault(EngineFault::new(
                 EngineFaultKind::Unserviced,
-                "X64Halt under the hypervisor APIC",
+                EngineOperation::ServiceExit(EngineExit::Halt),
             )))),
             // Someone asked for the processor back. Which someone matters: a
             // cancel this thread's own controls asked for is a park, and any
@@ -1908,7 +1907,7 @@ fn no_event_for(word: u64) -> CpuError {
     tracing::error!("the platform interrupted a delivery this port cannot finish: {word:#018x}");
     CpuError::EngineFault(EngineFault::new(
         EngineFaultKind::Unserviced,
-        "an interrupted delivery with no event in this port's model",
+        EngineOperation::CompleteInterruptedDelivery,
     ))
 }
 
@@ -2028,6 +2027,33 @@ fn take_the_signalled_smi<T: Instrumentation>(
     exchange.export_imported(vcpu, processor.cpu_mut(), xsave)
 }
 
+fn engine_exit(reason: ExitReason) -> EngineExit {
+    match reason {
+        ExitReason::None => EngineExit::None,
+        ExitReason::MemoryAccess(_) => EngineExit::MemoryAccess,
+        ExitReason::IoPortAccess(_) => EngineExit::IoPortAccess,
+        ExitReason::UnrecoverableException => EngineExit::UnrecoverableException,
+        ExitReason::InvalidVpRegisterValue => EngineExit::InvalidRegisterValue,
+        ExitReason::UnsupportedFeature { .. } => EngineExit::UnsupportedFeature,
+        ExitReason::InterruptWindow => EngineExit::InterruptWindow,
+        ExitReason::Halt => EngineExit::Halt,
+        ExitReason::ApicEoi { .. } => EngineExit::ApicEoi,
+        ExitReason::SynicSintDeliverable => EngineExit::SintDeliverable,
+        ExitReason::MsrAccess(_) => EngineExit::MsrAccess,
+        ExitReason::Cpuid(_) => EngineExit::Cpuid,
+        ExitReason::Exception => EngineExit::Exception,
+        ExitReason::Rdtsc => EngineExit::Rdtsc,
+        ExitReason::ApicSmiTrap => EngineExit::ApicSmi,
+        ExitReason::Hypercall => EngineExit::Hypercall,
+        ExitReason::ApicInitSipiTrap => EngineExit::ApicInitSipi,
+        ExitReason::ApicWriteTrap { .. } => EngineExit::ApicWrite,
+        ExitReason::Canceled { .. } => EngineExit::Canceled,
+        ExitReason::Unrecognized(raw) => {
+            EngineExit::Unrecognized(EncodedExitReason::from_backend(raw))
+        }
+    }
+}
+
 /// The fault a register write the staging made parks with.
 ///
 /// Separate from [`refused_run`] because the two say different things about the
@@ -2037,13 +2063,21 @@ fn take_the_signalled_smi<T: Instrumentation>(
 /// partition that has no APIC to hold them.
 fn refused_register(error: &WhpError) -> EngineFault {
     tracing::error!("the platform refused a register this staging wrote: {error}");
-    EngineFault::with_code(EngineFaultKind::Vcpu, error.call(), error.hresult())
+    EngineFault::with_backend_status(
+        EngineFaultKind::Vcpu,
+        EngineOperation::WriteRegisters,
+        error.hresult().map(rusty_box_whp::HResult::backend_code),
+    )
 }
 
 /// The fault a run the platform refused parks with.
 fn refused_run(error: &WhpError) -> EngineFault {
     tracing::error!("the platform refused to run this processor: {error}");
-    EngineFault::with_code(EngineFaultKind::Vcpu, error.call(), error.hresult())
+    EngineFault::with_backend_status(
+        EngineFaultKind::Vcpu,
+        EngineOperation::RunProcessor,
+        error.hresult().map(rusty_box_whp::HResult::backend_code),
+    )
 }
 
 /// The fault a failed service parks with.
@@ -2056,10 +2090,7 @@ fn refused_service(error: &CpuError) -> EngineFault {
         CpuError::EngineFault(fault) => *fault,
         other => {
             tracing::error!("servicing an exit on the vCPU thread failed: {other}");
-            EngineFault::new(
-                EngineFaultKind::Host,
-                "servicing an exit on the vCPU thread",
-            )
+            EngineFault::new(EngineFaultKind::Host, EngineOperation::ServiceExitHandler)
         }
     }
 }
@@ -2071,10 +2102,7 @@ fn refused_reset(error: &rusty_box::Error) -> EngineFault {
         rusty_box::Error::Cpu(CpuError::EngineFault(fault)) => *fault,
         other => {
             tracing::error!("resetting the machine after a triple fault failed: {other}");
-            EngineFault::new(
-                EngineFaultKind::Host,
-                "resetting the machine after a triple fault",
-            )
+            EngineFault::new(EngineFaultKind::Host, EngineOperation::ResetMachine)
         }
     }
 }
@@ -2092,7 +2120,7 @@ fn unserviced(exit: &Exit) -> Parked {
     );
     Parked::Fault(EngineFault::new(
         EngineFaultKind::Unserviced,
-        exit.reason.name(),
+        EngineOperation::ServiceExit(engine_exit(exit.reason)),
     ))
 }
 

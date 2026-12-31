@@ -14,3 +14,9 @@ bench = false
 
 [dependencies]
 rusty_box = { path = "../../rusty_box", default-features = false }
+rusty_box_aarch64 = { path = "../../rusty_box_aarch64", default-features = false }
+rusty_box_bximage = { path = "../../rusty_box_bximage", default-features = false }
+rusty_box_core = { path = "../../rusty_box_core", default-features = false }
+
+[features]
+qemu-state = ["rusty_box/qemu-state", "rusty_box_aarch64/qemu-state", "rusty_box_core/qemu-state"]

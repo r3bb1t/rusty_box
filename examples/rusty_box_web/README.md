@@ -63,7 +63,7 @@ shows errors alone. For a threaded desktop front end, use
 The app owns the emulator and the display directly and runs cooperatively on
 one thread (`src/app.rs`, `WasmEmulatorApp::ui`). On each frame:
 
-1. It calls `emu.step(RunBudget::Instructions(50_000))` repeatedly until the
+1. It calls `emu.step(RunBudget::Instructions(rusty_box::emulator::InstructionCount::new(50_000)))` repeatedly until the
    frame has made 200,000 units of progress (`FRAME_BUDGET`). It stops early
    when `outcome.is_terminal()` (guest power-off, CPU shutdown, a stop request
    or an engine fault), when `outcome.progress.stalled()`, or on an error.

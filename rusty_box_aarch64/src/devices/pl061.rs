@@ -41,9 +41,10 @@
 //! writes. QEMU differs from DDI 0190B where README's "Where the references
 //! differ" says.
 
-use rusty_box_core::snap::{SnapRead, SnapResult, SnapWrite};
+use rusty_box_core::snap::{SnapRead, SnapWrite};
 
 use crate::bus::{AccessWidth, RegOffset, read_by_words, write_by_words};
+use crate::snapshot::SnapResult;
 
 /// The registers' offsets in the region (DDI 0190B Table 3-1).
 const GPIODATA_LAST: u64 = 0x3FC;
@@ -190,7 +191,7 @@ impl Pl061 {
         self.detect_edges();
     }
 
-    pub(crate) fn save<W: SnapWrite>(&self, w: &mut W) -> SnapResult {
+    pub(crate) fn save<W: SnapWrite>(&self, w: &mut W) -> SnapResult<(), W::Error> {
         w.write_bytes(&[
             self.data,
             self.external,
@@ -203,9 +204,10 @@ impl Pl061 {
             self.edges,
             self.afsel,
         ])
+        .map_err(rusty_box_core::snap::SnapError::from)
     }
 
-    pub(crate) fn restore<R: SnapRead>(&mut self, r: &mut R) -> SnapResult {
+    pub(crate) fn restore<R: SnapRead>(&mut self, r: &mut R) -> SnapResult<(), R::Error> {
         let mut b = [0u8; 10];
         r.read_bytes(&mut b)?;
         let [

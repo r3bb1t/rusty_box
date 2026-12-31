@@ -88,10 +88,10 @@ RUSTY_BOX_HEADLESS=1 RUSTY_BOX_BOOT=direct \
 ### Desktop
 
 ```sh
-cargo run --locked --release -p rusty_box --example dlxlinux_egui
-RUSTY_BOX_BOOT=dlx cargo run --locked --release -p rusty_box --example rusty_box_egui
-RUSTY_BOX_BOOT=alpine cargo run --locked --release -p rusty_box --example rusty_box_egui
-cargo run --locked --release -p rusty_box --example alpine_strace
+cargo run --locked --release -p rusty_box --features std,gui-egui --example dlxlinux_egui
+RUSTY_BOX_BOOT=dlx cargo run --locked --release -p rusty_box --features std,gui-egui --example rusty_box_egui
+RUSTY_BOX_BOOT=alpine cargo run --locked --release -p rusty_box --features std,gui-egui --example rusty_box_egui
+cargo run --locked --release -p rusty_box --features std,gui-egui --example alpine_strace
 ```
 
 <details>

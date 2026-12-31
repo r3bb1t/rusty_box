@@ -26,7 +26,7 @@ use alloc::{string::String, vec, vec::Vec};
 
 #[cfg(feature = "std")]
 use rusty_box_core::snap::{
-    MAX_COUNT, MAX_SECTION_LEN, SECTION_VERSION, SnapError, SnapRead, SnapResult, SnapWrite,
+    MAX_COUNT, MAX_SECTION_LEN, SECTION_VERSION, SnapError, SnapRead, SnapWrite,
     checked_section_len_add, checked_section_len_mul,
 };
 use rusty_box_core::time::VmClock;
@@ -37,6 +37,9 @@ use crate::display::card::VgaCard;
 #[cfg(feature = "alloc")]
 use crate::display::sink::TilePos;
 use crate::display::sink::{CursorPos, Dimensions, DisplaySink, Refreshed, Rgb};
+use crate::pci::{
+    ConfigAccess, ConfigOffset, ConfigRead, ConfigValue, DevFn, PciDeviceNumber, PciFunctionNumber,
+};
 
 /// This adapter's identity in the snapshot stream.
 ///
@@ -4139,51 +4142,225 @@ impl VgaCore {}
 impl VgaCore {}
 
 #[cfg(feature = "std")]
-fn invalid_vga_snapshot(message: &'static str) -> SnapError {
-    SnapError::Invalid(message)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VgaSnapshotFault {
+    BufferLengthDoesNotFitU64,
+    BufferLengthExceedsSectionBound,
+    FixedBufferLengthDoesNotFitU32,
+    FixedBufferLengthMismatch,
+    VBEBppInvalid,
+    VBELineOffsetOverflows,
+    VBELineOffsetZero,
+    VBEBankGranularityOverflows,
+    VBEBankOffsetOverflows,
+    BARSpanInvalid,
+    BARBaseMisaligned,
+    BARRangeOverflows,
+    VBEVisibleScreenSizeOverflows,
+    VBEMemorySizeZero,
+    LegacyVGAMemoryMaskDoesNotFitU32,
+    LiveVBEBackingStorageDoesNotMatchConfiguredSize,
+    PaletteExceedsCountBound,
+    CRTCIndexOutRange,
+    AttributeIndexOutRange,
+    DACStateInvalid,
+    DACCycleOutRange,
+    RetraceClockConfigurationMismatch,
+    VBEMemoryConfigurationMismatch,
+    VBEPreferredModeConfigurationMismatch,
+    PCIEnableConfigurationMismatch,
+    HorizontalTileCountOverflows,
+    VerticalTileCountOverflows,
+    TileTopologyDoesNotMatchConfiguration,
+    TileCountOverflows,
+    TileCountDoesNotFitUsize,
+    TileCacheCapacityMismatch,
+    PaletteLengthDoesNotFitU32,
+    UnsupportedVGASectionVersion,
+    AbsentPreferredVBEModeNonzero,
+    PCIConfigLengthMismatch,
+    ImmutablePCIConfigMismatch,
+    BAR0TypeBitsChanged,
+    BAR2TypeBitsChanged,
+    DesiredBARTargetDisagreesPCIConfiguration,
+    PaletteLengthOverflows,
+    DACPaletteLengthMismatch,
+    VBEMemoryLengthDoesNotMatchConfiguration,
+    VBEMemoryConfigurationNotPowerTwo,
+    VBECapabilityConfigurationMismatch,
+    VBEDISPIIdentifierInvalid,
+    VBEResolutionOrBppInvalid,
+    VBEEnableValueInvalid,
+    VBEBankGranularityInvalid,
+    VBEVirtualResolutionInvalid,
+    VBEVirtualScreenSizeOverflows,
+    VBEScreenGeometryExceedsConfiguredMemory,
+    VBEHorizontalOffsetOverflows,
+    VBEVerticalOffsetOverflows,
+    VBEDisplayOffsetOutsideVirtualScreen,
+    VBEBankOutsideConfiguredMemory,
+    VBEBankOffsetOutsideConfiguredMemory,
 }
+
+#[cfg(feature = "std")]
+impl core::fmt::Display for VgaSnapshotFault {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::BufferLengthDoesNotFitU64 => f.write_str("VGA buffer length does not fit u64"),
+            Self::BufferLengthExceedsSectionBound => {
+                f.write_str("VGA buffer length exceeds snapshot section bound")
+            }
+            Self::FixedBufferLengthDoesNotFitU32 => {
+                f.write_str("VGA fixed-buffer length does not fit u32")
+            }
+            Self::FixedBufferLengthMismatch => f.write_str("VGA fixed-buffer length mismatch"),
+            Self::VBEBppInvalid => f.write_str("VBE bpp is invalid"),
+            Self::VBELineOffsetOverflows => f.write_str("VBE line offset overflows"),
+            Self::VBELineOffsetZero => f.write_str("VBE line offset is zero"),
+            Self::VBEBankGranularityOverflows => f.write_str("VBE bank granularity overflows"),
+            Self::VBEBankOffsetOverflows => f.write_str("VBE bank offset overflows"),
+            Self::BARSpanInvalid => f.write_str("VGA BAR span is invalid"),
+            Self::BARBaseMisaligned => f.write_str("VGA BAR base is misaligned"),
+            Self::BARRangeOverflows => f.write_str("VGA BAR range overflows"),
+            Self::VBEVisibleScreenSizeOverflows => f.write_str("VBE visible-screen size overflows"),
+            Self::VBEMemorySizeZero => f.write_str("VBE memory size is zero"),
+            Self::LegacyVGAMemoryMaskDoesNotFitU32 => {
+                f.write_str("legacy VGA memory mask does not fit u32")
+            }
+            Self::LiveVBEBackingStorageDoesNotMatchConfiguredSize => {
+                f.write_str("live VBE backing storage does not match configured size")
+            }
+            Self::PaletteExceedsCountBound => {
+                f.write_str("VGA palette exceeds snapshot count bound")
+            }
+            Self::CRTCIndexOutRange => f.write_str("VGA CRTC index is out of range"),
+            Self::AttributeIndexOutRange => f.write_str("VGA attribute index is out of range"),
+            Self::DACStateInvalid => f.write_str("VGA DAC state is invalid"),
+            Self::DACCycleOutRange => f.write_str("VGA DAC cycle is out of range"),
+            Self::RetraceClockConfigurationMismatch => {
+                f.write_str("VGA retrace clock configuration mismatch")
+            }
+            Self::VBEMemoryConfigurationMismatch => {
+                f.write_str("VBE memory configuration mismatch")
+            }
+            Self::VBEPreferredModeConfigurationMismatch => {
+                f.write_str("VBE preferred-mode configuration mismatch")
+            }
+            Self::PCIEnableConfigurationMismatch => {
+                f.write_str("VGA PCI enable configuration mismatch")
+            }
+            Self::HorizontalTileCountOverflows => {
+                f.write_str("VGA horizontal tile count overflows")
+            }
+            Self::VerticalTileCountOverflows => f.write_str("VGA vertical tile count overflows"),
+            Self::TileTopologyDoesNotMatchConfiguration => {
+                f.write_str("VGA tile topology does not match configuration")
+            }
+            Self::TileCountOverflows => f.write_str("VGA tile count overflows"),
+            Self::TileCountDoesNotFitUsize => f.write_str("VGA tile count does not fit usize"),
+            Self::TileCacheCapacityMismatch => f.write_str("VGA tile cache capacity mismatch"),
+            Self::PaletteLengthDoesNotFitU32 => f.write_str("VGA palette length does not fit u32"),
+            Self::UnsupportedVGASectionVersion => {
+                f.write_str("unsupported VGA snapshot section version")
+            }
+            Self::AbsentPreferredVBEModeNonzero => {
+                f.write_str("absent preferred VBE mode is nonzero")
+            }
+            Self::PCIConfigLengthMismatch => f.write_str("VGA PCI config length mismatch"),
+            Self::ImmutablePCIConfigMismatch => f.write_str("VGA immutable PCI config mismatch"),
+            Self::BAR0TypeBitsChanged => f.write_str("VGA BAR0 type bits changed"),
+            Self::BAR2TypeBitsChanged => f.write_str("VGA BAR2 type bits changed"),
+            Self::DesiredBARTargetDisagreesPCIConfiguration => {
+                f.write_str("VGA desired BAR target disagrees with PCI configuration")
+            }
+            Self::PaletteLengthOverflows => f.write_str("VGA palette length overflows"),
+            Self::DACPaletteLengthMismatch => f.write_str("VGA DAC palette length mismatch"),
+            Self::VBEMemoryLengthDoesNotMatchConfiguration => {
+                f.write_str("VBE memory length does not match configuration")
+            }
+            Self::VBEMemoryConfigurationNotPowerTwo => {
+                f.write_str("VBE memory configuration is not a power of two")
+            }
+            Self::VBECapabilityConfigurationMismatch => {
+                f.write_str("VBE capability configuration mismatch")
+            }
+            Self::VBEDISPIIdentifierInvalid => f.write_str("VBE DISPI identifier is invalid"),
+            Self::VBEResolutionOrBppInvalid => f.write_str("VBE resolution or bpp is invalid"),
+            Self::VBEEnableValueInvalid => f.write_str("VBE enable value is invalid"),
+            Self::VBEBankGranularityInvalid => f.write_str("VBE bank granularity is invalid"),
+            Self::VBEVirtualResolutionInvalid => f.write_str("VBE virtual resolution is invalid"),
+            Self::VBEVirtualScreenSizeOverflows => f.write_str("VBE virtual-screen size overflows"),
+            Self::VBEScreenGeometryExceedsConfiguredMemory => {
+                f.write_str("VBE screen geometry exceeds configured memory")
+            }
+            Self::VBEHorizontalOffsetOverflows => f.write_str("VBE horizontal offset overflows"),
+            Self::VBEVerticalOffsetOverflows => f.write_str("VBE vertical offset overflows"),
+            Self::VBEDisplayOffsetOutsideVirtualScreen => {
+                f.write_str("VBE display offset is outside the virtual screen")
+            }
+            Self::VBEBankOutsideConfiguredMemory => {
+                f.write_str("VBE bank is outside configured memory")
+            }
+            Self::VBEBankOffsetOutsideConfiguredMemory => {
+                f.write_str("VBE bank offset is outside configured memory")
+            }
+        }
+    }
+}
+
+#[cfg(feature = "std")]
+impl core::error::Error for VgaSnapshotFault {}
+
+#[cfg(feature = "std")]
+type SnapResult<T = (), E = core::convert::Infallible> =
+    rusty_box_core::snap::SnapResult<T, VgaSnapshotFault, E>;
 
 #[cfg(feature = "std")]
 fn snapshot_v3_usize_len(len: usize) -> SnapResult<u64> {
     let len = u64::try_from(len)
-        .map_err(|_| invalid_vga_snapshot("VGA buffer length does not fit u64"))?;
+        .map_err(|_| SnapError::Rejected(VgaSnapshotFault::BufferLengthDoesNotFitU64))?;
     if len > MAX_SECTION_LEN {
-        return Err(invalid_vga_snapshot(
-            "VGA buffer length exceeds snapshot section bound",
+        return Err(SnapError::Rejected(
+            VgaSnapshotFault::BufferLengthExceedsSectionBound,
         ));
     }
     Ok(len)
 }
 
 #[cfg(feature = "std")]
-fn write_snapshot_u32_len<W: SnapWrite>(writer: &mut W, len: usize) -> SnapResult<()> {
-    let len = snapshot_v3_usize_len(len)?;
-    writer.write_u32(
-        u32::try_from(len)
-            .map_err(|_| invalid_vga_snapshot("VGA fixed-buffer length does not fit u32"))?,
-    )
+fn write_snapshot_u32_len<W: SnapWrite>(writer: &mut W, len: usize) -> SnapResult<(), W::Error> {
+    let len = snapshot_v3_usize_len(len).map_err(SnapError::with_transport)?;
+    writer
+        .write_u32(
+            u32::try_from(len).map_err(|_| {
+                SnapError::Rejected(VgaSnapshotFault::FixedBufferLengthDoesNotFitU32)
+            })?,
+        )
+        .map_err(SnapError::from)
 }
 
 #[cfg(feature = "std")]
 fn read_snapshot_u32_len<R: SnapRead>(
     reader: &mut R,
     maximum: usize,
-    _description: &'static str,
-) -> SnapResult<usize> {
-    reader.read_count(maximum)
+) -> SnapResult<usize, R::Error> {
+    Ok(reader
+        .read_count(rusty_box_core::snap::ItemLimit::new(maximum))?
+        .items())
 }
 
 #[cfg(feature = "std")]
 fn read_snapshot_fixed_array<R: SnapRead, const N: usize>(
     reader: &mut R,
     bytes: &mut [u8; N],
-    description: &'static str,
-) -> SnapResult<()> {
-    let len = read_snapshot_u32_len(reader, N, description)?;
+) -> SnapResult<(), R::Error> {
+    let len = read_snapshot_u32_len(reader, N)?;
     if len != N {
-        return Err(invalid_vga_snapshot("VGA fixed-buffer length mismatch"));
+        return Err(SnapError::Rejected(
+            VgaSnapshotFault::FixedBufferLengthMismatch,
+        ));
     }
-    reader.read_bytes(bytes)
+    reader.read_bytes(bytes).map_err(SnapError::from)
 }
 
 #[cfg(feature = "std")]
@@ -4213,17 +4390,17 @@ fn vga_snapshot_vbe_layout(bpp: u16, virtual_xres: u16) -> SnapResult<(u8, u16)>
         VBE_DISPI_BPP_15 | VBE_DISPI_BPP_16 => 2,
         VBE_DISPI_BPP_24 => 3,
         VBE_DISPI_BPP_32 => 4,
-        _ => return Err(invalid_vga_snapshot("VBE bpp is invalid")),
+        _ => return Err(SnapError::Rejected(VgaSnapshotFault::VBEBppInvalid)),
     };
     let line_offset = if bpp == VBE_DISPI_BPP_4 {
         virtual_xres / 8
     } else {
         virtual_xres
             .checked_mul(u16::from(bpp_multiplier))
-            .ok_or_else(|| invalid_vga_snapshot("VBE line offset overflows"))?
+            .ok_or_else(|| SnapError::Rejected(VgaSnapshotFault::VBELineOffsetOverflows))?
     };
     if line_offset == 0 {
-        return Err(invalid_vga_snapshot("VBE line offset is zero"));
+        return Err(SnapError::Rejected(VgaSnapshotFault::VBELineOffsetZero));
     }
     Ok((bpp_multiplier, line_offset))
 }
@@ -4234,21 +4411,23 @@ fn vga_snapshot_bank_offset(bank: u16, bank_granularity_kb: u16) -> SnapResult<u
         .checked_mul(
             u32::from(bank_granularity_kb)
                 .checked_mul(1024)
-                .ok_or_else(|| invalid_vga_snapshot("VBE bank granularity overflows"))?,
+                .ok_or_else(|| {
+                    SnapError::Rejected(VgaSnapshotFault::VBEBankGranularityOverflows)
+                })?,
         )
-        .ok_or_else(|| invalid_vga_snapshot("VBE bank offset overflows"))
+        .ok_or_else(|| SnapError::Rejected(VgaSnapshotFault::VBEBankOffsetOverflows))
 }
 
 #[cfg(feature = "std")]
 fn validate_vga_snapshot_bar_base(base: u32, span: u32) -> SnapResult<()> {
     if span == 0 || !span.is_power_of_two() {
-        return Err(invalid_vga_snapshot("VGA BAR span is invalid"));
+        return Err(SnapError::Rejected(VgaSnapshotFault::BARSpanInvalid));
     }
     if base & (span - 1) != 0 {
-        return Err(invalid_vga_snapshot("VGA BAR base is misaligned"));
+        return Err(SnapError::Rejected(VgaSnapshotFault::BARBaseMisaligned));
     }
     base.checked_add(span - 1)
-        .ok_or_else(|| invalid_vga_snapshot("VGA BAR range overflows"))?;
+        .ok_or_else(|| SnapError::Rejected(VgaSnapshotFault::BARRangeOverflows))?;
     Ok(())
 }
 
@@ -4458,6 +4637,7 @@ mod tests {
     #[cfg(feature = "std")]
     use rusty_box_core::snap::SnapshotSection;
 
+    use crate::api::IoLen;
     use crate::pci::PciDevice;
 
     /// Program one DISPI register the way a guest does — through the port hook
@@ -4740,26 +4920,47 @@ mod tests {
     fn pci_disabled_is_invisible_to_enumeration() {
         let vga = card();
         assert!(!vga.ext.pci_enabled());
-        assert_eq!(vga.pci_read(0x00, 4), 0xFFFF_FFFF);
+        assert_eq!(
+            vga.pci_read(ConfigAccess::new(ConfigOffset::new(0x00), IoLen::Dword))
+                .bus_bits(),
+            0xFFFF_FFFF
+        );
         // Writes are ignored, no BAR change signalled.
         let mut vga = vga;
-        let change = vga.pci_write(0x10, 0xE800_0000, 4);
+        let change = vga.pci_write(ConfigOffset::new(0x10), ConfigValue::Dword(0xE800_0000));
         assert!(!change.lfb && !change.mmio);
     }
 
     #[test]
     fn pci_identity_class_and_bar0_type() {
         let vga = pci_vga();
-        assert_eq!(vga.pci_read(0x00, 4), 0x1111_1234); // device<<16 | vendor
-        assert_eq!(vga.pci_read(0x08, 4), 0x0300_0000); // rev/prog-if/subclass/class
-        assert_eq!(vga.pci_read(0x10, 1) & 0x0F, 0x08); // BAR0 prefetchable memory
+        assert_eq!(
+            vga.pci_read(ConfigAccess::new(ConfigOffset::new(0x00), IoLen::Dword))
+                .bus_bits(),
+            0x1111_1234
+        ); // device<<16 | vendor
+        assert_eq!(
+            vga.pci_read(ConfigAccess::new(ConfigOffset::new(0x08), IoLen::Dword))
+                .bus_bits(),
+            0x0300_0000
+        ); // rev/prog-if/subclass/class
+        assert_eq!(
+            vga.pci_read(ConfigAccess::new(ConfigOffset::new(0x10), IoLen::Byte))
+                .bus_bits()
+                & 0x0F,
+            0x08
+        ); // BAR0 prefetchable memory
     }
 
     #[test]
     fn bar0_size_probe_returns_16mb_mask() {
         let mut vga = pci_vga();
-        vga.pci_write(0x10, 0xFFFF_FFFF, 4);
-        assert_eq!(vga.pci_read(0x10, 4), 0xFF00_0008); // ~(16MiB-1) | prefetchable
+        vga.pci_write(ConfigOffset::new(0x10), ConfigValue::Dword(0xFFFF_FFFF));
+        assert_eq!(
+            vga.pci_read(ConfigAccess::new(ConfigOffset::new(0x10), IoLen::Dword))
+                .bus_bits(),
+            0xFF00_0008
+        ); // ~(16MiB-1) | prefetchable
         assert!(
             vga.peek_pending_lfb_relocate().is_none(),
             "probe must not queue a relocation"
@@ -4769,27 +4970,35 @@ mod tests {
     #[test]
     fn bar2_size_probe_returns_4kb_mask() {
         let mut vga = pci_vga();
-        vga.pci_write(0x18, 0xFFFF_FFFF, 4);
-        assert_eq!(vga.pci_read(0x18, 4), 0xFFFF_F000); // ~(4KiB-1)
+        vga.pci_write(ConfigOffset::new(0x18), ConfigValue::Dword(0xFFFF_FFFF));
+        assert_eq!(
+            vga.pci_read(ConfigAccess::new(ConfigOffset::new(0x18), IoLen::Dword))
+                .bus_bits(),
+            0xFFFF_F000
+        ); // ~(4KiB-1)
         assert!(vga.peek_pending_mmio_relocate().is_none());
     }
 
     #[test]
     fn bar0_write_queues_lfb_relocation_and_preserves_type_bits() {
         let mut vga = pci_vga();
-        let change = vga.pci_write(0x10, 0xE800_0000, 4);
+        let change = vga.pci_write(ConfigOffset::new(0x10), ConfigValue::Dword(0xE800_0000));
         assert!(change.lfb && !change.mmio);
         assert_eq!(
             vga.peek_pending_lfb_relocate(),
             Some((0xE000_0000, 0xE800_0000))
         );
-        assert_eq!(vga.pci_read(0x10, 4), 0xE800_0008); // base + preserved type nibble
+        assert_eq!(
+            vga.pci_read(ConfigAccess::new(ConfigOffset::new(0x10), IoLen::Dword))
+                .bus_bits(),
+            0xE800_0008
+        ); // base + preserved type nibble
     }
 
     #[test]
     fn bar0_commit_to_same_base_is_a_noop() {
         let mut vga = pci_vga();
-        let change = vga.pci_write(0x10, 0xE000_0000, 4); // equals the seeded init base
+        let change = vga.pci_write(ConfigOffset::new(0x10), ConfigValue::Dword(0xE000_0000)); // equals the seeded init base
         assert!(!change.lfb);
         assert!(vga.peek_pending_lfb_relocate().is_none());
     }
@@ -4797,15 +5006,19 @@ mod tests {
     #[test]
     fn bar2_write_queues_mmio_registration() {
         let mut vga = pci_vga();
-        let change = vga.pci_write(0x18, 0xF000_0000, 4);
+        let change = vga.pci_write(ConfigOffset::new(0x18), ConfigValue::Dword(0xF000_0000));
         assert!(change.mmio && !change.lfb);
         assert_eq!(vga.peek_pending_mmio_relocate(), Some((0, 0xF000_0000)));
-        assert_eq!(vga.pci_read(0x18, 4), 0xF000_0000);
+        assert_eq!(
+            vga.pci_read(ConfigAccess::new(ConfigOffset::new(0x18), IoLen::Dword))
+                .bus_bits(),
+            0xF000_0000
+        );
     }
     #[test]
     fn lfb_relocation_stays_pending_until_commit() {
         let mut vga = pci_vga();
-        vga.pci_write(0x10, 0xE800_0000, 4);
+        vga.pci_write(ConfigOffset::new(0x10), ConfigValue::Dword(0xE800_0000));
 
         assert_eq!(
             vga.peek_pending_lfb_relocate(),
@@ -4824,10 +5037,10 @@ mod tests {
     #[test]
     fn pending_bar2_move_keeps_old_mapping_until_commit() {
         let mut vga = pci_vga();
-        vga.pci_write(0x18, 0xF000_0000, 4);
+        vga.pci_write(ConfigOffset::new(0x18), ConfigValue::Dword(0xF000_0000));
         assert_eq!(vga.commit_pending_mmio_relocate(), Some((0, 0xF000_0000)));
 
-        vga.pci_write(0x18, 0xF010_0000, 4);
+        vga.pci_write(ConfigOffset::new(0x18), ConfigValue::Dword(0xF010_0000));
         assert_eq!(
             vga.peek_pending_mmio_relocate(),
             Some((0xF000_0000, 0xF010_0000))
@@ -4847,18 +5060,30 @@ mod tests {
     #[test]
     fn pci_command_register_is_read_only() {
         let mut vga = pci_vga();
-        vga.pci_write(0x04, 0x00, 1);
-        assert_eq!(vga.pci_read(0x04, 1), 0x03);
-        vga.pci_write(0x04, 0xFF, 1);
-        assert_eq!(vga.pci_read(0x04, 1), 0x03);
+        vga.pci_write(ConfigOffset::new(0x04), ConfigValue::Byte(0x00));
+        assert_eq!(
+            vga.pci_read(ConfigAccess::new(ConfigOffset::new(0x04), IoLen::Byte))
+                .bus_bits(),
+            0x03
+        );
+        vga.pci_write(ConfigOffset::new(0x04), ConfigValue::Byte(0xFF));
+        assert_eq!(
+            vga.pci_read(ConfigAccess::new(ConfigOffset::new(0x04), IoLen::Byte))
+                .bus_bits(),
+            0x03
+        );
     }
 
     #[test]
     fn pci_non_command_writable_config_bytes_remain_writable() {
         let mut vga = pci_vga();
         for (address, value) in [(0x0C, 0xA5), (0x0D, 0x5A), (0x3C, 0x0B)] {
-            vga.pci_write(address, value, 1);
-            assert_eq!(vga.pci_read(address, 1), value);
+            vga.pci_write(ConfigOffset::new(address), ConfigValue::Byte(value));
+            assert_eq!(
+                vga.pci_read(ConfigAccess::new(ConfigOffset::new(address), IoLen::Byte))
+                    .bus_bits(),
+                u32::from(value)
+            );
         }
     }
 
@@ -4866,30 +5091,56 @@ mod tests {
     fn unimplemented_bars_read_back_zero() {
         let mut vga = pci_vga();
         for bar in [0x14u8, 0x1C, 0x20, 0x24, 0x30] {
-            vga.pci_write(bar, 0xFFFF_FFFF, 4);
-            assert_eq!(vga.pci_read(bar, 4), 0, "BAR/ROM at {bar:#x} must be 0");
+            vga.pci_write(ConfigOffset::new(bar), ConfigValue::Dword(0xFFFF_FFFF));
+            assert_eq!(
+                vga.pci_read(ConfigAccess::new(ConfigOffset::new(bar), IoLen::Dword))
+                    .bus_bits(),
+                0,
+                "BAR/ROM at {bar:#x} must be 0"
+            );
         }
     }
 
     #[test]
     fn ids_and_class_are_read_only() {
         let mut vga = pci_vga();
-        vga.pci_write(0x00, 0xDEAD_BEEF, 4);
-        vga.pci_write(0x08, 0xFFFF_FFFF, 4);
-        assert_eq!(vga.pci_read(0x00, 4), 0x1111_1234);
-        assert_eq!(vga.pci_read(0x08, 4), 0x0300_0000);
+        vga.pci_write(ConfigOffset::new(0x00), ConfigValue::Dword(0xDEAD_BEEF));
+        vga.pci_write(ConfigOffset::new(0x08), ConfigValue::Dword(0xFFFF_FFFF));
+        assert_eq!(
+            vga.pci_read(ConfigAccess::new(ConfigOffset::new(0x00), IoLen::Dword))
+                .bus_bits(),
+            0x1111_1234
+        );
+        assert_eq!(
+            vga.pci_read(ConfigAccess::new(ConfigOffset::new(0x08), IoLen::Dword))
+                .bus_bits(),
+            0x0300_0000
+        );
     }
 
     #[test]
     fn pci_state_survives_reset() {
         let mut vga = pci_vga();
-        vga.pci_write(0x10, 0xE800_0000, 4);
+        vga.pci_write(ConfigOffset::new(0x10), ConfigValue::Dword(0xE800_0000));
         let _ = vga.commit_pending_lfb_relocate(); // as the deferred handler would
         vga.reset();
         assert!(vga.ext.pci_enabled());
-        assert_eq!(vga.pci_read(0x00, 4), 0x1111_1234);
-        assert_eq!(vga.pci_read(0x10, 4), 0xE800_0008); // BAR persists
-        assert_eq!(vga.pci_read(0x04, 1) & 0x03, 0x03); // command re-applied
+        assert_eq!(
+            vga.pci_read(ConfigAccess::new(ConfigOffset::new(0x00), IoLen::Dword))
+                .bus_bits(),
+            0x1111_1234
+        );
+        assert_eq!(
+            vga.pci_read(ConfigAccess::new(ConfigOffset::new(0x10), IoLen::Dword))
+                .bus_bits(),
+            0xE800_0008
+        ); // BAR persists
+        assert_eq!(
+            vga.pci_read(ConfigAccess::new(ConfigOffset::new(0x04), IoLen::Byte))
+                .bus_bits()
+                & 0x03,
+            0x03
+        ); // command re-applied
     }
 
     #[test]
@@ -6040,8 +6291,8 @@ mod tests {
     #[test]
     fn vga_snapshot_restores_planar_vbe_palette_and_forces_redraw() {
         let mut source = pci_vga();
-        source.pci_write(0x10, 0xE800_0000, 4);
-        source.pci_write(0x18, 0xF010_0000, 4);
+        source.pci_write(ConfigOffset::new(0x10), ConfigValue::Dword(0xE800_0000));
+        source.pci_write(ConfigOffset::new(0x18), ConfigValue::Dword(0xF010_0000));
         write_vbe(&mut source, VBE_DISPI_INDEX_XRES, 320);
         write_vbe(&mut source, VBE_DISPI_INDEX_YRES, 200);
         write_vbe(&mut source, VBE_DISPI_INDEX_BPP, VBE_DISPI_BPP_8);
@@ -6070,12 +6321,12 @@ mod tests {
 
         let mut saved = Vec::new();
         source.save(&mut saved).unwrap();
-        assert_eq!(source.snapshot_len().unwrap(), saved.len() as u64);
+        assert_eq!(source.snapshot_len().unwrap().bytes(), saved.len() as u64);
 
         let mut restored = pci_vga();
-        restored.pci_write(0x10, 0xD000_0000, 4);
+        restored.pci_write(ConfigOffset::new(0x10), ConfigValue::Dword(0xD000_0000));
         restored.commit_pending_lfb_relocate();
-        restored.pci_write(0x18, 0xF100_0000, 4);
+        restored.pci_write(ConfigOffset::new(0x18), ConfigValue::Dword(0xF100_0000));
         restored.commit_pending_mmio_relocate();
         let live_mapping = restored.snapshot_v3_committed_mapping_target();
         restored.core.vga_memory[0x24 * 4 + 2] = 0;
@@ -6158,8 +6409,8 @@ mod tests {
     #[test]
     fn a_restored_eight_bit_dac_keeps_its_width_and_republishes_every_entry() {
         let mut source = pci_vga();
-        source.pci_write(0x10, 0xE800_0000, 4);
-        source.pci_write(0x18, 0xF010_0000, 4);
+        source.pci_write(ConfigOffset::new(0x10), ConfigValue::Dword(0xE800_0000));
+        source.pci_write(ConfigOffset::new(0x18), ConfigValue::Dword(0xF010_0000));
         write_vbe(&mut source, VBE_DISPI_INDEX_XRES, 320);
         write_vbe(&mut source, VBE_DISPI_INDEX_YRES, 200);
         write_vbe(&mut source, VBE_DISPI_INDEX_BPP, VBE_DISPI_BPP_8);
@@ -6220,7 +6471,7 @@ mod tests {
         let mut reader: &[u8] = saved.as_slice();
         let error = restored.restore(&mut reader).unwrap_err();
         assert!(
-            matches!(error, SnapError::Invalid(_)),
+            matches!(error, SnapError::Rejected(_)),
             "a rejected device state names what was wrong: {error:?}"
         );
     }
@@ -6335,15 +6586,16 @@ impl VgaCard<StdVga> {
         self.ext.vbe.line_offset = line_offset;
         self.ext.vbe.visible_screen_size = u32::from(line_offset)
             .checked_mul(u32::from(self.ext.vbe.yres))
-            .ok_or_else(|| invalid_vga_snapshot("VBE visible-screen size overflows"))?;
+            .ok_or_else(|| SnapError::Rejected(VgaSnapshotFault::VBEVisibleScreenSizeOverflows))?;
         self.core.vga_mem_mask = if self.ext.vbe.enabled == VBE_DISPI_ENABLED {
             self.ext
                 .vbe_memsize
                 .checked_sub(1)
-                .ok_or_else(|| invalid_vga_snapshot("VBE memory size is zero"))?
+                .ok_or_else(|| SnapError::Rejected(VgaSnapshotFault::VBEMemorySizeZero))?
         } else {
-            u32::try_from(VGA_MEM_SIZE - 1)
-                .map_err(|_| invalid_vga_snapshot("legacy VGA memory mask does not fit u32"))?
+            u32::try_from(VGA_MEM_SIZE - 1).map_err(|_| {
+                SnapError::Rejected(VgaSnapshotFault::LegacyVGAMemoryMaskDoesNotFitU32)
+            })?
         };
         self.core.ext_offset =
             vga_snapshot_bank_offset(self.ext.vbe.bank[0], self.ext.vbe.bank_granularity_kb)?;
@@ -6395,14 +6647,16 @@ impl VgaCard<StdVga> {
         self.ext
             .validate_vbe_snapshot_state(&VgaSnapshotVbeState::from(&self.ext.vbe))?;
         self.validate_snapshot_v3_cache_topology()?;
-        if snapshot_v3_usize_len(self.core.vbe_memory.len())? != u64::from(self.ext.vbe_memsize) {
-            return Err(invalid_vga_snapshot(
-                "live VBE backing storage does not match configured size",
+        if snapshot_v3_usize_len(self.core.vbe_memory.len()).map_err(SnapError::with_transport)?
+            != u64::from(self.ext.vbe_memsize)
+        {
+            return Err(SnapError::Rejected(
+                VgaSnapshotFault::LiveVBEBackingStorageDoesNotMatchConfiguredSize,
             ));
         }
         if self.core.pel_data.len() > MAX_COUNT {
-            return Err(invalid_vga_snapshot(
-                "VGA palette exceeds snapshot count bound",
+            return Err(SnapError::Rejected(
+                VgaSnapshotFault::PaletteExceedsCountBound,
             ));
         }
         Ok(())
@@ -6426,33 +6680,37 @@ impl VgaCard<StdVga> {
         target: VgaSnapshotRestoreTarget,
     ) -> SnapResult<()> {
         if crtc_index > CRTC_INDEX_MASK {
-            return Err(invalid_vga_snapshot("VGA CRTC index is out of range"));
+            return Err(SnapError::Rejected(VgaSnapshotFault::CRTCIndexOutRange));
         }
         if attr_index > ATTR_INDEX_MASK {
-            return Err(invalid_vga_snapshot("VGA attribute index is out of range"));
+            return Err(SnapError::Rejected(
+                VgaSnapshotFault::AttributeIndexOutRange,
+            ));
         }
         if !matches!(dac_state, DAC_STATE_WRITE_MODE | DAC_STATE_READ_MODE | 0x01) {
-            return Err(invalid_vga_snapshot("VGA DAC state is invalid"));
+            return Err(SnapError::Rejected(VgaSnapshotFault::DACStateInvalid));
         }
         if pel_write_cycle >= PEL_CYCLES_PER_COLOR || pel_read_cycle >= PEL_CYCLES_PER_COLOR {
-            return Err(invalid_vga_snapshot("VGA DAC cycle is out of range"));
+            return Err(SnapError::Rejected(VgaSnapshotFault::DACCycleOutRange));
         }
         if has_icount_sync != self.core.has_icount_sync || ips != self.core.ips {
-            return Err(invalid_vga_snapshot(
-                "VGA retrace clock configuration mismatch",
+            return Err(SnapError::Rejected(
+                VgaSnapshotFault::RetraceClockConfigurationMismatch,
             ));
         }
         if vbe_memsize != self.ext.vbe_memsize {
-            return Err(invalid_vga_snapshot("VBE memory configuration mismatch"));
+            return Err(SnapError::Rejected(
+                VgaSnapshotFault::VBEMemoryConfigurationMismatch,
+            ));
         }
         if preferred_mode != self.core.preferred_mode {
-            return Err(invalid_vga_snapshot(
-                "VBE preferred-mode configuration mismatch",
+            return Err(SnapError::Rejected(
+                VgaSnapshotFault::VBEPreferredModeConfigurationMismatch,
             ));
         }
         if pci_enabled != self.ext.pci_enabled {
-            return Err(invalid_vga_snapshot(
-                "VGA PCI enable configuration mismatch",
+            return Err(SnapError::Rejected(
+                VgaSnapshotFault::PCIEnableConfigurationMismatch,
             ));
         }
         self.ext.validate_vbe_snapshot_state(vbe)?;
@@ -6464,26 +6722,28 @@ impl VgaCard<StdVga> {
     fn validate_snapshot_v3_cache_topology(&self) -> SnapResult<()> {
         let expected_x_tiles = (u32::from(self.ext.vbe.max_xres)
             .checked_add(VGA_X_TILESIZE - 1)
-            .ok_or_else(|| invalid_vga_snapshot("VGA horizontal tile count overflows"))?)
+            .ok_or_else(|| SnapError::Rejected(VgaSnapshotFault::HorizontalTileCountOverflows))?)
             / VGA_X_TILESIZE;
         let expected_y_tiles = (u32::from(self.ext.vbe.max_yres)
             .checked_add(VGA_Y_TILESIZE - 1)
-            .ok_or_else(|| invalid_vga_snapshot("VGA vertical tile count overflows"))?)
+            .ok_or_else(|| SnapError::Rejected(VgaSnapshotFault::VerticalTileCountOverflows))?)
             / VGA_Y_TILESIZE;
         if u32::from(self.core.num_x_tiles) != expected_x_tiles
             || u32::from(self.core.num_y_tiles) != expected_y_tiles
         {
-            return Err(invalid_vga_snapshot(
-                "VGA tile topology does not match configuration",
+            return Err(SnapError::Rejected(
+                VgaSnapshotFault::TileTopologyDoesNotMatchConfiguration,
             ));
         }
         let tile_count = expected_x_tiles
             .checked_mul(expected_y_tiles)
-            .ok_or_else(|| invalid_vga_snapshot("VGA tile count overflows"))?;
+            .ok_or_else(|| SnapError::Rejected(VgaSnapshotFault::TileCountOverflows))?;
         let tile_count = usize::try_from(tile_count)
-            .map_err(|_| invalid_vga_snapshot("VGA tile count does not fit usize"))?;
+            .map_err(|_| SnapError::Rejected(VgaSnapshotFault::TileCountDoesNotFitUsize))?;
         if self.core.vga_tile_updated.len() != tile_count {
-            return Err(invalid_vga_snapshot("VGA tile cache capacity mismatch"));
+            return Err(SnapError::Rejected(
+                VgaSnapshotFault::TileCacheCapacityMismatch,
+            ));
         }
         Ok(())
     }
@@ -6491,56 +6751,65 @@ impl VgaCard<StdVga> {
 
 #[cfg(feature = "std")]
 impl rusty_box_core::snap::SnapshotSection for VgaCard<StdVga> {
+    type Fault = VgaSnapshotFault;
     type Restored = VgaSnapshotRestoreTarget;
 
-    const TAG: u32 = SEC_VGA;
+    const TAG: rusty_box_core::snap::SectionTag = rusty_box_core::snap::SectionTag::new(SEC_VGA);
 
     /// Returns the exact byte length of the standalone VGA v3 section payload.
-    fn snapshot_len(&self) -> SnapResult<u64> {
-        self.validate_snapshot_v3_source()?;
+    fn snapshot_len(&self) -> SnapResult<rusty_box_core::snap::SectionLength> {
+        let len = (|| -> SnapResult<u64> {
+            self.validate_snapshot_v3_source()
+                .map_err(SnapError::with_transport)?;
 
-        let text_len = snapshot_v3_usize_len(VGA_TEXT_MEM_SIZE)?;
-        let planar_len = snapshot_v3_usize_len(VGA_MEM_SIZE)?;
-        let pci_len = snapshot_v3_usize_len(self.ext.pci_conf.len())?;
-        let palette_len = checked_section_len_mul(
-            snapshot_v3_usize_len(self.core.pel_data.len())?,
-            snapshot_v3_usize_len(usize::from(PEL_CYCLES_PER_COLOR))?,
-        )?;
-        let vbe_len = snapshot_v3_usize_len(self.core.vbe_memory.len())?;
+            let text_len = snapshot_v3_usize_len(VGA_TEXT_MEM_SIZE)?;
+            let planar_len = snapshot_v3_usize_len(VGA_MEM_SIZE)?;
+            let pci_len = snapshot_v3_usize_len(self.ext.pci_conf.len())?;
+            let palette_len = checked_section_len_mul(
+                snapshot_v3_usize_len(self.core.pel_data.len())
+                    .map_err(SnapError::with_transport)?,
+                snapshot_v3_usize_len(usize::from(PEL_CYCLES_PER_COLOR))
+                    .map_err(SnapError::with_transport)?,
+            )?;
+            let vbe_len = snapshot_v3_usize_len(self.core.vbe_memory.len())
+                .map_err(SnapError::with_transport)?;
 
-        // Section version plus the scalar state written before every array.
-        // 90 = 84 + feature_control (u8) + y_doublescan (bool)
-        //         + charmap_address1/2 (2 x u16). The extracted charmap buffers
-        //         are derived from planar memory and never stored; a frame
-        //         re-reads them.
-        let mut len = checked_section_len_add(4, 90)?;
-        for array_len in [
-            pci_len,
-            snapshot_v3_usize_len(self.core.crtc_regs.len())?,
-            snapshot_v3_usize_len(self.core.attr_regs.len())?,
-            snapshot_v3_usize_len(self.core.seq_regs.len())?,
-            snapshot_v3_usize_len(self.core.graphics_regs.len())?,
-            text_len,
-            palette_len,
-            snapshot_v3_usize_len(self.core.latch.len())?,
-            planar_len,
-        ] {
-            len = checked_section_len_add(len, 4)?;
-            len = checked_section_len_add(len, array_len)?;
-        }
+            // Section version plus the scalar state written before every array.
+            // 90 = 84 + feature_control (u8) + y_doublescan (bool)
+            //         + charmap_address1/2 (2 x u16). The extracted charmap buffers
+            //         are derived from planar memory and never stored; a frame
+            //         re-reads them.
+            let mut len = checked_section_len_add(4, 90)?;
+            for array_len in [
+                pci_len,
+                snapshot_v3_usize_len(self.core.crtc_regs.len())?,
+                snapshot_v3_usize_len(self.core.attr_regs.len())?,
+                snapshot_v3_usize_len(self.core.seq_regs.len())?,
+                snapshot_v3_usize_len(self.core.graphics_regs.len())?,
+                text_len,
+                palette_len,
+                snapshot_v3_usize_len(self.core.latch.len())?,
+                planar_len,
+            ] {
+                len = checked_section_len_add(len, 4)?;
+                len = checked_section_len_add(len, array_len)?;
+            }
 
-        // VBE backing storage is configured, not guest-sized, but its length is
-        // encoded as u64 to prevent a format-dependent host-size conversion.
-        len = checked_section_len_add(len, 8)?;
-        checked_section_len_add(len, vbe_len)
+            // VBE backing storage is configured, not guest-sized, but its length is
+            // encoded as u64 to prevent a format-dependent host-size conversion.
+            len = checked_section_len_add(len, 8)?;
+            Ok(checked_section_len_add(len, vbe_len)?)
+        })()?;
+        Ok(rusty_box_core::snap::SectionLength::new(len))
     }
 
     /// Streams the complete standalone VGA v3 section, including its version.
     ///
     /// Fixed buffers are written straight to the destination; this method never
     /// creates a payload vector or a copy of the framebuffer.
-    fn save<W: SnapWrite>(&self, writer: &mut W) -> SnapResult<()> {
-        self.validate_snapshot_v3_source()?;
+    fn save<W: SnapWrite>(&self, writer: &mut W) -> SnapResult<(), W::Error> {
+        self.validate_snapshot_v3_source()
+            .map_err(SnapError::with_transport)?;
 
         writer.write_u32(SECTION_VERSION)?;
         writer.write_u8(self.core.crtc_index)?;
@@ -6617,13 +6886,14 @@ impl rusty_box_core::snap::SnapshotSection for VgaCard<StdVga> {
         writer.write_bytes(&self.core.text_memory)?;
 
         let palette_len = checked_section_len_mul(
-            snapshot_v3_usize_len(self.core.pel_data.len())?,
-            snapshot_v3_usize_len(usize::from(PEL_CYCLES_PER_COLOR))?,
+            snapshot_v3_usize_len(self.core.pel_data.len()).map_err(SnapError::with_transport)?,
+            snapshot_v3_usize_len(usize::from(PEL_CYCLES_PER_COLOR))
+                .map_err(SnapError::with_transport)?,
         )?;
-        writer.write_u32(
-            u32::try_from(palette_len)
-                .map_err(|_| invalid_vga_snapshot("VGA palette length does not fit u32"))?,
-        )?;
+        writer
+            .write_u32(u32::try_from(palette_len).map_err(|_| {
+                SnapError::Rejected(VgaSnapshotFault::PaletteLengthDoesNotFitU32)
+            })?)?;
         for color in &self.core.pel_data {
             writer.write_bytes(color)?;
         }
@@ -6632,8 +6902,12 @@ impl rusty_box_core::snap::SnapshotSection for VgaCard<StdVga> {
         writer.write_bytes(&self.core.latch)?;
         write_snapshot_u32_len(writer, self.core.vga_memory.len())?;
         writer.write_bytes(&self.core.vga_memory)?;
-        writer.write_u64(snapshot_v3_usize_len(self.core.vbe_memory.len())?)?;
-        writer.write_bytes(&self.core.vbe_memory)
+        writer.write_u64(
+            snapshot_v3_usize_len(self.core.vbe_memory.len()).map_err(SnapError::with_transport)?,
+        )?;
+        writer
+            .write_bytes(&self.core.vbe_memory)
+            .map_err(SnapError::from)
     }
 
     /// Restores one bounded VGA v3 section and returns its desired BAR bases.
@@ -6641,10 +6915,13 @@ impl rusty_box_core::snap::SnapshotSection for VgaCard<StdVga> {
     /// Decoding never changes `vbe.base_address` or `mmio_base`, nor does it
     /// register a memory handler.  The caller must use the returned target only
     /// after the machine-level atomic relocation succeeds.
-    fn restore<R: SnapRead>(&mut self, reader: &mut R) -> SnapResult<VgaSnapshotRestoreTarget> {
+    fn restore<R: SnapRead>(
+        &mut self,
+        reader: &mut R,
+    ) -> SnapResult<VgaSnapshotRestoreTarget, R::Error> {
         if reader.read_u32()? != SECTION_VERSION {
-            return Err(invalid_vga_snapshot(
-                "unsupported VGA snapshot section version",
+            return Err(SnapError::Rejected(
+                VgaSnapshotFault::UnsupportedVGASectionVersion,
             ));
         }
 
@@ -6673,7 +6950,9 @@ impl rusty_box_core::snap::SnapshotSection for VgaCard<StdVga> {
         } else {
             let ignored = (reader.read_u16()?, reader.read_u16()?, reader.read_u16()?);
             if ignored != (0, 0, 0) {
-                return Err(invalid_vga_snapshot("absent preferred VBE mode is nonzero"));
+                return Err(SnapError::Rejected(
+                    VgaSnapshotFault::AbsentPreferredVBEModeNonzero,
+                ));
             }
             None
         };
@@ -6722,11 +7001,14 @@ impl rusty_box_core::snap::SnapshotSection for VgaCard<StdVga> {
             &saved_vbe,
             pci_enabled,
             target,
-        )?;
+        )
+        .map_err(SnapError::with_transport)?;
 
-        let pci_len = read_snapshot_u32_len(reader, self.ext.pci_conf.len(), "PCI config")?;
+        let pci_len = read_snapshot_u32_len(reader, self.ext.pci_conf.len())?;
         if pci_len != self.ext.pci_conf.len() {
-            return Err(invalid_vga_snapshot("VGA PCI config length mismatch"));
+            return Err(SnapError::Rejected(
+                VgaSnapshotFault::PCIConfigLengthMismatch,
+            ));
         }
         let mut saved_bar0 = 0u32;
         let mut saved_bar2 = 0u32;
@@ -6736,13 +7018,15 @@ impl rusty_box_core::snap::SnapshotSection for VgaCard<StdVga> {
             let saved = reader.read_u8()?;
             let live = self.ext.pci_conf[index];
             if !vga_snapshot_pci_byte_is_mutable(index) && saved != live {
-                return Err(invalid_vga_snapshot("VGA immutable PCI config mismatch"));
+                return Err(SnapError::Rejected(
+                    VgaSnapshotFault::ImmutablePCIConfigMismatch,
+                ));
             }
             if index == 0x10 && saved & 0x0F != expected_bar0_low {
-                return Err(invalid_vga_snapshot("VGA BAR0 type bits changed"));
+                return Err(SnapError::Rejected(VgaSnapshotFault::BAR0TypeBitsChanged));
             }
             if index == 0x18 && saved & 0x0F != expected_bar2_low {
-                return Err(invalid_vga_snapshot("VGA BAR2 type bits changed"));
+                return Err(SnapError::Rejected(VgaSnapshotFault::BAR2TypeBitsChanged));
             }
             match index {
                 0x10 => saved_bar0 |= u32::from(saved),
@@ -6761,8 +7045,8 @@ impl rusty_box_core::snap::SnapshotSection for VgaCard<StdVga> {
             && (saved_bar0 & !(self.ext.vbe_memsize - 1) != target.lfb_base
                 || saved_bar2 & !(PCI_VGA_MMIO_SIZE - 1) != target.mmio_base)
         {
-            return Err(invalid_vga_snapshot(
-                "VGA desired BAR target disagrees with PCI configuration",
+            return Err(SnapError::Rejected(
+                VgaSnapshotFault::DesiredBARTargetDisagreesPCIConfiguration,
             ));
         }
 
@@ -6808,11 +7092,11 @@ impl rusty_box_core::snap::SnapshotSection for VgaCard<StdVga> {
         self.ext.pending_lfb_relocate = None;
         self.ext.pending_mmio_base = None;
 
-        read_snapshot_fixed_array(reader, &mut self.core.crtc_regs, "CRTC registers")?;
-        read_snapshot_fixed_array(reader, &mut self.core.attr_regs, "attribute registers")?;
-        read_snapshot_fixed_array(reader, &mut self.core.seq_regs, "sequencer registers")?;
-        read_snapshot_fixed_array(reader, &mut self.core.graphics_regs, "graphics registers")?;
-        read_snapshot_fixed_array(reader, &mut self.core.text_memory, "text memory")?;
+        read_snapshot_fixed_array(reader, &mut self.core.crtc_regs)?;
+        read_snapshot_fixed_array(reader, &mut self.core.attr_regs)?;
+        read_snapshot_fixed_array(reader, &mut self.core.seq_regs)?;
+        read_snapshot_fixed_array(reader, &mut self.core.graphics_regs)?;
+        read_snapshot_fixed_array(reader, &mut self.core.text_memory)?;
 
         let palette_len = read_snapshot_u32_len(
             reader,
@@ -6820,8 +7104,7 @@ impl rusty_box_core::snap::SnapshotSection for VgaCard<StdVga> {
                 .pel_data
                 .len()
                 .checked_mul(usize::from(PEL_CYCLES_PER_COLOR))
-                .ok_or_else(|| invalid_vga_snapshot("VGA palette length overflows"))?,
-            "DAC palette",
+                .ok_or_else(|| SnapError::Rejected(VgaSnapshotFault::PaletteLengthOverflows))?,
         )?;
         if palette_len
             != self
@@ -6829,21 +7112,25 @@ impl rusty_box_core::snap::SnapshotSection for VgaCard<StdVga> {
                 .pel_data
                 .len()
                 .checked_mul(usize::from(PEL_CYCLES_PER_COLOR))
-                .ok_or_else(|| invalid_vga_snapshot("VGA palette length overflows"))?
+                .ok_or_else(|| SnapError::Rejected(VgaSnapshotFault::PaletteLengthOverflows))?
         {
-            return Err(invalid_vga_snapshot("VGA DAC palette length mismatch"));
+            return Err(SnapError::Rejected(
+                VgaSnapshotFault::DACPaletteLengthMismatch,
+            ));
         }
         for color in &mut self.core.pel_data {
             reader.read_bytes(color)?;
         }
 
-        read_snapshot_fixed_array(reader, &mut self.core.latch, "graphics latch")?;
-        read_snapshot_fixed_array(reader, &mut self.core.vga_memory, "planar VGA memory")?;
+        read_snapshot_fixed_array(reader, &mut self.core.latch)?;
+        read_snapshot_fixed_array(reader, &mut self.core.vga_memory)?;
 
-        let vbe_len = reader.read_len(self.core.vbe_memory.len())?;
+        let vbe_len = reader.read_len(rusty_box_core::snap::LengthLimit::new(
+            self.core.vbe_memory.len(),
+        ))?;
         if vbe_len != self.core.vbe_memory.len() {
-            return Err(invalid_vga_snapshot(
-                "VBE memory length does not match configuration",
+            return Err(SnapError::Rejected(
+                VgaSnapshotFault::VBEMemoryLengthDoesNotMatchConfiguration,
             ));
         }
         reader.read_bytes(&mut self.core.vbe_memory)?;
@@ -7306,20 +7593,22 @@ impl StdVga {
     #[cfg(feature = "std")]
     fn validate_vbe_snapshot_state(&self, vbe: &VgaSnapshotVbeState) -> SnapResult<()> {
         if self.vbe_memsize == 0 || !self.vbe_memsize.is_power_of_two() {
-            return Err(invalid_vga_snapshot(
-                "VBE memory configuration is not a power of two",
+            return Err(SnapError::Rejected(
+                VgaSnapshotFault::VBEMemoryConfigurationNotPowerTwo,
             ));
         }
         if vbe.max_xres != self.vbe.max_xres
             || vbe.max_yres != self.vbe.max_yres
             || vbe.max_bpp != self.vbe.max_bpp
         {
-            return Err(invalid_vga_snapshot(
-                "VBE capability configuration mismatch",
+            return Err(SnapError::Rejected(
+                VgaSnapshotFault::VBECapabilityConfigurationMismatch,
             ));
         }
         if vbe.cur_dispi < VBE_DISPI_ID0 || vbe.cur_dispi > VBE_DISPI_ID5 {
-            return Err(invalid_vga_snapshot("VBE DISPI identifier is invalid"));
+            return Err(SnapError::Rejected(
+                VgaSnapshotFault::VBEDISPIIdentifierInvalid,
+            ));
         }
         if vbe.xres == 0
             || vbe.yres == 0
@@ -7328,51 +7617,57 @@ impl StdVga {
             || !vga_snapshot_bpp_is_valid(vbe.bpp)
             || vbe.bpp > vbe.max_bpp
         {
-            return Err(invalid_vga_snapshot("VBE resolution or bpp is invalid"));
+            return Err(SnapError::Rejected(
+                VgaSnapshotFault::VBEResolutionOrBppInvalid,
+            ));
         }
         if vbe.enabled != VBE_DISPI_DISABLED && vbe.enabled != VBE_DISPI_ENABLED {
-            return Err(invalid_vga_snapshot("VBE enable value is invalid"));
+            return Err(SnapError::Rejected(VgaSnapshotFault::VBEEnableValueInvalid));
         }
         if vbe.bank_granularity_kb != 32 && vbe.bank_granularity_kb != 64 {
-            return Err(invalid_vga_snapshot("VBE bank granularity is invalid"));
+            return Err(SnapError::Rejected(
+                VgaSnapshotFault::VBEBankGranularityInvalid,
+            ));
         }
         if vbe.virtual_xres == 0
             || vbe.virtual_yres == 0
             || vbe.virtual_xres < vbe.xres
             || vbe.virtual_yres < vbe.yres
         {
-            return Err(invalid_vga_snapshot("VBE virtual resolution is invalid"));
+            return Err(SnapError::Rejected(
+                VgaSnapshotFault::VBEVirtualResolutionInvalid,
+            ));
         }
 
         let (_, line_offset) = vga_snapshot_vbe_layout(vbe.bpp, vbe.virtual_xres)?;
         let virtual_size = u32::from(line_offset)
             .checked_mul(u32::from(vbe.virtual_yres))
-            .ok_or_else(|| invalid_vga_snapshot("VBE virtual-screen size overflows"))?;
+            .ok_or_else(|| SnapError::Rejected(VgaSnapshotFault::VBEVirtualScreenSizeOverflows))?;
         let visible_size = u32::from(line_offset)
             .checked_mul(u32::from(vbe.yres))
-            .ok_or_else(|| invalid_vga_snapshot("VBE visible-screen size overflows"))?;
+            .ok_or_else(|| SnapError::Rejected(VgaSnapshotFault::VBEVisibleScreenSizeOverflows))?;
         if virtual_size > self.vbe_memsize || visible_size > self.vbe_memsize {
-            return Err(invalid_vga_snapshot(
-                "VBE screen geometry exceeds configured memory",
+            return Err(SnapError::Rejected(
+                VgaSnapshotFault::VBEScreenGeometryExceedsConfiguredMemory,
             ));
         }
         if u32::from(vbe.offset_x)
             .checked_add(u32::from(vbe.xres))
-            .ok_or_else(|| invalid_vga_snapshot("VBE horizontal offset overflows"))?
+            .ok_or_else(|| SnapError::Rejected(VgaSnapshotFault::VBEHorizontalOffsetOverflows))?
             > u32::from(vbe.virtual_xres)
             || u32::from(vbe.offset_y)
                 .checked_add(u32::from(vbe.yres))
-                .ok_or_else(|| invalid_vga_snapshot("VBE vertical offset overflows"))?
+                .ok_or_else(|| SnapError::Rejected(VgaSnapshotFault::VBEVerticalOffsetOverflows))?
                 > u32::from(vbe.virtual_yres)
         {
-            return Err(invalid_vga_snapshot(
-                "VBE display offset is outside the virtual screen",
+            return Err(SnapError::Rejected(
+                VgaSnapshotFault::VBEDisplayOffsetOutsideVirtualScreen,
             ));
         }
 
         let bank_granularity = u32::from(vbe.bank_granularity_kb)
             .checked_mul(1024)
-            .ok_or_else(|| invalid_vga_snapshot("VBE bank granularity overflows"))?;
+            .ok_or_else(|| SnapError::Rejected(VgaSnapshotFault::VBEBankGranularityOverflows))?;
         let mut bank_count = self.vbe_memsize / bank_granularity;
         if vbe.bpp == VBE_DISPI_BPP_4 {
             bank_count /= 4;
@@ -7381,14 +7676,14 @@ impl StdVga {
             || u32::from(vbe.bank[0]) >= bank_count
             || u32::from(vbe.bank[1]) >= bank_count
         {
-            return Err(invalid_vga_snapshot(
-                "VBE bank is outside configured memory",
+            return Err(SnapError::Rejected(
+                VgaSnapshotFault::VBEBankOutsideConfiguredMemory,
             ));
         }
         for bank in vbe.bank {
             if vga_snapshot_bank_offset(bank, vbe.bank_granularity_kb)? >= self.vbe_memsize {
-                return Err(invalid_vga_snapshot(
-                    "VBE bank offset is outside configured memory",
+                return Err(SnapError::Rejected(
+                    VgaSnapshotFault::VBEBankOffsetOutsideConfiguredMemory,
                 ));
             }
         }
@@ -7762,28 +8057,24 @@ impl StdVga {
 impl crate::pci::PciDevice for StdVga {
     type WriteEffects = VgaBarChange;
 
-    const DEVFUNC: u8 = crate::pci::pci_device(2, 0);
+    const DEVFUNC: DevFn = DevFn::new(PciDeviceNumber::TWO, PciFunctionNumber::ZERO);
 
     /// Read the PCI config space. Reads back `0xFFFFFFFF` (no device) when PCI is
     /// disabled, so a gated-off VGA is invisible to enumeration.
-    fn pci_read(&self, address: u8, io_len: u8) -> u32 {
+    fn pci_read(&self, access: ConfigAccess) -> ConfigRead {
         if !self.pci_enabled {
-            return 0xFFFF_FFFF;
+            return ConfigRead::Unclaimed;
         }
-        let mut value = 0u32;
-        for i in 0..io_len as usize {
-            let addr = address as usize + i;
-            if addr < 256 {
-                value |= (self.pci_conf[addr] as u32) << (i * 8);
-            }
-        }
-        value
+        ConfigRead::Value(access.read(&self.pci_conf))
     }
 
     /// Write PCI config space, handling BAR0 (LFB) and BAR2 (MMIO) sizing and
     /// queuing relocation. Mirrors Bochs `pci_write_handler_common` + vga.cc
     /// `pci_write_handler`. The caller must relocate memory handlers, then commit.
-    fn pci_write(&mut self, address: u8, mut value: u32, io_len: u8) -> VgaBarChange {
+    fn pci_write(&mut self, offset: ConfigOffset, value: ConfigValue) -> VgaBarChange {
+        let address = offset.get();
+        let io_len = value.width().bytes();
+        let mut value = value.bits();
         if !self.pci_enabled {
             return VgaBarChange::default();
         }

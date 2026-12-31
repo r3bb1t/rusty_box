@@ -339,7 +339,9 @@ where
             .mem_write(RAM_BASE + at, &word.to_le_bytes())
             .expect("the program is in RAM");
     }
-    let out = machine.step(RunBudget::Ticks(GIVE_UP_AFTER));
+    let out = machine.step(RunBudget::Ticks(rusty_box_core::VmDuration::from_ticks(
+        GIVE_UP_AFTER,
+    )));
     assert_eq!(
         out.stop,
         StopReason::PoweredOff,
@@ -525,14 +527,18 @@ fn a_gicv3_boards_snapshot_restores() {
     }
     // Into the timer interrupts, 16 µs apart (800 ticks at the default
     // rate): the handler has run.
-    let midway = machine.step(RunBudget::Ticks(2_000));
+    let midway = machine.step(RunBudget::Ticks(rusty_box_core::VmDuration::from_ticks(
+        2_000,
+    )));
     assert_eq!(midway.stop, StopReason::BudgetExhausted);
     let taken = machine.reg_read(Reg::X20);
     assert!((1..5).contains(&taken), "{taken} timer interrupts by then");
     let mut image = Vec::new();
     machine.save_snapshot(&mut image).expect("save");
     let finish = |m: &mut VirtMachine<LentStorage<'_>, NoEl2>| {
-        let out = m.step(RunBudget::Ticks(GIVE_UP_AFTER));
+        let out = m.step(RunBudget::Ticks(rusty_box_core::VmDuration::from_ticks(
+            GIVE_UP_AFTER,
+        )));
         (
             out.stop,
             m.ticks(),

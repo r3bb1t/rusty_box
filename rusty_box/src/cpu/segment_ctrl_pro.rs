@@ -1146,7 +1146,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> super::exec_ctx::ExecCtx<'
         let raw_selector = if instr.mod_c0() {
             self.get_gpr16(instr.dst() as usize)
         } else {
-            let seg = BxSegregs::from(instr.seg());
+            let seg = instr.segment_reg();
             let eaddr = self.resolve_addr(instr);
             self.v_read_word(seg, eaddr)?
         };
@@ -1263,7 +1263,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> super::exec_ctx::ExecCtx<'
         let raw_selector = if instr.mod_c0() {
             self.get_gpr16(instr.dst() as usize)
         } else {
-            let seg = BxSegregs::from(instr.seg());
+            let seg = instr.segment_reg();
             let eaddr = self.resolve_addr(instr);
             self.v_read_word(seg, eaddr)?
         };

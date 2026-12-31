@@ -125,7 +125,11 @@ fn interpreter_hooked(code: &[u8]) -> Option<Duration> {
     machine.reg_write(X86Reg::Rip, CODE);
     let began = Instant::now();
     loop {
-        let outcome = machine.step(RunBudget::Ticks(50_000_000)).ok()?;
+        let outcome = machine
+            .step(RunBudget::Ticks(rusty_box_core::VmDuration::from_ticks(
+                50_000_000,
+            )))
+            .ok()?;
         if matches!(outcome.stop, StopReason::Halted) {
             return Some(began.elapsed());
         }
@@ -142,7 +146,11 @@ fn interpreter_free(code: &[u8]) -> Option<Duration> {
     machine.reg_write(X86Reg::Rip, CODE);
     let began = Instant::now();
     loop {
-        let outcome = machine.step(RunBudget::Ticks(50_000_000)).ok()?;
+        let outcome = machine
+            .step(RunBudget::Ticks(rusty_box_core::VmDuration::from_ticks(
+                50_000_000,
+            )))
+            .ok()?;
         if matches!(outcome.stop, StopReason::Halted) {
             return Some(began.elapsed());
         }
@@ -160,7 +168,11 @@ fn interpreter_stepped(code: &[u8]) -> Option<Duration> {
     machine.reg_write(X86Reg::Rip, CODE);
     let began = Instant::now();
     for _ in 0..instructions(STEP_ITERATIONS) {
-        let outcome = machine.step(RunBudget::Instructions(1)).ok()?;
+        let outcome = machine
+            .step(RunBudget::Instructions(
+                rusty_box_core::InstructionCount::new(1),
+            ))
+            .ok()?;
         if matches!(outcome.stop, StopReason::Halted) {
             break;
         }
@@ -176,7 +188,7 @@ fn interpreter_stepped(code: &[u8]) -> Option<Duration> {
 fn hypervisor_stepped(code: &[u8]) -> WhpResult<Option<Duration>> {
     let mut config = PartitionConfig::new()?;
     config
-        .processor_count(1)?
+        .processor_count(rusty_box_whp::ProcessorCount::ONE)?
         .local_apic(LocalApicMode::None)?
         .extended_vm_exits(rusty_box_whp::ExtendedVmExits {
             exception: true,
@@ -185,7 +197,8 @@ fn hypervisor_stepped(code: &[u8]) -> WhpResult<Option<Duration>> {
     config.exception_exits(DEBUG_EXCEPTION)?;
     let mut partition = config.setup()?;
 
-    let mut pages = HostPages::new(2)?;
+    let mut pages =
+        HostPages::new(rusty_box_whp::PageCount::new(2).expect("positive static page count"))?;
     pages.bytes_mut()[CODE as usize..CODE as usize + code.len()].copy_from_slice(code);
     partition.map(RESET_CS_BASE, pages, GpaPerms::RWX)?;
     partition.create_processor(0)?;

@@ -992,25 +992,34 @@ impl BxIoApic {
 
 #[cfg(feature = "std")]
 impl crate::snapshot::SnapshotSection for BxIoApic {
+    type Fault = crate::snapshot::PcSnapshotFault;
     type Restored = ();
 
-    const TAG: u32 = crate::snapshot::SEC_IOAPIC;
+    const TAG: rusty_box_core::snap::SectionTag =
+        rusty_box_core::snap::SectionTag::new(crate::snapshot::SEC_IOAPIC);
 
-    fn snapshot_len(&self) -> SnapResult<u64> {
-        validate_ioapic_snapshot_state(self)?;
-        let routes = checked_snapshot_len_mul(24, 8)?;
-        let queue = checked_snapshot_len_mul(
-            u64::try_from(self.num_pending_deliveries)
-                .map_err(|_| ioapic_snapshot_invalid("IOAPIC pending queue count is too large"))?,
-            10,
-        )?;
-        let fields_and_routes = checked_snapshot_len_add(25, routes)?;
-        let queue_prefix = checked_snapshot_len_add(fields_and_routes, 4)?;
-        checked_snapshot_len_add(queue_prefix, queue)
+    fn snapshot_len(&self) -> SnapResult<rusty_box_core::snap::SectionLength> {
+        let len = (|| -> SnapResult<u64> {
+            validate_ioapic_snapshot_state(self)?;
+            let routes = checked_snapshot_len_mul(24, 8)?;
+            let queue = checked_snapshot_len_mul(
+                u64::try_from(self.num_pending_deliveries).map_err(|_| {
+                    SnapError::Rejected(crate::snapshot::PcSnapshotFault::IoApic(
+                        crate::snapshot::IoApicSnapshotFault::PendingQueueCountTooLarge,
+                    ))
+                })?,
+                10,
+            )?;
+            let fields_and_routes = checked_snapshot_len_add(25, routes)?;
+            let queue_prefix = checked_snapshot_len_add(fields_and_routes, 4)?;
+            Ok(checked_snapshot_len_add(queue_prefix, queue)?)
+        })()?;
+        Ok(rusty_box_core::snap::SectionLength::new(len))
     }
 
-    fn save<W: SnapWrite>(&self, writer: &mut W) -> SnapResult<()> {
-        self.snapshot_len()?;
+    fn save<W: SnapWrite>(&self, writer: &mut W) -> SnapResult<(), W::Error> {
+        self.snapshot_len()
+            .map_err(crate::snapshot::SnapError::with_transport)?;
         writer.write_u32(SNAPSHOT_SECTION_VERSION)?;
         writer.write_bool(self.enabled)?;
         writer.write_u32(self.base_addr)?;
@@ -1022,24 +1031,31 @@ impl crate::snapshot::SnapshotSection for BxIoApic {
             writer.write_u32(entry.lo)?;
             writer.write_u32(entry.hi)?;
         }
-        writer
-            .write_u32(u32::try_from(self.num_pending_deliveries).map_err(|_| {
-                ioapic_snapshot_invalid("IOAPIC pending queue count is too large")
-            })?)?;
+        writer.write_u32(u32::try_from(self.num_pending_deliveries).map_err(|_| {
+            SnapError::Rejected(crate::snapshot::PcSnapshotFault::IoApic(
+                crate::snapshot::IoApicSnapshotFault::PendingQueueCountTooLarge,
+            ))
+        })?)?;
         let deliveries = self
             .pending_deliveries
             .get(..self.num_pending_deliveries)
-            .ok_or_else(|| ioapic_snapshot_invalid("IOAPIC pending queue exceeds capacity"))?;
+            .ok_or_else(|| {
+                SnapError::Rejected(crate::snapshot::PcSnapshotFault::IoApic(
+                    crate::snapshot::IoApicSnapshotFault::PendingQueueExceedsCapacity,
+                ))
+            })?;
         for delivery in deliveries {
             save_ioapic_delivery(writer, *delivery)?;
         }
         Ok(())
     }
 
-    fn restore<R: SnapRead>(&mut self, reader: &mut R) -> SnapResult<()> {
+    fn restore<R: SnapRead>(&mut self, reader: &mut R) -> SnapResult<(), R::Error> {
         if reader.read_u32()? != SNAPSHOT_SECTION_VERSION {
-            return Err(ioapic_snapshot_invalid(
-                "unsupported IOAPIC snapshot section version",
+            return Err(SnapError::Rejected(
+                crate::snapshot::PcSnapshotFault::IoApic(
+                    crate::snapshot::IoApicSnapshotFault::UnsupportedIOAPICSectionVersion,
+                ),
             ));
         }
 
@@ -1049,17 +1065,22 @@ impl crate::snapshot::SnapshotSection for BxIoApic {
         let ioregsel = reader.read_u32()?;
         let intin = reader.read_u32()?;
         let irr = reader.read_u32()?;
-        validate_ioapic_configuration(self, enabled, base_addr, id, intin, irr)?;
+        validate_ioapic_configuration(self, enabled, base_addr, id, intin, irr)
+            .map_err(crate::snapshot::SnapError::with_transport)?;
 
         let mut ioredtbl = [IoRedirectEntry::default(); IOAPIC_NUM_PINS];
         for entry in &mut ioredtbl {
             let lo = reader.read_u32()?;
             let hi = reader.read_u32()?;
-            validate_ioapic_route(lo, hi)?;
+            validate_ioapic_route(lo, hi).map_err(crate::snapshot::SnapError::with_transport)?;
             *entry = IoRedirectEntry { lo, hi };
         }
 
-        let pending_count = reader.read_count(ioapic_queue_capacity()?)?;
+        let pending_count = reader
+            .read_count(rusty_box_core::snap::ItemLimit::new(
+                ioapic_queue_capacity().map_err(crate::snapshot::SnapError::with_transport)?,
+            ))?
+            .items();
         let mut pending_deliveries = [EMPTY_PENDING_DELIVERY; IOAPIC_PENDING_DELIVERY_CAPACITY];
         for delivery in pending_deliveries.iter_mut().take(pending_count) {
             *delivery = restore_ioapic_delivery(reader)?;
@@ -1079,15 +1100,12 @@ impl crate::snapshot::SnapshotSection for BxIoApic {
 }
 
 #[cfg(feature = "std")]
-fn ioapic_snapshot_invalid(message: &'static str) -> SnapError {
-    SnapError::Invalid(message)
-}
-
-#[cfg(feature = "std")]
 fn ioapic_queue_capacity() -> SnapResult<usize> {
     if IOAPIC_PENDING_DELIVERY_CAPACITY > bounds::MAX_SNAPSHOT_QUEUE_LEN {
-        return Err(ioapic_snapshot_invalid(
-            "IOAPIC pending queue capacity exceeds snapshot bounds",
+        return Err(SnapError::Rejected(
+            crate::snapshot::PcSnapshotFault::IoApic(
+                crate::snapshot::IoApicSnapshotFault::PendingQueueCapacityExceedsBounds,
+            ),
         ));
     }
     Ok(IOAPIC_PENDING_DELIVERY_CAPACITY)
@@ -1114,16 +1132,24 @@ fn validate_ioapic_configuration(
 ) -> SnapResult<()> {
     let pin_mask = (1u32 << IOAPIC_NUM_PINS) - 1;
     if enabled != live.enabled || base_addr != live.base_addr {
-        return Err(ioapic_snapshot_invalid(
-            "IOAPIC MMIO configuration does not match live topology",
+        return Err(SnapError::Rejected(
+            crate::snapshot::PcSnapshotFault::IoApic(
+                crate::snapshot::IoApicSnapshotFault::MMIOConfigurationDoesNotMatchLiveTopology,
+            ),
         ));
     }
     if id & !APIC_ID_MASK != 0 {
-        return Err(ioapic_snapshot_invalid("IOAPIC ID exceeds capability"));
+        return Err(SnapError::Rejected(
+            crate::snapshot::PcSnapshotFault::IoApic(
+                crate::snapshot::IoApicSnapshotFault::IDExceedsCapability,
+            ),
+        ));
     }
     if intin & !pin_mask != 0 || irr & !pin_mask != 0 {
-        return Err(ioapic_snapshot_invalid(
-            "IOAPIC pin state exceeds capability",
+        return Err(SnapError::Rejected(
+            crate::snapshot::PcSnapshotFault::IoApic(
+                crate::snapshot::IoApicSnapshotFault::PinStateExceedsCapability,
+            ),
         ));
     }
     Ok(())
@@ -1132,32 +1158,53 @@ fn validate_ioapic_configuration(
 #[cfg(feature = "std")]
 fn validate_ioapic_route(lo: u32, hi: u32) -> SnapResult<()> {
     if lo & !0x0001_FFFF != 0 || hi & 0x00FF_FFFF != 0 {
-        return Err(ioapic_snapshot_invalid(
-            "IOAPIC redirection entry contains reserved bits",
+        return Err(SnapError::Rejected(
+            crate::snapshot::PcSnapshotFault::IoApic(
+                crate::snapshot::IoApicSnapshotFault::RedirectionEntryContainsReservedBits,
+            ),
         ));
     }
-    let delivery_mode = u8::try_from((lo >> 8) & 0x07)
-        .map_err(|_| ioapic_snapshot_invalid("IOAPIC delivery mode does not fit"))?;
-    let vector = u8::try_from(lo & 0xFF)
-        .map_err(|_| ioapic_snapshot_invalid("IOAPIC vector does not fit"))?;
-    let destination = u8::try_from(hi >> 24)
-        .map_err(|_| ioapic_snapshot_invalid("IOAPIC destination does not fit"))?;
+    let delivery_mode = u8::try_from((lo >> 8) & 0x07).map_err(|_| {
+        SnapError::Rejected(crate::snapshot::PcSnapshotFault::IoApic(
+            crate::snapshot::IoApicSnapshotFault::DeliveryModeDoesNotFit,
+        ))
+    })?;
+    let vector = u8::try_from(lo & 0xFF).map_err(|_| {
+        SnapError::Rejected(crate::snapshot::PcSnapshotFault::IoApic(
+            crate::snapshot::IoApicSnapshotFault::VectorDoesNotFit,
+        ))
+    })?;
+    let destination = u8::try_from(hi >> 24).map_err(|_| {
+        SnapError::Rejected(crate::snapshot::PcSnapshotFault::IoApic(
+            crate::snapshot::IoApicSnapshotFault::DestinationDoesNotFit,
+        ))
+    })?;
     if !valid_ioapic_delivery_mode(delivery_mode) {
-        return Err(ioapic_snapshot_invalid("IOAPIC delivery mode is reserved"));
+        return Err(SnapError::Rejected(
+            crate::snapshot::PcSnapshotFault::IoApic(
+                crate::snapshot::IoApicSnapshotFault::DeliveryModeReserved,
+            ),
+        ));
     }
     if ioapic_mode_requires_vector(delivery_mode) && vector < 0x10 && lo & (1 << 16) == 0 {
-        return Err(ioapic_snapshot_invalid(
-            "IOAPIC interrupt vector is invalid",
+        return Err(SnapError::Rejected(
+            crate::snapshot::PcSnapshotFault::IoApic(
+                crate::snapshot::IoApicSnapshotFault::InterruptVectorInvalid,
+            ),
         ));
     }
     if lo & (1 << 14) != 0 && lo & (1 << 15) == 0 {
-        return Err(ioapic_snapshot_invalid(
-            "IOAPIC edge-triggered route has remote IRR set",
+        return Err(SnapError::Rejected(
+            crate::snapshot::PcSnapshotFault::IoApic(
+                crate::snapshot::IoApicSnapshotFault::EdgeTriggeredRouteRemoteIRRSet,
+            ),
         ));
     }
     if u32::from(destination) > APIC_ID_MASK {
-        return Err(ioapic_snapshot_invalid(
-            "IOAPIC destination exceeds capability",
+        return Err(SnapError::Rejected(
+            crate::snapshot::PcSnapshotFault::IoApic(
+                crate::snapshot::IoApicSnapshotFault::DestinationExceedsCapability,
+            ),
         ));
     }
     Ok(())
@@ -1177,14 +1224,20 @@ fn validate_ioapic_snapshot_state(ioapic: &BxIoApic) -> SnapResult<()> {
         validate_ioapic_route(entry.lo, entry.hi)?;
     }
     if ioapic.num_pending_deliveries > ioapic_queue_capacity()? {
-        return Err(ioapic_snapshot_invalid(
-            "IOAPIC pending queue exceeds capacity",
+        return Err(SnapError::Rejected(
+            crate::snapshot::PcSnapshotFault::IoApic(
+                crate::snapshot::IoApicSnapshotFault::PendingQueueExceedsCapacity,
+            ),
         ));
     }
     let deliveries = ioapic
         .pending_deliveries
         .get(..ioapic.num_pending_deliveries)
-        .ok_or_else(|| ioapic_snapshot_invalid("IOAPIC pending queue exceeds capacity"))?;
+        .ok_or_else(|| {
+            SnapError::Rejected(crate::snapshot::PcSnapshotFault::IoApic(
+                crate::snapshot::IoApicSnapshotFault::PendingQueueExceedsCapacity,
+            ))
+        })?;
     for delivery in deliveries {
         validate_ioapic_delivery(*delivery)?;
     }
@@ -1201,8 +1254,10 @@ fn validate_ioapic_delivery(delivery: PendingIoApicDelivery) -> SnapResult<()> {
         || (ioapic_mode_requires_vector(delivery.delivery_mode) && delivery.vector < 0x10)
         || (delivery.needs_pic_iac && (delivery.delivery_mode != 7 || delivery.vector != 0))
     {
-        return Err(ioapic_snapshot_invalid(
-            "IOAPIC pending delivery is invalid",
+        return Err(SnapError::Rejected(
+            crate::snapshot::PcSnapshotFault::IoApic(
+                crate::snapshot::IoApicSnapshotFault::PendingDeliveryInvalid,
+            ),
         ));
     }
     Ok(())
@@ -1212,19 +1267,21 @@ fn validate_ioapic_delivery(delivery: PendingIoApicDelivery) -> SnapResult<()> {
 fn save_ioapic_delivery<W: SnapWrite>(
     writer: &mut W,
     delivery: PendingIoApicDelivery,
-) -> SnapResult<()> {
-    validate_ioapic_delivery(delivery)?;
+) -> SnapResult<(), W::Error> {
+    validate_ioapic_delivery(delivery).map_err(crate::snapshot::SnapError::with_transport)?;
     writer.write_u8(delivery.pin)?;
     writer.write_u8(delivery.vector)?;
     writer.write_u8(delivery.delivery_mode)?;
     writer.write_u8(delivery.trigger_mode)?;
     writer.write_u32(delivery.dest)?;
     writer.write_u8(delivery.dest_mode)?;
-    writer.write_bool(delivery.needs_pic_iac)
+    Ok(writer.write_bool(delivery.needs_pic_iac)?)
 }
 
 #[cfg(feature = "std")]
-fn restore_ioapic_delivery<R: SnapRead>(reader: &mut R) -> SnapResult<PendingIoApicDelivery> {
+fn restore_ioapic_delivery<R: SnapRead>(
+    reader: &mut R,
+) -> SnapResult<PendingIoApicDelivery, R::Error> {
     let delivery = PendingIoApicDelivery {
         pin: reader.read_u8()?,
         vector: reader.read_u8()?,
@@ -1234,7 +1291,7 @@ fn restore_ioapic_delivery<R: SnapRead>(reader: &mut R) -> SnapResult<PendingIoA
         dest_mode: reader.read_u8()?,
         needs_pic_iac: reader.read_bool()?,
     };
-    validate_ioapic_delivery(delivery)?;
+    validate_ioapic_delivery(delivery).map_err(crate::snapshot::SnapError::with_transport)?;
     Ok(delivery)
 }
 
@@ -1604,6 +1661,7 @@ mod tests {
     // Bochs ioapic.cc set_enabled(_enabled, base_offset): enable registers the
     // MMIO window, disable unregisters it, and a base-offset change while
     // enabled relocates it. Returns whether the mapping actually changed.
+    #[cfg(feature = "alloc")]
     #[test]
     fn set_enabled_with_mem_matches_bochs_state_machine() {
         use crate::memory::{BxMemC, BxMemoryStubC};

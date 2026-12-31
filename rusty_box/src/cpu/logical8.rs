@@ -2,7 +2,7 @@
 //!
 //! Based on Bochs logical8.cc
 
-use super::decoder::{BxSegregs, Instruction};
+use super::decoder::Instruction;
 
 impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::ExecCtx<'_, T> {
     // =========================================================================
@@ -107,7 +107,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     /// CMP_GbEb_M: CMP r8, r/m8 (memory form)
     pub fn cmp_gb_eb_m(&mut self, instr: &Instruction) -> super::Result<()> {
         let eaddr = self.resolve_addr(instr);
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let op1 = self.read_8bit_regx(instr.dst() as usize, instr.extend8bit_l());
         let op2 = self.v_read_byte(seg, eaddr)?;
         let result = op1.wrapping_sub(op2);
@@ -118,7 +118,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     /// CMP_EbGb_M: CMP r/m8, r8 (memory form)
     pub fn cmp_eb_gb_m(&mut self, instr: &Instruction) -> super::Result<()> {
         let eaddr = self.resolve_addr(instr);
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let op1 = self.v_read_byte(seg, eaddr)?;
         let op2 = self.read_8bit_regx(instr.dst() as usize, instr.extend8bit_l()); // reg field = source
         let result = op1.wrapping_sub(op2);
@@ -129,7 +129,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     /// CMP_EbIb_M: CMP r/m8, imm8 (memory form)
     pub fn cmp_eb_ib_m(&mut self, instr: &Instruction) -> super::Result<()> {
         let eaddr = self.resolve_addr(instr);
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let op1 = self.v_read_byte(seg, eaddr)?;
         let op2 = instr.ib();
         // diagnostics disabled for performance
@@ -288,7 +288,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     /// Matches BX_CPU_C::NOT_EbM
     pub fn not_eb_m(&mut self, instr: &Instruction) -> super::Result<()> {
         let eaddr = self.resolve_addr(instr);
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let op1_8 = self.v_read_rmw_byte(seg, eaddr)?;
         let result = !op1_8;
 
@@ -304,7 +304,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     /// Matches BX_CPU_C::XOR_EbGbM
     pub fn xor_eb_gb_m(&mut self, instr: &Instruction) -> super::Result<()> {
         let eaddr = self.resolve_addr(instr);
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let op1 = self.v_read_rmw_byte(seg, eaddr)?;
         let src_reg = instr.dst() as usize; // reg field = source for store-direction
         let extend8bit_l = instr.extend8bit_l();
@@ -320,7 +320,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     /// Matches BX_CPU_C::XOR_GbEbM
     pub fn xor_gb_eb_m(&mut self, instr: &Instruction) -> super::Result<()> {
         let eaddr = self.resolve_addr(instr);
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let op2 = self.v_read_byte(seg, eaddr)?;
         let dst_reg = instr.dst() as usize;
         let extend8bit_l = instr.extend8bit_l();
@@ -336,7 +336,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     /// Matches BX_CPU_C::XOR_EbIbM
     pub fn xor_eb_ib_m(&mut self, instr: &Instruction) -> super::Result<()> {
         let eaddr = self.resolve_addr(instr);
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let op1 = self.v_read_rmw_byte(seg, eaddr)?;
         let op2 = instr.ib();
         let result = op1 ^ op2;
@@ -350,7 +350,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     /// Matches BX_CPU_C::OR_EbGbM
     pub fn or_eb_gb_m(&mut self, instr: &Instruction) -> super::Result<()> {
         let eaddr = self.resolve_addr(instr);
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let op1 = self.v_read_rmw_byte(seg, eaddr)?;
         let src_reg = instr.dst() as usize; // reg field = source for store-direction
         let extend8bit_l = instr.extend8bit_l();
@@ -366,7 +366,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     /// Matches BX_CPU_C::OR_GbEbM
     pub fn or_gb_eb_m(&mut self, instr: &Instruction) -> super::Result<()> {
         let eaddr = self.resolve_addr(instr);
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let op2 = self.v_read_byte(seg, eaddr)?;
         let dst_reg = instr.dst() as usize;
         let extend8bit_l = instr.extend8bit_l();
@@ -382,7 +382,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     /// Matches BX_CPU_C::OR_EbIbM
     pub fn or_eb_ib_m(&mut self, instr: &Instruction) -> super::Result<()> {
         let eaddr = self.resolve_addr(instr);
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let op1 = self.v_read_rmw_byte(seg, eaddr)?;
         let op2 = instr.ib();
         let result = op1 | op2;
@@ -396,7 +396,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     /// Matches BX_CPU_C::AND_EbGbM
     pub fn and_eb_gb_m(&mut self, instr: &Instruction) -> super::Result<()> {
         let eaddr = self.resolve_addr(instr);
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let op1 = self.v_read_rmw_byte(seg, eaddr)?;
         let src_reg = instr.dst() as usize; // reg field = source for store-direction
         let extend8bit_l = instr.extend8bit_l();
@@ -412,7 +412,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     /// Matches BX_CPU_C::AND_GbEbM
     pub fn and_gb_eb_m(&mut self, instr: &Instruction) -> super::Result<()> {
         let eaddr = self.resolve_addr(instr);
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let op2 = self.v_read_byte(seg, eaddr)?;
         let dst_reg = instr.dst() as usize;
         let extend8bit_l = instr.extend8bit_l();
@@ -428,7 +428,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     /// Matches BX_CPU_C::AND_EbIbM
     pub fn and_eb_ib_m(&mut self, instr: &Instruction) -> super::Result<()> {
         let eaddr = self.resolve_addr(instr);
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let op1 = self.v_read_rmw_byte(seg, eaddr)?;
         let op2 = instr.ib();
         let result = op1 & op2;
@@ -442,7 +442,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     /// Matches BX_CPU_C::TEST_EbGbM
     pub fn test_eb_gb_m(&mut self, instr: &Instruction) -> super::Result<()> {
         let eaddr = self.resolve_addr(instr);
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let op1 = self.v_read_byte(seg, eaddr)?;
         let src_reg = instr.dst() as usize; // reg field = source for store-direction
         let extend8bit_l = instr.extend8bit_l();
@@ -457,7 +457,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     /// Matches BX_CPU_C::TEST_EbIbM
     pub fn test_eb_ib_m(&mut self, instr: &Instruction) -> super::Result<()> {
         let eaddr = self.resolve_addr(instr);
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let op1 = self.v_read_byte(seg, eaddr)?;
         let op2 = instr.ib();
         let result = op1 & op2;

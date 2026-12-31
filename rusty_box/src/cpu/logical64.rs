@@ -7,7 +7,7 @@
 //! the CMP_EqGqR register-form (not in arith64), CMP_RAXId, and unified
 //! dispatchers that call into both this file and arith64.rs.
 
-use super::decoder::{BxSegregs, Instruction};
+use super::decoder::Instruction;
 
 impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::ExecCtx<'_, T> {
     // =========================================================================
@@ -28,7 +28,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     /// Bochs: XOR_EqGqM — read-modify-write memory, src from register
     pub(super) fn xor_eq_gq_m(&mut self, instr: &Instruction) -> super::Result<()> {
         let eaddr = self.resolve_addr64(instr);
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let seg_idx = seg as usize;
         let laddr = self.get_laddr64(seg_idx, eaddr);
         let (op1_64, rmw_laddr) = self.read_rmw_linear_qword(seg, laddr)?;
@@ -57,7 +57,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     /// Bochs: XOR_GqEqM — register destination, memory source
     pub(super) fn xor_gq_eq_m(&mut self, instr: &Instruction) -> super::Result<()> {
         let eaddr = self.resolve_addr64(instr);
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let seg_idx = seg as usize;
         let laddr = self.get_laddr64(seg_idx, eaddr);
         let op2_64 = self.read_linear_qword(seg, laddr)?;
@@ -75,7 +75,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     pub(super) fn xor_eq_id_m(&mut self, instr: &Instruction) -> super::Result<()> {
         let op2_64 = instr.id() as i32 as u64; // sign-extend imm32 to 64 bits
         let eaddr = self.resolve_addr64(instr);
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let seg_idx = seg as usize;
         let laddr = self.get_laddr64(seg_idx, eaddr);
         let (op1_64, rmw_laddr) = self.read_rmw_linear_qword(seg, laddr)?;
@@ -107,7 +107,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     pub(super) fn or_eq_id_m(&mut self, instr: &Instruction) -> super::Result<()> {
         let op2_64 = instr.id() as i32 as u64; // sign-extend imm32 to 64 bits
         let eaddr = self.resolve_addr64(instr);
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let seg_idx = seg as usize;
         let laddr = self.get_laddr64(seg_idx, eaddr);
         let (op1_64, rmw_laddr) = self.read_rmw_linear_qword(seg, laddr)?;
@@ -134,7 +134,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     /// Bochs: OR_EqGqM — read-modify-write memory, src from register
     pub(super) fn or_eq_gq_m(&mut self, instr: &Instruction) -> super::Result<()> {
         let eaddr = self.resolve_addr64(instr);
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let seg_idx = seg as usize;
         let laddr = self.get_laddr64(seg_idx, eaddr);
         let (op1_64, rmw_laddr) = self.read_rmw_linear_qword(seg, laddr)?;
@@ -163,7 +163,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     /// Bochs: OR_GqEqM — register destination, memory source
     pub(super) fn or_gq_eq_m(&mut self, instr: &Instruction) -> super::Result<()> {
         let eaddr = self.resolve_addr64(instr);
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let seg_idx = seg as usize;
         let laddr = self.get_laddr64(seg_idx, eaddr);
         let op2_64 = self.read_linear_qword(seg, laddr)?;
@@ -184,7 +184,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     /// Bochs: AND_EqGqM — read-modify-write memory, src from register
     pub(super) fn and_eq_gq_m(&mut self, instr: &Instruction) -> super::Result<()> {
         let eaddr = self.resolve_addr64(instr);
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let seg_idx = seg as usize;
         let laddr = self.get_laddr64(seg_idx, eaddr);
         let (op1_64, rmw_laddr) = self.read_rmw_linear_qword(seg, laddr)?;
@@ -213,7 +213,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     /// Bochs: AND_GqEqM — register destination, memory source
     pub(super) fn and_gq_eq_m(&mut self, instr: &Instruction) -> super::Result<()> {
         let eaddr = self.resolve_addr64(instr);
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let seg_idx = seg as usize;
         let laddr = self.get_laddr64(seg_idx, eaddr);
         let op2_64 = self.read_linear_qword(seg, laddr)?;
@@ -231,7 +231,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     pub(super) fn and_eq_id_m(&mut self, instr: &Instruction) -> super::Result<()> {
         let op2_64 = instr.id() as i32 as u64; // sign-extend imm32 to 64 bits
         let eaddr = self.resolve_addr64(instr);
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let seg_idx = seg as usize;
         let laddr = self.get_laddr64(seg_idx, eaddr);
         let (op1_64, rmw_laddr) = self.read_rmw_linear_qword(seg, laddr)?;
@@ -262,7 +262,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     /// Bochs: NOT_EqM — bitwise complement; does NOT affect flags
     pub(super) fn not_eq_m(&mut self, instr: &Instruction) -> super::Result<()> {
         let eaddr = self.resolve_addr64(instr);
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let seg_idx = seg as usize;
         let laddr = self.get_laddr64(seg_idx, eaddr);
         let (op1_64, rmw_laddr) = self.read_rmw_linear_qword(seg, laddr)?;
@@ -302,7 +302,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     /// Bochs: TEST_EqGqM — memory source ANDed with register, sets flags only
     pub(super) fn test_eq_gq_m(&mut self, instr: &Instruction) -> super::Result<()> {
         let eaddr = self.resolve_addr64(instr);
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let seg_idx = seg as usize;
         let laddr = self.get_laddr64(seg_idx, eaddr);
         let op1_64 = self.read_linear_qword(seg, laddr)?;
@@ -330,7 +330,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     /// Bochs: TEST_EqIdM — imm32 sign-extended to 64 bits
     pub(super) fn test_eq_id_m(&mut self, instr: &Instruction) -> super::Result<()> {
         let eaddr = self.resolve_addr64(instr);
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let seg_idx = seg as usize;
         let laddr = self.get_laddr64(seg_idx, eaddr);
         let op1_64 = self.read_linear_qword(seg, laddr)?;

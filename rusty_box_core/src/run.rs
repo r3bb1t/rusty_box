@@ -8,7 +8,28 @@
 //! and code that paces a guest should not have to know which one it paces.
 
 /// What bounds one run.
-///
+use crate::time::VmDuration;
+
+/// Number of guest instructions, independent of elapsed guest or host time.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct InstructionCount(u64);
+
+impl InstructionCount {
+    pub const ZERO: Self = Self(0);
+
+    pub const fn new(count: u64) -> Self {
+        Self(count)
+    }
+
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+
+    pub const fn saturating_add(self, other: Self) -> Self {
+        Self(self.get().saturating_add(other.get()))
+    }
+}
+
 /// The two units a machine can hold itself to without consulting a clock it
 /// does not own. A host deadline is not one of them: `std::time::Instant` is
 /// not available on every target these machines run on, and a front end that
@@ -20,14 +41,30 @@ pub enum RunBudget {
     /// Counted on the boot processor because that is the one a caller set the
     /// program counter on. An engine that does not count instructions cannot
     /// honour this, and says so rather than running unbounded.
-    Instructions(u64),
+    Instructions(InstructionCount),
     /// Ticks of guest time to let pass.
     ///
     /// The unit a processor that waits for an interrupt still advances in,
     /// and the one a machine's next timer deadline is measured in — so "run
     /// until the next device deadline" is expressible without guessing how
     /// many instructions that is.
-    Ticks(u64),
+    Ticks(VmDuration),
+}
+
+impl RunBudget {
+    pub const fn instruction_limit(self) -> Option<InstructionCount> {
+        match self {
+            Self::Instructions(count) => Some(count),
+            Self::Ticks(_) => None,
+        }
+    }
+
+    pub const fn time_limit(self) -> Option<VmDuration> {
+        match self {
+            Self::Ticks(duration) => Some(duration),
+            Self::Instructions(_) => None,
+        }
+    }
 }
 
 /// How far a run got, in the unit the machine can actually answer in.
@@ -43,9 +80,9 @@ pub enum RunBudget {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Progress {
     /// Guest instructions retired.
-    Instructions(u64),
+    Instructions(InstructionCount),
     /// Ticks of guest time that passed.
-    Ticks(u64),
+    Ticks(VmDuration),
 }
 
 /// Two progress readings in different units, which do not add.
@@ -66,7 +103,7 @@ impl Progress {
     /// progress as time instead.
     #[inline]
     #[must_use]
-    pub const fn instructions(self) -> Option<u64> {
+    pub const fn instructions(self) -> Option<InstructionCount> {
         match self {
             Self::Instructions(count) => Some(count),
             Self::Ticks(_) => None,
@@ -77,7 +114,7 @@ impl Progress {
     /// progress as instructions instead.
     #[inline]
     #[must_use]
-    pub const fn ticks(self) -> Option<u64> {
+    pub const fn duration(self) -> Option<VmDuration> {
         match self {
             Self::Ticks(count) => Some(count),
             Self::Instructions(_) => None,
@@ -92,7 +129,8 @@ impl Progress {
     #[must_use]
     pub const fn stalled(self) -> bool {
         match self {
-            Self::Instructions(count) | Self::Ticks(count) => count == 0,
+            Self::Instructions(count) => count.get() == 0,
+            Self::Ticks(duration) => duration.ticks() == 0,
         }
     }
 
@@ -108,7 +146,9 @@ impl Progress {
             (Self::Instructions(a), Self::Instructions(b)) => {
                 Ok(Self::Instructions(a.saturating_add(b)))
             }
-            (Self::Ticks(a), Self::Ticks(b)) => Ok(Self::Ticks(a.saturating_add(b))),
+            (Self::Ticks(a), Self::Ticks(b)) => Ok(Self::Ticks(VmDuration::from_ticks(
+                a.ticks().saturating_add(b.ticks()),
+            ))),
             (before, later) => Err(MixedProgress { before, later }),
         }
     }
@@ -118,14 +158,15 @@ impl Progress {
     /// For pacing, where the unit genuinely does not matter: a front end
     /// bounding how much it does per frame wants to know how much happened,
     /// not what kind. Anything that will compare against an instruction count
-    /// or a deadline must ask [`Self::instructions`] or [`Self::ticks`] and
+    /// or a deadline must ask [`Self::instructions`] or [`Self::duration`] and
     /// handle the `None`: discarding the unit there compares a span of time
     /// with a count.
     #[inline]
     #[must_use]
     pub const fn count(self) -> u64 {
         match self {
-            Self::Instructions(count) | Self::Ticks(count) => count,
+            Self::Instructions(count) => count.get(),
+            Self::Ticks(duration) => duration.ticks(),
         }
     }
 }
@@ -137,34 +178,46 @@ mod tests {
     #[test]
     fn progress_in_one_unit_adds_and_saturates() {
         assert_eq!(
-            Progress::Instructions(3).checked_add(Progress::Instructions(4)),
-            Ok(Progress::Instructions(7))
+            Progress::Instructions(InstructionCount::new(3))
+                .checked_add(Progress::Instructions(InstructionCount::new(4))),
+            Ok(Progress::Instructions(InstructionCount::new(7)))
         );
         assert_eq!(
-            Progress::Ticks(u64::MAX).checked_add(Progress::Ticks(1)),
-            Ok(Progress::Ticks(u64::MAX))
+            Progress::Ticks(VmDuration::from_ticks(u64::MAX))
+                .checked_add(Progress::Ticks(VmDuration::from_ticks(1))),
+            Ok(Progress::Ticks(VmDuration::from_ticks(u64::MAX)))
         );
     }
 
     #[test]
     fn a_count_and_a_duration_do_not_add() {
-        let mixed = Progress::Instructions(1).checked_add(Progress::Ticks(2));
+        let mixed = Progress::Instructions(InstructionCount::new(1))
+            .checked_add(Progress::Ticks(VmDuration::from_ticks(2)));
         assert_eq!(
             mixed,
             Err(MixedProgress {
-                before: Progress::Instructions(1),
-                later: Progress::Ticks(2),
+                before: Progress::Instructions(InstructionCount::new(1)),
+                later: Progress::Ticks(VmDuration::from_ticks(2)),
             })
         );
     }
 
     #[test]
     fn each_unit_answers_only_for_itself() {
-        assert_eq!(Progress::Instructions(5).instructions(), Some(5));
-        assert_eq!(Progress::Instructions(5).ticks(), None);
-        assert_eq!(Progress::Ticks(5).ticks(), Some(5));
-        assert!(Progress::Ticks(0).stalled());
-        assert!(!Progress::Instructions(1).stalled());
-        assert_eq!(Progress::Ticks(9).count(), 9);
+        assert_eq!(
+            Progress::Instructions(InstructionCount::new(5)).instructions(),
+            Some(InstructionCount::new(5))
+        );
+        assert_eq!(
+            Progress::Instructions(InstructionCount::new(5)).duration(),
+            None
+        );
+        assert_eq!(
+            Progress::Ticks(VmDuration::from_ticks(5)).duration(),
+            Some(VmDuration::from_ticks(5))
+        );
+        assert!(Progress::Ticks(VmDuration::from_ticks(0)).stalled());
+        assert!(!Progress::Instructions(InstructionCount::new(1)).stalled());
+        assert_eq!(Progress::Ticks(VmDuration::from_ticks(9)).count(), 9);
     }
 }

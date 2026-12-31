@@ -25,7 +25,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         if self.in_svm_guest && self.svm_intercept_check(super::svm::SVM_INTERCEPT0_GDTR_WRITE) {
             return self.svm_vmexit(super::svm::SvmVmexit::GdtrWrite as i32, 0, 0);
         }
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let eaddr = self.resolve_addr(instr);
         // Bochs protect_ctrl.cc LGDT_Ms — DESCRIPTOR_TABLE_VMEXIT gate.
         if self.in_vmx_guest && self.vmexit_check_gdtr_idtr_access(eaddr.get())? {
@@ -68,7 +68,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         if self.in_svm_guest && self.svm_intercept_check(super::svm::SVM_INTERCEPT0_GDTR_READ) {
             return self.svm_vmexit(super::svm::SvmVmexit::GdtrRead as i32, 0, 0);
         }
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let eaddr = self.resolve_addr(instr);
         // Bochs protect_ctrl.cc SGDT_Ms — DESCRIPTOR_TABLE_VMEXIT gate.
         if self.in_vmx_guest && self.vmexit_check_gdtr_idtr_access(eaddr.get())? {
@@ -102,7 +102,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         if self.in_svm_guest && self.svm_intercept_check(super::svm::SVM_INTERCEPT0_IDTR_WRITE) {
             return self.svm_vmexit(super::svm::SvmVmexit::IdtrWrite as i32, 0, 0);
         }
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let eaddr = self.resolve_addr(instr);
         // Bochs protect_ctrl.cc LIDT_Ms — DESCRIPTOR_TABLE_VMEXIT gate.
         if self.in_vmx_guest && self.vmexit_check_gdtr_idtr_access(eaddr.get())? {
@@ -144,7 +144,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         if self.in_svm_guest && self.svm_intercept_check(super::svm::SVM_INTERCEPT0_IDTR_READ) {
             return self.svm_vmexit(super::svm::SvmVmexit::IdtrRead as i32, 0, 0);
         }
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let eaddr = self.resolve_addr(instr);
         // Bochs protect_ctrl.cc SIDT_Ms — DESCRIPTOR_TABLE_VMEXIT gate.
         if self.in_vmx_guest && self.vmexit_check_gdtr_idtr_access(eaddr.get())? {
@@ -203,7 +203,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             }
         } else {
             // Memory destination — always write 16-bit
-            let seg = BxSegregs::from(instr.seg());
+            let seg = instr.segment_reg();
             let eaddr = self.resolve_addr(instr);
             self.v_write_word(seg, eaddr, val)?;
         }
@@ -234,7 +234,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             }
         } else {
             // Memory form: always writes 16-bit (Bochs crregs.cc)
-            let seg = BxSegregs::from(instr.seg());
+            let seg = instr.segment_reg();
             let eaddr = self.resolve_addr(instr);
             self.v_write_word(seg, eaddr, msw as u16)?;
         }
@@ -279,7 +279,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             }
         } else {
             // Memory destination — always write 16-bit
-            let seg = BxSegregs::from(instr.seg());
+            let seg = instr.segment_reg();
             let eaddr = self.resolve_addr(instr);
             self.v_write_word(seg, eaddr, val)?;
         }
@@ -300,7 +300,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             // Register form: op1 comes from rm = src1()
             self.get_gpr16(instr.src1() as usize)
         } else {
-            let seg = BxSegregs::from(instr.seg());
+            let seg = instr.segment_reg();
             let eaddr = self.resolve_addr(instr);
             self.v_read_word(seg, eaddr)?
         };
@@ -314,7 +314,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
                 // Write back to rm = src1()
                 self.set_gpr16(instr.src1() as usize, new_op1);
             } else {
-                let seg = BxSegregs::from(instr.seg());
+                let seg = instr.segment_reg();
                 let eaddr = self.resolve_addr(instr);
                 self.v_write_word(seg, eaddr, new_op1)?;
             }
@@ -373,7 +373,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         let raw_selector: u16 = if instr.mod_c0() {
             self.get_gpr16(instr.src1() as usize)
         } else {
-            let seg = BxSegregs::from(instr.seg());
+            let seg = instr.segment_reg();
             let eaddr = self.resolve_addr(instr);
             self.v_read_word(seg, eaddr)?
         };
@@ -469,7 +469,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         let raw_selector: u16 = if instr.mod_c0() {
             self.get_gpr16(instr.src1() as usize)
         } else {
-            let seg = BxSegregs::from(instr.seg());
+            let seg = instr.segment_reg();
             let eaddr = self.resolve_addr(instr);
             self.v_read_word(seg, eaddr)?
         };
@@ -560,7 +560,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             // Group 6 (0F 00): dst()=rm (Bochs: i->dst())
             self.get_gpr16(instr.dst() as usize)
         } else {
-            let seg = BxSegregs::from(instr.seg());
+            let seg = instr.segment_reg();
             let eaddr = self.resolve_addr(instr);
             self.v_read_word(seg, eaddr)?
         };
@@ -654,7 +654,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             // Group 6 (0F 00): dst()=rm (Bochs: i->dst())
             self.get_gpr16(instr.dst() as usize)
         } else {
-            let seg = BxSegregs::from(instr.seg());
+            let seg = instr.segment_reg();
             let eaddr = self.resolve_addr(instr);
             self.v_read_word(seg, eaddr)?
         };
@@ -735,7 +735,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             return self.svm_vmexit(super::svm::SvmVmexit::GdtrWrite as i32, 0, 0);
         }
         let eaddr = self.resolve_addr64(instr);
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let laddr = self.get_laddr64(seg as usize, eaddr);
         // Bochs protect_ctrl.cc LGDT_Ms — DESCRIPTOR_TABLE_VMEXIT gate.
         if self.in_vmx_guest && self.vmexit_check_gdtr_idtr_access(eaddr.get())? {
@@ -763,7 +763,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             return self.svm_vmexit(super::svm::SvmVmexit::IdtrWrite as i32, 0, 0);
         }
         let eaddr = self.resolve_addr64(instr);
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let laddr = self.get_laddr64(seg as usize, eaddr);
         // Bochs protect_ctrl.cc LIDT_Ms — DESCRIPTOR_TABLE_VMEXIT gate.
         if self.in_vmx_guest && self.vmexit_check_gdtr_idtr_access(eaddr.get())? {
@@ -794,7 +794,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             return self.svm_vmexit(super::svm::SvmVmexit::GdtrRead as i32, 0, 0);
         }
         let eaddr = self.resolve_addr64(instr);
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let laddr = self.get_laddr64(seg as usize, eaddr);
         // Bochs protect_ctrl.cc SGDT_Ms — DESCRIPTOR_TABLE_VMEXIT gate.
         if self.in_vmx_guest && self.vmexit_check_gdtr_idtr_access(eaddr.get())? {
@@ -821,7 +821,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             return self.svm_vmexit(super::svm::SvmVmexit::IdtrRead as i32, 0, 0);
         }
         let eaddr = self.resolve_addr64(instr);
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let laddr = self.get_laddr64(seg as usize, eaddr);
         // Bochs protect_ctrl.cc SIDT_Ms — DESCRIPTOR_TABLE_VMEXIT gate.
         if self.in_vmx_guest && self.vmexit_check_gdtr_idtr_access(eaddr.get())? {
@@ -861,7 +861,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     /// effective address wraps within the instruction's address size.
     fn load_far_pointer64(&mut self, instr: &Instruction, target_seg: BxSegregs) -> Result<()> {
         let eaddr = self.resolve_addr64(instr);
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
 
         let selector = self.v_read_word(seg, eaddr.wrapping_add(8).masked(instr.asize_mask()))?;
         let offset = self.v_read_qword(seg, eaddr)?;

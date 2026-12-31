@@ -10,7 +10,7 @@
 //!
 //! Uses the exact same BitReflect + mod2_64bit algorithm as Bochs.
 
-use super::decoder::{BxSegregs, Instruction};
+use super::decoder::Instruction;
 
 // ============================================================================
 // CRC32C primitives (matching Bochs crc32.cc exactly)
@@ -76,7 +76,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         } else {
             // 64-bit memory operand
             let eaddr = self.resolve_addr64(instr);
-            self.read_virtual_qword_64(BxSegregs::from(instr.seg()), eaddr)?
+            self.read_virtual_qword_64(instr.segment_reg(), eaddr)?
         };
 
         let mut op2 = self.get_gpr32(instr.dst() as usize);

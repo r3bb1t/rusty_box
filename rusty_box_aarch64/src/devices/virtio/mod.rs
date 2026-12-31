@@ -82,7 +82,6 @@
 pub(crate) mod input;
 pub(crate) mod queue;
 
-#[cfg(feature = "alloc")]
 pub(crate) mod block;
 #[cfg(feature = "alloc")]
 pub(crate) mod edid;
@@ -99,10 +98,11 @@ mod tests;
 
 use input::Input;
 use queue::{Chain, GuestRam, Queue, QueueFault, RingFeatures};
-use rusty_box_core::snap::{SnapError, SnapRead, SnapResult, SnapWrite};
+use rusty_box_core::snap::{SnapError, SnapRead, SnapWrite};
 
 use crate::bus::{AccessWidth, RegOffset};
 use crate::identity::VirtioVendorId;
+use crate::snapshot::{ArmSnapshotFault, SnapResult, VirtioSnapshotFault};
 
 /// "virt", little-endian.
 pub const MAGIC: u32 = 0x7472_6976;
@@ -297,7 +297,6 @@ impl Vdev<'_, '_> {
     }
 
     /// QEMU `virtqueue_detach_element`.
-    #[cfg(feature = "alloc")]
     pub(crate) fn detach(&mut self, q: usize) {
         self.queues[q].detach();
     }
@@ -305,7 +304,6 @@ impl Vdev<'_, '_> {
     /// QEMU `virtio_queue_set_notification`, on a ready queue of a driver
     /// past `DRIVER_OK`: a device broken while it worked through the queue
     /// still turns the driver's notifications back on, as QEMU's does.
-    #[cfg(feature = "alloc")]
     pub(crate) fn set_notification(&mut self, q: usize, enable: bool) {
         if !queue_live(self.ready, self.core, q) {
             return;
@@ -315,7 +313,6 @@ impl Vdev<'_, '_> {
     }
 
     /// QEMU `virtio_error`: the driver broke a rule the device checks.
-    #[cfg(feature = "alloc")]
     pub(crate) fn error(&mut self, fault: QueueFault) {
         self.core.error(fault);
     }
@@ -337,7 +334,6 @@ impl Vdev<'_, '_> {
     }
 
     /// The device-readable bytes of `chain`, from `offset`.
-    #[cfg(feature = "alloc")]
     pub(crate) fn read(&self, chain: &Chain, offset: usize, out: &mut [u8]) -> usize {
         chain.read(self.ram, offset, out)
     }
@@ -362,7 +358,6 @@ pub(crate) enum Device {
     Input(Input),
     #[cfg(feature = "alloc")]
     Gpu(gpu::Gpu),
-    #[cfg(feature = "alloc")]
     Block(block::Block),
 }
 
@@ -373,7 +368,6 @@ impl Device {
             Self::Input(_) => 18,
             #[cfg(feature = "alloc")]
             Self::Gpu(_) => 16,
-            #[cfg(feature = "alloc")]
             Self::Block(_) => 2,
         }
     }
@@ -385,7 +379,6 @@ impl Device {
             Self::Input(_) => [input::QUEUE_SIZE, input::QUEUE_SIZE],
             #[cfg(feature = "alloc")]
             Self::Gpu(_) => [gpu::CONTROL_QUEUE_SIZE, gpu::CURSOR_QUEUE_SIZE],
-            #[cfg(feature = "alloc")]
             Self::Block(_) => [block::QUEUE_SIZE, 0],
         }
     }
@@ -396,7 +389,6 @@ impl Device {
             Self::Input(_) => 0,
             #[cfg(feature = "alloc")]
             Self::Gpu(_) => gpu::FEATURES,
-            #[cfg(feature = "alloc")]
             Self::Block(d) => d.features(),
         }
     }
@@ -407,7 +399,6 @@ impl Device {
             Self::Input(_) => input::CONFIG_LEN,
             #[cfg(feature = "alloc")]
             Self::Gpu(_) => gpu::CONFIG_LEN,
-            #[cfg(feature = "alloc")]
             Self::Block(_) => block::CONFIG_LEN,
         }
     }
@@ -417,7 +408,6 @@ impl Device {
             Self::Input(d) => d.get_config(config),
             #[cfg(feature = "alloc")]
             Self::Gpu(d) => d.get_config(config),
-            #[cfg(feature = "alloc")]
             Self::Block(d) => d.get_config(config),
         }
     }
@@ -427,7 +417,6 @@ impl Device {
             Self::Input(d) => d.set_config(config, core),
             #[cfg(feature = "alloc")]
             Self::Gpu(d) => d.set_config(config),
-            #[cfg(feature = "alloc")]
             Self::Block(d) => d.set_config(config, core),
         }
     }
@@ -435,13 +424,11 @@ impl Device {
     /// The driver set `FEATURES_OK`, and the device took the features it
     /// accepted (QEMU's `set_features` hook). Only the block device reads
     /// them.
-    #[cfg_attr(not(feature = "alloc"), allow(unused_variables))]
     fn features_ok(&mut self, core: &Core) {
         match self {
             Self::Input(_) => {}
             #[cfg(feature = "alloc")]
             Self::Gpu(_) => {}
-            #[cfg(feature = "alloc")]
             Self::Block(d) => d.features_ok(core),
         }
     }
@@ -453,7 +440,6 @@ impl Device {
             Self::Input(_) => {}
             #[cfg(feature = "alloc")]
             Self::Gpu(d) => d.reset(),
-            #[cfg(feature = "alloc")]
             Self::Block(d) => d.reset(),
         }
     }
@@ -464,27 +450,24 @@ impl Device {
             Self::Input(d) => d.handle_output(vdev, q),
             #[cfg(feature = "alloc")]
             Self::Gpu(d) => d.handle_output(vdev, q),
-            #[cfg(feature = "alloc")]
             Self::Block(d) => d.handle_output(vdev, q),
         }
     }
 
-    fn save<W: SnapWrite>(&self, w: &mut W) -> SnapResult {
+    fn save<W: SnapWrite>(&self, w: &mut W) -> SnapResult<(), W::Error> {
         match self {
             Self::Input(d) => d.save(w),
             #[cfg(feature = "alloc")]
             Self::Gpu(d) => d.save(w),
-            #[cfg(feature = "alloc")]
             Self::Block(d) => d.save(w),
         }
     }
 
-    fn restore<R: SnapRead>(&mut self, r: &mut R) -> SnapResult {
+    fn restore<R: SnapRead>(&mut self, r: &mut R) -> SnapResult<(), R::Error> {
         match self {
             Self::Input(d) => d.restore(r),
             #[cfg(feature = "alloc")]
             Self::Gpu(d) => d.restore(r),
-            #[cfg(feature = "alloc")]
             Self::Block(d) => d.restore(r),
         }
     }
@@ -596,8 +579,9 @@ impl Transport {
     pub(crate) fn input_kind(&self) -> Option<input::InputKind> {
         match &self.device {
             Device::Input(i) => Some(i.kind()),
+            Device::Block(_) => None,
             #[cfg(feature = "alloc")]
-            Device::Gpu(_) | Device::Block(_) => None,
+            Device::Gpu(_) => None,
         }
     }
 
@@ -960,7 +944,7 @@ impl Transport {
         }
     }
 
-    pub(crate) fn save<W: SnapWrite>(&self, w: &mut W) -> SnapResult {
+    pub(crate) fn save<W: SnapWrite>(&self, w: &mut W) -> SnapResult<(), W::Error> {
         for q in &self.queues {
             q.save(w)?;
         }
@@ -989,7 +973,7 @@ impl Transport {
         self.device.save(w)
     }
 
-    pub(crate) fn restore<R: SnapRead>(&mut self, r: &mut R) -> SnapResult {
+    pub(crate) fn restore<R: SnapRead>(&mut self, r: &mut R) -> SnapResult<(), R::Error> {
         for q in &mut self.queues {
             q.restore(r)?;
         }
@@ -1007,27 +991,29 @@ impl Transport {
         self.core.queue_sel = r.read_u32()?;
         let guest_features = r.read_u64()?;
         if guest_features & !self.core.host_features != 0 {
-            return Err(SnapError::Invalid(
-                "virtio driver features the device does not offer",
-            ));
+            return Err(SnapError::Rejected(ArmSnapshotFault::Virtio(
+                VirtioSnapshotFault::VirtioDriverFeaturesDeviceDoesNotOffer,
+            )));
         }
         self.core.guest_features = guest_features;
         self.core.generation = r.read_u32()?;
         self.core.broken = match r.read_u8()? {
             0 => None,
-            code => Some(QueueFault::from_code(code).ok_or(SnapError::Invalid(
-                "virtio device broken by an unknown fault",
+            code => Some(QueueFault::from_code(code).ok_or(SnapError::Rejected(
+                ArmSnapshotFault::Virtio(VirtioSnapshotFault::VirtioDeviceBrokenUnknownFault),
             ))?),
         };
         // What `write_status` and `Core::error` hold of every status.
         let status = self.core.status;
         if status & STATUS_DRIVER_OK != 0 && status & STATUS_FEATURES_OK == 0 {
-            return Err(SnapError::Invalid("virtio DRIVER_OK without FEATURES_OK"));
+            return Err(SnapError::Rejected(ArmSnapshotFault::Virtio(
+                VirtioSnapshotFault::VirtioDRIVEROKWithoutFEATURESOK,
+            )));
         }
         if (status & STATUS_NEEDS_RESET != 0) != self.core.broken.is_some() {
-            return Err(SnapError::Invalid(
-                "virtio DEVICE_NEEDS_RESET apart from a broken device",
-            ));
+            return Err(SnapError::Rejected(ArmSnapshotFault::Virtio(
+                VirtioSnapshotFault::VirtioDEVICENEEDSRESETApartFromBrokenDevice,
+            )));
         }
         self.host_features_sel = r.read_u32()?;
         self.guest_features_sel = r.read_u32()?;

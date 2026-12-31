@@ -3,7 +3,8 @@ use std::path::PathBuf;
 
 use rusty_box::events::{App, Emit, ExecutionRequest};
 use rusty_box_linux_user::{
-    BufferedIo, Image, Io, IoError, Launch, Output, ProgramExited, ProgramStarted, RunError, Stop,
+    BufferedIo, DispatchBudget, ExitStatus, Image, Io, IoError, Launch, Output, ProgramExited,
+    ProgramStarted, RunError, Stop,
 };
 
 struct ShortTransfers<'a>(BufferedIo<'a>);
@@ -36,7 +37,7 @@ fn compiled_programs_run_repeatedly_with_caller_io_and_typed_events() {
     }
     let handlers = App::fallible()
         .route(|event: &ProgramStarted, state: &mut State| {
-            assert_eq!(event.initial_stack % 16, 0);
+            assert_eq!(event.initial_stack.bits() % 16, 0);
             assert!(!state.pending);
             state.pending = true;
         })
@@ -44,7 +45,7 @@ fn compiled_programs_run_repeatedly_with_caller_io_and_typed_events() {
             if !state.pending {
                 return Err("duplicate exit");
             }
-            state.statuses.push(exit.status);
+            state.statuses.push(exit.status.code());
             state.pending = false;
             Ok(ExecutionRequest::None)
         })
@@ -65,14 +66,22 @@ fn compiled_programs_run_repeatedly_with_caller_io_and_typed_events() {
             app.emit(&process.started(), &mut ()),
             Ok(ExecutionRequest::None)
         );
-        let run = process.run(50_000).unwrap();
-        assert_eq!(run.syscalls, 1);
+        let run = process.run(DispatchBudget::new(50_000)).unwrap();
+        assert_eq!(run.syscalls.count(), 1);
         let Stop::Exited(exit) = run.stop else {
             panic!("{run:?}");
         };
         assert_eq!(app.emit(&exit, &mut ()), Ok(ExecutionRequest::None));
-        assert_eq!(exit, ProgramExited { status: 0 });
-        assert!(matches!(process.run(1), Err(RunError::Finished)));
+        assert_eq!(
+            exit,
+            ProgramExited {
+                status: ExitStatus::new(0)
+            }
+        );
+        assert!(matches!(
+            process.run(DispatchBudget::new(1)),
+            Err(RunError::Finished)
+        ));
     }
 
     let mut prior = None;
@@ -91,9 +100,9 @@ fn compiled_programs_run_repeatedly_with_caller_io_and_typed_events() {
         let mut counts = (0, 0);
         let exit = (0..20_000)
             .find_map(|_| {
-                let run = process.run(budget).unwrap();
-                counts.0 += run.engine_count;
-                counts.1 += run.syscalls;
+                let run = process.run(DispatchBudget::new(budget)).unwrap();
+                counts.0 += run.engine_count.count();
+                counts.1 += run.syscalls.count();
                 match run.stop {
                     Stop::Budget => None,
                     Stop::Exited(exit) => Some(exit),
@@ -102,7 +111,7 @@ fn compiled_programs_run_repeatedly_with_caller_io_and_typed_events() {
             })
             .expect("process exit within bounded slices");
         assert_eq!(app.emit(&exit, &mut ()), Ok(ExecutionRequest::None));
-        assert_eq!(exit.status, 0);
+        assert_eq!(exit.status.code(), 0);
         let streams = process.into_io().0;
         assert_eq!(streams.input_consumed(), input.len());
         assert_eq!(streams.stdout(), output);

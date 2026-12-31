@@ -332,7 +332,12 @@ fn run_alpine() -> Result<()> {
             .disk_file(
                 AtaSlot::PRIMARY_MASTER,
                 &disk_path_str,
-                DiskGeometry::new(cylinders.into(), heads, spt),
+                DiskGeometry::decode(rusty_box::emulator::EncodedChs {
+                    cylinders: cylinders.into(),
+                    heads,
+                    sectors_per_track: spt,
+                })
+                .unwrap(),
             );
         println!("  Disk attached: CHS={}/{}/{}", cylinders, heads, spt);
     }

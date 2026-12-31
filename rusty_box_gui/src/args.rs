@@ -60,6 +60,18 @@ pub struct Args {
     #[arg(long = "disk", value_name = "PATH")]
     pub disk: Option<PathBuf>,
 
+    /// Select a disk format explicitly. Existing images are detected by default.
+    #[arg(long = "disk-format", value_enum)]
+    pub disk_format: Option<crate::config::DiskFormatName>,
+
+    /// Boot from the named internal QCOW2 snapshot using a read-only disk.
+    #[arg(
+        long = "disk-snapshot",
+        value_name = "NAME",
+        conflicts_with = "create_disk"
+    )]
+    pub disk_snapshot: Option<crate::config::SavedDiskName>,
+
     #[arg(long = "disk-chs", value_name = "CYLINDERS:HEADS:SPT")]
     pub disk_chs: Option<DiskGeometry>,
 
@@ -164,6 +176,8 @@ impl Args {
             cpu_capabilities: _,
             boot,
             disk,
+            disk_format,
+            disk_snapshot,
             disk_chs,
             disk_mode,
             disk_journal,
@@ -195,6 +209,8 @@ impl Args {
             || vga_bios.is_some()
             || !boot.is_empty()
             || disk.is_some()
+            || disk_format.is_some()
+            || disk_snapshot.is_some()
             || disk_chs.is_some()
             || disk_mode.is_some()
             || disk_journal.is_some()
@@ -240,6 +256,8 @@ impl Args {
             cpu_capabilities,
             boot: _,
             disk: _,
+            disk_format: _,
+            disk_snapshot: _,
             disk_chs: _,
             disk_mode: _,
             disk_journal: _,
@@ -295,6 +313,8 @@ impl Args {
             cpu_capabilities,
             boot,
             disk: _,
+            disk_format: _,
+            disk_snapshot: _,
             disk_chs,
             disk_mode,
             disk_journal,
@@ -437,32 +457,58 @@ impl fmt::Display for DiskGeometry {
     }
 }
 
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum DiskGeometryParseError {
+    #[error("disk CHS must use CYLINDERS:HEADS:SPT")]
+    FieldCount,
+    #[error("invalid disk cylinder count")]
+    Cylinders(#[source] std::num::ParseIntError),
+    #[error("invalid disk head count")]
+    Heads(#[source] std::num::ParseIntError),
+    #[error("invalid disk sectors-per-track count")]
+    SectorsPerTrack(#[source] std::num::ParseIntError),
+    #[error("disk cylinder count must be non-zero")]
+    ZeroCylinders,
+    #[error("disk head count must be non-zero")]
+    ZeroHeads,
+    #[error("disk sectors-per-track count must be non-zero")]
+    ZeroSectorsPerTrack,
+}
+
 impl FromStr for DiskGeometry {
-    type Err = String;
+    type Err = DiskGeometryParseError;
 
     fn from_str(input: &str) -> Result<Self, Self::Err> {
+        use DiskGeometryParseError as Error;
+
         let mut parts = input.split([':', ',']);
         let cylinders = parts
             .next()
-            .ok_or_else(wrong_disk_chs_part_count)?
+            .ok_or(Error::FieldCount)?
             .parse::<u32>()
-            .map_err(|error| error.to_string())?;
+            .map_err(Error::Cylinders)?;
         let heads = parts
             .next()
-            .ok_or_else(wrong_disk_chs_part_count)?
+            .ok_or(Error::FieldCount)?
             .parse::<u8>()
-            .map_err(|error| error.to_string())?;
+            .map_err(Error::Heads)?;
         let sectors_per_track = parts
             .next()
-            .ok_or_else(wrong_disk_chs_part_count)?
+            .ok_or(Error::FieldCount)?
             .parse::<u8>()
-            .map_err(|error| error.to_string())?;
+            .map_err(Error::SectorsPerTrack)?;
 
         if parts.next().is_some() {
-            return Err(wrong_disk_chs_part_count());
+            return Err(Error::FieldCount);
         }
-        if cylinders == 0 || heads == 0 || sectors_per_track == 0 {
-            return Err("disk CHS values must be non-zero".to_owned());
+        if cylinders == 0 {
+            return Err(Error::ZeroCylinders);
+        }
+        if heads == 0 {
+            return Err(Error::ZeroHeads);
+        }
+        if sectors_per_track == 0 {
+            return Err(Error::ZeroSectorsPerTrack);
         }
 
         Ok(Self {
@@ -471,10 +517,6 @@ impl FromStr for DiskGeometry {
             sectors_per_track,
         })
     }
-}
-
-fn wrong_disk_chs_part_count() -> String {
-    "disk CHS must use CYLINDERS:HEADS:SPT".to_owned()
 }
 
 #[cfg(test)]
@@ -513,7 +555,7 @@ mod tests {
     fn rejects_zero_disk_geometry() {
         let error = "306:0:17".parse::<DiskGeometry>().unwrap_err();
 
-        assert_eq!(error, "disk CHS values must be non-zero");
+        assert_eq!(error, DiskGeometryParseError::ZeroHeads);
     }
 
     /// `Args::default()` stands for the command line with no flags wherever

@@ -69,7 +69,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cpu = Cpu::<NoEl2>::new(CpuModel::CortexA57, config);
     let mut machine = Aarch64Machine::new(cpu, board);
     machine.reg_write(Reg::X1, LED);
-    let run = machine.step(RunBudget::Instructions(code.len() as u64))?;
+    let run = machine.step(RunBudget::Instructions(
+        rusty_box_core::InstructionCount::new(code.len() as u64),
+    ))?;
     if run.stop != StopReason::BudgetExhausted {
         return Err(format!("Unexpected stop: {:?}", run.stop).into());
     }

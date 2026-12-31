@@ -143,7 +143,9 @@ fn machine(
 }
 
 fn step(m: &mut VirtMachine<LentStorage<'_>, NoEl2>) {
-    let out = m.step(RunBudget::Instructions(1));
+    let out = m.step(RunBudget::Instructions(
+        rusty_box_core::InstructionCount::new(1),
+    ));
     assert_eq!(out.stop, StopReason::BudgetExhausted);
 }
 

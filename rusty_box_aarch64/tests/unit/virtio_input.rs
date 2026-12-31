@@ -31,8 +31,9 @@ fn device(kind: InputKind) -> Driver {
 fn send<F: FnOnce(&mut Input, &mut Vdev<'_, '_>) -> bool>(d: &mut Driver, f: F) -> bool {
     d.host(|device, vdev| match device {
         Device::Input(input) => f(input, vdev),
+        Device::Block(_) => panic!("expected a virtio input device"),
         #[cfg(feature = "alloc")]
-        Device::Gpu(_) | Device::Block(_) => panic!("not an input device"),
+        Device::Gpu(_) => panic!("expected a virtio input device"),
     })
 }
 

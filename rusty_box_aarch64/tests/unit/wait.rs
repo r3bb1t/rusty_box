@@ -599,27 +599,32 @@ fn snapshots_keep_waits_and_the_event_register() {
     }
 
     /// A processor, a state it cannot reach, and why its restore refuses it.
-    type Unreachable = (Implementation, fn(&mut Cpu<NoEl2>), &'static str);
-    let unreachable: [Unreachable; 2] = [
-        (
-            Implementation::CORTEX_A57,
-            |cpu| cpu.activity = Activity::Waiting(Wait::InterruptUntil(count(9))),
-            "processor waits with a timeout on a processor without FEAT_WFxT",
-        ),
-        (
-            Implementation::CORTEX_A57,
-            |cpu| cpu.sys.cntkctl_el1 = EVNTIS,
-            "snapshot's CNTKCTL_EL1 holds bits this processor cannot set",
-        ),
+    use crate::snapshot::{ArmSnapshotFault, CpuSnapshotFault};
+    struct Unreachable {
+        implementation: Implementation,
+        arrange: fn(&mut Cpu<NoEl2>),
+        refusal: CpuSnapshotFault,
+    }
+    let unreachable = [
+        Unreachable {
+            implementation: Implementation::CORTEX_A57,
+            arrange: |cpu| cpu.activity = Activity::Waiting(Wait::InterruptUntil(count(9))),
+            refusal: CpuSnapshotFault::ProcessorWaitsTimeoutProcessorWithoutFEATWFxT,
+        },
+        Unreachable {
+            implementation: Implementation::CORTEX_A57,
+            arrange: |cpu| cpu.sys.cntkctl_el1 = EVNTIS,
+            refusal: CpuSnapshotFault::SCNTKCTLEL1HoldsBitsProcessorCannotSet,
+        },
     ];
-    for (imp, make, refusal) in unreachable {
-        let mut cpu = self::cpu(imp);
-        make(&mut cpu);
+    for case in unreachable {
+        let mut cpu = self::cpu(case.implementation);
+        (case.arrange)(&mut cpu);
         let mut image = Vec::new();
         cpu.save(&mut image).expect("save");
         assert_eq!(
-            self::cpu(imp).restore(&mut image.as_slice()),
-            Err(SnapError::Invalid(refusal))
+            self::cpu(case.implementation).restore(&mut image.as_slice()),
+            Err(SnapError::Rejected(ArmSnapshotFault::Cpu(case.refusal)))
         );
     }
 }

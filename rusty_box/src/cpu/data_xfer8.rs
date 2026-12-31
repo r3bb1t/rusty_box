@@ -4,7 +4,7 @@
 // Mirrors Bochs cpp/cpu/data_xfer8.cc
 
 use crate::config::BxEffAddress;
-use crate::cpu::decoder::{BxSegregs, Instruction};
+use crate::cpu::decoder::Instruction;
 
 /// MOV_ALOd: MOV AL, moffs8 - Load AL from memory
 /// Opcode: 0xA0
@@ -14,7 +14,7 @@ pub fn MOV_ALOd<T: crate::cpu::instrumentation::Instrumentation>(
     cpu: &mut crate::cpu::exec_ctx::ExecCtx<'_, T>,
     instr: &Instruction,
 ) -> Result<(), crate::cpu::CpuError> {
-    let seg = BxSegregs::from(instr.seg());
+    let seg = instr.segment_reg();
     let offset = BxEffAddress::from_u32(instr.id());
     let val = cpu.v_read_byte(seg, offset)?;
     cpu.set_al(val);
@@ -29,7 +29,7 @@ pub fn MOV_OdAL<T: crate::cpu::instrumentation::Instrumentation>(
     cpu: &mut crate::cpu::exec_ctx::ExecCtx<'_, T>,
     instr: &Instruction,
 ) -> Result<(), crate::cpu::CpuError> {
-    let seg = BxSegregs::from(instr.seg());
+    let seg = instr.segment_reg();
     let offset = BxEffAddress::from_u32(instr.id());
     let al = cpu.al();
     cpu.v_write_byte(seg, offset, al)?;
@@ -47,7 +47,7 @@ pub fn MOV_GbEbM<T: crate::cpu::instrumentation::Instrumentation>(
     let eaddr = cpu.resolve_addr(instr);
 
     // Get segment (with override support)
-    let seg = BxSegregs::from(instr.seg());
+    let seg = instr.segment_reg();
 
     // Read byte from virtual memory (matching read_virtual_byte)
     let val = cpu.v_read_byte(seg, eaddr)?;
@@ -80,7 +80,7 @@ pub fn MOV_EbGbM<T: crate::cpu::instrumentation::Instrumentation>(
     let eaddr = cpu.resolve_addr(instr);
 
     // Get segment (with override support)
-    let seg = BxSegregs::from(instr.seg());
+    let seg = instr.segment_reg();
 
     // Read from source register - use dst() because the decoder stores
     // the ModRM reg field in operands.dst (dst), regardless of direction.

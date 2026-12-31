@@ -12,6 +12,8 @@
 
 // Only the alloc-gated `build` names the interpreter; a no-alloc host places
 // its machine itself and takes the default engine with it.
+use rusty_box_bximage::disk::Attachment;
+
 #[cfg(feature = "alloc")]
 use super::SoftwareEngine;
 use super::{Emulator, EmulatorConfig, SliceEngine};
@@ -116,22 +118,111 @@ impl AtaSlot {
     }
 }
 
-/// A disk's CHS geometry, as the guest's BIOS and the ATA IDENTIFY response
-/// report it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct DiskGeometry {
+#[repr(transparent)]
+pub struct CylinderCount(u32);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(transparent)]
+pub struct HeadCount(core::num::NonZeroU8);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(transparent)]
+pub struct SectorsPerTrack(core::num::NonZeroU8);
+
+/// CHS fields at a configuration or device-encoding boundary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EncodedChs {
     pub cylinders: u32,
     pub heads: u8,
     pub sectors_per_track: u8,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum DiskGeometryFault {
+    #[error("the cylinder count {found} is outside 1 through 16,777,215")]
+    Cylinders { found: u32 },
+    #[error("the head count must be nonzero")]
+    ZeroHeads,
+    #[error("the number of sectors per track must be nonzero")]
+    ZeroSectors,
+}
+
+impl CylinderCount {
+    pub const fn decode(found: u32) -> core::result::Result<Self, DiskGeometryFault> {
+        if found == 0 || found >= 1 << 24 {
+            return Err(DiskGeometryFault::Cylinders { found });
+        }
+        Ok(Self(found))
+    }
+
+    pub const fn get(self) -> u32 {
+        self.0
+    }
+}
+
+impl HeadCount {
+    pub const fn new(value: core::num::NonZeroU8) -> Self {
+        Self(value)
+    }
+
+    pub const fn get(self) -> u8 {
+        self.0.get()
+    }
+}
+
+impl SectorsPerTrack {
+    pub const fn new(value: core::num::NonZeroU8) -> Self {
+        Self(value)
+    }
+
+    pub const fn get(self) -> u8 {
+        self.0.get()
+    }
+}
+
+/// A disk's CHS geometry, independent of guest-visible capacity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DiskGeometry {
+    cylinders: CylinderCount,
+    heads: HeadCount,
+    sectors_per_track: SectorsPerTrack,
+}
+
 impl DiskGeometry {
-    pub const fn new(cylinders: u32, heads: u8, sectors_per_track: u8) -> Self {
+    pub const fn new(
+        cylinders: CylinderCount,
+        heads: HeadCount,
+        sectors_per_track: SectorsPerTrack,
+    ) -> Self {
         Self {
             cylinders,
             heads,
             sectors_per_track,
         }
+    }
+
+    pub fn decode(fields: EncodedChs) -> core::result::Result<Self, DiskGeometryFault> {
+        let heads = core::num::NonZeroU8::new(fields.heads).ok_or(DiskGeometryFault::ZeroHeads)?;
+        let sectors = core::num::NonZeroU8::new(fields.sectors_per_track)
+            .ok_or(DiskGeometryFault::ZeroSectors)?;
+        Ok(Self::new(
+            CylinderCount::decode(fields.cylinders)?,
+            HeadCount::new(heads),
+            SectorsPerTrack::new(sectors),
+        ))
+    }
+
+    pub const fn cylinders(self) -> CylinderCount {
+        self.cylinders
+    }
+
+    pub const fn heads(self) -> HeadCount {
+        self.heads
+    }
+
+    pub const fn sectors_per_track(self) -> SectorsPerTrack {
+        self.sectors_per_track
     }
 }
 
@@ -188,8 +279,18 @@ impl BootOrder {
 /// R0 keeps the *public* surface shape-stable by exposing one named builder
 /// method per source instead of a feature-dependent enum.
 enum Media {
+    Image {
+        disk: Attachment,
+        geometry: DiskGeometry,
+    },
     #[cfg(feature = "std")]
     DiskFile {
+        path: alloc::string::String,
+        geometry: DiskGeometry,
+    },
+    #[cfg(feature = "std")]
+    RawFile {
+        file: std::fs::File,
         path: alloc::string::String,
         geometry: DiskGeometry,
     },
@@ -234,8 +335,9 @@ impl Media {
     /// BIOS discovers for itself — Bochs writes geometry for hard disks only.
     const fn cmos_geometry(&self) -> Option<DiskGeometry> {
         match self {
+            Media::Image { geometry, .. } => Some(*geometry),
             #[cfg(feature = "std")]
-            Media::DiskFile { geometry, .. } => Some(*geometry),
+            Media::DiskFile { geometry, .. } | Media::RawFile { geometry, .. } => Some(*geometry),
             #[cfg(feature = "std")]
             Media::VolatileDiskFile { geometry, .. } => Some(*geometry),
             #[cfg(feature = "std")]
@@ -312,10 +414,17 @@ struct Settings<'r> {
 ///     .disk_file(
 ///         AtaSlot::PRIMARY_MASTER,
 ///         "disk.img",
-///         DiskGeometry::new(306, 4, 17),
+///         DiskGeometry::decode(rusty_box::emulator::EncodedChs {
+///             cylinders: 306,
+///             heads: 4,
+///             sectors_per_track: 17,
+///         })
+///         .unwrap(),
 ///     )
 ///     .build()?;
-/// let outcome = machine.step(RunBudget::Instructions(100_000))?;
+/// let outcome = machine.step(RunBudget::Instructions(
+///     rusty_box_core::InstructionCount::new(100_000),
+/// ))?;
 /// # let _ = outcome;
 /// # Ok(())
 /// # }
@@ -384,10 +493,33 @@ impl<'r, T: Instrumentation> MachineBuilder<'r, T> {
         self
     }
 
+    /// Attach an opened disk image with independently configured CHS geometry.
+    pub fn disk_image(mut self, slot: AtaSlot, disk: Attachment, geometry: DiskGeometry) -> Self {
+        self.settings.media[slot.index()] = Some(Media::Image { disk, geometry });
+        self
+    }
+
     /// Attach a hard disk backed by a file on the host.
     #[cfg(feature = "std")]
     pub fn disk_file(mut self, slot: AtaSlot, path: &str, geometry: DiskGeometry) -> Self {
         self.settings.media[slot.index()] = Some(Media::DiskFile {
+            path: alloc::string::ToString::to_string(path),
+            geometry,
+        });
+        self
+    }
+
+    /// Attach an already opened raw disk file.
+    #[cfg(feature = "std")]
+    pub fn raw_disk_file(
+        mut self,
+        slot: AtaSlot,
+        file: std::fs::File,
+        path: &str,
+        geometry: DiskGeometry,
+    ) -> Self {
+        self.settings.media[slot.index()] = Some(Media::RawFile {
+            file,
             path: alloc::string::ToString::to_string(path),
             geometry,
         });
@@ -620,9 +752,9 @@ impl Settings<'_> {
                 // exactly as it does here.
                 machine.configure_disk_geometry_in_cmos(
                     cmos_drive,
-                    geometry.cylinders as u16,
-                    geometry.heads,
-                    geometry.sectors_per_track,
+                    geometry.cylinders().get() as u16,
+                    geometry.heads().get(),
+                    geometry.sectors_per_track().get(),
                 );
             }
         }
@@ -669,15 +801,22 @@ fn attach<T: Instrumentation, E: SliceEngine<T>>(
     media: Media,
 ) -> Result<()> {
     match media {
+        Media::Image { disk, geometry } => machine.attach_disk_image(slot, disk, geometry),
         #[cfg(feature = "std")]
         Media::DiskFile { path, geometry } => machine.attach_disk(
             slot.channel(),
             slot.drive(),
             &path,
-            geometry.cylinders,
-            geometry.heads,
-            geometry.sectors_per_track,
+            geometry.cylinders().get(),
+            geometry.heads().get(),
+            geometry.sectors_per_track().get(),
         )?,
+        #[cfg(feature = "std")]
+        Media::RawFile {
+            file,
+            path,
+            geometry,
+        } => machine.attach_open_raw_disk(slot, file, &path, geometry)?,
         #[cfg(feature = "std")]
         Media::VolatileDiskFile {
             path,
@@ -688,9 +827,9 @@ fn attach<T: Instrumentation, E: SliceEngine<T>>(
             slot.drive(),
             &path,
             &journal,
-            geometry.cylinders,
-            geometry.heads,
-            geometry.sectors_per_track,
+            geometry.cylinders().get(),
+            geometry.heads().get(),
+            geometry.sectors_per_track().get(),
         )?,
         #[cfg(feature = "std")]
         Media::VolatileDisk { disk, geometry } => {
@@ -701,17 +840,17 @@ fn attach<T: Instrumentation, E: SliceEngine<T>>(
             slot.channel(),
             slot.drive(),
             data,
-            geometry.cylinders,
-            geometry.heads,
-            geometry.sectors_per_track,
+            geometry.cylinders().get(),
+            geometry.heads().get(),
+            geometry.sectors_per_track().get(),
         ),
         Media::DiskStatic { data, geometry } => machine.attach_disk_data_ref(
             slot.channel(),
             slot.drive(),
             data,
-            geometry.cylinders,
-            geometry.heads,
-            geometry.sectors_per_track,
+            geometry.cylinders().get(),
+            geometry.heads().get(),
+            geometry.sectors_per_track().get(),
         ),
         #[cfg(feature = "std")]
         Media::CdromFile { path } => machine.attach_cdrom(slot.channel(), slot.drive(), &path)?,
@@ -769,7 +908,9 @@ mod tests {
                 .expect("build");
 
             let outcome = machine
-                .step(crate::emulator::RunBudget::Instructions(4))
+                .step(crate::emulator::RunBudget::Instructions(
+                    rusty_box_core::InstructionCount::new(4),
+                ))
                 .expect("step");
             assert_eq!(
                 outcome.stop,
@@ -801,7 +942,12 @@ mod tests {
                 .disk_static(
                     AtaSlot::PRIMARY_SLAVE,
                     IMAGE,
-                    DiskGeometry::new(0x1234, 9, 17),
+                    DiskGeometry::decode(EncodedChs {
+                        cylinders: 0x1234,
+                        heads: 9,
+                        sectors_per_track: 17,
+                    })
+                    .unwrap(),
                 )
                 .build()
                 .expect("build");
@@ -842,7 +988,12 @@ mod tests {
                     AtaSlot::PRIMARY_SLAVE,
                     path.to_str().expect("utf-8"),
                     Journal::BesideImage,
-                    DiskGeometry::new(0x1234, 9, 17),
+                    DiskGeometry::decode(EncodedChs {
+                        cylinders: 0x1234,
+                        heads: 9,
+                        sectors_per_track: 17,
+                    })
+                    .unwrap(),
                 )
                 .build()
                 .expect("build");
@@ -885,7 +1036,16 @@ mod tests {
                 .expect("open");
             let journal = disk.journal_path().to_path_buf();
             let mut first = MachineBuilder::new(small_machine())
-                .volatile_disk(AtaSlot::PRIMARY_MASTER, disk, DiskGeometry::new(2, 1, 1))
+                .volatile_disk(
+                    AtaSlot::PRIMARY_MASTER,
+                    disk,
+                    DiskGeometry::decode(EncodedChs {
+                        cylinders: 2,
+                        heads: 1,
+                        sectors_per_track: 1,
+                    })
+                    .unwrap(),
+                )
                 .build()
                 .expect("build");
             let disk = first
@@ -899,7 +1059,16 @@ mod tests {
             drop(first);
 
             let mut next = MachineBuilder::new(small_machine())
-                .volatile_disk(AtaSlot::PRIMARY_MASTER, disk, DiskGeometry::new(2, 1, 1))
+                .volatile_disk(
+                    AtaSlot::PRIMARY_MASTER,
+                    disk,
+                    DiskGeometry::decode(EncodedChs {
+                        cylinders: 2,
+                        heads: 1,
+                        sectors_per_track: 1,
+                    })
+                    .unwrap(),
+                )
                 .build()
                 .expect("build");
             assert_eq!(
@@ -920,7 +1089,12 @@ mod tests {
                 .disk_static(
                     AtaSlot::SECONDARY_MASTER,
                     IMAGE,
-                    DiskGeometry::new(306, 4, 17),
+                    DiskGeometry::decode(EncodedChs {
+                        cylinders: 306,
+                        heads: 4,
+                        sectors_per_track: 17,
+                    })
+                    .unwrap(),
                 )
                 .build()
                 .expect("build");

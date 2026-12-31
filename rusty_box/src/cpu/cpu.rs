@@ -3906,7 +3906,7 @@ const XCR0_EVEX_STATE: u32 = XCR0_AVX_STATE
     | (1 << super::crregs::Xcr0Component::ZmmHi256 as u32)
     | (1 << super::crregs::Xcr0Component::HiZmm as u32);
 
-#[cfg(test)]
+#[cfg(all(test, feature = "std"))]
 mod tests {
     use super::*;
     use crate::cpu::builder::BxCpuBuilder;

@@ -65,13 +65,14 @@
 use alloc::vec;
 use alloc::vec::Vec;
 
-use rusty_box_core::snap::{SnapError, SnapRead, SnapResult, SnapWrite};
+use rusty_box_core::snap::{SnapError, SnapRead, SnapWrite};
 use rusty_box_devices::display::Resolution;
 use rusty_box_devices::display::sink::{Dimensions, DisplaySink, Refreshed, TilePos};
 
 use super::queue::{self, Chain, GuestRam};
 use super::{Vdev, edid};
 use crate::identity::DisplayIdentity;
+use crate::snapshot::{ArmSnapshotFault, GpuSnapshotFault, SnapResult};
 
 pub const CONTROL_QUEUE: usize = 0;
 pub const CURSOR_QUEUE: usize = 1;
@@ -1155,7 +1156,7 @@ impl Gpu {
         Refreshed::Frame
     }
 
-    pub fn save<W: SnapWrite>(&self, w: &mut W) -> SnapResult {
+    pub fn save<W: SnapWrite>(&self, w: &mut W) -> SnapResult<(), W::Error> {
         w.write_u32(self.preferred.width)?;
         w.write_u32(self.preferred.height)?;
         w.write_bool(self.output == Output::Enabled)?;
@@ -1195,9 +1196,10 @@ impl Gpu {
             w.write_u32(v)?;
         }
         w.write_bool(self.cursor.shown)
+            .map_err(rusty_box_core::snap::SnapError::from)
     }
 
-    pub fn restore<R: SnapRead>(&mut self, r: &mut R) -> SnapResult {
+    pub fn restore<R: SnapRead>(&mut self, r: &mut R) -> SnapResult<(), R::Error> {
         let width = r.read_u32()?;
         let height = r.read_u32()?;
         self.preferred = Resolution::new(width, height);
@@ -1218,24 +1220,24 @@ impl Gpu {
         // each (`create_2d`).
         let count = r.read_u32()?;
         if u64::from(count) > self.budget / PIXEL_LEN {
-            return Err(SnapError::Invalid(
-                "virtio-gpu resources past what the budget holds",
-            ));
+            return Err(SnapError::Rejected(ArmSnapshotFault::Gpu(
+                GpuSnapshotFault::VirtioGpuResourcesPastWhatBudgetHolds,
+            )));
         }
         self.resources.clear();
         self.hostmem = 0;
         for _ in 0..count {
             let id = r.read_u32()?;
-            let format = Format::from_wire(r.read_u32()?).ok_or(SnapError::Invalid(
-                "virtio-gpu resource in an unknown format",
+            let format = Format::from_wire(r.read_u32()?).ok_or(SnapError::Rejected(
+                ArmSnapshotFault::Gpu(GpuSnapshotFault::VirtioGpuResourceUnknownFormat),
             ))?;
             let width = r.read_u32()?;
             let height = r.read_u32()?;
             let bytes = u64::from(height) * u64::from(width) * PIXEL_LEN;
             if id == 0 || bytes == 0 || bytes > self.budget_left() {
-                return Err(SnapError::Invalid(
-                    "virtio-gpu resource the device could not have made",
-                ));
+                return Err(SnapError::Rejected(ArmSnapshotFault::Gpu(
+                    GpuSnapshotFault::VirtioGpuResourceDeviceCouldNotHaveMade,
+                )));
             }
             // No more than the budget, a `usize` (`create_2d`).
             let mut pixels = vec![0u8; bytes as usize];
@@ -1245,16 +1247,18 @@ impl Gpu {
             let room = (self.budget_left() - bytes) / MEM_ENTRY_LEN;
             let entries = r.read_u32()?;
             if u64::from(entries) > room {
-                return Err(SnapError::Invalid(
-                    "virtio-gpu backing list past what the budget has left",
-                ));
+                return Err(SnapError::Rejected(ArmSnapshotFault::Gpu(
+                    GpuSnapshotFault::VirtioGpuBackingListPastWhatBudgetLeft,
+                )));
             }
             let mut backing = Vec::new();
             for _ in 0..entries {
                 let addr = r.read_u64()?;
                 let len = r.read_u32()?;
                 if len == 0 {
-                    return Err(SnapError::Invalid("virtio-gpu backing entry of no bytes"));
+                    return Err(SnapError::Rejected(ArmSnapshotFault::Gpu(
+                        GpuSnapshotFault::VirtioGpuBackingEntryNoBytes,
+                    )));
                 }
                 backing.push(BackingEntry { addr, len });
             }
@@ -1275,9 +1279,9 @@ impl Gpu {
         let mut ids: Vec<u32> = self.resources.iter().map(|res| res.id).collect();
         ids.sort_unstable();
         if ids.windows(2).any(|pair| pair[0] == pair[1]) {
-            return Err(SnapError::Invalid(
-                "virtio-gpu resource the device could not have made",
-            ));
+            return Err(SnapError::Rejected(ArmSnapshotFault::Gpu(
+                GpuSnapshotFault::VirtioGpuResourceDeviceCouldNotHaveMade,
+            )));
         }
         self.scanout.resource_id = r.read_u32()?;
         self.scanout.rect = Rect {
@@ -1286,11 +1290,13 @@ impl Gpu {
             width: r.read_u32()?,
             height: r.read_u32()?,
         };
-        let cursor_pixels = r.read_count(CURSOR_PIXELS)?;
+        let cursor_pixels = r
+            .read_count(rusty_box_core::snap::ItemLimit::new(CURSOR_PIXELS))?
+            .items();
         if cursor_pixels != 0 && cursor_pixels != CURSOR_PIXELS {
-            return Err(SnapError::Invalid(
-                "virtio-gpu cursor that is neither 64 by 64 nor undefined",
-            ));
+            return Err(SnapError::Rejected(ArmSnapshotFault::Gpu(
+                GpuSnapshotFault::VirtioGpuCursorNeither6464NorUndefined,
+            )));
         }
         self.cursor.image.clear();
         for _ in 0..cursor_pixels {
@@ -1308,9 +1314,9 @@ impl Gpu {
                 .resource(self.scanout.resource_id)
                 .is_some_and(|res| Self::showable(self.scanout.rect, res));
         if !shown {
-            return Err(SnapError::Invalid(
-                "virtio-gpu scanout the device could not have set",
-            ));
+            return Err(SnapError::Rejected(ArmSnapshotFault::Gpu(
+                GpuSnapshotFault::VirtioGpuScanoutDeviceCouldNotHaveSet,
+            )));
         }
         self.cmdq.clear();
         self.resized = true;

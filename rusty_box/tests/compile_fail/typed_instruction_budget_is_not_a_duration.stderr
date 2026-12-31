@@ -1,0 +1,13 @@
+error[E0308]: mismatched types
+ --> tests/compile_fail/typed_instruction_budget_is_not_a_duration.rs:5:30
+  |
+5 |     let _ = RunBudget::Ticks(instructions);
+  |             ---------------- ^^^^^^^^^^^^ expected `VmDuration`, found `InstructionCount`
+  |             |
+  |             arguments to this enum variant are incorrect
+  |
+note: tuple variant defined here
+ --> $WORKSPACE/rusty_box_core/src/run.rs
+  |
+  |     Ticks(VmDuration),
+  |     ^^^^^

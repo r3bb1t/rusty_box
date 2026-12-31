@@ -327,7 +327,7 @@ impl<'a, T: Instrumentation, E: SliceEngine<T>> Emulator<T, E> {
                                         .saturating_sub(ticks_before)
                                 }
                             }
-                            Progress::Ticks(ticks) => ticks,
+                            Progress::Ticks(duration) => duration.ticks(),
                         };
                         round_ticks = if smp {
                             round_ticks.saturating_add(elapsed)
@@ -437,9 +437,11 @@ impl<'a, T: Instrumentation, E: SliceEngine<T>> Emulator<T, E> {
             // never ran advanced no instructions, which is the same nothing in
             // either unit.
             if smp {
-                Progress::Ticks(total_elapsed_ticks)
+                Progress::Ticks(rusty_box_core::VmDuration::from_ticks(total_elapsed_ticks))
             } else {
-                total_up_advanced.unwrap_or(Progress::Instructions(0))
+                total_up_advanced.unwrap_or(Progress::Instructions(
+                    rusty_box_core::InstructionCount::new(0),
+                ))
             }
         })
     }

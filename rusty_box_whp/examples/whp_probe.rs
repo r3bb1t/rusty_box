@@ -361,7 +361,7 @@ impl Guest {
     /// Build one, letting the caller adjust the configuration first.
     fn new(configure: impl FnOnce(&mut PartitionConfig) -> WhpResult<()>) -> WhpResult<Self> {
         let mut config = PartitionConfig::new()?;
-        config.processor_count(1)?;
+        config.processor_count(rusty_box_whp::ProcessorCount::ONE)?;
         // The proof machine has no APIC, and the host owns delivery end to
         // end; every experiment here shares that premise.
         config.local_apic(LocalApicMode::None)?;
@@ -370,10 +370,17 @@ impl Guest {
 
         partition.map(
             layout::RAM,
-            HostPages::new(layout::RAM_PAGES)?,
+            HostPages::new(
+                rusty_box_whp::PageCount::new(layout::RAM_PAGES)
+                    .expect("positive static page count"),
+            )?,
             GpaPerms::RWX,
         )?;
-        partition.map(layout::READ_ONLY, HostPages::new(1)?, GpaPerms::RX)?;
+        partition.map(
+            layout::READ_ONLY,
+            HostPages::new(rusty_box_whp::PageCount::ONE)?,
+            GpaPerms::RX,
+        )?;
         partition.create_processor(0)?;
         let vcpu = partition.take_vcpu(0)?;
         Ok(Self { vcpu, partition })
@@ -865,7 +872,11 @@ fn time_exits(
 ) -> WhpResult<Duration> {
     let mut guest = Guest::new(|config| {
         if let Some(separate) = separate_security_domain {
-            config.separate_security_domain(separate)?;
+            config.separate_security_domain(if separate {
+                rusty_box_whp::SecurityDomain::Separate
+            } else {
+                rusty_box_whp::SecurityDomain::Shared
+            })?;
         }
         Ok(())
     })?;
@@ -946,7 +957,9 @@ fn q5_mapping_cost(host_offers_partial_unmap: bool) -> WhpResult<Finding> {
 
     let mut guest = Guest::new(|_| Ok(()))?;
 
-    let big = HostPages::new(BIG_PAGES)?;
+    let big = HostPages::new(
+        rusty_box_whp::PageCount::new(BIG_PAGES).expect("positive static page count"),
+    )?;
     let started = Instant::now();
     guest.partition.map(0x0040_0000, big, GpaPerms::RWX)?;
     let map_big = started.elapsed();
@@ -1123,14 +1136,15 @@ fn q7_cpuid_and_late_properties(host_offers_cpuid_exit: bool) -> WhpResult<Findi
     // pre-setup-only? The platform is the authority, so ask it.
     let late = match guest
         .partition
-        .set_property_late(LateProperty::ProcessorCount, 1)
-    {
+        .set_property_late(LateProperty::ProcessorCount(
+            rusty_box_whp::ProcessorCount::ONE,
+        )) {
         Ok(()) => "ACCEPTED after setup".to_owned(),
         Err(err) => format!("refused after setup ({err})"),
     };
     let late_exits = match guest
         .partition
-        .set_property_late(LateProperty::ExtendedVmExits, 0)
+        .set_property_late(LateProperty::ExtendedVmExits(ExtendedVmExits::default()))
     {
         Ok(()) => "ACCEPTED after setup".to_owned(),
         Err(err) => format!("refused after setup ({err})"),
@@ -1623,7 +1637,7 @@ fn q9_mapping_churn() -> WhpResult<Finding> {
     let mut refusal = None;
     for index in 0..CAP {
         let gpa = layout::CHURN + (index as u64) * PAGE_SIZE as u64;
-        let pages = HostPages::new(1)?;
+        let pages = HostPages::new(rusty_box_whp::PageCount::ONE)?;
         match guest.partition.map(gpa, pages, GpaPerms::RWX) {
             Ok(()) => mapped += 1,
             Err(err) => {

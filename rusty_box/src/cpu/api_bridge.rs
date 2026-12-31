@@ -1560,7 +1560,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
 /// the way `Emulator::reg_write` and `Emulator::msr_write` drive them. Each
 /// assertion is something the guest can tell apart — which instructions it may
 /// execute, how wide a linear address is, what `RDMSR` returns.
-#[cfg(test)]
+#[cfg(all(test, feature = "std"))]
 mod tests {
     use super::*;
     use crate::cpu::ResetReason;

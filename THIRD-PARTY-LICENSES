@@ -180,3 +180,16 @@ INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
 CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
 ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
 POSSIBILITY OF SUCH DAMAGE.
+
+================================================================================
+6. QCOW2 LUKS provider dependencies
+================================================================================
+
+The optional `rusty_box_bximage/luks` feature uses `aes`, `pbkdf2`, `sha2`,
+and `zeroize` (MIT or Apache-2.0), `xts-mode` (MIT), and `subtle`
+(BSD-3-Clause). Cargo resolves the versions from Cargo.lock. Each crate's
+distribution supplies its copyright notices and license texts.
+
+QEMU 11.2.0 supplies the QCOW2 specification and the reference programs for
+the interoperability tests. The test workflow builds QEMU separately from
+its upstream release archive at https://download.qemu.org/.

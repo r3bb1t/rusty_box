@@ -14,7 +14,7 @@ pub mod permissions;
 pub mod plan;
 mod residency;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "std"))]
 mod tests;
 
 #[cfg(feature = "alloc")]
@@ -185,7 +185,7 @@ const _: () = {
 
 /// Fully-resident guest RAM for tests that need somewhere for a device to move
 /// bytes. Nothing swaps, so a test observes only what it wrote.
-#[cfg(test)]
+#[cfg(all(test, feature = "alloc"))]
 pub(crate) fn test_ram() -> BxMemC {
     const BYTES: usize = 4 * 1024 * 1024;
     let mut memory = BxMemC::new(
@@ -671,7 +671,7 @@ impl BxMemC {
         &mut self,
         guest_block: u32,
         out: &mut W,
-    ) -> crate::snapshot::SnapResult {
+    ) -> crate::snapshot::SnapResult<(), W::Error> {
         self.inherited_memory_stub
             .write_snapshot_block(guest_block, out)
     }
@@ -682,7 +682,7 @@ impl BxMemC {
         guest_block: u32,
         saved: MemorySnapshotResidency,
         input: &mut R,
-    ) -> crate::snapshot::SnapResult {
+    ) -> crate::snapshot::SnapResult<(), R::Error> {
         self.inherited_memory_stub
             .read_snapshot_block(guest_block, saved, input)
     }
@@ -797,9 +797,18 @@ mod phase1_tests {
     /// A source that runs out part-way through a block, which is what a
     /// truncated snapshot looks like to the block reader.
     impl crate::snapshot::SnapRead for ShortReader {
-        fn read_bytes(&mut self, out: &mut [u8]) -> crate::snapshot::SnapResult {
+        type Error = core::convert::Infallible;
+
+        fn read_bytes(
+            &mut self,
+            out: &mut [u8],
+        ) -> rusty_box_core::snap::StreamResult<Self::Error> {
             if out.len() > self.remaining {
-                return Err(crate::snapshot::SnapError::Truncated);
+                return Err(rusty_box_core::snap::StreamError::Truncated {
+                    at: None,
+                    requested: rusty_box_core::snap::ByteCount::new(out.len() as u64),
+                    available: rusty_box_core::snap::ByteCount::new(self.remaining as u64),
+                });
             }
             out.fill(0xA5);
             self.remaining -= out.len();
@@ -1109,7 +1118,7 @@ mod phase1_tests {
             .finish_snapshot_restore(malformed, &residency)
             .unwrap_err();
         assert!(
-            matches!(error, crate::snapshot::SnapError::Invalid(_)),
+            matches!(error, crate::snapshot::SnapError::Rejected(_)),
             "a rejected geometry names what was wrong: {error:?}"
         );
         assert_eq!(memory.inherited_memory_stub.snapshot_geometry(), geometry);
@@ -1133,7 +1142,7 @@ mod phase1_tests {
                 .inherited_memory_stub
                 .finish_snapshot_restore(duplicate_geometry, &duplicate_slots)
                 .unwrap_err(),
-            crate::snapshot::SnapError::Invalid(_)
+            crate::snapshot::SnapError::Rejected(_)
         ));
         assert_eq!(snapshot_map(&memory).1, before);
 
@@ -1148,7 +1157,7 @@ mod phase1_tests {
                 .inherited_memory_stub
                 .finish_snapshot_restore(geometry, &used_count_mismatch)
                 .unwrap_err(),
-            crate::snapshot::SnapError::Invalid(_)
+            crate::snapshot::SnapError::Rejected(_)
         ));
         assert_eq!(snapshot_map(&memory).1, before);
     }
@@ -1174,7 +1183,7 @@ mod phase1_tests {
                 .inherited_memory_stub
                 .finish_snapshot_restore(geometry, &sparse_map)
                 .unwrap_err(),
-            crate::snapshot::SnapError::Invalid(_)
+            crate::snapshot::SnapError::Rejected(_)
         ));
         assert_eq!(snapshot_map(&memory).1, before);
     }
@@ -1188,7 +1197,10 @@ mod phase1_tests {
             .inherited_memory_stub
             .read_snapshot_block(0, MemorySnapshotResidency::Swapped, &mut input)
             .unwrap_err();
-        assert_eq!(error, crate::snapshot::SnapError::Truncated);
+        assert!(matches!(
+            error,
+            crate::snapshot::SnapError::Stream(crate::snapshot::StreamError::Truncated { .. })
+        ));
         assert_eq!(memory.inherited_memory_stub.snapshot_geometry(), geometry);
         assert_eq!(snapshot_map(&memory).1, before);
     }

@@ -81,14 +81,14 @@
 //! A table, or the part of one, outside RAM reads as zeros and takes no
 //! writes, as the board's devices reach RAM alone.
 
-use rusty_box_core::SnapError;
-use rusty_box_core::snap::{SnapRead, SnapResult, SnapWrite};
+use rusty_box_core::snap::{SnapError, SnapRead, SnapWrite};
 
 use super::gicv2::GicNames;
 use super::gicv3::identification;
 use super::gicv3_lpi::{Lpis, read_or_zeros};
 use crate::bus::{AccessWidth, RegOffset};
 use crate::devices::virtio::queue::GuestRam;
+use crate::snapshot::{ArmSnapshotFault, GicV3ItsSnapshotFault, SnapResult};
 
 /// The DeviceID a write the board's processor makes to `GITS_TRANSLATER`
 /// carries.
@@ -859,7 +859,7 @@ impl Its {
 
     // ----- snapshots -----
 
-    pub(crate) fn save<W: SnapWrite>(&self, w: &mut W) -> SnapResult {
+    pub(crate) fn save<W: SnapWrite>(&self, w: &mut W) -> SnapResult<(), W::Error> {
         w.write_bool(self.state == ItsState::Enabled)?;
         w.write_bool(self.queue == Queue::Stalled)?;
         w.write_u64(self.cbaser)?;
@@ -873,7 +873,7 @@ impl Its {
 
     /// The registers an image holds, refused where one has a bit no field
     /// holds or the read pointer lies outside its queue.
-    pub(crate) fn restore<R: SnapRead>(r: &mut R) -> SnapResult<Self> {
+    pub(crate) fn restore<R: SnapRead>(r: &mut R) -> SnapResult<Self, R::Error> {
         let state = if r.read_bool()? {
             ItsState::Enabled
         } else {
@@ -904,14 +904,14 @@ impl Its {
             || creadr & !QUEUE_OFFSET != 0
             || baser.iter().any(|b| b & !BASER_FIELDS != 0)
         {
-            return Err(SnapError::Invalid(
-                "GITS register with a bit no field holds",
-            ));
+            return Err(SnapError::Rejected(ArmSnapshotFault::GicV3Its(
+                GicV3ItsSnapshotFault::GITSRegisterBitNoFieldHolds,
+            )));
         }
         if creadr >= its.queue_bytes() {
-            return Err(SnapError::Invalid(
-                "GITS_CREADR outside the ITS command queue",
-            ));
+            return Err(SnapError::Rejected(ArmSnapshotFault::GicV3Its(
+                GicV3ItsSnapshotFault::GITSCREADROutsideCommandQueue,
+            )));
         }
         Ok(its)
     }

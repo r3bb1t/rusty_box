@@ -7,8 +7,8 @@
 //! This file handles VEX.L=1 (256-bit) and EVEX-specific instructions.
 
 use super::cpu::Exception;
+use super::decoder::Instruction;
 use super::decoder::features::X86Feature;
-use super::decoder::{BxSegregs, Instruction};
 use super::softfloat3e::f16_to_f32::f16_to_f32;
 use super::softfloat3e::f32_mul_add::f32_mul_add;
 use super::softfloat3e::f32_to_f16::f32_to_f16;
@@ -250,7 +250,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
                 self.write_xmm_reg(instr.dst(), val);
             }
         } else {
-            let seg = BxSegregs::from(instr.seg());
+            let seg = instr.segment_reg();
             let eaddr = self.resolve_addr(instr);
             if instr.get_vl() >= 1 {
                 let val = self.v_read_ymmword(seg, eaddr)?;
@@ -277,7 +277,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             }
         } else {
             // Memory form: store to memory
-            let seg = BxSegregs::from(instr.seg());
+            let seg = instr.segment_reg();
             let eaddr = self.resolve_addr(instr);
             if instr.get_vl() >= 1 {
                 let val = self.read_ymm_reg(instr.src1());
@@ -303,7 +303,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
                 self.write_xmm_reg(instr.dst(), val);
             }
         } else {
-            let seg = BxSegregs::from(instr.seg());
+            let seg = instr.segment_reg();
             let eaddr = self.resolve_addr(instr);
             if instr.get_vl() >= 1 {
                 let val = self.v_read_ymmword(seg, eaddr)?;
@@ -330,7 +330,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             }
         } else {
             // Memory form: store to memory
-            let seg = BxSegregs::from(instr.seg());
+            let seg = instr.segment_reg();
             let eaddr = self.resolve_addr(instr);
             if instr.get_vl() >= 1 {
                 let val = self.read_ymm_reg(instr.src1());
@@ -367,7 +367,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             let src2 = if instr.mod_c0() {
                 self.read_ymm_reg(instr.src1())
             } else {
-                let seg = BxSegregs::from(instr.seg());
+                let seg = instr.segment_reg();
                 let eaddr = self.resolve_addr(instr);
                 self.v_read_ymmword(seg, eaddr)?
             };
@@ -382,7 +382,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             let src2 = if instr.mod_c0() {
                 self.read_xmm_reg(instr.src1())
             } else {
-                let seg = BxSegregs::from(instr.seg());
+                let seg = instr.segment_reg();
                 let eaddr = self.resolve_addr(instr);
                 self.v_read_xmmword(seg, eaddr)?
             };
@@ -405,7 +405,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             let src2 = if instr.mod_c0() {
                 self.read_ymm_reg(instr.src1())
             } else {
-                let seg = BxSegregs::from(instr.seg());
+                let seg = instr.segment_reg();
                 let eaddr = self.resolve_addr(instr);
                 self.v_read_ymmword(seg, eaddr)?
             };
@@ -419,7 +419,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             let src2 = if instr.mod_c0() {
                 self.read_xmm_reg(instr.src1())
             } else {
-                let seg = BxSegregs::from(instr.seg());
+                let seg = instr.segment_reg();
                 let eaddr = self.resolve_addr(instr);
                 self.v_read_xmmword(seg, eaddr)?
             };
@@ -441,7 +441,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             let src2 = if instr.mod_c0() {
                 self.read_ymm_reg(instr.src1())
             } else {
-                let seg = BxSegregs::from(instr.seg());
+                let seg = instr.segment_reg();
                 let eaddr = self.resolve_addr(instr);
                 self.v_read_ymmword(seg, eaddr)?
             };
@@ -455,7 +455,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             let src2 = if instr.mod_c0() {
                 self.read_xmm_reg(instr.src1())
             } else {
-                let seg = BxSegregs::from(instr.seg());
+                let seg = instr.segment_reg();
                 let eaddr = self.resolve_addr(instr);
                 self.v_read_xmmword(seg, eaddr)?
             };
@@ -478,7 +478,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             let src2 = if instr.mod_c0() {
                 self.read_ymm_reg(instr.src1())
             } else {
-                let seg = BxSegregs::from(instr.seg());
+                let seg = instr.segment_reg();
                 let eaddr = self.resolve_addr(instr);
                 self.v_read_ymmword(seg, eaddr)?
             };
@@ -499,7 +499,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             let src2 = if instr.mod_c0() {
                 self.read_xmm_reg(instr.src1())
             } else {
-                let seg = BxSegregs::from(instr.seg());
+                let seg = instr.segment_reg();
                 let eaddr = self.resolve_addr(instr);
                 self.v_read_xmmword(seg, eaddr)?
             };
@@ -529,7 +529,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             let src = if instr.mod_c0() {
                 self.read_ymm_reg(instr.src1())
             } else {
-                let seg = BxSegregs::from(instr.seg());
+                let seg = instr.segment_reg();
                 let eaddr = self.resolve_addr(instr);
                 self.v_read_ymmword(seg, eaddr)?
             };
@@ -549,7 +549,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             let src = if instr.mod_c0() {
                 self.read_xmm_reg(instr.src1())
             } else {
-                let seg = BxSegregs::from(instr.seg());
+                let seg = instr.segment_reg();
                 let eaddr = self.resolve_addr(instr);
                 self.v_read_xmmword(seg, eaddr)?
             };
@@ -589,7 +589,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             let src = self.read_xmm_reg(instr.src1());
             out[..bytes].copy_from_slice(&src.raw()[..bytes]);
         } else {
-            let seg = BxSegregs::from(instr.seg());
+            let seg = instr.segment_reg();
             let eaddr = self.resolve_addr(instr);
             match bytes {
                 2 => out[..2].copy_from_slice(&self.v_read_word(seg, eaddr)?.to_le_bytes()),
@@ -1105,7 +1105,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             self.read_xmm_reg(instr.src1())
                 .xmm32u(((control >> 6) & 3) as usize)
         } else {
-            let seg = BxSegregs::from(instr.seg());
+            let seg = instr.segment_reg();
             let eaddr = self.resolve_addr(instr);
             self.v_read_dword(seg, eaddr)?
         };
@@ -1125,7 +1125,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             // BX_READ_8BIT_REGL — always low byte, never AH/CH/DH/BH
             self.gen_reg[instr.src1() as usize].rl()
         } else {
-            let seg = BxSegregs::from(instr.seg());
+            let seg = instr.segment_reg();
             let eaddr = self.resolve_addr(instr);
             self.v_read_byte(seg, eaddr)?
         };
@@ -1141,7 +1141,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         let op2 = if instr.mod_c0() {
             self.get_gpr16(instr.src1().into())
         } else {
-            let seg = BxSegregs::from(instr.seg());
+            let seg = instr.segment_reg();
             let eaddr = self.resolve_addr(instr);
             self.v_read_word(seg, eaddr)?
         };
@@ -1157,7 +1157,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         let op2 = if instr.mod_c0() {
             self.get_gpr32(instr.src1().into())
         } else {
-            let seg = BxSegregs::from(instr.seg());
+            let seg = instr.segment_reg();
             let eaddr = self.resolve_addr(instr);
             self.v_read_dword(seg, eaddr)?
         };
@@ -1173,7 +1173,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         let op2 = if instr.mod_c0() {
             self.get_gpr64(instr.src1().into())
         } else {
-            let seg = BxSegregs::from(instr.seg());
+            let seg = instr.segment_reg();
             let eaddr = self.resolve_addr(instr);
             self.v_read_qword(seg, eaddr)?
         };
@@ -1222,7 +1222,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         let val = if instr.mod_c0() {
             self.xmm_lo_qword(instr.src1())
         } else {
-            let seg = BxSegregs::from(instr.seg());
+            let seg = instr.segment_reg();
             let eaddr = self.resolve_addr(instr);
             self.v_read_qword(seg, eaddr)?
         };
@@ -1241,7 +1241,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             op.set_xmm64u(0, self.xmm_lo_qword(instr.src1()));
             self.write_xmm_reg(instr.dst(), op);
         } else {
-            let seg = BxSegregs::from(instr.seg());
+            let seg = instr.segment_reg();
             let eaddr = self.resolve_addr(instr);
             let val = self.xmm_lo_qword(instr.src1());
             self.v_write_qword(seg, eaddr, val)?;
@@ -1283,7 +1283,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             let src2 = if instr.mod_c0() {
                 self.read_ymm_reg(instr.src1())
             } else {
-                let seg = BxSegregs::from(instr.seg());
+                let seg = instr.segment_reg();
                 let eaddr = self.resolve_addr(instr);
                 self.v_read_ymmword(seg, eaddr)?
             };
@@ -1304,7 +1304,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             let src2 = if instr.mod_c0() {
                 self.read_xmm_reg(instr.src1())
             } else {
-                let seg = BxSegregs::from(instr.seg());
+                let seg = instr.segment_reg();
                 let eaddr = self.resolve_addr(instr);
                 self.v_read_xmmword(seg, eaddr)?
             };
@@ -1327,7 +1327,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             let src2 = if instr.mod_c0() {
                 self.read_ymm_reg(instr.src1())
             } else {
-                let seg = BxSegregs::from(instr.seg());
+                let seg = instr.segment_reg();
                 let eaddr = self.resolve_addr(instr);
                 self.v_read_ymmword(seg, eaddr)?
             };
@@ -1348,7 +1348,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             let src2 = if instr.mod_c0() {
                 self.read_xmm_reg(instr.src1())
             } else {
-                let seg = BxSegregs::from(instr.seg());
+                let seg = instr.segment_reg();
                 let eaddr = self.resolve_addr(instr);
                 self.v_read_xmmword(seg, eaddr)?
             };
@@ -1371,7 +1371,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             let src2 = if instr.mod_c0() {
                 self.read_ymm_reg(instr.src1())
             } else {
-                let seg = BxSegregs::from(instr.seg());
+                let seg = instr.segment_reg();
                 let eaddr = self.resolve_addr(instr);
                 self.v_read_ymmword(seg, eaddr)?
             };
@@ -1385,7 +1385,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             let src2 = if instr.mod_c0() {
                 self.read_xmm_reg(instr.src1())
             } else {
-                let seg = BxSegregs::from(instr.seg());
+                let seg = instr.segment_reg();
                 let eaddr = self.resolve_addr(instr);
                 self.v_read_xmmword(seg, eaddr)?
             };
@@ -1412,7 +1412,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             let src = if instr.mod_c0() {
                 self.read_ymm_reg(instr.src1())
             } else {
-                let seg = BxSegregs::from(instr.seg());
+                let seg = instr.segment_reg();
                 let eaddr = self.resolve_addr(instr);
                 self.v_read_ymmword(seg, eaddr)?
             };
@@ -1427,7 +1427,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             let src = if instr.mod_c0() {
                 self.read_xmm_reg(instr.src1())
             } else {
-                let seg = BxSegregs::from(instr.seg());
+                let seg = instr.segment_reg();
                 let eaddr = self.resolve_addr(instr);
                 self.v_read_xmmword(seg, eaddr)?
             };
@@ -1455,7 +1455,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             let src = if instr.mod_c0() {
                 self.read_ymm_reg(instr.src1())
             } else {
-                let seg = BxSegregs::from(instr.seg());
+                let seg = instr.segment_reg();
                 let eaddr = self.resolve_addr(instr);
                 self.v_read_ymmword(seg, eaddr)?
             };
@@ -1470,7 +1470,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             let src = if instr.mod_c0() {
                 self.read_xmm_reg(instr.src1())
             } else {
-                let seg = BxSegregs::from(instr.seg());
+                let seg = instr.segment_reg();
                 let eaddr = self.resolve_addr(instr);
                 self.v_read_xmmword(seg, eaddr)?
             };
@@ -1493,7 +1493,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             let src2 = if instr.mod_c0() {
                 self.read_ymm_reg(instr.src1())
             } else {
-                let seg = BxSegregs::from(instr.seg());
+                let seg = instr.segment_reg();
                 let eaddr = self.resolve_addr(instr);
                 self.v_read_ymmword(seg, eaddr)?
             };
@@ -1507,7 +1507,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             let src2 = if instr.mod_c0() {
                 self.read_xmm_reg(instr.src1())
             } else {
-                let seg = BxSegregs::from(instr.seg());
+                let seg = instr.segment_reg();
                 let eaddr = self.resolve_addr(instr);
                 self.v_read_xmmword(seg, eaddr)?
             };
@@ -1537,7 +1537,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         let src2 = if instr.mod_c0() {
             self.read_xmm_reg(instr.src1())
         } else {
-            let seg = BxSegregs::from(instr.seg());
+            let seg = instr.segment_reg();
             let eaddr = self.resolve_addr(instr);
             self.v_read_xmmword(seg, eaddr)?
         };
@@ -1578,7 +1578,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         if instr.mod_c0() {
             self.write_xmm_reg(instr.src1(), result); // rm = destination
         } else {
-            let seg = BxSegregs::from(instr.seg());
+            let seg = instr.segment_reg();
             let eaddr = self.resolve_addr(instr);
             self.v_write_xmmword(seg, eaddr, &result)?;
         }
@@ -1599,7 +1599,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         let op2 = if instr.mod_c0() {
             self.read_ymm_reg(instr.src1()) // rm
         } else {
-            let seg = BxSegregs::from(instr.seg());
+            let seg = instr.segment_reg();
             let eaddr = self.resolve_addr(instr);
             self.v_read_ymmword(seg, eaddr)?
         };
@@ -1640,7 +1640,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             let mask = if instr.mod_c0() {
                 self.read_ymm_reg(instr.src1())
             } else {
-                let seg = BxSegregs::from(instr.seg());
+                let seg = instr.segment_reg();
                 let eaddr = self.resolve_addr(instr);
                 self.v_read_ymmword(seg, eaddr)?
             };
@@ -1670,7 +1670,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             let mask = if instr.mod_c0() {
                 self.read_xmm_reg(instr.src1())
             } else {
-                let seg = BxSegregs::from(instr.seg());
+                let seg = instr.segment_reg();
                 let eaddr = self.resolve_addr(instr);
                 self.v_read_xmmword(seg, eaddr)?
             };
@@ -1707,7 +1707,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             let op2 = if instr.mod_c0() {
                 self.read_ymm_reg(instr.src1())
             } else {
-                let seg = BxSegregs::from(instr.seg());
+                let seg = instr.segment_reg();
                 let eaddr = self.resolve_addr(instr);
                 self.v_read_ymmword(seg, eaddr)?
             };
@@ -1724,7 +1724,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             let op2 = if instr.mod_c0() {
                 self.read_xmm_reg(instr.src1())
             } else {
-                let seg = BxSegregs::from(instr.seg());
+                let seg = instr.segment_reg();
                 let eaddr = self.resolve_addr(instr);
                 self.v_read_xmmword(seg, eaddr)?
             };
@@ -1803,7 +1803,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             let src2 = if instr.mod_c0() {
                 self.read_ymm_reg(instr.src1())
             } else {
-                let seg = BxSegregs::from(instr.seg());
+                let seg = instr.segment_reg();
                 let eaddr = self.resolve_addr(instr);
                 self.v_read_ymmword(seg, eaddr)?
             };
@@ -1822,7 +1822,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             let src2 = if instr.mod_c0() {
                 self.read_xmm_reg(instr.src1())
             } else {
-                let seg = BxSegregs::from(instr.seg());
+                let seg = instr.segment_reg();
                 let eaddr = self.resolve_addr(instr);
                 self.v_read_xmmword(seg, eaddr)?
             };
@@ -1850,7 +1850,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             let src = self.read_xmm_reg(instr.src1());
             src.xmmubyte(0)
         } else {
-            let seg = BxSegregs::from(instr.seg());
+            let seg = instr.segment_reg();
             let eaddr = self.resolve_addr(instr);
             self.v_read_byte(seg, eaddr)?
         };
@@ -1876,7 +1876,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             let src = self.read_xmm_reg(instr.src1());
             src.xmm16u(0)
         } else {
-            let seg = BxSegregs::from(instr.seg());
+            let seg = instr.segment_reg();
             let eaddr = self.resolve_addr(instr);
             self.v_read_word(seg, eaddr)?
         };
@@ -1902,7 +1902,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             let src = self.read_xmm_reg(instr.src1());
             src.xmm32u(0)
         } else {
-            let seg = BxSegregs::from(instr.seg());
+            let seg = instr.segment_reg();
             let eaddr = self.resolve_addr(instr);
             self.v_read_dword(seg, eaddr)?
         };
@@ -1928,7 +1928,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             let src = self.read_xmm_reg(instr.src1());
             src.xmm64u(0)
         } else {
-            let seg = BxSegregs::from(instr.seg());
+            let seg = instr.segment_reg();
             let eaddr = self.resolve_addr(instr);
             self.v_read_qword(seg, eaddr)?
         };
@@ -1951,7 +1951,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     /// VBROADCASTF128 / VBROADCASTI128 — load 128-bit from memory, copy to both YMM lanes
     /// Bochs: avx.cc VBROADCASTF128_VdqMdq (shared handler for both F128 and I128)
     pub(super) fn vbroadcast_f128_i128(&mut self, instr: &Instruction) -> super::Result<()> {
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let eaddr = self.resolve_addr(instr);
         let src = self.v_read_xmmword(seg, eaddr)?;
 
@@ -1969,7 +1969,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         let src = if instr.mod_c0() {
             self.read_ymm_reg(instr.src1())
         } else {
-            let seg = BxSegregs::from(instr.seg());
+            let seg = instr.segment_reg();
             let eaddr = self.resolve_addr(instr);
             self.v_read_ymmword(seg, eaddr)?
         };
@@ -1989,7 +1989,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         let src = if instr.mod_c0() {
             self.read_ymm_reg(instr.src1())
         } else {
-            let seg = BxSegregs::from(instr.seg());
+            let seg = instr.segment_reg();
             let eaddr = self.resolve_addr(instr);
             self.v_read_ymmword(seg, eaddr)?
         };
@@ -2386,7 +2386,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             }
             self.write_xmm_reg(instr.src1(), out); // rm = destination
         } else {
-            let seg = BxSegregs::from(instr.seg());
+            let seg = instr.segment_reg();
             let eaddr = self.resolve_addr(instr);
             if instr.get_vl() >= 1 {
                 self.v_write_xmmword(seg, eaddr, &packed)?;
@@ -2501,7 +2501,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         let w = if instr.mod_c0() {
             self.read_xmm_reg(instr.src1()).xmm32u(0)
         } else {
-            let seg = BxSegregs::from(instr.seg());
+            let seg = instr.segment_reg();
             let eaddr = self.resolve_addr(instr);
             self.v_read_dword(seg, eaddr)?
         };
@@ -2528,7 +2528,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         let w = if instr.mod_c0() {
             self.read_xmm_reg(instr.src1()).xmm64u(0)
         } else {
-            let seg = BxSegregs::from(instr.seg());
+            let seg = instr.segment_reg();
             let eaddr = self.resolve_addr(instr);
             self.v_read_qword(seg, eaddr)?
         };
@@ -2565,7 +2565,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             let w = if instr.mod_c0() {
                 self.read_xmm_reg(instr.src1()).xmm32u(0)
             } else {
-                let seg = BxSegregs::from(instr.seg());
+                let seg = instr.segment_reg();
                 let eaddr = self.resolve_addr(instr);
                 self.v_read_dword(seg, eaddr)?
             };
@@ -2604,7 +2604,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             let w = if instr.mod_c0() {
                 self.read_xmm_reg(instr.src1()).xmm64u(0)
             } else {
-                let seg = BxSegregs::from(instr.seg());
+                let seg = instr.segment_reg();
                 let eaddr = self.resolve_addr(instr);
                 self.v_read_qword(seg, eaddr)?
             };
@@ -2644,7 +2644,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             let src2 = if instr.mod_c0() {
                 self.read_ymm_reg(instr.src1())
             } else {
-                let seg = BxSegregs::from(instr.seg());
+                let seg = instr.segment_reg();
                 let eaddr = self.resolve_addr(instr);
                 self.v_read_ymmword(seg, eaddr)?
             };
@@ -2665,7 +2665,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             let src2 = if instr.mod_c0() {
                 self.read_xmm_reg(instr.src1())
             } else {
-                let seg = BxSegregs::from(instr.seg());
+                let seg = instr.segment_reg();
                 let eaddr = self.resolve_addr(instr);
                 self.v_read_xmmword(seg, eaddr)?
             };
@@ -2689,7 +2689,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             let src2 = if instr.mod_c0() {
                 self.read_ymm_reg(instr.src1())
             } else {
-                let seg = BxSegregs::from(instr.seg());
+                let seg = instr.segment_reg();
                 let eaddr = self.resolve_addr(instr);
                 self.v_read_ymmword(seg, eaddr)?
             };
@@ -2710,7 +2710,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             let src2 = if instr.mod_c0() {
                 self.read_xmm_reg(instr.src1())
             } else {
-                let seg = BxSegregs::from(instr.seg());
+                let seg = instr.segment_reg();
                 let eaddr = self.resolve_addr(instr);
                 self.v_read_xmmword(seg, eaddr)?
             };
@@ -2734,7 +2734,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             let src2 = if instr.mod_c0() {
                 self.read_ymm_reg(instr.src1())
             } else {
-                let seg = BxSegregs::from(instr.seg());
+                let seg = instr.segment_reg();
                 let eaddr = self.resolve_addr(instr);
                 self.v_read_ymmword(seg, eaddr)?
             };
@@ -2755,7 +2755,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             let src2 = if instr.mod_c0() {
                 self.read_xmm_reg(instr.src1())
             } else {
-                let seg = BxSegregs::from(instr.seg());
+                let seg = instr.segment_reg();
                 let eaddr = self.resolve_addr(instr);
                 self.v_read_xmmword(seg, eaddr)?
             };
@@ -2779,7 +2779,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             let src2 = if instr.mod_c0() {
                 self.read_ymm_reg(instr.src1())
             } else {
-                let seg = BxSegregs::from(instr.seg());
+                let seg = instr.segment_reg();
                 let eaddr = self.resolve_addr(instr);
                 self.v_read_ymmword(seg, eaddr)?
             };
@@ -2800,7 +2800,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             let src2 = if instr.mod_c0() {
                 self.read_xmm_reg(instr.src1())
             } else {
-                let seg = BxSegregs::from(instr.seg());
+                let seg = instr.segment_reg();
                 let eaddr = self.resolve_addr(instr);
                 self.v_read_xmmword(seg, eaddr)?
             };
@@ -2824,7 +2824,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             let src2 = if instr.mod_c0() {
                 self.read_ymm_reg(instr.src1())
             } else {
-                let seg = BxSegregs::from(instr.seg());
+                let seg = instr.segment_reg();
                 let eaddr = self.resolve_addr(instr);
                 self.v_read_ymmword(seg, eaddr)?
             };
@@ -2841,7 +2841,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             let src2 = if instr.mod_c0() {
                 self.read_xmm_reg(instr.src1())
             } else {
-                let seg = BxSegregs::from(instr.seg());
+                let seg = instr.segment_reg();
                 let eaddr = self.resolve_addr(instr);
                 self.v_read_xmmword(seg, eaddr)?
             };
@@ -2863,7 +2863,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             let src2 = if instr.mod_c0() {
                 self.read_ymm_reg(instr.src1())
             } else {
-                let seg = BxSegregs::from(instr.seg());
+                let seg = instr.segment_reg();
                 let eaddr = self.resolve_addr(instr);
                 self.v_read_ymmword(seg, eaddr)?
             };
@@ -2880,7 +2880,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             let src2 = if instr.mod_c0() {
                 self.read_xmm_reg(instr.src1())
             } else {
-                let seg = BxSegregs::from(instr.seg());
+                let seg = instr.segment_reg();
                 let eaddr = self.resolve_addr(instr);
                 self.v_read_xmmword(seg, eaddr)?
             };
@@ -2906,7 +2906,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             let src2 = if instr.mod_c0() {
                 self.read_ymm_reg(instr.src1())
             } else {
-                let seg = BxSegregs::from(instr.seg());
+                let seg = instr.segment_reg();
                 let eaddr = self.resolve_addr(instr);
                 self.v_read_ymmword(seg, eaddr)?
             };
@@ -2920,7 +2920,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             let src2 = if instr.mod_c0() {
                 self.read_xmm_reg(instr.src1())
             } else {
-                let seg = BxSegregs::from(instr.seg());
+                let seg = instr.segment_reg();
                 let eaddr = self.resolve_addr(instr);
                 self.v_read_xmmword(seg, eaddr)?
             };
@@ -2943,7 +2943,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             let src2 = if instr.mod_c0() {
                 self.read_ymm_reg(instr.src1())
             } else {
-                let seg = BxSegregs::from(instr.seg());
+                let seg = instr.segment_reg();
                 let eaddr = self.resolve_addr(instr);
                 self.v_read_ymmword(seg, eaddr)?
             };
@@ -2957,7 +2957,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             let src2 = if instr.mod_c0() {
                 self.read_xmm_reg(instr.src1())
             } else {
-                let seg = BxSegregs::from(instr.seg());
+                let seg = instr.segment_reg();
                 let eaddr = self.resolve_addr(instr);
                 self.v_read_xmmword(seg, eaddr)?
             };
@@ -2980,7 +2980,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             let src2 = if instr.mod_c0() {
                 self.read_ymm_reg(instr.src1())
             } else {
-                let seg = BxSegregs::from(instr.seg());
+                let seg = instr.segment_reg();
                 let eaddr = self.resolve_addr(instr);
                 self.v_read_ymmword(seg, eaddr)?
             };
@@ -2994,7 +2994,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             let src2 = if instr.mod_c0() {
                 self.read_xmm_reg(instr.src1())
             } else {
-                let seg = BxSegregs::from(instr.seg());
+                let seg = instr.segment_reg();
                 let eaddr = self.resolve_addr(instr);
                 self.v_read_xmmword(seg, eaddr)?
             };
@@ -3017,7 +3017,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             let src2 = if instr.mod_c0() {
                 self.read_ymm_reg(instr.src1())
             } else {
-                let seg = BxSegregs::from(instr.seg());
+                let seg = instr.segment_reg();
                 let eaddr = self.resolve_addr(instr);
                 self.v_read_ymmword(seg, eaddr)?
             };
@@ -3031,7 +3031,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             let src2 = if instr.mod_c0() {
                 self.read_xmm_reg(instr.src1())
             } else {
-                let seg = BxSegregs::from(instr.seg());
+                let seg = instr.segment_reg();
                 let eaddr = self.resolve_addr(instr);
                 self.v_read_xmmword(seg, eaddr)?
             };
@@ -3054,7 +3054,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             let src2 = if instr.mod_c0() {
                 self.read_ymm_reg(instr.src1())
             } else {
-                let seg = BxSegregs::from(instr.seg());
+                let seg = instr.segment_reg();
                 let eaddr = self.resolve_addr(instr);
                 self.v_read_ymmword(seg, eaddr)?
             };
@@ -3068,7 +3068,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             let src2 = if instr.mod_c0() {
                 self.read_xmm_reg(instr.src1())
             } else {
-                let seg = BxSegregs::from(instr.seg());
+                let seg = instr.segment_reg();
                 let eaddr = self.resolve_addr(instr);
                 self.v_read_xmmword(seg, eaddr)?
             };
@@ -3091,7 +3091,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             let src2 = if instr.mod_c0() {
                 self.read_ymm_reg(instr.src1())
             } else {
-                let seg = BxSegregs::from(instr.seg());
+                let seg = instr.segment_reg();
                 let eaddr = self.resolve_addr(instr);
                 self.v_read_ymmword(seg, eaddr)?
             };
@@ -3105,7 +3105,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             let src2 = if instr.mod_c0() {
                 self.read_xmm_reg(instr.src1())
             } else {
-                let seg = BxSegregs::from(instr.seg());
+                let seg = instr.segment_reg();
                 let eaddr = self.resolve_addr(instr);
                 self.v_read_xmmword(seg, eaddr)?
             };
@@ -3132,7 +3132,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             let src2 = if instr.mod_c0() {
                 self.read_ymm_reg(instr.src1())
             } else {
-                let seg = BxSegregs::from(instr.seg());
+                let seg = instr.segment_reg();
                 let eaddr = self.resolve_addr(instr);
                 self.v_read_ymmword(seg, eaddr)?
             };
@@ -3146,7 +3146,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             let src2 = if instr.mod_c0() {
                 self.read_xmm_reg(instr.src1())
             } else {
-                let seg = BxSegregs::from(instr.seg());
+                let seg = instr.segment_reg();
                 let eaddr = self.resolve_addr(instr);
                 self.v_read_xmmword(seg, eaddr)?
             };
@@ -3174,7 +3174,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             let src2 = if instr.mod_c0() {
                 self.read_ymm_reg(instr.src1())
             } else {
-                let seg = BxSegregs::from(instr.seg());
+                let seg = instr.segment_reg();
                 let eaddr = self.resolve_addr(instr);
                 self.v_read_ymmword(seg, eaddr)?
             };
@@ -3188,7 +3188,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             let src2 = if instr.mod_c0() {
                 self.read_xmm_reg(instr.src1())
             } else {
-                let seg = BxSegregs::from(instr.seg());
+                let seg = instr.segment_reg();
                 let eaddr = self.resolve_addr(instr);
                 self.v_read_xmmword(seg, eaddr)?
             };
@@ -3212,7 +3212,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             let src2 = if instr.mod_c0() {
                 self.read_ymm_reg(instr.src1())
             } else {
-                let seg = BxSegregs::from(instr.seg());
+                let seg = instr.segment_reg();
                 let eaddr = self.resolve_addr(instr);
                 self.v_read_ymmword(seg, eaddr)?
             };
@@ -3228,7 +3228,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             let src2 = if instr.mod_c0() {
                 self.read_xmm_reg(instr.src1())
             } else {
-                let seg = BxSegregs::from(instr.seg());
+                let seg = instr.segment_reg();
                 let eaddr = self.resolve_addr(instr);
                 self.v_read_xmmword(seg, eaddr)?
             };
@@ -3253,7 +3253,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             let src2 = if instr.mod_c0() {
                 self.read_ymm_reg(instr.src1())
             } else {
-                let seg = BxSegregs::from(instr.seg());
+                let seg = instr.segment_reg();
                 let eaddr = self.resolve_addr(instr);
                 self.v_read_ymmword(seg, eaddr)?
             };
@@ -3267,7 +3267,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             let src2 = if instr.mod_c0() {
                 self.read_xmm_reg(instr.src1())
             } else {
-                let seg = BxSegregs::from(instr.seg());
+                let seg = instr.segment_reg();
                 let eaddr = self.resolve_addr(instr);
                 self.v_read_xmmword(seg, eaddr)?
             };
@@ -3290,7 +3290,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             let src2 = if instr.mod_c0() {
                 self.read_ymm_reg(instr.src1())
             } else {
-                let seg = BxSegregs::from(instr.seg());
+                let seg = instr.segment_reg();
                 let eaddr = self.resolve_addr(instr);
                 self.v_read_ymmword(seg, eaddr)?
             };
@@ -3305,7 +3305,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             let src2 = if instr.mod_c0() {
                 self.read_xmm_reg(instr.src1())
             } else {
-                let seg = BxSegregs::from(instr.seg());
+                let seg = instr.segment_reg();
                 let eaddr = self.resolve_addr(instr);
                 self.v_read_xmmword(seg, eaddr)?
             };
@@ -3329,7 +3329,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             let src2 = if instr.mod_c0() {
                 self.read_ymm_reg(instr.src1())
             } else {
-                let seg = BxSegregs::from(instr.seg());
+                let seg = instr.segment_reg();
                 let eaddr = self.resolve_addr(instr);
                 self.v_read_ymmword(seg, eaddr)?
             };
@@ -3344,7 +3344,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             let src2 = if instr.mod_c0() {
                 self.read_xmm_reg(instr.src1())
             } else {
-                let seg = BxSegregs::from(instr.seg());
+                let seg = instr.segment_reg();
                 let eaddr = self.resolve_addr(instr);
                 self.v_read_xmmword(seg, eaddr)?
             };
@@ -3368,7 +3368,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             let src2 = if instr.mod_c0() {
                 self.read_ymm_reg(instr.src1())
             } else {
-                let seg = BxSegregs::from(instr.seg());
+                let seg = instr.segment_reg();
                 let eaddr = self.resolve_addr(instr);
                 self.v_read_ymmword(seg, eaddr)?
             };
@@ -3383,7 +3383,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             let src2 = if instr.mod_c0() {
                 self.read_xmm_reg(instr.src1())
             } else {
-                let seg = BxSegregs::from(instr.seg());
+                let seg = instr.segment_reg();
                 let eaddr = self.resolve_addr(instr);
                 self.v_read_xmmword(seg, eaddr)?
             };
@@ -3407,7 +3407,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             let src2 = if instr.mod_c0() {
                 self.read_ymm_reg(instr.src1())
             } else {
-                let seg = BxSegregs::from(instr.seg());
+                let seg = instr.segment_reg();
                 let eaddr = self.resolve_addr(instr);
                 self.v_read_ymmword(seg, eaddr)?
             };
@@ -3422,7 +3422,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             let src2 = if instr.mod_c0() {
                 self.read_xmm_reg(instr.src1())
             } else {
-                let seg = BxSegregs::from(instr.seg());
+                let seg = instr.segment_reg();
                 let eaddr = self.resolve_addr(instr);
                 self.v_read_xmmword(seg, eaddr)?
             };
@@ -3445,7 +3445,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         if instr.mod_c0() {
             Ok(self.read_xmm_reg(instr.src1()))
         } else {
-            let seg = BxSegregs::from(instr.seg());
+            let seg = instr.segment_reg();
             let eaddr = self.resolve_addr(instr);
             self.v_read_xmmword(seg, eaddr)
         }
@@ -3459,7 +3459,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         if instr.mod_c0() {
             Ok(self.read_ymm_reg(instr.src1()))
         } else {
-            let seg = BxSegregs::from(instr.seg());
+            let seg = instr.segment_reg();
             let eaddr = self.resolve_addr(instr);
             self.v_read_ymmword(seg, eaddr)
         }
@@ -3764,7 +3764,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             let src = self.read_xmm_reg(instr.src1());
             src.xmm64u(0)
         } else {
-            let seg = BxSegregs::from(instr.seg());
+            let seg = instr.segment_reg();
             let eaddr = self.resolve_addr(instr);
             self.v_read_qword(seg, eaddr)?
         };
@@ -3801,7 +3801,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             let src = self.read_xmm_reg(instr.src1());
             src.xmm64u(0)
         } else {
-            let seg = BxSegregs::from(instr.seg());
+            let seg = instr.segment_reg();
             let eaddr = self.resolve_addr(instr);
             self.v_read_qword(seg, eaddr)?
         };
@@ -3838,7 +3838,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             let src = self.read_xmm_reg(instr.src1());
             src.xmm64u(0)
         } else {
-            let seg = BxSegregs::from(instr.seg());
+            let seg = instr.segment_reg();
             let eaddr = self.resolve_addr(instr);
             self.v_read_qword(seg, eaddr)?
         };
@@ -3875,7 +3875,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             let src = self.read_xmm_reg(instr.src1());
             src.xmm64u(0)
         } else {
-            let seg = BxSegregs::from(instr.seg());
+            let seg = instr.segment_reg();
             let eaddr = self.resolve_addr(instr);
             self.v_read_qword(seg, eaddr)?
         };
@@ -3912,7 +3912,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             let src = self.read_xmm_reg(instr.src1());
             src.xmm64u(0)
         } else {
-            let seg = BxSegregs::from(instr.seg());
+            let seg = instr.segment_reg();
             let eaddr = self.resolve_addr(instr);
             self.v_read_qword(seg, eaddr)?
         };
@@ -3949,7 +3949,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             let src = self.read_xmm_reg(instr.src1());
             src.xmm64u(0)
         } else {
-            let seg = BxSegregs::from(instr.seg());
+            let seg = instr.segment_reg();
             let eaddr = self.resolve_addr(instr);
             self.v_read_qword(seg, eaddr)?
         };
@@ -3985,7 +3985,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             let src = self.read_xmm_reg(instr.src1());
             src.xmm64u(0)
         } else {
-            let seg = BxSegregs::from(instr.seg());
+            let seg = instr.segment_reg();
             let eaddr = self.resolve_addr(instr);
             self.v_read_qword(seg, eaddr)?
         };
@@ -4021,7 +4021,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             let src = self.read_xmm_reg(instr.src1());
             src.xmm64u(0)
         } else {
-            let seg = BxSegregs::from(instr.seg());
+            let seg = instr.segment_reg();
             let eaddr = self.resolve_addr(instr);
             self.v_read_qword(seg, eaddr)?
         };
@@ -4062,7 +4062,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             let src = if instr.mod_c0() {
                 self.read_ymm_reg(instr.src1())
             } else {
-                let seg = BxSegregs::from(instr.seg());
+                let seg = instr.segment_reg();
                 let eaddr = self.resolve_addr(instr);
                 self.v_read_ymmword(seg, eaddr)?
             };
@@ -4077,7 +4077,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             let src = if instr.mod_c0() {
                 self.read_xmm_reg(instr.src1())
             } else {
-                let seg = BxSegregs::from(instr.seg());
+                let seg = instr.segment_reg();
                 let eaddr = self.resolve_addr(instr);
                 self.v_read_xmmword(seg, eaddr)?
             };
@@ -4101,7 +4101,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             let src = if instr.mod_c0() {
                 self.read_ymm_reg(instr.src1())
             } else {
-                let seg = BxSegregs::from(instr.seg());
+                let seg = instr.segment_reg();
                 let eaddr = self.resolve_addr(instr);
                 self.v_read_ymmword(seg, eaddr)?
             };
@@ -4116,7 +4116,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             let src = if instr.mod_c0() {
                 self.read_xmm_reg(instr.src1())
             } else {
-                let seg = BxSegregs::from(instr.seg());
+                let seg = instr.segment_reg();
                 let eaddr = self.resolve_addr(instr);
                 self.v_read_xmmword(seg, eaddr)?
             };
@@ -4140,7 +4140,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             let src = if instr.mod_c0() {
                 self.read_ymm_reg(instr.src1())
             } else {
-                let seg = BxSegregs::from(instr.seg());
+                let seg = instr.segment_reg();
                 let eaddr = self.resolve_addr(instr);
                 self.v_read_ymmword(seg, eaddr)?
             };
@@ -4155,7 +4155,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             let src = if instr.mod_c0() {
                 self.read_xmm_reg(instr.src1())
             } else {
-                let seg = BxSegregs::from(instr.seg());
+                let seg = instr.segment_reg();
                 let eaddr = self.resolve_addr(instr);
                 self.v_read_xmmword(seg, eaddr)?
             };
@@ -4179,7 +4179,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             let src = if instr.mod_c0() {
                 self.read_ymm_reg(instr.src1())
             } else {
-                let seg = BxSegregs::from(instr.seg());
+                let seg = instr.segment_reg();
                 let eaddr = self.resolve_addr(instr);
                 self.v_read_ymmword(seg, eaddr)?
             };
@@ -4194,7 +4194,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             let src = if instr.mod_c0() {
                 self.read_xmm_reg(instr.src1())
             } else {
-                let seg = BxSegregs::from(instr.seg());
+                let seg = instr.segment_reg();
                 let eaddr = self.resolve_addr(instr);
                 self.v_read_xmmword(seg, eaddr)?
             };
@@ -4220,7 +4220,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             let src = if instr.mod_c0() {
                 self.read_ymm_reg(instr.src1())
             } else {
-                let seg = BxSegregs::from(instr.seg());
+                let seg = instr.segment_reg();
                 let eaddr = self.resolve_addr(instr);
                 self.v_read_ymmword(seg, eaddr)?
             };
@@ -4233,7 +4233,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             let src = if instr.mod_c0() {
                 self.read_xmm_reg(instr.src1())
             } else {
-                let seg = BxSegregs::from(instr.seg());
+                let seg = instr.segment_reg();
                 let eaddr = self.resolve_addr(instr);
                 self.v_read_xmmword(seg, eaddr)?
             };
@@ -4257,7 +4257,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             let src = if instr.mod_c0() {
                 self.read_ymm_reg(instr.src1())
             } else {
-                let seg = BxSegregs::from(instr.seg());
+                let seg = instr.segment_reg();
                 let eaddr = self.resolve_addr(instr);
                 self.v_read_ymmword(seg, eaddr)?
             };
@@ -4270,7 +4270,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             let src = if instr.mod_c0() {
                 self.read_xmm_reg(instr.src1())
             } else {
-                let seg = BxSegregs::from(instr.seg());
+                let seg = instr.segment_reg();
                 let eaddr = self.resolve_addr(instr);
                 self.v_read_xmmword(seg, eaddr)?
             };
@@ -4294,7 +4294,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             let src = if instr.mod_c0() {
                 self.read_ymm_reg(instr.src1())
             } else {
-                let seg = BxSegregs::from(instr.seg());
+                let seg = instr.segment_reg();
                 let eaddr = self.resolve_addr(instr);
                 self.v_read_ymmword(seg, eaddr)?
             };
@@ -4317,7 +4317,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             let src = if instr.mod_c0() {
                 self.read_xmm_reg(instr.src1())
             } else {
-                let seg = BxSegregs::from(instr.seg());
+                let seg = instr.segment_reg();
                 let eaddr = self.resolve_addr(instr);
                 self.v_read_xmmword(seg, eaddr)?
             };
@@ -4343,7 +4343,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             let src = if instr.mod_c0() {
                 self.read_ymm_reg(instr.src1())
             } else {
-                let seg = BxSegregs::from(instr.seg());
+                let seg = instr.segment_reg();
                 let eaddr = self.resolve_addr(instr);
                 self.v_read_ymmword(seg, eaddr)?
             };
@@ -4366,7 +4366,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             let src = if instr.mod_c0() {
                 self.read_xmm_reg(instr.src1())
             } else {
-                let seg = BxSegregs::from(instr.seg());
+                let seg = instr.segment_reg();
                 let eaddr = self.resolve_addr(instr);
                 self.v_read_xmmword(seg, eaddr)?
             };
@@ -4394,7 +4394,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             let src2 = if instr.mod_c0() {
                 self.read_ymm_reg(instr.src1())
             } else {
-                let seg = BxSegregs::from(instr.seg());
+                let seg = instr.segment_reg();
                 let eaddr = self.resolve_addr(instr);
                 self.v_read_ymmword(seg, eaddr)?
             };
@@ -4415,7 +4415,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             let src2 = if instr.mod_c0() {
                 self.read_xmm_reg(instr.src1())
             } else {
-                let seg = BxSegregs::from(instr.seg());
+                let seg = instr.segment_reg();
                 let eaddr = self.resolve_addr(instr);
                 self.v_read_xmmword(seg, eaddr)?
             };
@@ -4445,7 +4445,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             let src2 = if instr.mod_c0() {
                 self.read_ymm_reg(instr.src1())
             } else {
-                let seg = BxSegregs::from(instr.seg());
+                let seg = instr.segment_reg();
                 let eaddr = self.resolve_addr(instr);
                 self.v_read_ymmword(seg, eaddr)?
             };
@@ -4466,7 +4466,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             let src2 = if instr.mod_c0() {
                 self.read_xmm_reg(instr.src1())
             } else {
-                let seg = BxSegregs::from(instr.seg());
+                let seg = instr.segment_reg();
                 let eaddr = self.resolve_addr(instr);
                 self.v_read_xmmword(seg, eaddr)?
             };
@@ -4496,7 +4496,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             let src2 = if instr.mod_c0() {
                 self.read_ymm_reg(instr.src1())
             } else {
-                let seg = BxSegregs::from(instr.seg());
+                let seg = instr.segment_reg();
                 let eaddr = self.resolve_addr(instr);
                 self.v_read_ymmword(seg, eaddr)?
             };
@@ -4517,7 +4517,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             let src2 = if instr.mod_c0() {
                 self.read_xmm_reg(instr.src1())
             } else {
-                let seg = BxSegregs::from(instr.seg());
+                let seg = instr.segment_reg();
                 let eaddr = self.resolve_addr(instr);
                 self.v_read_xmmword(seg, eaddr)?
             };
@@ -4547,7 +4547,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             let src2 = if instr.mod_c0() {
                 self.read_ymm_reg(instr.src1())
             } else {
-                let seg = BxSegregs::from(instr.seg());
+                let seg = instr.segment_reg();
                 let eaddr = self.resolve_addr(instr);
                 self.v_read_ymmword(seg, eaddr)?
             };
@@ -4568,7 +4568,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             let src2 = if instr.mod_c0() {
                 self.read_xmm_reg(instr.src1())
             } else {
-                let seg = BxSegregs::from(instr.seg());
+                let seg = instr.segment_reg();
                 let eaddr = self.resolve_addr(instr);
                 self.v_read_xmmword(seg, eaddr)?
             };
@@ -4598,7 +4598,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             let src2 = if instr.mod_c0() {
                 self.read_ymm_reg(instr.src1())
             } else {
-                let seg = BxSegregs::from(instr.seg());
+                let seg = instr.segment_reg();
                 let eaddr = self.resolve_addr(instr);
                 self.v_read_ymmword(seg, eaddr)?
             };
@@ -4619,7 +4619,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             let src2 = if instr.mod_c0() {
                 self.read_xmm_reg(instr.src1())
             } else {
-                let seg = BxSegregs::from(instr.seg());
+                let seg = instr.segment_reg();
                 let eaddr = self.resolve_addr(instr);
                 self.v_read_xmmword(seg, eaddr)?
             };
@@ -4649,7 +4649,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             let src2 = if instr.mod_c0() {
                 self.read_ymm_reg(instr.src1())
             } else {
-                let seg = BxSegregs::from(instr.seg());
+                let seg = instr.segment_reg();
                 let eaddr = self.resolve_addr(instr);
                 self.v_read_ymmword(seg, eaddr)?
             };
@@ -4670,7 +4670,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             let src2 = if instr.mod_c0() {
                 self.read_xmm_reg(instr.src1())
             } else {
-                let seg = BxSegregs::from(instr.seg());
+                let seg = instr.segment_reg();
                 let eaddr = self.resolve_addr(instr);
                 self.v_read_xmmword(seg, eaddr)?
             };
@@ -4700,7 +4700,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             let src2 = if instr.mod_c0() {
                 self.read_ymm_reg(instr.src1())
             } else {
-                let seg = BxSegregs::from(instr.seg());
+                let seg = instr.segment_reg();
                 let eaddr = self.resolve_addr(instr);
                 self.v_read_ymmword(seg, eaddr)?
             };
@@ -4721,7 +4721,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             let src2 = if instr.mod_c0() {
                 self.read_xmm_reg(instr.src1())
             } else {
-                let seg = BxSegregs::from(instr.seg());
+                let seg = instr.segment_reg();
                 let eaddr = self.resolve_addr(instr);
                 self.v_read_xmmword(seg, eaddr)?
             };
@@ -4788,7 +4788,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             let src = if instr.mod_c0() {
                 self.read_ymm_reg(instr.src1())
             } else {
-                let seg = BxSegregs::from(instr.seg());
+                let seg = instr.segment_reg();
                 let eaddr = self.resolve_addr(instr);
                 self.v_read_ymmword(seg, eaddr)?
             };
@@ -4818,7 +4818,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             let src = if instr.mod_c0() {
                 self.read_xmm_reg(instr.src1())
             } else {
-                let seg = BxSegregs::from(instr.seg());
+                let seg = instr.segment_reg();
                 let eaddr = self.resolve_addr(instr);
                 self.v_read_xmmword(seg, eaddr)?
             };
@@ -4847,7 +4847,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             let src = if instr.mod_c0() {
                 self.read_ymm_reg(instr.src1())
             } else {
-                let seg = BxSegregs::from(instr.seg());
+                let seg = instr.segment_reg();
                 let eaddr = self.resolve_addr(instr);
                 self.v_read_ymmword(seg, eaddr)?
             };
@@ -4877,7 +4877,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             let src = if instr.mod_c0() {
                 self.read_xmm_reg(instr.src1())
             } else {
-                let seg = BxSegregs::from(instr.seg());
+                let seg = instr.segment_reg();
                 let eaddr = self.resolve_addr(instr);
                 self.v_read_xmmword(seg, eaddr)?
             };
@@ -4908,7 +4908,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             let src2 = if instr.mod_c0() {
                 self.read_ymm_reg(instr.src1())
             } else {
-                let seg = BxSegregs::from(instr.seg());
+                let seg = instr.segment_reg();
                 let eaddr = self.resolve_addr(instr);
                 self.v_read_ymmword(seg, eaddr)?
             };
@@ -4922,7 +4922,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             let src2 = if instr.mod_c0() {
                 self.read_xmm_reg(instr.src1())
             } else {
-                let seg = BxSegregs::from(instr.seg());
+                let seg = instr.segment_reg();
                 let eaddr = self.resolve_addr(instr);
                 self.v_read_xmmword(seg, eaddr)?
             };
@@ -4944,7 +4944,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             let src2 = if instr.mod_c0() {
                 self.read_ymm_reg(instr.src1())
             } else {
-                let seg = BxSegregs::from(instr.seg());
+                let seg = instr.segment_reg();
                 let eaddr = self.resolve_addr(instr);
                 self.v_read_ymmword(seg, eaddr)?
             };
@@ -4958,7 +4958,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             let src2 = if instr.mod_c0() {
                 self.read_xmm_reg(instr.src1())
             } else {
-                let seg = BxSegregs::from(instr.seg());
+                let seg = instr.segment_reg();
                 let eaddr = self.resolve_addr(instr);
                 self.v_read_xmmword(seg, eaddr)?
             };
@@ -4980,7 +4980,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             let src2 = if instr.mod_c0() {
                 self.read_ymm_reg(instr.src1())
             } else {
-                let seg = BxSegregs::from(instr.seg());
+                let seg = instr.segment_reg();
                 let eaddr = self.resolve_addr(instr);
                 self.v_read_ymmword(seg, eaddr)?
             };
@@ -4994,7 +4994,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             let src2 = if instr.mod_c0() {
                 self.read_xmm_reg(instr.src1())
             } else {
-                let seg = BxSegregs::from(instr.seg());
+                let seg = instr.segment_reg();
                 let eaddr = self.resolve_addr(instr);
                 self.v_read_xmmword(seg, eaddr)?
             };
@@ -5016,7 +5016,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             let src2 = if instr.mod_c0() {
                 self.read_ymm_reg(instr.src1())
             } else {
-                let seg = BxSegregs::from(instr.seg());
+                let seg = instr.segment_reg();
                 let eaddr = self.resolve_addr(instr);
                 self.v_read_ymmword(seg, eaddr)?
             };
@@ -5030,7 +5030,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             let src2 = if instr.mod_c0() {
                 self.read_xmm_reg(instr.src1())
             } else {
-                let seg = BxSegregs::from(instr.seg());
+                let seg = instr.segment_reg();
                 let eaddr = self.resolve_addr(instr);
                 self.v_read_xmmword(seg, eaddr)?
             };
@@ -5052,7 +5052,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             let src2 = if instr.mod_c0() {
                 self.read_ymm_reg(instr.src1())
             } else {
-                let seg = BxSegregs::from(instr.seg());
+                let seg = instr.segment_reg();
                 let eaddr = self.resolve_addr(instr);
                 self.v_read_ymmword(seg, eaddr)?
             };
@@ -5066,7 +5066,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             let src2 = if instr.mod_c0() {
                 self.read_xmm_reg(instr.src1())
             } else {
-                let seg = BxSegregs::from(instr.seg());
+                let seg = instr.segment_reg();
                 let eaddr = self.resolve_addr(instr);
                 self.v_read_xmmword(seg, eaddr)?
             };
@@ -5088,7 +5088,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             let src2 = if instr.mod_c0() {
                 self.read_ymm_reg(instr.src1())
             } else {
-                let seg = BxSegregs::from(instr.seg());
+                let seg = instr.segment_reg();
                 let eaddr = self.resolve_addr(instr);
                 self.v_read_ymmword(seg, eaddr)?
             };
@@ -5102,7 +5102,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             let src2 = if instr.mod_c0() {
                 self.read_xmm_reg(instr.src1())
             } else {
-                let seg = BxSegregs::from(instr.seg());
+                let seg = instr.segment_reg();
                 let eaddr = self.resolve_addr(instr);
                 self.v_read_xmmword(seg, eaddr)?
             };
@@ -5124,7 +5124,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             let src2 = if instr.mod_c0() {
                 self.read_ymm_reg(instr.src1())
             } else {
-                let seg = BxSegregs::from(instr.seg());
+                let seg = instr.segment_reg();
                 let eaddr = self.resolve_addr(instr);
                 self.v_read_ymmword(seg, eaddr)?
             };
@@ -5138,7 +5138,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             let src2 = if instr.mod_c0() {
                 self.read_xmm_reg(instr.src1())
             } else {
-                let seg = BxSegregs::from(instr.seg());
+                let seg = instr.segment_reg();
                 let eaddr = self.resolve_addr(instr);
                 self.v_read_xmmword(seg, eaddr)?
             };
@@ -5160,7 +5160,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             let src2 = if instr.mod_c0() {
                 self.read_ymm_reg(instr.src1())
             } else {
-                let seg = BxSegregs::from(instr.seg());
+                let seg = instr.segment_reg();
                 let eaddr = self.resolve_addr(instr);
                 self.v_read_ymmword(seg, eaddr)?
             };
@@ -5174,7 +5174,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             let src2 = if instr.mod_c0() {
                 self.read_xmm_reg(instr.src1())
             } else {
-                let seg = BxSegregs::from(instr.seg());
+                let seg = instr.segment_reg();
                 let eaddr = self.resolve_addr(instr);
                 self.v_read_xmmword(seg, eaddr)?
             };

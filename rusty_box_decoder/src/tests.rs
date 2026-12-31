@@ -461,7 +461,7 @@ fn test_segment_prefix_before_rex() {
     // REX.W should set Os64
     assert_ne!(i.os64_l(), 0, "Os64 should be set with REX.W");
     // GS segment override should be recorded
-    assert_eq!(i.seg(), 5, "Segment should be GS (5)");
+    assert_eq!(i.segment_reg(), crate::BxSegregs::Gs);
 }
 
 // =============================================================================
@@ -3557,7 +3557,7 @@ fn tilemov_trm_wdq_reads_its_vector_from_rm() {
             src1: 5,
             src2: 3,
             src3: 0,
-            segment: 0,
+            segment: crate::BxSegregs::Es,
             base: 0,
             index: 0,
             scale: 0,
@@ -3661,7 +3661,7 @@ fn evex_instruction(opcode: Opcode, form: ModrmForm) -> Instruction {
             src1: fields.src1,
             src2: TYPED_VVVV,
             src3: 0,
-            segment: crate::BxSegregs::Ds as u8,
+            segment: crate::BxSegregs::Ds,
             base: TYPED_RM,
             index: 4,
             scale: 0,
@@ -4377,4 +4377,60 @@ fn evex_typed_view_reads_each_operand_from_its_field() {
         }
         other => panic!("TILEMOVROW Vdq, Trm, Bd typed as {other:?}"),
     }
+}
+
+#[test]
+fn segment_index_decoding_distinguishes_reserved_and_null_encodings() {
+    use crate::{BxSegregs, EncodedSegment, SegmentDecodeFault};
+    assert_eq!(
+        BxSegregs::try_from(EncodedSegment::new(4)),
+        Ok(BxSegregs::Fs),
+    );
+    assert_eq!(
+        BxSegregs::try_from(EncodedSegment::new(7)),
+        Ok(BxSegregs::Null),
+    );
+    assert!(matches!(
+        BxSegregs::try_from(EncodedSegment::new(6)),
+        Err(SegmentDecodeFault::ReservedEncoding { found }) if found.bits() == 6
+    ));
+}
+
+#[test]
+fn segment_moves_can_read_cs_but_cannot_write_it() {
+    use crate::error::DecodeError;
+    use crate::{BxSegregs, SegmentDecodeFault};
+
+    let read = crate::fetch_decode32(&[0x8C, 0xC8], true).unwrap();
+    assert_eq!(read.source_segment(), Ok(BxSegregs::Cs));
+
+    assert!(matches!(
+        crate::fetch_decode32(&[0x8E, 0xC8], true),
+        Err(DecodeError::InvalidSegmentRegister {
+            fault: SegmentDecodeFault::CodeRegisterDestination,
+            ..
+        })
+    ));
+    assert!(matches!(
+        crate::fetch_decode64(&[0x8E, 0xC8]),
+        Err(DecodeError::InvalidSegmentRegister {
+            fault: SegmentDecodeFault::CodeRegisterDestination,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn typed_view_refuses_invalid_segment_operands_in_modified_instructions() {
+    use crate::typed::TypedInstruction;
+
+    let mut read = crate::fetch_decode32(&[0x8C, 0xC8], true).unwrap();
+    for invalid in [6, 7] {
+        read.set_src_reg(1, invalid);
+        assert!(matches!(read.typed(), TypedInstruction::IaError));
+    }
+
+    let mut write = crate::fetch_decode32(&[0x8E, 0xD8], true).unwrap();
+    write.set_src_reg(0, crate::BxSegregs::Cs.encoded());
+    assert!(matches!(write.typed(), TypedInstruction::IaError));
 }

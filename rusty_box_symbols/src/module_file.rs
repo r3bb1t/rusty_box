@@ -8,7 +8,7 @@
 use crate::identity::PeImageId;
 use crate::pe::{DataDirectory, FileImage, HeaderError, ImageRead, PeHeaders, SectionHeader};
 use crate::read::Bytes;
-use crate::units::Rva;
+use crate::units::{Rva, VirtualAddress};
 
 /// `IMAGE_SCN_MEM_WRITE`.
 const SECTION_WRITABLE: u32 = 0x8000_0000;
@@ -40,7 +40,7 @@ enum FixupKind {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Fixup {
-    rva: u64,
+    rva: Rva,
     kind: FixupKind,
 }
 
@@ -102,7 +102,14 @@ impl ModuleFile {
     /// `buf.len()` bytes at `rva` of the image loaded at `base`, when every
     /// one of them is a byte the loader maps unchanged from the file (base
     /// relocations aside).
-    pub fn read_loaded(&self, base: u64, rva: Rva, buf: &mut [u8]) -> ImageRead {
+    ///
+    /// ```compile_fail
+    /// use rusty_box_symbols::{module_file::ModuleFile, units::{FileOffset, Rva}};
+    /// fn wrong_base(file: &ModuleFile, at: FileOffset, buf: &mut [u8]) {
+    ///     file.read_loaded(at, Rva::from_bytes(0), buf);
+    /// }
+    /// ```
+    pub fn read_loaded(&self, base: VirtualAddress, rva: Rva, buf: &mut [u8]) -> ImageRead {
         let Some(end) = u64::try_from(buf.len())
             .ok()
             .and_then(|len| rva.0.checked_add(len))
@@ -122,7 +129,7 @@ impl ModuleFile {
         let mut cursor = rva.0;
         let mut filled = 0usize;
         while cursor < end {
-            let Some(region) = self.region_of(cursor) else {
+            let Some(region) = self.region_of(Rva::from_bytes(cursor)) else {
                 return ImageRead::Unreadable;
             };
             // `region_of` gives a region ending past `cursor`.
@@ -153,12 +160,12 @@ impl ModuleFile {
             filled = filled.saturating_add(take_len);
             cursor = cursor.saturating_add(take);
         }
-        let delta = base.wrapping_sub(headers.image_base);
+        let delta = base.relocation_delta_from(headers.image_base);
         if delta == 0 {
             return ImageRead::Read;
         }
         match &self.relocations {
-            Relocations::Fixups(fixups) => self.relocate(fixups, delta, rva.0, buf),
+            Relocations::Fixups(fixups) => self.relocate(fixups, delta, rva, buf),
             Relocations::Absent | Relocations::Unreadable => ImageRead::Unreadable,
         }
     }
@@ -171,7 +178,8 @@ impl ModuleFile {
     /// file's, so a region ends where its bytes do. No region reaches past
     /// the next one's start. `None` for a writable section's bytes and for
     /// bytes no region holds.
-    fn region_of(&self, rva: u64) -> Option<Region> {
+    fn region_of(&self, rva: Rva) -> Option<Region> {
+        let rva = rva.bytes();
         let headers = self.headers();
         let paged = u64::from(headers.section_alignment) >= PAGE_BYTES;
         let rounded = |end: u64| if paged { page_end(end) } else { end };
@@ -214,21 +222,23 @@ impl ModuleFile {
 
     /// Applies, to `buf` read at `start`, every fixup whose bytes it covers,
     /// for the image moved by `delta`.
-    fn relocate(&self, fixups: &[Fixup], delta: u64, start: u64, buf: &mut [u8]) -> ImageRead {
+    fn relocate(&self, fixups: &[Fixup], delta: u64, start: Rva, buf: &mut [u8]) -> ImageRead {
+        let start = start.bytes();
         let Some(end) = u64::try_from(buf.len())
             .ok()
             .and_then(|len| start.checked_add(len))
         else {
             return ImageRead::Unreadable;
         };
-        let first = fixups.partition_point(|fixup| fixup.rva.saturating_add(WIDEST_FIXUP) <= start);
+        let first =
+            fixups.partition_point(|fixup| fixup.rva.bytes().saturating_add(WIDEST_FIXUP) <= start);
         for fixup in fixups
             .iter()
             .skip(first)
-            .take_while(|fixup| fixup.rva < end)
+            .take_while(|fixup| fixup.rva.bytes() < end)
         {
             let width = fixup.kind.width();
-            if fixup.rva.saturating_add(width) <= start {
+            if fixup.rva.bytes().saturating_add(width) <= start {
                 continue;
             }
             let mut moved = [0u8; 8];
@@ -238,7 +248,7 @@ impl ModuleFile {
             else {
                 return ImageRead::Unreadable;
             };
-            match self.file.read_into(Rva(fixup.rva), raw) {
+            match self.file.read_into(fixup.rva, raw) {
                 ImageRead::Read => {}
                 ImageRead::Unreadable => return ImageRead::Unreadable,
             }
@@ -262,7 +272,7 @@ impl ModuleFile {
                 FixupKind::Other => return ImageRead::Unreadable,
             }
             for (offset, byte) in (0u64..).zip(raw.iter()) {
-                let at = fixup.rva.saturating_add(offset);
+                let at = fixup.rva.bytes().saturating_add(offset);
                 let slot = at
                     .checked_sub(start)
                     .filter(|_| at < end)
@@ -349,7 +359,10 @@ fn read_relocations(file: &FileImage<Vec<u8>>, directory: DataDirectory) -> Relo
                 }
                 _ => FixupKind::Other,
             };
-            fixups.push(Fixup { rva, kind });
+            fixups.push(Fixup {
+                rva: Rva::from_bytes(rva),
+                kind,
+            });
         }
         at = block_end;
     }
@@ -360,9 +373,9 @@ fn read_relocations(file: &FileImage<Vec<u8>>, directory: DataDirectory) -> Relo
 #[cfg(test)]
 mod tests {
     use rusty_box_symbols_fixtures::pe::{
-        Directory, PAGE_ALIGNED, PE64_HEADERS, Pe64Spec, REL_BASED_DIR64, REL_BASED_HIGHLOW,
-        SECTION_CODE, SECTION_READ_ONLY, SECTION_WRITABLE, SpecSection, pe64_file,
-        relocation_block,
+        Directory, FixtureRva, FixtureVa, PAGE_ALIGNED, PE64_HEADERS, Pe64Spec, REL_BASED_DIR64,
+        REL_BASED_HIGHLOW, SECTION_CODE, SECTION_READ_ONLY, SECTION_WRITABLE, SpecSection,
+        pe64_file, relocation_block,
     };
 
     use super::*;
@@ -383,44 +396,48 @@ mod tests {
         text[0x10..0x14].copy_from_slice(&0x4000_3020u32.to_le_bytes());
         let mut text_entries = vec![REL_BASED_HIGHLOW << 12 | 0x10];
         text_entries.extend_from_slice(extra);
-        let mut relocations = relocation_block(0x2000, &[REL_BASED_DIR64 << 12 | 0x40]);
-        relocations.extend(relocation_block(0x1000, &text_entries));
+        let mut relocations =
+            relocation_block(FixtureRva::new(0x2000), &[REL_BASED_DIR64 << 12 | 0x40]);
+        relocations.extend(relocation_block(FixtureRva::new(0x1000), &text_entries));
         let size = relocations.len() as u32;
         Pe64Spec {
             time_date_stamp: 0x5E1F_0001,
             size_of_image: 0x5000,
-            image_base: LINKED,
+            image_base: FixtureVa::new(LINKED),
             section_alignment: PAGE_ALIGNED,
             sections: vec![
                 SpecSection {
                     name: b".text",
-                    rva: 0x1000,
+                    rva: FixtureRva::new(0x1000),
                     bytes: text,
                     characteristics: SECTION_CODE,
                 },
                 SpecSection {
                     name: b".rdata",
-                    rva: 0x2000,
+                    rva: FixtureRva::new(0x2000),
                     bytes: rdata,
                     characteristics: SECTION_READ_ONLY,
                 },
                 SpecSection {
                     name: b".data",
-                    rva: 0x3000,
+                    rva: FixtureRva::new(0x3000),
                     bytes: vec![0x22; 0x40],
                     characteristics: SECTION_WRITABLE,
                 },
                 SpecSection {
                     name: b".reloc",
-                    rva: 0x4000,
+                    rva: FixtureRva::new(0x4000),
                     bytes: relocations,
                     characteristics: SECTION_READ_ONLY,
                 },
             ],
             exception: None,
-            base_relocations: Some(Directory { rva: 0x4000, size }),
+            base_relocations: Some(Directory {
+                rva: FixtureRva::new(0x4000),
+                size,
+            }),
             import_address_table: Some(Directory {
-                rva: 0x2020,
+                rva: FixtureRva::new(0x2020),
                 size: 0x10,
             }),
         }
@@ -432,7 +449,7 @@ mod tests {
 
     fn read(file: &ModuleFile, base: u64, rva: u64, len: usize) -> Option<Vec<u8>> {
         let mut buf = vec![0u8; len];
-        match file.read_loaded(base, Rva(rva), &mut buf) {
+        match file.read_loaded(VirtualAddress::from_bytes(base), Rva(rva), &mut buf) {
             ImageRead::Read => Some(buf),
             ImageRead::Unreadable => None,
         }
@@ -485,24 +502,24 @@ mod tests {
         let file = ModuleFile::parse(pe64_file(&Pe64Spec {
             time_date_stamp: 0x5E1F_0003,
             size_of_image: 0xA00,
-            image_base: LINKED,
+            image_base: FixtureVa::new(LINKED),
             section_alignment: 0x200,
             sections: vec![
                 SpecSection {
                     name: b".text",
-                    rva: 0x400,
+                    rva: FixtureRva::new(0x400),
                     bytes: vec![0xC3; 0x80],
                     characteristics: SECTION_CODE,
                 },
                 SpecSection {
                     name: b".rdata",
-                    rva: 0x600,
+                    rva: FixtureRva::new(0x600),
                     bytes: vec![0x11; 0x40],
                     characteristics: SECTION_READ_ONLY,
                 },
                 SpecSection {
                     name: b".data",
-                    rva: 0x800,
+                    rva: FixtureRva::new(0x800),
                     bytes: vec![0x22; 0x40],
                     characteristics: SECTION_WRITABLE,
                 },

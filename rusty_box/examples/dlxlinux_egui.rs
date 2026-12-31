@@ -185,7 +185,12 @@ fn run_emulator(
         .disk_file(
             AtaSlot::PRIMARY_MASTER,
             disk_path,
-            DiskGeometry::new(DLX_CYLINDERS.into(), DLX_HEADS, DLX_SPT),
+            DiskGeometry::decode(rusty_box::emulator::EncodedChs {
+                cylinders: DLX_CYLINDERS.into(),
+                heads: DLX_HEADS,
+                sectors_per_track: DLX_SPT,
+            })
+            .unwrap(),
         );
     if let Some(vga_data) = vga_bios {
         builder = builder.vga_bios(vga_data);

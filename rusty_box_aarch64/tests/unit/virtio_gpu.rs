@@ -18,6 +18,7 @@ use crate::bus::AccessWidth;
 use crate::devices::virtio::test_driver::*;
 use crate::devices::virtio::{Device, edid};
 use crate::identity::{BoardIdentity, DisplayIdentity};
+use crate::snapshot::{ArmSnapshotFault, GpuSnapshotFault};
 
 /// The display a board with the default identity plugs in, for a guest with
 /// the test driver's RAM.
@@ -1104,7 +1105,7 @@ fn saved_resources(count: u32, resources: &[(u32, u32)]) -> Vec<u8> {
 
 /// What restoring `saved` onto a fresh device says, which reads it to its
 /// end or refuses it.
-fn restore_error(saved: &[u8]) -> Option<rusty_box_core::snap::SnapError> {
+fn restore_error(saved: &[u8]) -> Option<rusty_box_core::snap::SnapError<ArmSnapshotFault>> {
     let mut r: &[u8] = saved;
     display(Resolution::new(1, 1)).restore(&mut r).err()
 }
@@ -1116,42 +1117,50 @@ fn restore_error(saved: &[u8]) -> Option<rusty_box_core::snap::SnapError> {
 fn a_snapshot_past_the_budget_is_refused() {
     use rusty_box_core::snap::SnapError;
     let most = (RAM_SIZE / 4) as u32;
-    assert_eq!(
-        restore_error(&saved_resources(most, &[])),
-        Some(SnapError::Truncated),
+    assert!(
+        matches!(
+            restore_error(&saved_resources(most, &[])),
+            Some(SnapError::Stream(
+                rusty_box_core::snap::StreamError::Truncated { .. }
+            ))
+        ),
         "as many resources as the budget holds"
     );
     for count in [most + 1, u32::MAX] {
         assert_eq!(
             restore_error(&saved_resources(count, &[])),
-            Some(SnapError::Invalid(
-                "virtio-gpu resources past what the budget holds"
-            ))
+            Some(SnapError::Rejected(ArmSnapshotFault::Gpu(
+                GpuSnapshotFault::VirtioGpuResourcesPastWhatBudgetHolds
+            )))
         );
     }
     let room = ((RAM_SIZE - 4) / 16) as u32;
     let mut short = saved_resources(1, &[(1, 0)]);
     let at = short.len() - 4;
     short[at..].copy_from_slice(&room.to_le_bytes());
-    assert_eq!(
-        restore_error(&short),
-        Some(SnapError::Truncated),
+    assert!(
+        matches!(
+            restore_error(&short),
+            Some(SnapError::Stream(
+                rusty_box_core::snap::StreamError::Truncated { .. }
+            ))
+        ),
         "as many entries as the budget has left room for"
     );
     for entries in [room + 1, u32::MAX] {
         short[at..].copy_from_slice(&entries.to_le_bytes());
         assert_eq!(
             restore_error(&short),
-            Some(SnapError::Invalid(
-                "virtio-gpu backing list past what the budget has left"
-            ))
+            Some(SnapError::Rejected(ArmSnapshotFault::Gpu(
+                GpuSnapshotFault::VirtioGpuBackingListPastWhatBudgetLeft
+            )))
         );
     }
     assert_eq!(
         restore_error(&saved_resources(2, &[(7, 1), (7, 1)])),
-        Some(SnapError::Invalid(
-            "virtio-gpu resource the device could not have made"
-        ))
+        Some(SnapError::Rejected(ArmSnapshotFault::Gpu(
+            GpuSnapshotFault::VirtioGpuResourceDeviceCouldNotHaveMade
+        )))
     );
 }
 

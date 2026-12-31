@@ -33,7 +33,7 @@ use crate::debugger::{
     serve::{MachineAfter, Next, StepUnderWay},
     stepping::{StepKind, StepRequest, StepUnit},
 };
-use crate::error::RunError;
+use crate::error::{MediaKind, RunError};
 use crate::runner::{Console, RunSummary, read_required_file};
 
 /// The machine a run here builds, with the exception levels `L` names: every
@@ -124,7 +124,7 @@ impl VariableStore {
         match path {
             Some(path) => Ok(Some(Self {
                 path: path.to_path_buf(),
-                image: read_required_file("UEFI variable store", path)?,
+                image: read_required_file(MediaKind::Variables, path)?,
             })),
             None => Ok(None),
         }
@@ -136,7 +136,7 @@ impl BootFiles {
         let boot = match &config.boot {
             ArmBoot::Unset => return Err(RunError::MissingVirtBoot),
             ArmBoot::Firmware { code, vars } => BootImage::Firmware {
-                code: read_required_file("firmware", code)?,
+                code: read_required_file(MediaKind::Firmware, code)?,
                 vars: VariableStore::read(vars.as_deref())?,
             },
             ArmBoot::BuiltinFirmware { vars } => BootImage::Firmware {
@@ -149,15 +149,15 @@ impl BootFiles {
                 command_line,
                 device_tree,
             } => BootImage::Linux {
-                kernel: read_required_file("kernel", kernel)?,
+                kernel: read_required_file(MediaKind::Kernel, kernel)?,
                 kernel_path: kernel.clone(),
                 initrd: match initrd {
-                    Some(path) => Some(read_required_file("initrd", path)?),
+                    Some(path) => Some(read_required_file(MediaKind::Initrd, path)?),
                     None => None,
                 },
                 command_line: command_line.clone(),
                 device_tree: match device_tree {
-                    Some(path) => Some(read_required_file("device tree", path)?),
+                    Some(path) => Some(read_required_file(MediaKind::DeviceTree, path)?),
                     None => None,
                 },
             },
@@ -283,16 +283,31 @@ fn boot<'i, L: Levels>(
 /// write it (`readonly=on`), for reading alone, so a file the host lets this
 /// process only read can still be one.
 fn open_disk(disk: &VirtDisk) -> Result<Disk, RunError> {
-    let opened = std::fs::OpenOptions::new()
-        .read(true)
-        .write(!disk.access.is_read_only())
-        .open(&disk.path)
-        .and_then(Disk::file)
-        .map_err(|source| RunError::MediaAttach {
-            kind: "disk",
+    use rusty_box_bximage::disk::DiskAccess as ImageAccess;
+    use rusty_box_bximage::files::{self, FileImage};
+    let image_error = |source| RunError::DiskImage {
+        path: disk.path.clone(),
+        source,
+    };
+    if let Some(snapshot) = &disk.source.snapshot {
+        let key = snapshot.key().map_err(RunError::SnapshotSelector)?;
+        let image = files::open_snapshot(&disk.path, key).map_err(image_error)?;
+        return Ok(Disk::from_attachment(image));
+    }
+    let access = match disk.access {
+        DiskAccess::ReadWrite => ImageAccess::ReadWrite,
+        DiskAccess::ReadOnly => ImageAccess::ReadOnly,
+    };
+    let opened =
+        files::open_as(&disk.path, access, disk.source.selection()).map_err(image_error)?;
+    let opened = match opened {
+        FileImage::Raw(file) => Disk::file(file).map_err(|source| RunError::MediaAttach {
+            kind: MediaKind::Disk,
             path: disk.path.clone(),
             source,
-        })?;
+        })?,
+        FileImage::Qcow2(disk) => Disk::from_attachment(disk),
+    };
     Ok(match disk.access {
         DiskAccess::ReadWrite => opened,
         DiskAccess::ReadOnly => opened.read_only(),
@@ -305,6 +320,12 @@ fn report_disk_error<L: Levels>(machine: &mut Virt<L>, config: &ArmVirtConfig) {
     let (Some(disk), Some(named)) = (machine.disk_mut(), &config.disk) else {
         return;
     };
+    if let Some(error) = disk.take_image_error() {
+        tracing::warn!(
+            "the guest was told of an image error on its disk {}: {error}",
+            named.path.display()
+        );
+    }
     if let Some(error) = disk.take_io_error() {
         tracing::warn!(
             "the guest was told of an I/O error on its disk {}: {error}",
@@ -465,7 +486,9 @@ fn drive_on_console<L: Levels>(
     let slice = slice_ticks(config.ips, SLICE);
     let mut pacer = Pacer::new(machine, config.ips);
     loop {
-        let outcome = machine.step(RunBudget::Ticks(slice));
+        let outcome = machine.step(RunBudget::Ticks(rusty_box_aarch64::VmDuration::from_ticks(
+            slice,
+        )));
         report_disk_error(machine, config);
         let output = take_serial_output(machine);
         if !output.is_empty() {
@@ -785,7 +808,9 @@ fn drive_in_shell<L: Levels>(
                 },
             }
         }
-        let outcome = machine.step(RunBudget::Ticks(slice));
+        let outcome = machine.step(RunBudget::Ticks(rusty_box_aarch64::VmDuration::from_ticks(
+            slice,
+        )));
         report_disk_error(machine, config);
         window.pump_input(machine);
         window.present(machine, Presenting::WhenDue);
@@ -840,7 +865,9 @@ fn perform<L: Levels>(
                     unit: StepUnit::Instruction,
                     cpu: _,
                 } => {
-                    let outcome = machine.step(RunBudget::Instructions(1));
+                    let outcome = machine.step(RunBudget::Instructions(
+                        rusty_box_aarch64::InstructionCount::new(1),
+                    ));
                     window.present(machine, Presenting::Now);
                     Ok(match settle(outcome)? {
                         Settled::RunOn => MachineAfter::Live,
@@ -1226,7 +1253,9 @@ mod tests {
             .mem_write(at, &MRS_X1_CURRENTEL.to_le_bytes())
             .expect("in RAM");
         machine.reg_write(rusty_box_aarch64::Reg::Pc, at);
-        let stepped = machine.step(RunBudget::Instructions(1));
+        let stepped = machine.step(RunBudget::Instructions(
+            rusty_box_aarch64::InstructionCount::new(1),
+        ));
         assert_eq!(stepped.stop, StopReason::BudgetExhausted);
         machine.reg_read(rusty_box_aarch64::Reg::X1)
     }
@@ -1354,7 +1383,9 @@ mod tests {
     #[test]
     fn only_a_switched_off_board_ends_a_run_and_a_stop_nobody_asked_for_is_refused() {
         let outcome = |stop| BatchOutcome {
-            progress: rusty_box_aarch64::Progress::Instructions(0),
+            progress: rusty_box_aarch64::Progress::Instructions(
+                rusty_box_aarch64::InstructionCount::new(0),
+            ),
             stop,
         };
         for stop in [StopReason::BudgetExhausted, StopReason::Halted] {
@@ -1449,7 +1480,9 @@ mod tests {
             machine.reg_write(rusty_box_aarch64::Reg::Pc, at);
             machine.reg_write(rusty_box_aarch64::Reg::X0, ARCH_FEATURES);
             machine.reg_write(rusty_box_aarch64::Reg::X1, ARCH_WORKAROUND_1);
-            let stepped = machine.step(rusty_box_aarch64::RunBudget::Instructions(1));
+            let stepped = machine.step(rusty_box_aarch64::RunBudget::Instructions(
+                rusty_box_aarch64::InstructionCount::new(1),
+            ));
             assert_eq!(
                 stepped.stop,
                 rusty_box_aarch64::StopReason::BudgetExhausted,
@@ -1503,7 +1536,9 @@ mod tests {
             rusty_box_aarch64::Reg::X1,
             rusty_box_aarch64::board::GIC_DIST_BASE + 4,
         );
-        let stepped = machine.step(rusty_box_aarch64::RunBudget::Instructions(1));
+        let stepped = machine.step(rusty_box_aarch64::RunBudget::Instructions(
+            rusty_box_aarch64::InstructionCount::new(1),
+        ));
         assert_eq!(stepped.stop, rusty_box_aarch64::StopReason::BudgetExhausted);
         assert_eq!(
             machine.reg_read(rusty_box_aarch64::Reg::X0) & 0x1F,
@@ -1515,7 +1550,9 @@ mod tests {
             rusty_box_aarch64::Reg::X1,
             rusty_box_aarch64::board::GIC_V2M_BASE + 8,
         );
-        let stepped = machine.step(rusty_box_aarch64::RunBudget::Instructions(1));
+        let stepped = machine.step(rusty_box_aarch64::RunBudget::Instructions(
+            rusty_box_aarch64::InstructionCount::new(1),
+        ));
         assert_eq!(stepped.stop, rusty_box_aarch64::StopReason::BudgetExhausted);
         assert_eq!(
             machine.reg_read(rusty_box_aarch64::Reg::X0),
@@ -1544,7 +1581,9 @@ mod tests {
                     rusty_box_aarch64::Reg::X1,
                     layout.windows().virtio.transport(slot).base.get() + 8,
                 );
-                let stepped = machine.step(rusty_box_aarch64::RunBudget::Instructions(1));
+                let stepped = machine.step(rusty_box_aarch64::RunBudget::Instructions(
+                    rusty_box_aarch64::InstructionCount::new(1),
+                ));
                 assert_eq!(stepped.stop, rusty_box_aarch64::StopReason::BudgetExhausted);
                 machine.reg_read(rusty_box_aarch64::Reg::X0)
             };
@@ -1560,6 +1599,7 @@ mod tests {
                     layout,
                     interrupts: rusty_box_aarch64::InterruptMap::own(layout),
                     disk: Some(VirtDisk {
+                        source: crate::config::DiskSource::default(),
                         path: image.0.clone(),
                         access: DiskAccess::ReadWrite,
                     }),
@@ -1594,6 +1634,7 @@ mod tests {
         ] {
             let config = ArmVirtConfig {
                 disk: Some(VirtDisk {
+                    source: crate::config::DiskSource::default(),
                     path: image.0.clone(),
                     access,
                 }),
@@ -1621,6 +1662,7 @@ mod tests {
         std::fs::set_permissions(&image.0, readable).expect("make the image read-only");
         let config = ArmVirtConfig {
             disk: Some(VirtDisk {
+                source: crate::config::DiskSource::default(),
                 path: image.0.clone(),
                 access: DiskAccess::ReadOnly,
             }),
@@ -1646,6 +1688,7 @@ mod tests {
         ));
         let config = ArmVirtConfig {
             disk: Some(VirtDisk {
+                source: crate::config::DiskSource::default(),
                 path: missing.clone(),
                 access: DiskAccess::ReadOnly,
             }),
@@ -1653,10 +1696,9 @@ mod tests {
         };
 
         match run_on_console(config, Console::Headless) {
-            Err(RunError::MediaAttach {
-                kind: "disk",
+            Err(RunError::DiskImage {
                 path,
-                source,
+                source: rusty_box_bximage::files::FileImageError::Open { source },
             }) => {
                 assert_eq!((path, source.kind()), (missing, io::ErrorKind::NotFound));
             }
@@ -1782,6 +1824,7 @@ mod tests {
                 keyboard: true,
                 tablet: true,
                 disk: Some(VirtDisk {
+                    source: crate::config::DiskSource::default(),
                     path: image.0.clone(),
                     access: DiskAccess::ReadWrite,
                 }),
@@ -1884,7 +1927,9 @@ mod tests {
         window.stale_ticks = 1;
         window.pump_input(&mut machine);
         assert_eq!(window.keys.len(), 400, "no guest time passed");
-        let _ = machine.step(RunBudget::Instructions(1));
+        let _ = machine.step(RunBudget::Instructions(
+            rusty_box_aarch64::InstructionCount::new(1),
+        ));
         window.pump_input(&mut machine);
         assert!(window.keys.is_empty(), "stale input is dropped");
     }

@@ -67,7 +67,10 @@ fn emu_start_runs_to_until_or_for_count_instructions() {
 
     let out = m.emu_start(RAM_BASE, Some(RAM_BASE + 8), None);
     assert_eq!(out.stop, StopReason::ExitReached);
-    assert_eq!(out.progress, Progress::Instructions(2));
+    assert_eq!(
+        out.progress,
+        Progress::Instructions(rusty_box_core::InstructionCount::new(2))
+    );
     assert_eq!(m.reg_read(Reg::X0), 43);
     assert_eq!(
         m.reg_read(Reg::Pc),
@@ -84,16 +87,23 @@ fn emu_start_runs_to_until_or_for_count_instructions() {
     // does not outlive its call.
     m.set_exits(&[RAM_BASE + 4]).expect("one exit");
     m.reg_write(Reg::Pc, RAM_BASE);
-    let out = m.step(RunBudget::Instructions(100));
+    let out = m.step(RunBudget::Instructions(
+        rusty_box_core::InstructionCount::new(100),
+    ));
     assert_eq!(
         (out.stop, m.reg_read(Reg::Pc)),
         (StopReason::ExitReached, RAM_BASE + 4)
     );
     assert!(out.is_terminal());
     m.set_exits(&[]).expect("no exits");
-    let out = m.step(RunBudget::Instructions(100));
+    let out = m.step(RunBudget::Instructions(
+        rusty_box_core::InstructionCount::new(100),
+    ));
     assert_eq!(out.stop, StopReason::BudgetExhausted);
-    assert_eq!(out.progress, Progress::Instructions(100));
+    assert_eq!(
+        out.progress,
+        Progress::Instructions(rusty_box_core::InstructionCount::new(100))
+    );
     assert_eq!(m.set_exits(&[0; 17]).err().map(|e| e.requested), Some(17));
 }
 
@@ -281,14 +291,18 @@ fn a_guest_receives_nothing_until_it_switches_the_receiver_on() {
     assert_eq!(m.serial(0).expect("UART0").send(b"ok"), 2);
     assert_eq!(m.serial(0).expect("UART0").input_room(), capacity - 2);
     m.reg_write(Reg::Pc, RAM_BASE + ECHO_POLL);
-    let out = m.step(RunBudget::Instructions(200));
+    let out = m.step(RunBudget::Instructions(
+        rusty_box_core::InstructionCount::new(200),
+    ));
     assert_eq!(out.stop, StopReason::BudgetExhausted);
     let mut got = [0u8; 2];
     m.mem_read(buffer, &mut got).expect("RAM");
     assert_eq!(got, [0, 0], "the polling loop saw RXFE throughout");
     // Switched on, the receiver takes them.
     m.reg_write(Reg::Pc, RAM_BASE);
-    let out = m.step(RunBudget::Instructions(200));
+    let out = m.step(RunBudget::Instructions(
+        rusty_box_core::InstructionCount::new(200),
+    ));
     assert_eq!(out.stop, StopReason::BudgetExhausted);
     m.mem_read(buffer, &mut got).expect("RAM");
     assert_eq!(&got, b"ok");
@@ -321,9 +335,11 @@ fn replay_preserves_uart_order_and_partial_acceptance_at_real_boundaries() {
         .unwrap(),
         Action::Text("B").record(&mut first).unwrap(),
         Action::Tap(Key::C).record(&mut first).unwrap(),
-        Action::Step(RunBudget::Instructions(500))
-            .record(&mut first)
-            .unwrap(),
+        Action::Step(RunBudget::Instructions(
+            rusty_box_core::InstructionCount::new(500),
+        ))
+        .record(&mut first)
+        .unwrap(),
         Action::Serial {
             port: 0,
             bytes: &filler,
@@ -388,7 +404,9 @@ fn the_terminal_keyboard_types_what_an_xterm_sends() {
             ch: '\u{20AC}'
         }
     );
-    let out = m.step(RunBudget::Instructions(500));
+    let out = m.step(RunBudget::Instructions(
+        rusty_box_core::InstructionCount::new(500),
+    ));
     assert_eq!(out.stop, StopReason::BudgetExhausted);
     let expected = b"Hi!\r\x1b[A\x03\x1bOP";
     let mut got = [0u8; 12];
@@ -407,10 +425,12 @@ fn the_terminal_keyboard_types_what_an_xterm_sends() {
         if m.serial(0).expect("UART0").input_room() == 2 {
             break;
         }
-        let out = m.step(RunBudget::Instructions(1));
+        let out = m.step(RunBudget::Instructions(
+            rusty_box_core::InstructionCount::new(1),
+        ));
         assert_eq!(
             out.progress,
-            Progress::Instructions(1),
+            Progress::Instructions(rusty_box_core::InstructionCount::new(1)),
             "the echo loop keeps running"
         );
     }
@@ -436,9 +456,14 @@ fn echo_through_any_machine<M: Machine>(machine: &mut M, text: &str) -> Result<u
         }
     );
     let sent = machine.serial(0).map_or(0, |mut port| port.send(b"!"));
-    let outcome = machine.step(RunBudget::Instructions(1000))?;
+    let outcome = machine.step(RunBudget::Instructions(
+        rusty_box_core::InstructionCount::new(1000),
+    ))?;
     assert!(!outcome.is_terminal());
-    assert_eq!(outcome.progress(), Progress::Instructions(1000));
+    assert_eq!(
+        outcome.progress(),
+        Progress::Instructions(rusty_box_core::InstructionCount::new(1000))
+    );
     Ok(sent)
 }
 
@@ -533,17 +558,29 @@ fn a_raised_stop_flag_ends_every_run_until_lowered() {
     load(&mut m, RAM_BASE, &[SPIN]);
     m.set_stop_flag(&STOP);
     STOP.store(true, Ordering::Relaxed);
-    let out = m.step(RunBudget::Instructions(1000));
+    let out = m.step(RunBudget::Instructions(
+        rusty_box_core::InstructionCount::new(1000),
+    ));
     assert_eq!(
         (out.stop, out.progress),
-        (StopReason::StopRequested, Progress::Instructions(0))
+        (
+            StopReason::StopRequested,
+            Progress::Instructions(rusty_box_core::InstructionCount::new(0))
+        )
     );
     assert!(out.is_terminal());
-    assert_eq!(m.step(RunBudget::Ticks(10)).stop, StopReason::StopRequested);
+    assert_eq!(
+        m.step(RunBudget::Ticks(rusty_box_core::VmDuration::from_ticks(10)))
+            .stop,
+        StopReason::StopRequested
+    );
     STOP.store(false, Ordering::Relaxed);
     assert_eq!(
-        m.step(RunBudget::Instructions(1000)).progress,
-        Progress::Instructions(1000)
+        m.step(RunBudget::Instructions(
+            rusty_box_core::InstructionCount::new(1000)
+        ))
+        .progress,
+        Progress::Instructions(rusty_box_core::InstructionCount::new(1000))
     );
 }
 
@@ -560,14 +597,22 @@ fn psci_power_off_sticks_until_the_host_resets() {
     let reset_x0 = m.reg_read(Reg::X0);
     m.reg_write(Reg::X0, PSCI_SYSTEM_OFF);
     assert_eq!(
-        m.step(RunBudget::Instructions(10)).stop,
+        m.step(RunBudget::Instructions(
+            rusty_box_core::InstructionCount::new(10)
+        ))
+        .stop,
         StopReason::PoweredOff
     );
     assert_eq!(m.power().state(), PowerState::PoweredOff);
-    let again = m.step(RunBudget::Instructions(10));
+    let again = m.step(RunBudget::Instructions(
+        rusty_box_core::InstructionCount::new(10),
+    ));
     assert_eq!(
         (again.stop, again.progress),
-        (StopReason::PoweredOff, Progress::Instructions(0))
+        (
+            StopReason::PoweredOff,
+            Progress::Instructions(rusty_box_core::InstructionCount::new(0))
+        )
     );
     let ticks = m.ticks();
     m.power().reset();
@@ -609,7 +654,9 @@ fn a_reset_request_is_the_hosts_when_asked() {
         .expect("builds");
     load(&mut m, RAM_BASE, &HVC);
     m.reg_write(Reg::X0, PSCI_SYSTEM_RESET);
-    let out = m.step(RunBudget::Instructions(10));
+    let out = m.step(RunBudget::Instructions(
+        rusty_box_core::InstructionCount::new(10),
+    ));
     assert_eq!(out.stop, StopReason::ResetRequested);
     assert!(out.is_terminal());
 }
@@ -661,7 +708,10 @@ fn the_power_button_holds_its_gpio_line_for_100_ms() {
             "{layout}: the button's line alone is high while held"
         );
         assert_eq!(
-            m.step(RunBudget::Ticks(hold)).stop,
+            m.step(RunBudget::Ticks(rusty_box_core::VmDuration::from_ticks(
+                hold
+            )))
+            .stop,
             StopReason::BudgetExhausted
         );
         let read = m.emu_start(RAM_BASE, Some(RAM_BASE + 4), None);
@@ -818,7 +868,10 @@ fn a_snapshot_of_an_earlier_version_is_refused_and_changes_nothing() {
     let version = u32::from_le_bytes(image[8..12].try_into().expect("four bytes"));
     image[8..12].copy_from_slice(&(version - 1).to_le_bytes());
     assert_eq!(
-        m.step(RunBudget::Instructions(2)).stop,
+        m.step(RunBudget::Instructions(
+            rusty_box_core::InstructionCount::new(2)
+        ))
+        .stop,
         StopReason::BudgetExhausted
     );
     let before = (m.cpu_snapshot(), m.ram().to_vec());
@@ -846,15 +899,25 @@ fn a_halted_machine_lets_a_tick_budget_pass() {
     let mut ram = vec![0u8; RAM_LEN];
     let mut m = bare(&mut ram, rusty_box_aarch64::NoInstrumentation);
     load(&mut m, RAM_BASE, &WFI);
-    let out = m.step(RunBudget::Ticks(5000));
+    let out = m.step(RunBudget::Ticks(rusty_box_core::VmDuration::from_ticks(
+        5000,
+    )));
     assert_eq!(out.stop, StopReason::Halted);
-    assert_eq!(out.progress, Progress::Instructions(1));
+    assert_eq!(
+        out.progress,
+        Progress::Instructions(rusty_box_core::InstructionCount::new(1))
+    );
     assert_eq!(m.ticks(), 5000, "time passed while it waited");
     assert!(!out.is_terminal());
-    let out = m.step(RunBudget::Instructions(5));
+    let out = m.step(RunBudget::Instructions(
+        rusty_box_core::InstructionCount::new(5),
+    ));
     assert_eq!(
         (out.stop, out.progress),
-        (StopReason::Halted, Progress::Instructions(0))
+        (
+            StopReason::Halted,
+            Progress::Instructions(rusty_box_core::InstructionCount::new(0))
+        )
     );
     assert_eq!(
         m.ticks(),
@@ -904,9 +967,14 @@ fn every_slicing_of_a_run_ends_in_the_same_state() {
         }
         let mut done = 0;
         while done < TOTAL {
-            let out = m.step(RunBudget::Instructions(slice.min(TOTAL - done)));
+            let out = m.step(RunBudget::Instructions(
+                rusty_box_core::InstructionCount::new(slice.min(TOTAL - done)),
+            ));
             assert_eq!(out.stop, StopReason::BudgetExhausted);
-            done += out.progress.instructions().unwrap_or(0);
+            done += out
+                .progress
+                .instructions()
+                .map_or(0, rusty_box_core::InstructionCount::get);
         }
         assert_eq!(m.instructions(), TOTAL);
         registers_and_ram(&m)
@@ -978,7 +1046,9 @@ fn an_interrupt_a_store_raises_is_taken_before_the_next_instruction() {
         m.mem_write(RAM_BASE + offset, &word.to_le_bytes())
             .expect("code is in RAM");
     }
-    let out = m.step(RunBudget::Instructions(100));
+    let out = m.step(RunBudget::Instructions(
+        rusty_box_core::InstructionCount::new(100),
+    ));
     assert_eq!(out.stop, StopReason::BudgetExhausted);
     assert_eq!(
         m.reg_read(Reg::X22),
@@ -1012,7 +1082,7 @@ fn an_exit_inside_straight_line_code_stops_right_before_it() {
         );
         assert_eq!(
             out.progress,
-            Progress::Instructions(at),
+            Progress::Instructions(rusty_box_core::InstructionCount::new(at)),
             "exit at instruction {at}"
         );
         assert_eq!(
@@ -1025,7 +1095,10 @@ fn an_exit_inside_straight_line_code_stops_right_before_it() {
     let out = m.emu_start(RAM_BASE, Some(RAM_BASE + 2), Some(25));
     assert_eq!(
         (out.stop, out.progress),
-        (StopReason::BudgetExhausted, Progress::Instructions(25))
+        (
+            StopReason::BudgetExhausted,
+            Progress::Instructions(rusty_box_core::InstructionCount::new(25))
+        )
     );
 }
 
@@ -1044,26 +1117,34 @@ fn the_event_stream_ends_a_wfe() {
     let mut m = bare(&mut ram, rusty_box_aarch64::NoInstrumentation);
     load(&mut m, RAM_BASE, &STREAM_WFE);
     m.reg_write(Reg::X0, (1 << 2) | (8 << 4));
-    let out = m.step(RunBudget::Ticks(2));
+    let out = m.step(RunBudget::Ticks(rusty_box_core::VmDuration::from_ticks(2)));
     assert_eq!(
         (out.stop, out.progress),
-        (StopReason::BudgetExhausted, Progress::Instructions(2))
+        (
+            StopReason::BudgetExhausted,
+            Progress::Instructions(rusty_box_core::InstructionCount::new(2))
+        )
     );
     assert_eq!(
         m.ticks_to_next_timer_deadline(),
         Some(13 - 2),
         "the stream's event at tick 13"
     );
-    let out = m.step(RunBudget::Ticks(10));
+    let out = m.step(RunBudget::Ticks(rusty_box_core::VmDuration::from_ticks(10)));
     assert_eq!(
         (out.stop, out.progress),
-        (StopReason::BudgetExhausted, Progress::Instructions(0)),
+        (
+            StopReason::BudgetExhausted,
+            Progress::Instructions(rusty_box_core::InstructionCount::new(0))
+        ),
         "still waiting"
     );
-    let out = m.step(RunBudget::Ticks(1 + 100));
+    let out = m.step(RunBudget::Ticks(rusty_box_core::VmDuration::from_ticks(
+        1 + 100,
+    )));
     assert_eq!(
         out.progress,
-        Progress::Instructions(100),
+        Progress::Instructions(rusty_box_core::InstructionCount::new(100)),
         "woken at tick 13, it spins"
     );
 
@@ -1071,10 +1152,15 @@ fn the_event_stream_ends_a_wfe() {
     let mut m = bare(&mut ram, rusty_box_aarch64::NoInstrumentation);
     load(&mut m, RAM_BASE, &STREAM_WFE);
     m.reg_write(Reg::X0, 0);
-    let out = m.step(RunBudget::Ticks(5000));
+    let out = m.step(RunBudget::Ticks(rusty_box_core::VmDuration::from_ticks(
+        5000,
+    )));
     assert_eq!(
         (out.stop, out.progress),
-        (StopReason::Halted, Progress::Instructions(2))
+        (
+            StopReason::Halted,
+            Progress::Instructions(rusty_box_core::InstructionCount::new(2))
+        )
     );
 }
 
@@ -1168,8 +1254,13 @@ fn a_directly_booted_kernel_is_entered_as_the_boot_protocol_asks() {
     // afresh and enters it as before.
     m.mem_write(entry, &[0; 4]).expect("RAM");
     m.mem_write(tree_at, &[0; 16]).expect("RAM");
-    let ran = m.step(RunBudget::Instructions(3));
-    assert_eq!(ran.progress, Progress::Instructions(3));
+    let ran = m.step(RunBudget::Instructions(
+        rusty_box_core::InstructionCount::new(3),
+    ));
+    assert_eq!(
+        ran.progress,
+        Progress::Instructions(rusty_box_core::InstructionCount::new(3))
+    );
     m.reg_write(Reg::X4, 0x1234);
     m.power().reset();
     m.mem_read(entry, &mut first).expect("RAM");
@@ -1233,7 +1324,10 @@ fn a_bare_guest_transmits_nothing_until_it_enables_the_uart() {
     let mut m = bare(&mut ram, rusty_box_aarch64::NoInstrumentation);
     load(&mut m, RAM_BASE, &PROBE);
     assert_eq!(
-        m.step(RunBudget::Instructions(4)).stop,
+        m.step(RunBudget::Instructions(
+            rusty_box_core::InstructionCount::new(4)
+        ))
+        .stop,
         StopReason::BudgetExhausted
     );
     let output = |m: &mut VirtMachine<LentStorage<'_>, NoEl2>| {
@@ -1246,7 +1340,10 @@ fn a_bare_guest_transmits_nothing_until_it_enables_the_uart() {
     // RXFE, TXFF and BUSY: the holding register (FEN is clear) is full.
     assert_eq!(m.reg_read(Reg::X6), 0x10 | 0x20 | 0x08);
     assert_eq!(
-        m.step(RunBudget::Instructions(4)).stop,
+        m.step(RunBudget::Instructions(
+            rusty_box_core::InstructionCount::new(4)
+        ))
+        .stop,
         StopReason::BudgetExhausted
     );
     assert_eq!(output(&mut m), b"K", "enabling the UART sent it");
@@ -1297,7 +1394,10 @@ fn a_directly_booted_kernel_finds_the_console_set_up() {
         })
         .expect("builds");
     assert_eq!(
-        m.step(RunBudget::Instructions(10)).stop,
+        m.step(RunBudget::Instructions(
+            rusty_box_core::InstructionCount::new(10)
+        ))
+        .stop,
         StopReason::BudgetExhausted
     );
     let regs = [Reg::X1, Reg::X2, Reg::X3, Reg::X4].map(|r| m.reg_read(r));
@@ -1326,7 +1426,10 @@ fn a_directly_booted_kernel_finds_the_console_set_up() {
     // A reset sets it up again.
     m.power().reset();
     assert_eq!(
-        m.step(RunBudget::Instructions(10)).stop,
+        m.step(RunBudget::Instructions(
+            rusty_box_core::InstructionCount::new(10)
+        ))
+        .stop,
         StopReason::BudgetExhausted
     );
     assert_eq!(
@@ -1378,18 +1481,29 @@ fn the_receive_timeout_comes_32_bit_periods_after_the_last_character() {
         load(&mut m, RAM_BASE, &PROBE);
         m.set_exits(&[DONE]).expect("one exit");
         assert_eq!(
-            m.step(RunBudget::Instructions(100)).stop,
+            m.step(RunBudget::Instructions(
+                rusty_box_core::InstructionCount::new(100)
+            ))
+            .stop,
             StopReason::BudgetExhausted
         );
         assert_eq!(m.serial(0).expect("UART0").send(b"a"), 1);
         let arrived = m.ticks();
         assert_eq!(
-            m.step(RunBudget::Ticks(13_000)).stop,
+            m.step(RunBudget::Ticks(rusty_box_core::VmDuration::from_ticks(
+                13_000
+            )))
+            .stop,
             StopReason::BudgetExhausted,
             "not yet"
         );
         loop {
-            match m.step(RunBudget::Ticks(slice)).stop {
+            match m
+                .step(RunBudget::Ticks(rusty_box_core::VmDuration::from_ticks(
+                    slice,
+                )))
+                .stop
+            {
                 StopReason::ExitReached => break,
                 StopReason::BudgetExhausted => {
                     assert!(m.ticks() - arrived < 20_000, "the timeout never came")
@@ -1449,20 +1563,31 @@ fn the_receive_timeout_counts_from_the_write_that_sets_rtim() {
         let mut m = bare(&mut ram, rusty_box_aarch64::NoInstrumentation);
         load(&mut m, RAM_BASE, &PROBE);
         assert_eq!(
-            m.step(RunBudget::Instructions(100)).stop,
+            m.step(RunBudget::Instructions(
+                rusty_box_core::InstructionCount::new(100)
+            ))
+            .stop,
             StopReason::BudgetExhausted
         );
         assert_eq!(m.serial(0).expect("UART0").send(b"a"), 1);
         m.set_exits(&[POLL]).expect("one exit");
         assert_eq!(
-            m.step(RunBudget::Instructions(100)).stop,
+            m.step(RunBudget::Instructions(
+                rusty_box_core::InstructionCount::new(100)
+            ))
+            .stop,
             StopReason::ExitReached,
             "RTIM set"
         );
         let set = m.ticks();
         m.set_exits(&[DONE]).expect("one exit");
         loop {
-            match m.step(RunBudget::Ticks(slice)).stop {
+            match m
+                .step(RunBudget::Ticks(rusty_box_core::VmDuration::from_ticks(
+                    slice,
+                )))
+                .stop
+            {
                 StopReason::ExitReached => break,
                 StopReason::BudgetExhausted => {
                     assert!(m.ticks() - set < 20_000, "the timeout never came")
@@ -1528,7 +1653,10 @@ fn a_receive_timeout_left_without_a_baud_clock_survives_a_snapshot() {
     let run_to_done = |m: &mut VirtMachine<LentStorage<'_>, NoEl2>| {
         m.set_exits(&[DONE]).expect("one exit");
         assert_eq!(
-            m.step(RunBudget::Ticks(20_000)).stop,
+            m.step(RunBudget::Ticks(rusty_box_core::VmDuration::from_ticks(
+                20_000
+            )))
+            .stop,
             StopReason::ExitReached,
             "RTRIS came"
         );
@@ -1543,13 +1671,19 @@ fn a_receive_timeout_left_without_a_baud_clock_survives_a_snapshot() {
         m.reg_write(Reg::X3, ibrd);
         m.reg_write(Reg::X4, fbrd);
         assert_eq!(
-            m.step(RunBudget::Instructions(100)).stop,
+            m.step(RunBudget::Instructions(
+                rusty_box_core::InstructionCount::new(100)
+            ))
+            .stop,
             StopReason::BudgetExhausted
         );
         assert_eq!(m.serial(0).expect("UART0").send(b"a"), 1);
         let arrived = m.ticks();
         assert_eq!(
-            m.step(RunBudget::Instructions(20)).stop,
+            m.step(RunBudget::Instructions(
+                rusty_box_core::InstructionCount::new(20)
+            ))
+            .stop,
             StopReason::BudgetExhausted
         );
         assert!(
@@ -1713,7 +1847,10 @@ fn the_board_has_the_counter_and_gic_its_configuration_names() {
     m.reg_write(Reg::X3, 0xFF);
     m.reg_write(Reg::X4, GIC_CPU_BASE + 4);
     assert_eq!(
-        m.step(RunBudget::Instructions(3)).stop,
+        m.step(RunBudget::Instructions(
+            rusty_box_core::InstructionCount::new(3)
+        ))
+        .stop,
         StopReason::BudgetExhausted
     );
     assert_eq!(
@@ -1908,12 +2045,18 @@ fn the_board_wires_the_interrupt_map_its_configuration_names() {
     m.reg_write(Reg::X7, ispendr(default_gpio));
     m.reg_write(Reg::X9, GIC_V2M_BASE + 8);
     assert_eq!(
-        m.step(RunBudget::Instructions(2)).stop,
+        m.step(RunBudget::Instructions(
+            rusty_box_core::InstructionCount::new(2)
+        ))
+        .stop,
         StopReason::BudgetExhausted
     );
     m.power().press_power_button();
     assert_eq!(
-        m.step(RunBudget::Instructions(3)).stop,
+        m.step(RunBudget::Instructions(
+            rusty_box_core::InstructionCount::new(3)
+        ))
+        .stop,
         StopReason::BudgetExhausted
     );
     assert_eq!(m.reg_read(Reg::X5), 1 << (332 % 32), "SPI 300, INTID 332");
@@ -1948,7 +2091,10 @@ fn the_board_wires_the_interrupt_map_its_configuration_names() {
             .expect("in RAM");
         m.reg_write(Reg::X9, GIC_V2M_BASE + 8);
         assert_eq!(
-            m.step(RunBudget::Instructions(1)).stop,
+            m.step(RunBudget::Instructions(
+                rusty_box_core::InstructionCount::new(1)
+            ))
+            .stop,
             StopReason::BudgetExhausted
         );
         assert_eq!(m.reg_read(Reg::X8), (64 << 16) | count, "{spis:?}");
@@ -2031,7 +2177,10 @@ fn the_processor_is_the_model_the_configuration_names() {
 
         let ticks = 1_000;
         assert_eq!(
-            m.step(RunBudget::Ticks(ticks)).stop,
+            m.step(RunBudget::Ticks(rusty_box_core::VmDuration::from_ticks(
+                ticks
+            )))
+            .stop,
             StopReason::BudgetExhausted
         );
         let ips = VirtConfig::DEFAULT.ips.get();
@@ -2103,10 +2252,12 @@ fn a_disk_is_a_virtio_blk_the_guest_finds_and_the_machine_keeps() {
             .expect("code is in RAM");
         m.reg_write(Reg::Pc, RAM_BASE);
         m.reg_write(Reg::X1, VIRTIO_MMIO_BASE + VIRTIO_MMIO_STRIDE * slot + 8);
-        let out = m.step(RunBudget::Instructions(2));
+        let out = m.step(RunBudget::Instructions(
+            rusty_box_core::InstructionCount::new(2),
+        ));
         assert_eq!(
             out.progress,
-            Progress::Instructions(2),
+            Progress::Instructions(rusty_box_core::InstructionCount::new(2)),
             "the load and the branch ran"
         );
         m.reg_read(Reg::X0)
@@ -2234,7 +2385,10 @@ fn each_device_layout_puts_the_devices_where_the_tree_names_them() {
         m.reg_write(Reg::X1, addr);
         m.reg_write(Reg::X2, 0x5555);
         assert_eq!(
-            m.step(RunBudget::Instructions(1)).stop,
+            m.step(RunBudget::Instructions(
+                rusty_box_core::InstructionCount::new(1)
+            ))
+            .stop,
             StopReason::BudgetExhausted
         );
         (m.reg_read(Reg::Pc) == RAM_BASE + 4).then(|| m.reg_read(Reg::X2))

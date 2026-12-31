@@ -26,19 +26,23 @@ use crate::pc_system::BxPcSystemC;
 #[cfg(feature = "std")]
 use crate::pc_system::{Repeat, TimerOwner};
 #[cfg(feature = "std")]
-use crate::snapshot::Restated;
+use crate::snapshot::{PcSnapshotFault, SnapError, SnapResult, SnapshotIrq};
 #[cfg(feature = "alloc")]
 use crate::{
     cpu::builder::BxCpuBuilder, iodev::acpi_tables::AcpiTableGenerator, memory::MemoryError,
 };
 
 mod builder;
-pub use builder::{AtaSlot, BootDevice, BootOrder, BuildError, DiskGeometry, MachineBuilder};
+pub use builder::{
+    AtaSlot, BootDevice, BootOrder, BuildError, CylinderCount, DiskGeometry, DiskGeometryFault,
+    EncodedChs, HeadCount, MachineBuilder, SectorsPerTrack,
+};
 
+pub use crate::iodev::harddrv::AtaTransferFault;
 /// Where a volatile disk keeps its writes, and a volatile disk carried from
 /// one machine to the next; named here beside the builder that takes them.
 #[cfg(feature = "std")]
-pub use crate::iodev::hdimage::{Journal, VolatileDisk};
+pub use crate::iodev::hdimage::{Journal, VolatileDisk, VolatileDiskFault};
 mod debug;
 pub use debug::{DebugCpu, RamOffset};
 mod display;
@@ -64,6 +68,7 @@ pub use run::{
 };
 /// The verbs every rusty_box machine shares, whatever it emulates.
 pub use rusty_box_core::machine::{Machine, RunOutcome, SerialPort};
+pub use rusty_box_core::{InstructionCount, VmDuration};
 mod scheduler;
 mod timers;
 pub use timers::{DeviceTime, TimerInputError, TimerSource};
@@ -467,7 +472,9 @@ impl Default for SlowdownTimerState {
 /// let mut machine = MachineBuilder::new(EmulatorConfig::default())
 ///     .bios(bios_data)
 ///     .build()?;
-/// let outcome = machine.step(RunBudget::Instructions(100_000))?;
+/// let outcome = machine.step(RunBudget::Instructions(
+///     rusty_box_core::InstructionCount::new(100_000),
+/// ))?;
 /// println!("{:?}, stopped: {:?}", outcome.progress, outcome.stop);
 /// # Ok(())
 /// # }
@@ -951,36 +958,29 @@ impl<'a, T: Instrumentation, E: SliceEngine<T>> Emulator<T, E> {
         acpi: crate::iodev::acpi::AcpiSnapshotRestore,
         vga: rusty_box_devices::display::vga::VgaSnapshotRestoreTarget,
         pci: crate::iodev::pci_ide::PciIdeSnapshotTopology,
-    ) -> std::io::Result<()> {
-        self.device_manager
-            .apply_snapshot_v3_restore(
-                &mut self.devices,
-                &mut self.memory,
-                live_bmdma,
-                live_pm,
-                live_sm,
-                live_vga,
-                platform,
-                pci,
-                acpi,
-                vga,
-            )
-            .map_err(|error| {
-                std::io::Error::new(std::io::ErrorKind::InvalidData, error.to_string())
-            })?;
+    ) -> SnapResult {
+        self.device_manager.apply_snapshot_v3_restore(
+            &mut self.devices,
+            &mut self.memory,
+            live_bmdma,
+            live_pm,
+            live_sm,
+            live_vga,
+            platform,
+            pci,
+            acpi,
+            vga,
+        )?;
 
         let sci_level = self
             .device_manager
             .acpi
             .post_restore_snapshot_v3(self.pc_system.clock_at(self.pc_system.time_ticks()));
-        self.device_manager
-            .serial
-            .after_restore_snapshot_v3()
-            .restated()?;
+        self.device_manager.serial.after_restore_snapshot_v3()?;
         self.device_manager
             .vga
             .rebuild_snapshot_v3_derived_state()
-            .restated()?;
+            .map_err(|source| source.map_fault(PcSnapshotFault::Vga))?;
         self.validate_restored_irq_levels(&keyboard, &cmos, sci_level)?;
         self.sync_restored_event_levels();
         self.rebuild_cpu_masks_from_scan();
@@ -994,8 +994,7 @@ impl<'a, T: Instrumentation, E: SliceEngine<T>> Emulator<T, E> {
     /// A new presentation interval starts at the restored virtual instant.
     /// No time spent paused contributes to the pacing calculation.
     #[cfg(feature = "std")]
-    pub(crate) fn reanchor_slowdown_after_restore(&mut self) -> std::io::Result<()> {
-        use std::io::{Error, ErrorKind};
+    pub(crate) fn reanchor_slowdown_after_restore(&mut self) -> SnapResult {
         let restored_slot = self
             .pc_system
             .find_timer_slot_by_owner(TimerOwner::Slowdown);
@@ -1007,8 +1006,7 @@ impl<'a, T: Instrumentation, E: SliceEngine<T>> Emulator<T, E> {
             (false, None, None) => Ok(()),
             (true, Some(handle), Some(slot)) if slot == handle => {
                 self.pc_system
-                    .validate_timer_handle_owner(handle, TimerOwner::Slowdown)
-                    .restated()?;
+                    .validate_timer_handle_owner(handle, TimerOwner::Slowdown)?;
                 let emulated_now = self.pc_system.time_usec();
                 self.slowdown_timer.initialize(handle, emulated_now);
                 // A genuine snapshot always carries the one-shot armed or its
@@ -1019,19 +1017,13 @@ impl<'a, T: Instrumentation, E: SliceEngine<T>> Emulator<T, E> {
                 {
                     self.pc_system
                         .activate_timer_usec(handle, SLOWDOWN_QUANTUM_USEC as u32, Repeat::Once)
-                        .map_err(|error| {
-                            Error::new(
-                                ErrorKind::InvalidData,
-                                format!("slowdown pacing rearm failed: {error:?}"),
-                            )
+                        .map_err(|source| {
+                            SnapError::Rejected(PcSnapshotFault::PacingRearm(source))
                         })?;
                 }
                 Ok(())
             }
-            _ => Err(Error::new(
-                ErrorKind::InvalidData,
-                "snapshot slowdown pacing owner does not match live configuration",
-            )),
+            _ => Err(SnapError::Rejected(PcSnapshotFault::SlowdownOwnerMismatch)),
         }
     }
 
@@ -1051,21 +1043,19 @@ impl<'a, T: Instrumentation, E: SliceEngine<T>> Emulator<T, E> {
         keyboard: &crate::iodev::keyboard::KeyboardSnapshotRestore,
         cmos: &crate::iodev::cmos::CmosSnapshotRestoreState,
         sci_level: bool,
-    ) -> std::io::Result<()> {
-        fn mismatch(what: &'static str) -> std::io::Error {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!("restored {what} level disagrees with restored PIC line"),
-            )
-        }
+    ) -> SnapResult {
         let pic = self.device_manager.irq.pic();
         let kbd = &self.device_manager.keyboard.kbd_controller;
 
         if !kbd.irq1_requested && pic.irq_line_level(1) != keyboard.irq1_level {
-            return Err(mismatch("keyboard IRQ1"));
+            return Err(SnapError::Rejected(PcSnapshotFault::IrqMismatch(
+                SnapshotIrq::Keyboard,
+            )));
         }
         if !kbd.irq12_requested && pic.irq_line_level(12) != keyboard.irq12_level {
-            return Err(mismatch("mouse IRQ12"));
+            return Err(SnapError::Rejected(PcSnapshotFault::IrqMismatch(
+                SnapshotIrq::Mouse,
+            )));
         }
 
         let cmos_live = &self.device_manager.cmos;
@@ -1073,13 +1063,17 @@ impl<'a, T: Instrumentation, E: SliceEngine<T>> Emulator<T, E> {
             && !cmos_live.irq8_lower_pending
             && pic.irq_line_level(8) != cmos.irq8_level
         {
-            return Err(mismatch("RTC IRQ8"));
+            return Err(SnapError::Rejected(PcSnapshotFault::IrqMismatch(
+                SnapshotIrq::RealTimeClock,
+            )));
         }
 
         // `pm_update_sci` recomputes deterministically from restored
         // PMSTS/PMEN state, so a genuine snapshot always agrees.
         if pic.irq_line_level(9) != sci_level {
-            return Err(mismatch("ACPI SCI IRQ9"));
+            return Err(SnapError::Rejected(PcSnapshotFault::IrqMismatch(
+                SnapshotIrq::Acpi,
+            )));
         }
 
         for (channel, irq) in [(0usize, 14u8), (1, 15)] {
@@ -1095,7 +1089,9 @@ impl<'a, T: Instrumentation, E: SliceEngine<T>> Emulator<T, E> {
                 continue;
             }
             if pic.irq_line_level(irq) != self.device_manager.ide.drives.get_irq_level(channel) {
-                return Err(mismatch("ATA IRQ"));
+                return Err(SnapError::Rejected(PcSnapshotFault::IrqMismatch(
+                    SnapshotIrq::Ata(rusty_box_devices::api::IrqLine(irq)),
+                )));
             }
         }
 
@@ -1106,7 +1102,9 @@ impl<'a, T: Instrumentation, E: SliceEngine<T>> Emulator<T, E> {
             }
             if let Some((irq, level)) = serial.restored_irq_line(port) {
                 if pic.irq_line_level(irq) != level {
-                    return Err(mismatch("serial IRQ"));
+                    return Err(SnapError::Rejected(PcSnapshotFault::IrqMismatch(
+                        SnapshotIrq::Serial(rusty_box_devices::api::IrqLine(irq)),
+                    )));
                 }
             }
         }
@@ -2008,9 +2006,9 @@ impl<'a, T: Instrumentation, E: SliceEngine<T>> Emulator<T, E> {
             slot.channel(),
             slot.drive(),
             disk,
-            geometry.cylinders,
-            geometry.heads,
-            geometry.sectors_per_track,
+            geometry.cylinders().get(),
+            geometry.heads().get(),
+            geometry.sectors_per_track().get(),
         )
     }
 
@@ -2117,6 +2115,37 @@ impl<'a, T: Instrumentation, E: SliceEngine<T>> Emulator<T, E> {
             .ide
             .drives
             .attach_cdrom_data_ref(channel, drive, data);
+    }
+
+    #[cfg(feature = "std")]
+    pub(crate) fn attach_open_raw_disk(
+        &mut self,
+        slot: AtaSlot,
+        file: std::fs::File,
+        path: &str,
+        geometry: DiskGeometry,
+    ) -> std::io::Result<()> {
+        self.device_manager
+            .ide
+            .drives
+            .attach_open_raw_disk(slot, file, path, geometry)
+    }
+
+    pub(crate) fn attach_disk_image(
+        &mut self,
+        slot: AtaSlot,
+        disk: rusty_box_bximage::disk::Attachment,
+        geometry: DiskGeometry,
+    ) {
+        self.device_manager
+            .ide
+            .drives
+            .attach_disk_image(slot, disk, geometry);
+    }
+
+    /// Take the most recent image backend failure reported to an ATA guest.
+    pub fn take_disk_error(&mut self, slot: AtaSlot) -> Option<AtaTransferFault> {
+        self.device_manager.ide.drives.take_disk_error(slot)
     }
 
     /// Attach a hard disk from a static byte slice (no-alloc).

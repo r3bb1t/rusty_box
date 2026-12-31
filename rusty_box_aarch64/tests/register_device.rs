@@ -80,11 +80,19 @@ fn ordinary_register_methods_preserve_stop_resume_and_reset() {
     for (iteration, initial) in [(1, 7), (2, 9)] {
         machine.reg_write(Reg::X0, 42);
         machine.reg_write(Reg::X1, FIRST);
-        let run = machine.step(RunBudget::Instructions(3)).unwrap();
+        let run = machine
+            .step(RunBudget::Instructions(
+                rusty_box_core::InstructionCount::new(3),
+            ))
+            .unwrap();
         assert_eq!(run.stop, StopReason::StopRequested);
         assert_eq!(machine.reg_read(Reg::X2), initial);
         assert_eq!(machine.reg_read(Reg::Pc), 8);
-        let run = machine.step(RunBudget::Instructions(1)).unwrap();
+        let run = machine
+            .step(RunBudget::Instructions(
+                rusty_box_core::InstructionCount::new(1),
+            ))
+            .unwrap();
         assert_eq!(run.stop, StopReason::BudgetExhausted);
         assert_eq!(machine.reg_read(Reg::X3), 42);
         assert_eq!(writes.get(), iteration);
@@ -92,7 +100,11 @@ fn ordinary_register_methods_preserve_stop_resume_and_reset() {
     }
     machine.with_devices_mut(|devices| *devices.device().model_mut() = RegisterBank::new(21));
     machine.reg_write(Reg::X1, FIRST);
-    let run = machine.step(RunBudget::Instructions(1)).unwrap();
+    let run = machine
+        .step(RunBudget::Instructions(
+            rusty_box_core::InstructionCount::new(1),
+        ))
+        .unwrap();
     assert_eq!(run.stop, StopReason::BudgetExhausted);
     assert_eq!(machine.reg_read(Reg::X2), 21);
 }

@@ -29,7 +29,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let mut machine = Aarch64Machine::new(cpu, board);
         machine.reg_write(Reg::X0, 39);
         machine.reg_write(Reg::X1, RESULT as u64);
-        let run = machine.step(RunBudget::Instructions(code.len() as u64))?;
+        let run = machine.step(RunBudget::Instructions(
+            rusty_box_core::InstructionCount::new(code.len() as u64),
+        ))?;
         if run.stop != StopReason::BudgetExhausted {
             return Err(format!("Unexpected stop: {:?}", run.stop).into());
         }

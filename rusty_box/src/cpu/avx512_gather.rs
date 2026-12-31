@@ -33,7 +33,7 @@
 
 use rusty_box_decoder::BX_NIL_REGISTER;
 
-use super::decoder::{BxSegregs, Instruction};
+use super::decoder::Instruction;
 use crate::config::BxEffAddress;
 
 /// Number of 32-bit elements per vector length: VL=128→4, VL=256→8, VL=512→16
@@ -170,7 +170,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         }
 
         let vl = instr.get_vl();
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let qword_index = matches!(
             form,
             VexGatherForm::QIndexDword | VexGatherForm::QIndexQword
@@ -285,7 +285,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         let k = instr.opmask();
         let vl = instr.get_vl();
         let nelements = dword_elements(vl);
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
 
         // Alignment checking is off across the element loop — see `vex_vgather`
         // for why, and for what a fault inside the loop leaves behind.
@@ -331,7 +331,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         let k = instr.opmask();
         let vl = instr.get_vl();
         let nelements = qword_elements(vl);
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
 
         // Alignment checking is off across the element loop — see `vex_vgather`.
         let saved_ac = self.alignment_check_mask;
@@ -376,7 +376,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         let k = instr.opmask();
         let vl = instr.get_vl();
         let nelements = qword_elements(vl);
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
 
         // Alignment checking is off across the element loop — see `vex_vgather`.
         let saved_ac = self.alignment_check_mask;
@@ -420,7 +420,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         let k = instr.opmask();
         let vl = instr.get_vl();
         let nelements = qword_elements(vl);
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
 
         // Alignment checking is off across the element loop — see `vex_vgather`.
         let saved_ac = self.alignment_check_mask;
@@ -475,7 +475,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         let sib_idx = Self::vsib_index_reg(instr);
         let k = instr.opmask();
         let nelements = dword_elements(instr.get_vl());
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
 
         let saved_ac = self.alignment_check_mask;
         self.alignment_check_mask = 0;
@@ -501,7 +501,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         let sib_idx = Self::vsib_index_reg(instr);
         let k = instr.opmask();
         let nelements = qword_elements(instr.get_vl());
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
 
         let saved_ac = self.alignment_check_mask;
         self.alignment_check_mask = 0;
@@ -528,7 +528,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         let sib_idx = Self::vsib_index_reg(instr);
         let k = instr.opmask();
         let nelements = qword_elements(instr.get_vl());
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
 
         let saved_ac = self.alignment_check_mask;
         self.alignment_check_mask = 0;
@@ -554,7 +554,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         let sib_idx = Self::vsib_index_reg(instr);
         let k = instr.opmask();
         let nelements = qword_elements(instr.get_vl());
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
 
         let saved_ac = self.alignment_check_mask;
         self.alignment_check_mask = 0;

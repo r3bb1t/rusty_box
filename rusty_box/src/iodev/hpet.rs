@@ -767,19 +767,24 @@ const HPET_SNAPSHOT_VERSION: u32 = 1;
 
 #[cfg(feature = "std")]
 impl crate::snapshot::SnapshotSection for BxHpetC {
+    type Fault = crate::snapshot::PcSnapshotFault;
     type Restored = ();
 
-    const TAG: u32 = crate::snapshot::SEC_HPET;
+    const TAG: rusty_box_core::snap::SectionTag =
+        rusty_box_core::snap::SectionTag::new(crate::snapshot::SEC_HPET);
 
     /// Byte length of the HPET snapshot section (fixed layout).
-    fn snapshot_len(&self) -> SnapResult<u64> {
-        // Bochs hpet.cc register_state(): config, isr, hpet_counter, plus
-        // per-timer {config, cmp, fsb, period}. version u32 + 3 × u64 +
-        // HPET_NUM_TIMERS × 4 × u64.
-        let mut len = checked_snapshot_len_add(0, 4)?;
-        len = checked_snapshot_len_add(len, 3 * 8)?;
-        len = checked_snapshot_len_add(len, (HPET_NUM_TIMERS as u64) * 4 * 8)?;
-        Ok(len)
+    fn snapshot_len(&self) -> SnapResult<rusty_box_core::snap::SectionLength> {
+        let len = (|| -> SnapResult<u64> {
+            // Bochs hpet.cc register_state(): config, isr, hpet_counter, plus
+            // per-timer {config, cmp, fsb, period}. version u32 + 3 × u64 +
+            // HPET_NUM_TIMERS × 4 × u64.
+            let mut len = checked_snapshot_len_add(0, 4)?;
+            len = checked_snapshot_len_add(len, 3 * 8)?;
+            len = checked_snapshot_len_add(len, (HPET_NUM_TIMERS as u64) * 4 * 8)?;
+            Ok(len)
+        })()?;
+        Ok(rusty_box_core::snap::SectionLength::new(len))
     }
 
     /// Stream the exact field set Bochs `register_state()` serializes:
@@ -789,7 +794,7 @@ impl crate::snapshot::SnapshotSection for BxHpetC {
     /// reference exactly as Bochs does. The comparator pc-system timers are
     /// re-registered by `register_timer_owners`, so their handles are not part
     /// of the format; the pending queue is always empty at a snapshot boundary.
-    fn save<W: SnapWrite>(&self, writer: &mut W) -> SnapResult<()> {
+    fn save<W: SnapWrite>(&self, writer: &mut W) -> SnapResult<(), W::Error> {
         debug_assert!(
             !self.has_pending_work(),
             "HPET snapshot taken with side effects still queued"
@@ -813,11 +818,11 @@ impl crate::snapshot::SnapshotSection for BxHpetC {
     /// the omitted reference/last_checked fields start at zero; rusty_box
     /// restores in place, so it zeroes them explicitly to reproduce Bochs's
     /// counter-restore behavior exactly.
-    fn restore<R: SnapRead>(&mut self, reader: &mut R) -> SnapResult<()> {
+    fn restore<R: SnapRead>(&mut self, reader: &mut R) -> SnapResult<(), R::Error> {
         if reader.read_u32()? != HPET_SNAPSHOT_VERSION {
-            return Err(SnapError::Invalid(
-                "unsupported HPET snapshot section version",
-            ));
+            return Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Hpet(
+                crate::snapshot::HpetSnapshotFault::UnsupportedHPETSectionVersion,
+            )));
         }
         self.config = reader.read_u64()?;
         self.isr = reader.read_u64()?;
@@ -1066,6 +1071,7 @@ mod tests {
         assert_eq!(cleared.irq_ops[..cleared.irq_op_count], [(0, false)]);
     }
 
+    #[cfg(feature = "std")]
     #[test]
     fn snapshot_round_trips_bochs_register_state_and_zeroes_reference_fields() {
         let mut hpet = enabled_hpet();
@@ -1103,7 +1109,7 @@ mod tests {
 
         let mut blob = Vec::new();
         hpet.save(&mut blob).unwrap();
-        assert_eq!(blob.len() as u64, hpet.snapshot_len().unwrap());
+        assert_eq!(blob.len() as u64, hpet.snapshot_len().unwrap().bytes());
 
         let mut restored = BxHpetC::new();
         restored.reset();

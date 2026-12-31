@@ -21,13 +21,13 @@ use super::x87::{
     BX_OPCODE_INFO_FLOATING_POINT_DE, BX_OPCODE_INFO_FLOATING_POINT_DF, BX3_DNOW_OPCODE,
 };
 use super::{find_opcode_in_table, read_u16_le, read_u32_le};
-use crate::BxSegregs;
-use crate::error::{DecodeError, DecodeResult};
+use crate::error::{DecodeError, DecodeResult, SegmentMove};
 use crate::instruction::{
     Instruction, InstructionFlags, LOCK_REP_LOCK, LOCK_REP_REP, LOCK_REP_REPNE,
     has_lock_prefix_bits, lock_rep_value_from_bits, set_lock_rep_value_bits,
 };
 use crate::opcode::Opcode;
+use crate::{BxSegregs, EncodedSegment};
 
 // 16-bit register indices — matching Bochs BX_16BIT_REG_* constants
 const BX_16BIT_REG_BX: u8 = 3;
@@ -61,24 +61,24 @@ const RESOLVE16_INDEX_REG: [u8; 8] = [
     BX_NO_INDEX,
 ];
 
-const DS: u8 = BxSegregs::Ds as u8;
-const SS: u8 = BxSegregs::Ss as u8;
+const DS: BxSegregs = BxSegregs::Ds;
+const SS: BxSegregs = BxSegregs::Ss;
 
 // Default segment for 16-bit addressing, mod=00
 // Matching Bochs sreg_mod00_rm16 in fetchdecode32.cc
-const SREG_MOD00_RM16: [u8; 8] = [DS, DS, SS, SS, DS, DS, DS, DS];
+const SREG_MOD00_RM16: [BxSegregs; 8] = [DS, DS, SS, SS, DS, DS, DS, DS];
 
 // Default segment for 16-bit addressing, mod=01 or mod=10
 // Matching Bochs sreg_mod01or10_rm16 in fetchdecode32.cc
-const SREG_MOD01OR10_RM16: [u8; 8] = [DS, DS, SS, SS, DS, DS, SS, DS];
+const SREG_MOD01OR10_RM16: [BxSegregs; 8] = [DS, DS, SS, SS, DS, DS, SS, DS];
 
 // Default segment for 32-bit addressing, mod=00
 // Matching Bochs sreg_mod0_base32 in fetchdecode32.cc
-const SREG_MOD0_BASE32: [u8; 8] = [DS, DS, DS, DS, SS, DS, DS, DS];
+const SREG_MOD0_BASE32: [BxSegregs; 8] = [DS, DS, DS, DS, SS, DS, DS, DS];
 
 // Default segment for 32-bit addressing, mod=01 or mod=10
 // Matching Bochs sreg_mod1or2_base32 in fetchdecode32.cc
-const SREG_MOD1OR2_BASE32: [u8; 8] = [DS, DS, DS, DS, SS, SS, DS, DS];
+const SREG_MOD1OR2_BASE32: [BxSegregs; 8] = [DS, DS, DS, DS, SS, SS, DS, DS];
 
 /// In-place 32-bit/16-bit decoder — fills an existing [`Instruction`] slot.
 ///
@@ -99,7 +99,7 @@ pub const fn fetch_decode32_inplace(
             src1: 0,
             src2: 0,
             src3: 0,
-            segment: 0,
+            segment: BxSegregs::Es,
             base: 0,
             index: 0,
             scale: 0,
@@ -123,7 +123,7 @@ pub const fn fetch_decode32_inplace(
     };
 
     let mut sse_prefix: u8 = SsePrefix::PrefixNone as u8;
-    let mut seg_override: u8 = 7; // 7 = none
+    let mut seg_override = None;
     let mut os_32 = is_32;
     let mut as_32 = is_32;
     // A LOCK prefix anywhere among the prefixes, which wins over a REP/REPNE
@@ -136,12 +136,12 @@ pub const fn fetch_decode32_inplace(
         let b = bytes[pos];
         match b {
             // Segment overrides
-            0x26 => seg_override = 0, // ES
-            0x2E => seg_override = 1, // CS
-            0x36 => seg_override = 2, // SS
-            0x3E => seg_override = 3, // DS
-            0x64 => seg_override = 4, // FS
-            0x65 => seg_override = 5, // GS
+            0x26 => seg_override = Some(BxSegregs::Es), // ES
+            0x2E => seg_override = Some(BxSegregs::Cs), // CS
+            0x36 => seg_override = Some(BxSegregs::Ss), // SS
+            0x3E => seg_override = Some(BxSegregs::Ds), // DS
+            0x64 => seg_override = Some(BxSegregs::Fs), // FS
+            0x65 => seg_override = Some(BxSegregs::Gs), // GS
 
             // Operand size override
             0x66 => {
@@ -196,10 +196,10 @@ pub const fn fetch_decode32_inplace(
     }
 
     // Set segment override
-    if seg_override < 7 {
+    if let Some(seg_override) = seg_override {
         instr.operands.segment = seg_override;
     } else {
-        instr.operands.segment = BxSegregs::Ds as u8;
+        instr.operands.segment = BxSegregs::Ds;
     }
 
     // === Phase 2: Parse opcode ===
@@ -558,7 +558,7 @@ pub const fn fetch_decode32_inplace(
         //   if (! BX_NULL_SEG_REG(seg_override)) i->setSeg(seg_override);
         // But in Bochs, the default seg is set in decode_modrm functions
         // using sreg_mod00_rm16, sreg_mod01or10_rm16, etc.
-        if seg_override >= 7 && mod_field != 3 {
+        if seg_override.is_none() && mod_field != 3 {
             // No explicit prefix override - set based on addressing mode
             if !as_32 {
                 // 16-bit addressing mode
@@ -595,14 +595,10 @@ pub const fn fetch_decode32_inplace(
     //   - Segment push/pop (06,07,0E,16,17,1E,1F): segment in bits 3-5 (nnn)
     // Bochs uses assign_srcs() with source types (BX_SRC_NNN, BX_SRC_RM) to determine this
     if needs_modrm {
-        // Validate segment register for MOV Ew,Sw (0x8C) and MOV Sw,Ew (0x8E)
-        // Valid segment registers: ES(0), CS(1), SS(2), DS(3), FS(4), GS(5)
-        // Invalid indices (6-7) should cause #UD per x86 specification
-        if matches!(b1, 0x8C | 0x8E) && nnn > 5 {
-            return Err(DecodeError::InvalidSegmentRegister {
-                index: nnn as u8,
-                opcode: b1 as u8,
-            });
+        if let Some(operation) = SegmentMove::from_opcode(b1) {
+            if let Err(fault) = operation.register(EncodedSegment::new(nnn as u8)) {
+                return Err(DecodeError::InvalidSegmentRegister { operation, fault });
+            }
         }
 
         // Group opcodes: 80, 81, 83, C0, C1, C6, C7, D0-D3, F6, F7, FE, FF
@@ -1105,7 +1101,7 @@ pub const fn fetch_decode32(bytes: &[u8], is_32: bool) -> DecodeResult<Instructi
             src1: 0,
             src2: 0,
             src3: 0,
-            segment: 0,
+            segment: BxSegregs::Es,
             base: 0,
             index: 0,
             scale: 0,
@@ -1909,7 +1905,7 @@ mod tests {
     fn test_segment() {
         let i = fetch_decode32(&[0x2E, 0x8B, 0x00], true).unwrap(); // CS: prefix
         assert_eq!(i.ilen(), 3);
-        assert_eq!(i.seg(), 1); // CS
+        assert_eq!(i.segment_reg(), BxSegregs::Cs);
     }
 
     #[test]
@@ -1954,7 +1950,10 @@ mod tests {
             assert_eq!(instr.get_ia_opcode(), Opcode::MovEwSw);
             assert_eq!(instr.operands.src1, seg); // Source segment register
 
-            // 0x8E: MOV Sreg, r/m16
+            // 0x8E can load the data segments. CS needs a control transfer.
+            if seg == BxSegregs::Cs.encoded() {
+                continue;
+            }
             let bytes = vec![0x8E, modrm];
             let result = fetch_decode32(&bytes, true);
             assert!(
@@ -1980,7 +1979,7 @@ mod tests {
             let bytes = vec![0x8C, modrm];
             let result = fetch_decode32(&bytes, true);
             assert!(
-                matches!(result, Err(DecodeError::InvalidSegmentRegister { index, opcode: 0x8C }) if index == seg),
+                matches!(result, Err(DecodeError::InvalidSegmentRegister { operation: SegmentMove::ReadSelector, fault: crate::SegmentDecodeFault::ReservedEncoding { found } }) if found.bits() == seg),
                 "Should reject invalid segment register {} for opcode 0x8C, got: {:?}",
                 seg,
                 result
@@ -1990,7 +1989,7 @@ mod tests {
             let bytes = vec![0x8E, modrm];
             let result = fetch_decode32(&bytes, true);
             assert!(
-                matches!(result, Err(DecodeError::InvalidSegmentRegister { index, opcode: 0x8E }) if index == seg),
+                matches!(result, Err(DecodeError::InvalidSegmentRegister { operation: SegmentMove::LoadSelector, fault: crate::SegmentDecodeFault::ReservedEncoding { found } }) if found.bits() == seg),
                 "Should reject invalid segment register {} for opcode 0x8E, got: {:?}",
                 seg,
                 result

@@ -36,8 +36,8 @@ use std::time::{Duration, Instant};
 use rusty_box::cpu::arch_state::{ArchGroups, VcpuArchState};
 use rusty_box::cpu::instrumentation::{Instrumentation, X86Reg};
 use rusty_box::emulator::{DeviceClock, Emulator, RunBudget};
-use rusty_box_core::EngineFault;
 use rusty_box_core::time::{ClockHz, VmDuration, VmInstant};
+use rusty_box_core::{EngineFault, EngineOperation};
 use rusty_box_whp::WhpError;
 
 use crate::device_thread::{self, DeviceThreadControl};
@@ -309,7 +309,7 @@ impl<T: Instrumentation + Send + 'static> FastMachine<T> {
         let rate = ClockHz::new(machine.config().ips.per_second_u64()).ok_or_else(|| {
             FastMachineFault::Engine(EngineFault::new(
                 rusty_box_core::EngineFaultKind::Host,
-                "a machine with no instruction rate has no clock",
+                EngineOperation::DeriveClock,
             ))
         })?;
         let clock = Arc::new(Mutex::new(VmClockSource::stopped_at(
@@ -446,7 +446,7 @@ impl<T: Instrumentation + Send + 'static> FastMachine<T> {
     /// [`FastMachineFault::Wedged`] for a step whose wall clock ran ten times
     /// past its honest cost — see [`WEDGE_FACTOR`].
     pub fn step(&mut self, budget: RunBudget) -> Result<StepOutcome, FastMachineFault> {
-        let RunBudget::Ticks(ticks) = budget else {
+        let RunBudget::Ticks(duration) = budget else {
             return Err(FastMachineFault::NoInstructionCount);
         };
         let ips = {
@@ -456,7 +456,7 @@ impl<T: Instrumentation + Send + 'static> FastMachine<T> {
         self.resume()?;
 
         let start = self.now();
-        let target = start.add(VmDuration::from_ticks(ticks));
+        let target = start.add(duration);
         let mut served = match self.devices.as_ref() {
             Some((_, devices)) => {
                 devices.deadline_moved_earlier(target);
@@ -466,7 +466,8 @@ impl<T: Instrumentation + Send + 'static> FastMachine<T> {
         };
         let began = Instant::now();
         let allowance = MINIMUM_STEP_ALLOWANCE.max(Duration::from_nanos(
-            ticks
+            duration
+                .ticks()
                 .saturating_mul(WEDGE_FACTOR)
                 .saturating_mul(1_000_000_000)
                 / ips,
@@ -850,7 +851,7 @@ impl ProcessorAsItStood {
                     );
                     FastMachineFault::Engine(EngineFault::new(
                         rusty_box_core::EngineFaultKind::Host,
-                        "restoring a model-specific register the partition cannot take",
+                        EngineOperation::RestoreModelSpecificRegister,
                     ))
                 }
             });
@@ -925,7 +926,7 @@ impl ProcessorAsItStood {
 fn not_fully_restored() -> FastMachineFault {
     FastMachineFault::Engine(EngineFault::new(
         rusty_box_core::EngineFaultKind::Host,
-        "restoring a processor written from the running path",
+        EngineOperation::RestoreProcessor,
     ))
 }
 
@@ -951,7 +952,7 @@ fn set_if_again<T: Instrumentation>(
             tracing::error!("the processor would not take its flags back with IF set: {refused}");
             FastMachineFault::Engine(EngineFault::new(
                 rusty_box_core::EngineFaultKind::Host,
-                "setting IF again under a placed interrupt",
+                EngineOperation::RestoreInterruptFlag,
             ))
         })
 }
@@ -1015,7 +1016,7 @@ fn engine_refused(error: rusty_box::cpu::CpuError) -> FastMachineFault {
         rusty_box::cpu::CpuError::EngineFault(fault) => FastMachineFault::Engine(fault),
         other => FastMachineFault::Engine(EngineFault::new(
             rusty_box_core::EngineFaultKind::Host,
-            "the machine refused to start on hardware",
+            EngineOperation::StartHardwareMachine,
         ))
         .tagged(other),
     }
@@ -1070,7 +1071,9 @@ mod tests {
         let ten_ms = ips / 100;
 
         let outcome = machine
-            .step(RunBudget::Ticks(ten_ms))
+            .step(RunBudget::Ticks(rusty_box_core::VmDuration::from_ticks(
+                ten_ms,
+            )))
             .expect("a step of ten milliseconds");
 
         assert!(
@@ -1170,7 +1173,9 @@ mod tests {
         // A millisecond of guest time is nearly seven serial-delay periods, so
         // a machine that armed the Bochs continuous timer would tick here.
         machine
-            .step(RunBudget::Ticks(ips / 1_000))
+            .step(RunBudget::Ticks(rusty_box_core::VmDuration::from_ticks(
+                ips / 1_000,
+            )))
             .expect("a millisecond of guest time");
         assert_eq!(
             machine
@@ -1185,7 +1190,9 @@ mod tests {
             .expect("a keystroke touches no register");
         assert!(took, "the 8042 took the keystroke");
         machine
-            .step(RunBudget::Ticks(ips / 1_000))
+            .step(RunBudget::Ticks(rusty_box_core::VmDuration::from_ticks(
+                ips / 1_000,
+            )))
             .expect("a second millisecond of guest time");
 
         assert!(
@@ -1211,7 +1218,9 @@ mod tests {
         let _turn = a_turn_on_the_hardware();
         let mut machine = FastMachine::adopt(machine_with_devices_on(DeviceClock::HostTime, &SPIN))
             .expect("a machine on hardware");
-        match machine.step(RunBudget::Instructions(1_000)) {
+        match machine.step(RunBudget::Instructions(
+            rusty_box_core::InstructionCount::new(1_000),
+        )) {
             Err(FastMachineFault::NoInstructionCount) => {}
             Err(other) => panic!("refused for the wrong reason: {other}"),
             Ok(outcome) => panic!("an instruction budget must not be honoured: {outcome:?}"),
@@ -1223,7 +1232,7 @@ mod tests {
         let ips = machine
             .with_machine(|m| m.config().ips.per_second_u64())
             .expect("the machine is paused");
-        RunBudget::Ticks(ips / 100)
+        RunBudget::Ticks(rusty_box_core::VmDuration::from_ticks(ips / 100))
     }
 
     /// Everything the guest has written to the debug port since the last look.

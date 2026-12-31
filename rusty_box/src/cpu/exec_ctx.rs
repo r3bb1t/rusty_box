@@ -423,7 +423,7 @@ pub(crate) struct CpuWithIo<'a, T: Instrumentation> {
 ///
 /// The CPU is still built exactly as these tests built it, so per-test model
 /// selection and reset state are unchanged; only the surrounding bus is new.
-#[cfg(test)]
+#[cfg(all(test, feature = "alloc"))]
 pub(crate) struct TestMachine {
     cpu: alloc::boxed::Box<BxCpuC<()>>,
     memory: BxMemC,
@@ -438,7 +438,7 @@ pub(crate) struct TestMachine {
     pc_system: BxPcSystemC,
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "alloc"))]
 impl TestMachine {
     /// A machine whose CPU uses the default model.
     pub(crate) fn new() -> Self {
@@ -513,7 +513,7 @@ impl TestMachine {
 /// contents — and so cannot use [`TestMachine`]'s. The device bus and PC system
 /// are supplied here because the context requires them, not because these tests
 /// use them.
-#[cfg(test)]
+#[cfg(all(test, feature = "alloc"))]
 pub(crate) fn exec_with<T: Instrumentation, R>(
     cpu: &mut BxCpuC<T>,
     memory: &mut BxMemC,

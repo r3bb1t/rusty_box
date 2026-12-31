@@ -121,7 +121,9 @@ where
 {
     let began = Instant::now();
     loop {
-        let outcome = match machine.step(RunBudget::Ticks(SLICE_TICKS)) {
+        let outcome = match machine.step(RunBudget::Ticks(rusty_box_core::VmDuration::from_ticks(
+            SLICE_TICKS,
+        ))) {
             Ok(outcome) => outcome,
             Err(error) => {
                 eprintln!("the run ended with an error: {error}");

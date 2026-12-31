@@ -636,8 +636,12 @@ fn run_both_with<L: TestLevels>(
         b.set_exits(&[RAM_BASE + offset]).expect("one exit");
     }
     let (finished, stop) = loop {
-        let skipped = a.step(RunBudget::Instructions(slice));
-        let watched = b.step(RunBudget::Instructions(slice));
+        let skipped = a.step(RunBudget::Instructions(
+            rusty_box_core::InstructionCount::new(slice),
+        ));
+        let watched = b.step(RunBudget::Instructions(
+            rusty_box_core::InstructionCount::new(slice),
+        ));
         assert_eq!(skipped, watched, "slice {slice}, tick {}", b.ticks());
         assert_eq!(a.ticks(), b.ticks(), "slice {slice}");
         assert!(
@@ -834,7 +838,10 @@ fn watched_runs_hear_of_every_instruction() {
     while m.reg_read(Reg::Pc) != RAM_BASE + 0x18 {
         assert!(m.ticks() < GIVE_UP_AFTER, "the poll never ended");
         assert_eq!(
-            m.step(RunBudget::Instructions(1000)).stop,
+            m.step(RunBudget::Instructions(
+                rusty_box_core::InstructionCount::new(1000)
+            ))
+            .stop,
             StopReason::BudgetExhausted
         );
     }
@@ -849,8 +856,12 @@ fn an_exit_address_after_a_poll_is_reached_by_both() {
     let mut b = machine::<NoEl2, _>(&mut ram_b, Watching::default(), DIRECT, &[], &[]);
     a.set_exits(&[RAM_BASE + 0x14]).expect("one exit");
     b.set_exits(&[RAM_BASE + 0x14]).expect("one exit");
-    let skipped = a.step(RunBudget::Instructions(1 << 24));
-    let watched = b.step(RunBudget::Instructions(1 << 24));
+    let skipped = a.step(RunBudget::Instructions(
+        rusty_box_core::InstructionCount::new(1 << 24),
+    ));
+    let watched = b.step(RunBudget::Instructions(
+        rusty_box_core::InstructionCount::new(1 << 24),
+    ));
     assert_eq!(skipped.stop, StopReason::ExitReached);
     assert_eq!(skipped, watched);
     assert_eq!(a.reg_read(Reg::Pc), RAM_BASE + 0x14);
@@ -867,15 +878,26 @@ fn an_exit_address_inside_a_poll_is_never_skipped() {
     let mut b = machine::<NoEl2, _>(&mut ram_b, Watching::default(), DIRECT, &[], &[]);
     // One whole iteration: the next read, at 0x08, is reached by the
     // taken `b.hi`, so it starts a trace.
-    let first = a.step(RunBudget::Instructions(5));
+    let first = a.step(RunBudget::Instructions(
+        rusty_box_core::InstructionCount::new(5),
+    ));
     assert_eq!(first.stop, StopReason::BudgetExhausted);
-    assert_eq!(b.step(RunBudget::Instructions(5)), first);
+    assert_eq!(
+        b.step(RunBudget::Instructions(
+            rusty_box_core::InstructionCount::new(5)
+        )),
+        first
+    );
     assert_eq!(a.reg_read(Reg::Pc), RAM_BASE + 0x08);
     // The poll's compare.
     a.set_exits(&[RAM_BASE + 0x0C]).expect("one exit");
     b.set_exits(&[RAM_BASE + 0x0C]).expect("one exit");
-    let skipped = a.step(RunBudget::Instructions(1 << 24));
-    let watched = b.step(RunBudget::Instructions(1 << 24));
+    let skipped = a.step(RunBudget::Instructions(
+        rusty_box_core::InstructionCount::new(1 << 24),
+    ));
+    let watched = b.step(RunBudget::Instructions(
+        rusty_box_core::InstructionCount::new(1 << 24),
+    ));
     assert_eq!(skipped.stop, StopReason::ExitReached);
     assert_eq!(skipped, watched);
     assert_eq!(a.reg_read(Reg::Pc), RAM_BASE + 0x0C);

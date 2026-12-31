@@ -82,11 +82,24 @@ fn a_machine_is_assembled_by_the_builder_and_starts_at_its_reset_vector() {
         .gui(NoGui::new())
         .bios(&bios)
         .boot_order(BootOrder::just(BootDevice::Disk))
-        .disk_static(AtaSlot::PRIMARY_MASTER, DISK, DiskGeometry::new(306, 4, 17))
+        .disk_static(
+            AtaSlot::PRIMARY_MASTER,
+            DISK,
+            DiskGeometry::decode(rusty_box::emulator::EncodedChs {
+                cylinders: 306,
+                heads: 4,
+                sectors_per_track: 17,
+            })
+            .unwrap(),
+        )
         .build()
         .expect("build");
 
-    let outcome = machine.step(RunBudget::Instructions(16)).expect("step");
+    let outcome = machine
+        .step(RunBudget::Instructions(
+            rusty_box_core::InstructionCount::new(16),
+        ))
+        .expect("step");
     assert_eq!(
         outcome.stop,
         StopReason::Halted,
@@ -195,7 +208,11 @@ fn a_real_mode_machine_fetches_from_where_the_caller_loaded_code() {
         .expect("load");
     machine.reg_write(X86Reg::Rip, CODE);
 
-    machine.step(RunBudget::Instructions(32)).expect("step");
+    machine
+        .step(RunBudget::Instructions(
+            rusty_box_core::InstructionCount::new(32),
+        ))
+        .expect("step");
 
     let mut mark = [0u8; 1];
     machine
@@ -298,14 +315,19 @@ fn a_batch_reports_both_how_far_it_got_and_why_it_stopped() {
 
     let mut executed = 0u64;
     let stop = loop {
-        let outcome = machine.step(RunBudget::Instructions(1_000)).expect("step");
+        let outcome = machine
+            .step(RunBudget::Instructions(
+                rusty_box_core::InstructionCount::new(1_000),
+            ))
+            .expect("step");
         // One processor, so the machine answers in instructions. A machine with
         // more would answer in ticks, and `instructions()` would say `None`
         // rather than hand back a duration dressed as a count.
         executed += outcome
             .progress
             .instructions()
-            .expect("a uniprocessor machine measures its progress in instructions");
+            .expect("a uniprocessor machine measures its progress in instructions")
+            .get();
 
         // A caller that only needs "should I keep going" asks this instead of
         // enumerating the reasons.
@@ -338,7 +360,9 @@ fn a_halted_machine_says_how_long_until_its_next_timer() {
 
     assert_eq!(
         machine
-            .step(RunBudget::Instructions(16))
+            .step(RunBudget::Instructions(
+                rusty_box_core::InstructionCount::new(16)
+            ))
             .expect("step")
             .stop,
         StopReason::Halted
@@ -519,7 +543,9 @@ struct Driven {
 /// drives an AArch64 one: step, drain the console, send it a byte, press a
 /// key.
 fn drive_any_machine<M: Machine>(machine: &mut M) -> Result<Driven, M::Error> {
-    let outcome = machine.step(RunBudget::Instructions(16))?;
+    let outcome = machine.step(RunBudget::Instructions(
+        rusty_box_core::InstructionCount::new(16),
+    ))?;
     let console_bytes = machine
         .serial(0)
         .map_or(0, |mut port| port.take_output().count());
@@ -527,7 +553,10 @@ fn drive_any_machine<M: Machine>(machine: &mut M) -> Result<Driven, M::Error> {
     let tapped = machine.keyboard().tap(BxKey::A);
     assert!(tapped, "the keyboard took the key");
     Ok(Driven {
-        retired: outcome.progress().instructions().unwrap_or(0),
+        retired: outcome
+            .progress()
+            .instructions()
+            .map_or(0, rusty_box_core::InstructionCount::get),
         console_bytes,
         sent,
         ticks: machine.ticks(),
@@ -565,7 +594,9 @@ fn a_stop_handle_ends_a_run_from_another_thread() {
         .expect("join");
 
     let outcome = machine
-        .step(RunBudget::Instructions(1_000_000))
+        .step(RunBudget::Instructions(
+            rusty_box_core::InstructionCount::new(1_000_000),
+        ))
         .expect("step");
     assert_eq!(outcome.stop, StopReason::StopRequested);
 }
@@ -749,7 +780,9 @@ fn a_run_can_be_bounded_by_guest_time_rather_than_by_instructions() {
     machine.reg_write(X86Reg::Rsp, 0x0030_0000);
 
     let before = machine.ticks();
-    machine.step(RunBudget::Ticks(32)).expect("step");
+    machine
+        .step(RunBudget::Ticks(rusty_box_core::VmDuration::from_ticks(32)))
+        .expect("step");
     let advanced = machine.ticks() - before;
 
     assert_eq!(
@@ -865,7 +898,9 @@ fn machines_are_send_so_a_fleet_is_one_per_worker() {
                     .build()
                     .expect("build");
                 machine
-                    .step(RunBudget::Instructions(16))
+                    .step(RunBudget::Instructions(
+                        rusty_box_core::InstructionCount::new(16),
+                    ))
                     .expect("step")
                     .stop
             })

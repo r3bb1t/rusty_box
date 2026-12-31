@@ -2,7 +2,7 @@
 //! FPU arithmetic instructions: FADD, FMUL, FSUB, FSUBR, FDIV, FDIVR, FSQRT, FRNDINT
 //! Ported from Bochs cpu/fpu/fpu_arith.cc
 
-use super::super::decoder::{BxSegregs, Instruction};
+use super::super::decoder::Instruction;
 use super::super::softfloat3e::extf80_addsub::{extf80_add, extf80_sub};
 use super::super::softfloat3e::extf80_div::extf80_div;
 use super::super::softfloat3e::extf80_mul::extf80_mul;
@@ -244,7 +244,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         self.fpu_check_pending_exceptions()?;
 
         let eaddr = self.resolve_addr(instr);
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let load_reg = self.v_read_dword(seg, eaddr)?;
 
         self.fpu_update_last_instruction(instr);
@@ -277,7 +277,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         self.fpu_check_pending_exceptions()?;
 
         let eaddr = self.resolve_addr(instr);
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let load_reg = self.v_read_qword(seg, eaddr)?;
 
         self.fpu_update_last_instruction(instr);
@@ -310,7 +310,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         self.fpu_check_pending_exceptions()?;
 
         let eaddr = self.resolve_addr(instr);
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let load_reg = self.v_read_word(seg, eaddr)? as i16;
 
         self.fpu_update_last_instruction(instr);
@@ -341,7 +341,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         self.fpu_check_pending_exceptions()?;
 
         let eaddr = self.resolve_addr(instr);
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let load_reg = self.v_read_dword(seg, eaddr)? as i32;
 
         self.fpu_update_last_instruction(instr);
@@ -438,7 +438,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         self.fpu_check_pending_exceptions()?;
 
         let eaddr = self.resolve_addr(instr);
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let load_reg = self.v_read_dword(seg, eaddr)?;
 
         self.fpu_update_last_instruction(instr);
@@ -471,7 +471,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         self.fpu_check_pending_exceptions()?;
 
         let eaddr = self.resolve_addr(instr);
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let load_reg = self.v_read_qword(seg, eaddr)?;
 
         self.fpu_update_last_instruction(instr);
@@ -504,7 +504,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         self.fpu_check_pending_exceptions()?;
 
         let eaddr = self.resolve_addr(instr);
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let load_reg = self.v_read_word(seg, eaddr)? as i16;
 
         self.fpu_update_last_instruction(instr);
@@ -535,7 +535,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         self.fpu_check_pending_exceptions()?;
 
         let eaddr = self.resolve_addr(instr);
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let load_reg = self.v_read_dword(seg, eaddr)? as i32;
 
         self.fpu_update_last_instruction(instr);
@@ -696,7 +696,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         self.fpu_check_pending_exceptions()?;
 
         let eaddr = self.resolve_addr(instr);
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let load_reg = self.v_read_dword(seg, eaddr)?;
 
         self.fpu_update_last_instruction(instr);
@@ -729,7 +729,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         self.fpu_check_pending_exceptions()?;
 
         let eaddr = self.resolve_addr(instr);
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let load_reg = self.v_read_dword(seg, eaddr)?;
 
         self.fpu_update_last_instruction(instr);
@@ -763,7 +763,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         self.fpu_check_pending_exceptions()?;
 
         let eaddr = self.resolve_addr(instr);
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let load_reg = self.v_read_qword(seg, eaddr)?;
 
         self.fpu_update_last_instruction(instr);
@@ -796,7 +796,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         self.fpu_check_pending_exceptions()?;
 
         let eaddr = self.resolve_addr(instr);
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let load_reg = self.v_read_qword(seg, eaddr)?;
 
         self.fpu_update_last_instruction(instr);
@@ -830,7 +830,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         self.fpu_check_pending_exceptions()?;
 
         let eaddr = self.resolve_addr(instr);
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let load_reg = self.v_read_word(seg, eaddr)? as i16;
 
         self.fpu_update_last_instruction(instr);
@@ -861,7 +861,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         self.fpu_check_pending_exceptions()?;
 
         let eaddr = self.resolve_addr(instr);
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let load_reg = self.v_read_word(seg, eaddr)? as i16;
 
         self.fpu_update_last_instruction(instr);
@@ -893,7 +893,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         self.fpu_check_pending_exceptions()?;
 
         let eaddr = self.resolve_addr(instr);
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let load_reg = self.v_read_dword(seg, eaddr)? as i32;
 
         self.fpu_update_last_instruction(instr);
@@ -921,7 +921,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         self.fpu_check_pending_exceptions()?;
 
         let eaddr = self.resolve_addr(instr);
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let load_reg = self.v_read_dword(seg, eaddr)? as i32;
 
         self.fpu_update_last_instruction(instr);
@@ -1083,7 +1083,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         self.fpu_check_pending_exceptions()?;
 
         let eaddr = self.resolve_addr(instr);
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let load_reg = self.v_read_dword(seg, eaddr)?;
 
         self.fpu_update_last_instruction(instr);
@@ -1116,7 +1116,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         self.fpu_check_pending_exceptions()?;
 
         let eaddr = self.resolve_addr(instr);
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let load_reg = self.v_read_dword(seg, eaddr)?;
 
         self.fpu_update_last_instruction(instr);
@@ -1150,7 +1150,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         self.fpu_check_pending_exceptions()?;
 
         let eaddr = self.resolve_addr(instr);
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let load_reg = self.v_read_qword(seg, eaddr)?;
 
         self.fpu_update_last_instruction(instr);
@@ -1183,7 +1183,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         self.fpu_check_pending_exceptions()?;
 
         let eaddr = self.resolve_addr(instr);
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let load_reg = self.v_read_qword(seg, eaddr)?;
 
         self.fpu_update_last_instruction(instr);
@@ -1217,7 +1217,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         self.fpu_check_pending_exceptions()?;
 
         let eaddr = self.resolve_addr(instr);
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let load_reg = self.v_read_word(seg, eaddr)? as i16;
 
         self.fpu_update_last_instruction(instr);
@@ -1248,7 +1248,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         self.fpu_check_pending_exceptions()?;
 
         let eaddr = self.resolve_addr(instr);
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let load_reg = self.v_read_word(seg, eaddr)? as i16;
 
         self.fpu_update_last_instruction(instr);
@@ -1280,7 +1280,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         self.fpu_check_pending_exceptions()?;
 
         let eaddr = self.resolve_addr(instr);
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let load_reg = self.v_read_dword(seg, eaddr)? as i32;
 
         self.fpu_update_last_instruction(instr);
@@ -1311,7 +1311,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         self.fpu_check_pending_exceptions()?;
 
         let eaddr = self.resolve_addr(instr);
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let load_reg = self.v_read_dword(seg, eaddr)? as i32;
 
         self.fpu_update_last_instruction(instr);

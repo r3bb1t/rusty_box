@@ -11,6 +11,12 @@
 //! - Physical Region Descriptor (PRD) table processing
 //! - Timer-driven DMA transfers (Bochs pci_ide.cc)
 
+#[cfg(test)]
+use rusty_box_devices::api::IoLen;
+use rusty_box_devices::pci::{
+    ConfigAccess, ConfigOffset, ConfigRead, ConfigValue, DevFn, PciDeviceNumber, PciFunctionNumber,
+};
+
 use super::IoPort;
 #[cfg(feature = "std")]
 use crate::{
@@ -25,20 +31,13 @@ use crate::{
 const PCI_IDE_SNAPSHOT_IDENTITY_BYTES: [usize; 9] = [0, 1, 2, 3, 8, 9, 10, 11, 0x0E];
 
 #[cfg(feature = "std")]
-fn invalid_pci_ide_snapshot(message: &'static str) -> SnapError {
-    SnapError::Invalid(message)
-}
-
-#[cfg(feature = "std")]
 fn validate_pci_ide_snapshot_identity(
     saved: &[u8; PCI_CONF_SIZE],
     live: &[u8; PCI_CONF_SIZE],
 ) -> SnapResult<()> {
     for index in PCI_IDE_SNAPSHOT_IDENTITY_BYTES {
         if saved[index] != live[index] {
-            return Err(invalid_pci_ide_snapshot(
-                "snapshot PCI IDE identity does not match live configuration",
-            ));
+            return Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::PciIde(crate::snapshot::PciIdeSnapshotFault::PCIIDEIdentityDoesNotMatchLiveConfiguration)));
         }
     }
     Ok(())
@@ -185,54 +184,68 @@ pub(crate) struct PciIdeSnapshotTopology {
 fn write_bmdma_snapshot_state<W: SnapWrite>(
     writer: &mut W,
     state: &BmDmaChannel,
-) -> SnapResult<()> {
+) -> SnapResult<(), W::Error> {
     writer.write_bool(state.cmd_ssbm)?;
     writer.write_bool(state.cmd_rwcon)?;
     writer.write_u8(state.status)?;
     writer.write_u32(state.dtpr)?;
     writer.write_u32(state.prd_current)?;
-    writer.write_u64(
-        u64::try_from(state.buffer_top)
-            .map_err(|_| invalid_pci_ide_snapshot("BM-DMA buffer top does not fit u64"))?,
-    )?;
-    writer.write_u64(
-        u64::try_from(state.buffer_idx)
-            .map_err(|_| invalid_pci_ide_snapshot("BM-DMA buffer index does not fit u64"))?,
-    )?;
+    writer.write_u64(u64::try_from(state.buffer_top).map_err(|_| {
+        SnapError::Rejected(crate::snapshot::PcSnapshotFault::PciIde(
+            crate::snapshot::PciIdeSnapshotFault::BMDMABufferTopDoesNotFitU64,
+        ))
+    })?)?;
+    writer.write_u64(u64::try_from(state.buffer_idx).map_err(|_| {
+        SnapError::Rejected(crate::snapshot::PcSnapshotFault::PciIde(
+            crate::snapshot::PciIdeSnapshotFault::BMDMABufferIndexDoesNotFitU64,
+        ))
+    })?)?;
     writer.write_bool(state.data_ready)?;
     writer.write_bool(state.timer_index.is_some())?;
-    writer.write_u32(match state.timer_index {
-        Some(handle) => u32::try_from(handle)
-            .map_err(|_| invalid_pci_ide_snapshot("BM-DMA timer handle does not fit u32"))?,
+    Ok(writer.write_u32(match state.timer_index {
+        Some(handle) => u32::try_from(handle).map_err(|_| {
+            SnapError::Rejected(crate::snapshot::PcSnapshotFault::PciIde(
+                crate::snapshot::PciIdeSnapshotFault::BMDMATimerHandleDoesNotFitU32,
+            ))
+        })?,
         None => 0,
-    })
+    })?)
 }
 
 #[cfg(feature = "std")]
-fn read_bmdma_snapshot_state<R: SnapRead>(reader: &mut R) -> SnapResult<BmDmaSnapshotState> {
+fn read_bmdma_snapshot_state<R: SnapRead>(
+    reader: &mut R,
+) -> SnapResult<BmDmaSnapshotState, R::Error> {
     let cmd_ssbm = reader.read_bool()?;
     let cmd_rwcon = reader.read_bool()?;
     let status = reader.read_u8()?;
     let dtpr = reader.read_u32()?;
     let prd_current = reader.read_u32()?;
-    let buffer_top = reader.read_len(BMDMA_BUFFER_SIZE)?;
-    let buffer_idx = reader.read_len(BMDMA_BUFFER_SIZE)?;
+    let buffer_top = reader.read_len(rusty_box_core::snap::LengthLimit::new(BMDMA_BUFFER_SIZE))?;
+    let buffer_idx = reader.read_len(rusty_box_core::snap::LengthLimit::new(BMDMA_BUFFER_SIZE))?;
     let data_ready = reader.read_bool()?;
     let has_timer = reader.read_bool()?;
     let raw_timer = reader.read_u32()?;
     let timer_index = if has_timer {
-        let timer_index = usize::try_from(raw_timer)
-            .map_err(|_| invalid_pci_ide_snapshot("BM-DMA timer handle does not fit usize"))?;
+        let timer_index = usize::try_from(raw_timer).map_err(|_| {
+            SnapError::Rejected(crate::snapshot::PcSnapshotFault::PciIde(
+                crate::snapshot::PciIdeSnapshotFault::BMDMATimerHandleDoesNotFitUsize,
+            ))
+        })?;
         if timer_index >= crate::pc_system::BX_MAX_TIMERS {
-            return Err(invalid_pci_ide_snapshot(
-                "BM-DMA timer handle is outside scheduler capacity",
+            return Err(SnapError::Rejected(
+                crate::snapshot::PcSnapshotFault::PciIde(
+                    crate::snapshot::PciIdeSnapshotFault::BMDMATimerHandleOutsideSchedulerCapacity,
+                ),
             ));
         }
         Some(timer_index)
     } else {
         if raw_timer != 0 {
-            return Err(invalid_pci_ide_snapshot(
-                "absent BM-DMA timer handle has a nonzero value",
+            return Err(SnapError::Rejected(
+                crate::snapshot::PcSnapshotFault::PciIde(
+                    crate::snapshot::PciIdeSnapshotFault::AbsentBMDMATimerHandleNonzeroValue,
+                ),
             ));
         }
         None
@@ -254,23 +267,31 @@ fn read_bmdma_snapshot_state<R: SnapRead>(reader: &mut R) -> SnapResult<BmDmaSna
 #[cfg(feature = "std")]
 fn validate_bmdma_snapshot_state(state: &BmDmaSnapshotState) -> SnapResult<()> {
     if (state.status & !0x67) != 0 {
-        return Err(invalid_pci_ide_snapshot(
-            "BM-DMA status contains reserved bits",
+        return Err(SnapError::Rejected(
+            crate::snapshot::PcSnapshotFault::PciIde(
+                crate::snapshot::PciIdeSnapshotFault::BMDMAStatusContainsReservedBits,
+            ),
         ));
     }
     if ((state.status & 0x01) != 0) != state.cmd_ssbm {
-        return Err(invalid_pci_ide_snapshot(
-            "BM-DMA active status does not match command state",
+        return Err(SnapError::Rejected(
+            crate::snapshot::PcSnapshotFault::PciIde(
+                crate::snapshot::PciIdeSnapshotFault::BMDMAActiveStatusDoesNotMatchCommandState,
+            ),
         ));
     }
     if (state.dtpr & 0x03) != 0 || (state.prd_current & 0x03) != 0 {
-        return Err(invalid_pci_ide_snapshot(
-            "BM-DMA PRD pointer is not dword aligned",
+        return Err(SnapError::Rejected(
+            crate::snapshot::PcSnapshotFault::PciIde(
+                crate::snapshot::PciIdeSnapshotFault::BMDMAPRDPointerNotDwordAligned,
+            ),
         ));
     }
     if state.buffer_idx > state.buffer_top || state.buffer_top > BMDMA_BUFFER_SIZE {
-        return Err(invalid_pci_ide_snapshot(
-            "BM-DMA buffer cursors are outside the fixed buffer",
+        return Err(SnapError::Rejected(
+            crate::snapshot::PcSnapshotFault::PciIde(
+                crate::snapshot::PciIdeSnapshotFault::BMDMABufferCursorsAreOutsideFixedBuffer,
+            ),
         ));
     }
     Ok(())
@@ -279,8 +300,10 @@ fn validate_bmdma_snapshot_state(state: &BmDmaSnapshotState) -> SnapResult<()> {
 #[cfg(feature = "std")]
 fn validate_pending_bmdma_timer(request: Option<u32>) -> SnapResult<()> {
     if matches!(request, Some(delay) if delay != 1) {
-        return Err(invalid_pci_ide_snapshot(
-            "BM-DMA deferred timer request delay is invalid",
+        return Err(SnapError::Rejected(
+            crate::snapshot::PcSnapshotFault::PciIde(
+                crate::snapshot::PciIdeSnapshotFault::BMDMADeferredTimerRequestDelayInvalid,
+            ),
         ));
     }
     Ok(())
@@ -291,33 +314,39 @@ fn write_pending_bmdma_timer<W: SnapWrite>(
     writer: &mut W,
     owner: u8,
     request: Option<u32>,
-) -> SnapResult<()> {
-    validate_pending_bmdma_timer(request)?;
+) -> SnapResult<(), W::Error> {
+    validate_pending_bmdma_timer(request).map_err(crate::snapshot::SnapError::with_transport)?;
     writer.write_u8(owner)?;
     writer.write_bool(request.is_some())?;
-    writer.write_u32(request.unwrap_or(0))
+    Ok(writer.write_u32(request.unwrap_or(0))?)
 }
 
 #[cfg(feature = "std")]
 fn read_pending_bmdma_timer<R: SnapRead>(
     reader: &mut R,
     expected_owner: u8,
-) -> SnapResult<Option<u32>> {
+) -> SnapResult<Option<u32>, R::Error> {
     if reader.read_u8()? != expected_owner {
-        return Err(invalid_pci_ide_snapshot(
-            "BM-DMA deferred timer request has the wrong owner",
+        return Err(SnapError::Rejected(
+            crate::snapshot::PcSnapshotFault::PciIde(
+                crate::snapshot::PciIdeSnapshotFault::BMDMADeferredTimerRequestWrongOwner,
+            ),
         ));
     }
     let present = reader.read_bool()?;
     let delay = reader.read_u32()?;
     if !present && delay != 0 {
-        return Err(invalid_pci_ide_snapshot(
-            "absent BM-DMA deferred timer request has a nonzero delay",
+        return Err(SnapError::Rejected(
+            crate::snapshot::PcSnapshotFault::PciIde(
+                crate::snapshot::PciIdeSnapshotFault::AbsentBMDMADeferredTimerRequestNonzeroDelay,
+            ),
         ));
     }
     if present && delay != 1 {
-        return Err(invalid_pci_ide_snapshot(
-            "BM-DMA deferred timer request delay is invalid",
+        return Err(SnapError::Rejected(
+            crate::snapshot::PcSnapshotFault::PciIde(
+                crate::snapshot::PciIdeSnapshotFault::BMDMADeferredTimerRequestDelayInvalid,
+            ),
         ));
     }
     Ok(present.then_some(delay))
@@ -574,12 +603,15 @@ impl BxPciIde {
 impl rusty_box_devices::pci::PciDevice for BxPciIde {
     type WriteEffects = PciIdeWriteEffects;
 
-    const DEVFUNC: u8 = rusty_box_devices::pci::pci_device(1, 1);
+    const DEVFUNC: DevFn = DevFn::new(PciDeviceNumber::ONE, PciFunctionNumber::ONE);
 
     /// Write to PCI configuration space.
     /// Bochs: bx_pci_ide_c::pci_write_handler() (pci_ide.cc)
     #[inline(never)]
-    fn pci_write(&mut self, address: u8, mut value: u32, io_len: u8) -> PciIdeWriteEffects {
+    fn pci_write(&mut self, offset: ConfigOffset, value: ConfigValue) -> PciIdeWriteEffects {
+        let address = offset.get();
+        let io_len = value.width().bytes();
+        let mut value = value.bits();
         // BAR0-BAR3 and reserved 0x24..0x40 are read-only (Bochs pci_ide.cc
         // pci_write_handler skips 0x10..0x20 and 0x24..0x40; BAR4 at
         // 0x20..0x24 IS writable — the 16-port BM-DMA I/O BAR).
@@ -660,15 +692,8 @@ impl rusty_box_devices::pci::PciDevice for BxPciIde {
     }
 
     /// Read from PCI configuration space.
-    fn pci_read(&self, address: u8, io_len: u8) -> u32 {
-        let mut value: u32 = 0;
-        for i in 0..io_len as usize {
-            let addr = address as usize + i;
-            if addr < PCI_CONF_SIZE {
-                value |= (self.pci_conf[addr] as u32) << (i * 8);
-            }
-        }
-        value
+    fn pci_read(&self, access: ConfigAccess) -> ConfigRead {
+        ConfigRead::Value(access.read(&self.pci_conf))
     }
 }
 
@@ -677,8 +702,11 @@ impl BxPciIde {
     /// PCI payload. The enclosing PCI codec owns the section-version prefix.
     #[cfg(feature = "std")]
     pub(crate) fn snapshot_v3_body_len(&self) -> SnapResult<u64> {
-        let config_len = u64::try_from(PCI_CONF_SIZE)
-            .map_err(|_| invalid_pci_ide_snapshot("PCI IDE config size does not fit u64"))?;
+        let config_len = u64::try_from(PCI_CONF_SIZE).map_err(|_| {
+            SnapError::Rejected(crate::snapshot::PcSnapshotFault::PciIde(
+                crate::snapshot::PciIdeSnapshotFault::PCIIDEConfigSizeDoesNotFitU64,
+            ))
+        })?;
         let mut channel_state_len = checked_snapshot_len_add(1, 1)?;
         channel_state_len = checked_snapshot_len_add(channel_state_len, 1)?;
         channel_state_len = checked_snapshot_len_add(channel_state_len, 4)?;
@@ -693,15 +721,20 @@ impl BxPciIde {
         let channels_len = checked_snapshot_len_mul(2, per_channel_len)?;
         let buffer_len = checked_snapshot_len_mul(
             2,
-            u64::try_from(BMDMA_BUFFER_SIZE)
-                .map_err(|_| invalid_pci_ide_snapshot("BM-DMA buffer size does not fit u64"))?,
+            u64::try_from(BMDMA_BUFFER_SIZE).map_err(|_| {
+                SnapError::Rejected(crate::snapshot::PcSnapshotFault::PciIde(
+                    crate::snapshot::PciIdeSnapshotFault::BMDMABufferSizeDoesNotFitU64,
+                ))
+            })?,
         )?;
         let mut len = checked_snapshot_len_add(config_len, 4)?;
         len = checked_snapshot_len_add(len, channels_len)?;
         len = checked_snapshot_len_add(len, buffer_len)?;
         if len > bounds::MAX_SNAPSHOT_SECTION_LEN {
-            return Err(invalid_pci_ide_snapshot(
-                "PCI IDE snapshot body exceeds section bound",
+            return Err(SnapError::Rejected(
+                crate::snapshot::PcSnapshotFault::PciIde(
+                    crate::snapshot::PciIdeSnapshotFault::PCIIDEBodyExceedsSectionBound,
+                ),
             ));
         }
         Ok(len)
@@ -709,7 +742,10 @@ impl BxPciIde {
 
     /// Stream PCI IDE state, including both fixed BM-DMA bounce buffers.
     #[cfg(feature = "std")]
-    pub(crate) fn save_snapshot_v3_body<W: SnapWrite>(&self, writer: &mut W) -> SnapResult<()> {
+    pub(crate) fn save_snapshot_v3_body<W: SnapWrite>(
+        &self,
+        writer: &mut W,
+    ) -> SnapResult<(), W::Error> {
         writer.write_bytes(&self.pci_conf)?;
         writer.write_u32(self.bmdma_base)?;
         for channel in &self.bmdma {
@@ -730,7 +766,7 @@ impl BxPciIde {
     pub(crate) fn restore_snapshot_v3_body<R: SnapRead>(
         &mut self,
         reader: &mut R,
-    ) -> SnapResult<PciIdeSnapshotTopology> {
+    ) -> SnapResult<PciIdeSnapshotTopology, R::Error> {
         let mut pci_conf = [0u8; PCI_CONF_SIZE];
         reader.read_bytes(&mut pci_conf)?;
         let desired_bmdma_base = reader.read_u32()?;
@@ -743,29 +779,37 @@ impl BxPciIde {
             read_pending_bmdma_timer(reader, 1)?,
         ];
 
-        validate_pci_ide_snapshot_identity(&pci_conf, &self.pci_conf)?;
+        validate_pci_ide_snapshot_identity(&pci_conf, &self.pci_conf)
+            .map_err(crate::snapshot::SnapError::with_transport)?;
         if (desired_bmdma_base & 0x0F) != 0 {
-            return Err(invalid_pci_ide_snapshot(
-                "snapshot PCI IDE BAR4 base is not 16-byte aligned",
+            return Err(SnapError::Rejected(
+                crate::snapshot::PcSnapshotFault::PciIde(
+                    crate::snapshot::PciIdeSnapshotFault::PCIIDEBAR4BaseNot16ByteAligned,
+                ),
             ));
         }
         let bar4_low = pci_conf[0x20] & 0x0F;
         if (desired_bmdma_base != 0 && bar4_low != 0x01)
             || (desired_bmdma_base == 0 && bar4_low != 0 && bar4_low != 0x01)
         {
-            return Err(invalid_pci_ide_snapshot(
-                "snapshot PCI IDE BAR4 encoding is invalid",
+            return Err(SnapError::Rejected(
+                crate::snapshot::PcSnapshotFault::PciIde(
+                    crate::snapshot::PciIdeSnapshotFault::PCIIDEBAR4EncodingInvalid,
+                ),
             ));
         }
         for state in &bmdma_state {
-            validate_bmdma_snapshot_state(state)?;
+            validate_bmdma_snapshot_state(state)
+                .map_err(crate::snapshot::SnapError::with_transport)?;
         }
         if let (Some(first), Some(second)) =
             (bmdma_state[0].timer_index, bmdma_state[1].timer_index)
         {
             if first == second {
-                return Err(invalid_pci_ide_snapshot(
-                    "snapshot PCI IDE channels share a timer handle",
+                return Err(SnapError::Rejected(
+                    crate::snapshot::PcSnapshotFault::PciIde(
+                        crate::snapshot::PciIdeSnapshotFault::PCIIDEChannelsShareTimerHandle,
+                    ),
                 ));
             }
         }
@@ -822,6 +866,7 @@ mod tests {
     use rusty_box_devices::pci::PciDevice;
 
     use super::*;
+    #[cfg(feature = "std")]
     use crate::snapshot::SnapshotReader;
 
     #[test]
@@ -877,7 +922,7 @@ mod tests {
         let mut ide = BxPciIde::new();
         ide.reset();
         // BIOS assigns the 16-port I/O BAR (Bochs init_bar_io(4, 16, ...)).
-        let effects = ide.pci_write(0x20, 0x0000C001, 4);
+        let effects = ide.pci_write(ConfigOffset::new(0x20), ConfigValue::Dword(0x0000C001));
         assert!(effects.bmdma_base_changed);
         assert_eq!(ide.bmdma_base, 0xC000);
         assert!(ide.bmdma_present());
@@ -891,12 +936,16 @@ mod tests {
         ide.reset();
         // Size probe: full-ones write must read back the 16-port size mask
         // and must NOT move the committed base.
-        let effects = ide.pci_write(0x20, 0xFFFF_FFFF, 4);
+        let effects = ide.pci_write(ConfigOffset::new(0x20), ConfigValue::Dword(0xFFFF_FFFF));
         assert!(!effects.bmdma_base_changed);
         assert_eq!(ide.bmdma_base, 0);
-        assert_eq!(ide.pci_read(0x20, 4), 0xFFFF_FFF1);
+        assert_eq!(
+            ide.pci_read(ConfigAccess::new(ConfigOffset::new(0x20), IoLen::Dword))
+                .bus_bits(),
+            0xFFFF_FFF1
+        );
         // The real base write right after the probe commits normally.
-        let effects = ide.pci_write(0x20, 0x0000C001, 4);
+        let effects = ide.pci_write(ConfigOffset::new(0x20), ConfigValue::Dword(0x0000C001));
         assert!(effects.bmdma_base_changed);
         assert_eq!(ide.bmdma_base, 0xC000);
     }
@@ -905,7 +954,10 @@ mod tests {
     fn test_bar4_base_survives_reset() {
         let mut ide = BxPciIde::new();
         ide.reset();
-        assert!(ide.pci_write(0x20, 0x0000C001, 4).bmdma_base_changed);
+        assert!(
+            ide.pci_write(ConfigOffset::new(0x20), ConfigValue::Dword(0x0000C001))
+                .bmdma_base_changed
+        );
         ide.reset();
         // Bochs pci_ide.cc reset() leaves BAR assignments untouched.
         assert_eq!(ide.bmdma_base, 0xC000);
@@ -944,10 +996,14 @@ mod tests {
         assert!(!ide.bmdma[0].data_ready);
     }
 
+    #[cfg(feature = "std")]
     #[test]
     fn pci_ide_snapshot_resumes_mid_bmdma_transfer() {
         let mut ide = BxPciIde::new();
-        assert!(ide.pci_write(0x20, 0x0000_C001, 4).bmdma_base_changed);
+        assert!(
+            ide.pci_write(ConfigOffset::new(0x20), ConfigValue::Dword(0x0000_C001))
+                .bmdma_base_changed
+        );
         ide.bmdma_write(IoPort::new(0xC004), 0x0000_1200, 4);
         ide.bmdma_write(IoPort::new(0xC000), 0x09, 1);
         let channel = &mut ide.bmdma[0];

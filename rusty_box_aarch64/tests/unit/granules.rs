@@ -340,7 +340,10 @@ impl Machine {
         match restored::<WithEl2>(&self.tlb_context(), image) {
             Ok(_) => false,
             Err(refusal) => {
-                assert_eq!(refusal, NOT_WALKED);
+                assert_eq!(
+                    refusal,
+                    rusty_box_core::snap::SnapError::Rejected(NOT_WALKED)
+                );
                 true
             }
         }

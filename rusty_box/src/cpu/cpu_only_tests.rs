@@ -213,9 +213,14 @@ fn cpu_only_io_exit_resumes_on_the_same_engine_when_hardware_is_supplied() {
     // Device access may end a slice for machine-wide effects. Resume through
     // the scheduler that owns those effects, not by bypassing its boundary.
     let outcome = pc
-        .step(crate::emulator::RunBudget::Instructions(3))
+        .step(crate::emulator::RunBudget::Instructions(
+            rusty_box_core::InstructionCount::new(3),
+        ))
         .unwrap();
-    assert_eq!(outcome.progress, crate::emulator::Progress::Instructions(3));
+    assert_eq!(
+        outcome.progress,
+        crate::emulator::Progress::Instructions(rusty_box_core::InstructionCount::new(3))
+    );
     assert_eq!(pc.reg_read(X86Reg::Rax) as u8, 0xAB);
     assert_eq!(pc.cpu().icount, 4, "the stopped OUT retires exactly once");
     assert_eq!(pc.reg_read(X86Reg::Rip), CODE + code.len() as u64);

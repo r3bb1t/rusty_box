@@ -289,7 +289,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         let op1_16 = self.get_gpr16(instr.dst() as usize) as i16;
 
         // Calculate effective address
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let eaddr = self.resolve_addr(instr);
 
         // Bochs: (eaddr+2) & i->asize_mask() — mask for 16-bit address wrap
@@ -329,7 +329,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         let op1_32 = self.get_gpr32(instr.dst() as usize) as i32;
 
         // Calculate effective address
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let eaddr = self.resolve_addr(instr);
 
         // Bochs: (eaddr+4) & i->asize_mask() — mask for 16-bit address wrap
@@ -1408,7 +1408,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "std"))]
 mod tests {
     use super::*;
     use crate::params::BxParams;

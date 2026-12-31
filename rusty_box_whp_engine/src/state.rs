@@ -1082,7 +1082,7 @@ pub(crate) mod test_vp {
                     // reach one anyway and pass.
                     RegisterValue::Words128(_) => {
                         return Err(rusty_box_whp::WhpError::contract(
-                            "the whole-state exchange holds no 128-bit register",
+                            rusty_box_whp::WhpOperation::GetVirtualProcessorRegisters,
                         ));
                     }
                 };
@@ -1105,7 +1105,7 @@ pub(crate) mod test_vp {
                     // Refused for the reason `read_registers` gives.
                     RegisterValue::Words128(_) => {
                         return Err(rusty_box_whp::WhpError::contract(
-                            "the whole-state exchange holds no 128-bit register",
+                            rusty_box_whp::WhpOperation::SetVirtualProcessorRegisters,
                         ));
                     }
                 }
@@ -1126,7 +1126,7 @@ pub(crate) mod test_vp {
             let stored = self.xsave.borrow();
             if stored.is_empty() {
                 return Err(rusty_box_whp::WhpError::contract(
-                    "the recorder was never given an extended-state area",
+                    rusty_box_whp::WhpOperation::GetVirtualProcessorXsaveState,
                 ));
             }
             let written = stored.len().min(out.len());

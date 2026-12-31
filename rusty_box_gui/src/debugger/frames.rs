@@ -425,7 +425,8 @@ mod tests {
         FixtureType, FixtureUdt, PdbFixture, UdtKind, build_pdb,
     };
     use rusty_box_symbols_fixtures::pe::{
-        Directory, PAGE_ALIGNED, Pe64Spec, SECTION_CODE, SECTION_READ_ONLY, SpecSection, pe64_file,
+        Directory, FixtureRva, FixtureVa, PAGE_ALIGNED, Pe64Spec, SECTION_CODE, SECTION_READ_ONLY,
+        SpecSection, pe64_file,
     };
 
     use super::*;
@@ -943,30 +944,30 @@ mod tests {
         pe64_file(&Pe64Spec {
             time_date_stamp: UNWOUND.time_date_stamp,
             size_of_image: UNWOUND.size_of_image,
-            image_base: BASE,
+            image_base: FixtureVa::new(BASE),
             section_alignment: PAGE_ALIGNED,
             sections: vec![
                 SpecSection {
                     name: b".text",
-                    rva: 0x1000,
+                    rva: FixtureRva::new(0x1000),
                     bytes: text,
                     characteristics: SECTION_CODE,
                 },
                 SpecSection {
                     name: b".rdata",
-                    rva: 0x2000,
+                    rva: FixtureRva::new(0x2000),
                     bytes: info,
                     characteristics: SECTION_READ_ONLY,
                 },
                 SpecSection {
                     name: b".pdata",
-                    rva: 0x3000,
+                    rva: FixtureRva::new(0x3000),
                     bytes: pdata,
                     characteristics: SECTION_READ_ONLY,
                 },
             ],
             exception: Some(Directory {
-                rva: 0x3000,
+                rva: FixtureRva::new(0x3000),
                 size: 12,
             }),
             base_relocations: None,

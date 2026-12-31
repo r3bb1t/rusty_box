@@ -1002,14 +1002,18 @@ impl<E: VgaExtension> crate::display::DisplaySource for VgaCard<E> {
 impl crate::pci::PciDevice for VgaCard<StdVga> {
     type WriteEffects = <StdVga as crate::pci::PciDevice>::WriteEffects;
 
-    const DEVFUNC: u8 = <StdVga as crate::pci::PciDevice>::DEVFUNC;
+    const DEVFUNC: crate::pci::DevFn = <StdVga as crate::pci::PciDevice>::DEVFUNC;
 
-    fn pci_read(&self, address: u8, io_len: u8) -> u32 {
-        self.ext.pci_read(address, io_len)
+    fn pci_read(&self, access: crate::pci::ConfigAccess) -> crate::pci::ConfigRead {
+        self.ext.pci_read(access)
     }
 
-    fn pci_write(&mut self, address: u8, value: u32, io_len: u8) -> Self::WriteEffects {
-        self.ext.pci_write(address, value, io_len)
+    fn pci_write(
+        &mut self,
+        offset: crate::pci::ConfigOffset,
+        value: crate::pci::ConfigValue,
+    ) -> Self::WriteEffects {
+        self.ext.pci_write(offset, value)
     }
 }
 

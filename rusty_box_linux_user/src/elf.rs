@@ -1,6 +1,7 @@
 use alloc::vec::Vec;
 
-use crate::memory::{PAGE, STACK_GUARD, USER_MIN};
+use crate::UserVa;
+use crate::memory::{PAGE, Permissions, STACK_GUARD, USER_MIN, UserRange};
 
 const ELF_HEADER: usize = 52;
 const PROGRAM_HEADER: usize = 32;
@@ -36,11 +37,9 @@ pub enum ElfError {
 }
 
 pub(crate) struct Segment<'a> {
-    pub start: u32,
-    pub page_start: u32,
-    pub page_end: u32,
-    pub writable: bool,
-    pub executable: bool,
+    pub start: UserVa,
+    pub pages: UserRange,
+    pub permissions: Permissions,
     pub data: &'a [u8],
 }
 
@@ -48,8 +47,8 @@ pub(crate) struct Segment<'a> {
 /// processes from the same immutable bytes.
 pub struct Image<'a> {
     pub(crate) segments: Vec<Segment<'a>>,
-    pub(crate) entry: u32,
-    pub(crate) phdr: u32,
+    pub(crate) entry: UserVa,
+    pub(crate) phdr: UserVa,
     pub(crate) phnum: u16,
 }
 
@@ -66,7 +65,7 @@ impl<'a> Image<'a> {
         {
             return Err(ElfError::Format);
         }
-        let entry = u32_at(header, 24);
+        let entry = UserVa::new(u32_at(header, 24));
         let offset = u32_at(header, 28);
         let phnum = u16_at(header, 44);
         if !(1..=MAX_PHDRS).contains(&phnum)
@@ -123,33 +122,36 @@ impl<'a> Image<'a> {
             if mapped > MAX_MAPPED {
                 return Err(ElfError::Layout);
             }
-            let writable = flags & PF_W != 0;
-            let executable = flags & PF_X != 0;
-            if flags & PF_R == 0 || (writable && executable) {
-                return Err(ElfError::Permissions);
-            }
+            let permissions = match flags & (PF_R | PF_W | PF_X) {
+                value if value == PF_R => Permissions::Read,
+                value if value == PF_R | PF_W => Permissions::ReadWrite,
+                value if value == PF_R | PF_X => Permissions::ReadExecute,
+                _ => return Err(ElfError::Permissions),
+            };
             if file_at <= offset && table_end <= file_end {
-                phdr = Some(start + (offset - file_at));
+                phdr = Some(UserVa::new(start + (offset - file_at)));
             }
             segments.push(Segment {
-                start,
-                page_start,
-                page_end,
-                writable,
-                executable,
+                start: UserVa::new(start),
+                pages: UserRange {
+                    start: UserVa::new(page_start),
+                    end: UserVa::new(page_end),
+                },
+                permissions,
                 data,
             });
         }
-        segments.sort_unstable_by_key(|segment| segment.page_start);
+        segments.sort_unstable_by_key(|segment| segment.pages.start);
         if segments
             .windows(2)
-            .any(|pair| pair[0].page_end > pair[1].page_start)
+            .any(|pair| pair[0].pages.end > pair[1].pages.start)
         {
             return Err(ElfError::Layout);
         }
         if !segments.iter().any(|segment| {
-            segment.executable
-                && (segment.start..segment.start + segment.data.len() as u32).contains(&entry)
+            segment.permissions.executable()
+                && (segment.start.bits()..segment.start.bits() + segment.data.len() as u32)
+                    .contains(&entry.bits())
         }) {
             return Err(ElfError::Entry);
         }
@@ -161,7 +163,7 @@ impl<'a> Image<'a> {
         })
     }
 
-    pub fn entry(&self) -> u32 {
+    pub fn entry(&self) -> UserVa {
         self.entry
     }
 }

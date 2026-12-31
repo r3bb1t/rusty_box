@@ -81,8 +81,7 @@
 //! input line change; the machine reads `irq_out`/`fiq_out`, and with the
 //! Virtualization Extensions `virtual_lines`, between instructions.
 
-use rusty_box_core::SnapError;
-use rusty_box_core::snap::{SnapRead, SnapResult, SnapWrite};
+use rusty_box_core::snap::{SnapError, SnapRead, SnapWrite};
 
 use super::gicv2_virt::{HwDeactivation, MAINTENANCE_INTID, ReadEffect, VirtInterface};
 use crate::bus::{AccessWidth, RegOffset, read_by_words, write_by_words};
@@ -90,6 +89,7 @@ use crate::cpu::VirtualLines;
 use crate::identity::{GicIdentity, MsiFrameIidr};
 use crate::interrupt_map::{InterruptMap, MsiCount, Spi};
 use crate::layout::DeviceLayout;
+use crate::snapshot::{ArmSnapshotFault, GicV2SnapshotFault, SnapResult};
 
 /// SGIs, PPIs and the most SPIs a GIC has, [`SpiCount::MAX`]: the size of
 /// every per-interrupt bank, whatever the GIC's [`GicShape`] implements.
@@ -740,7 +740,7 @@ impl GicV2 {
         self.fiq_out
     }
 
-    pub(crate) fn save<W: SnapWrite>(&self, w: &mut W) -> SnapResult {
+    pub(crate) fn save<W: SnapWrite>(&self, w: &mut W) -> SnapResult<(), W::Error> {
         w.write_u32(self.dist_ctlr)?;
         w.write_u32(self.cpu_ctlr)?;
         w.write_bytes(&[self.pmr, self.bpr, self.abpr])?;
@@ -768,7 +768,7 @@ impl GicV2 {
         let sources: [u8; NR_SGIS] = core::array::from_fn(|sgi| self.sgi_sources(sgi));
         w.write_bytes(&sources)?;
         match &self.virt {
-            None => w.write_u8(0),
+            None => w.write_u8(0).map_err(SnapError::from),
             Some(virt) => {
                 w.write_u8(1)?;
                 virt.save(w)
@@ -789,7 +789,7 @@ impl GicV2 {
     /// Reads the GIC's whole section of the image, refuses it if
     /// [`GicV2::check_restored`] does, and only then replaces this GIC's
     /// state: a refused or truncated section changes nothing here.
-    pub(crate) fn restore<R: SnapRead>(&mut self, r: &mut R) -> SnapResult {
+    pub(crate) fn restore<R: SnapRead>(&mut self, r: &mut R) -> SnapResult<(), R::Error> {
         let dist_ctlr = r.read_u32()?;
         let cpu_ctlr = r.read_u32()?;
         let mut points = [0u8; 3];
@@ -815,12 +815,16 @@ impl GicV2 {
         let virt = match r.read_u8()? {
             0 => None,
             1 => Some(VirtInterface::restore(r)?),
-            _ => return Err(SnapError::Invalid("GIC extensions tag out of range")),
+            _ => {
+                return Err(SnapError::Rejected(ArmSnapshotFault::GicV2(
+                    GicV2SnapshotFault::GICExtensionsTagOutRange,
+                )));
+            }
         };
         if virt.is_some() != self.virt.is_some() {
-            return Err(SnapError::Invalid(
-                "GIC image's Virtualization Extensions differ from the board's",
-            ));
+            return Err(SnapError::Rejected(ArmSnapshotFault::GicV2(
+                GicV2SnapshotFault::GICImageSVirtualizationExtensionsDifferFromBoardS,
+            )));
         }
         let restored = Self {
             dist_ctlr,
@@ -847,7 +851,9 @@ impl GicV2 {
             shape: self.shape,
             msi: self.msi,
         };
-        restored.check_restored(&sgi_sources)?;
+        restored
+            .check_restored(&sgi_sources)
+            .map_err(SnapError::with_transport)?;
         *self = restored;
         self.update();
         self.sync_virtual();
@@ -872,18 +878,20 @@ impl GicV2 {
         let bits = shape.priority_bits;
         if !(bits.min_bpr()..=7).contains(&self.bpr) || !(bits.min_abpr()..=7).contains(&self.abpr)
         {
-            return Err(SnapError::Invalid(
-                "GIC binary point outside its register's range",
-            ));
+            return Err(SnapError::Rejected(ArmSnapshotFault::GicV2(
+                GicV2SnapshotFault::GICBinaryPointOutsideRegisterSRange,
+            )));
         }
         let mask = bits.mask();
         if self.pmr & !mask != 0 || self.priority.iter().any(|p| p & !mask != 0) {
-            return Err(SnapError::Invalid("GIC priority with an unimplemented bit"));
+            return Err(SnapError::Rejected(ArmSnapshotFault::GicV2(
+                GicV2SnapshotFault::GICPriorityUnimplementedBit,
+            )));
         }
         if (0..MAX_APRS).any(|n| (self.apr[n] | self.nsapr[n]) & !bits.apr_bits(n) != 0) {
-            return Err(SnapError::Invalid(
-                "GIC active priority of a preemption level that does not exist",
-            ));
+            return Err(SnapError::Rejected(ArmSnapshotFault::GicV2(
+                GicV2SnapshotFault::GICActivePriorityPreemptionLevelDoesNotExist,
+            )));
         }
         let absent = |bits: &Bits| (0..WORDS).any(|w| bits.0[w] & !shape.implemented_word(w) != 0);
         if [
@@ -898,9 +906,9 @@ impl GicV2 {
         .any(absent)
             || (0..MAX_IRQ).any(|i| !shape.implemented(i) && self.priority[i] != 0)
         {
-            return Err(SnapError::Invalid(
-                "GIC state of an interrupt that does not exist",
-            ));
+            return Err(SnapError::Rejected(ArmSnapshotFault::GicV2(
+                GicV2SnapshotFault::GICStateInterruptDoesNotExist,
+            )));
         }
         // SGIs are always enabled and edge-triggered and have no input line;
         // PPIs are level-sensitive.
@@ -908,34 +916,34 @@ impl GicV2 {
             || self.enabled.0[0] & SGI_BITS != SGI_BITS
             || self.level.0[0] & SGI_BITS != 0
         {
-            return Err(SnapError::Invalid(
-                "GIC SGI or PPI configuration its registers cannot hold",
-            ));
+            return Err(SnapError::Rejected(ArmSnapshotFault::GicV2(
+                GicV2SnapshotFault::GICSGIOrPPIConfigurationRegistersCannotHold,
+            )));
         }
         if self.running_priority != self.prio_from_apr_bits() {
-            return Err(SnapError::Invalid(
-                "GIC running priority disagrees with its active priorities",
-            ));
+            return Err(SnapError::Rejected(ArmSnapshotFault::GicV2(
+                GicV2SnapshotFault::GICRunningPriorityDisagreesActivePriorities,
+            )));
         }
         for (sgi, sources) in sgi_sources.iter().enumerate() {
             if sources & !SGI_SOURCE_CPU0 != 0 {
-                return Err(SnapError::Invalid(
-                    "GIC SGI pending from a processor that does not exist",
-                ));
+                return Err(SnapError::Rejected(ArmSnapshotFault::GicV2(
+                    GicV2SnapshotFault::GICSGIPendingFromProcessorDoesNotExist,
+                )));
             }
             if *sources != self.sgi_sources(sgi) {
-                return Err(SnapError::Invalid(
-                    "GIC SGI source disagrees with its pending state",
-                ));
+                return Err(SnapError::Rejected(ArmSnapshotFault::GicV2(
+                    GicV2SnapshotFault::GICSGISourceDisagreesPendingState,
+                )));
             }
         }
         // The virtual interface alone drives the maintenance interrupt's
         // line, so its level is the one the interface's state gives.
         if let Some(virt) = &self.virt {
             if self.level.get(MAINTENANCE_INTID as usize) != virt.maintenance() {
-                return Err(SnapError::Invalid(
-                    "GIC maintenance interrupt line disagrees with the virtual interface",
-                ));
+                return Err(SnapError::Rejected(ArmSnapshotFault::GicV2(
+                    GicV2SnapshotFault::GICMaintenanceInterruptLineDisagreesVirtualInterface,
+                )));
             }
         }
         Ok(())

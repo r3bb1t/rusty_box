@@ -19,7 +19,7 @@
 //! templates in `cpu_templates_pfp.h`; [`Self::avx_pfp_2op`] and its
 //! siblings are the same shape.
 
-use super::decoder::{BxSegregs, Instruction};
+use super::decoder::Instruction;
 use super::simd_pfp::{
     xmm_addpd, xmm_addps, xmm_addsubpd, xmm_addsubps, xmm_cmppd, xmm_cmpps, xmm_divpd, xmm_divps,
     xmm_haddpd, xmm_haddps, xmm_hsubpd, xmm_hsubps, xmm_maxpd, xmm_maxps, xmm_minpd, xmm_minps,
@@ -222,7 +222,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         if instr.mod_c0() {
             Ok(self.read_xmm_reg(instr.src1()))
         } else {
-            let seg = BxSegregs::from(instr.seg());
+            let seg = instr.segment_reg();
             let eaddr = self.resolve_addr(instr);
             if instr.get_vl() >= 1 {
                 self.v_read_xmmword(seg, eaddr)
@@ -888,7 +888,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             result.set_xmm32u(0, self.read_xmm_reg(instr.src1()).xmm32u(0));
             self.write_xmm_reg(instr.dst(), result);
         } else {
-            let seg = BxSegregs::from(instr.seg());
+            let seg = instr.segment_reg();
             let eaddr = self.resolve_addr(instr);
             let val = self.read_xmm_reg(instr.src1()).xmm32u(0);
             self.v_write_dword(seg, eaddr, val)?;
@@ -903,7 +903,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             result.set_xmm64u(0, self.read_xmm_reg(instr.src1()).xmm64u(0));
             self.write_xmm_reg(instr.dst(), result);
         } else {
-            let seg = BxSegregs::from(instr.seg());
+            let seg = instr.segment_reg();
             let eaddr = self.resolve_addr(instr);
             let val = self.read_xmm_reg(instr.src1()).xmm64u(0);
             self.v_write_qword(seg, eaddr, val)?;
@@ -919,7 +919,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
 
     /// VMOVLPS/VMOVLPD xmm1, xmm2, m64.
     pub(super) fn vmovlp(&mut self, instr: &Instruction) -> super::Result<()> {
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let eaddr = self.resolve_addr(instr);
         let val = self.v_read_qword(seg, eaddr)?;
         let mut result = self.read_xmm_reg(instr.src2());
@@ -930,7 +930,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
 
     /// VMOVHPS/VMOVHPD xmm1, xmm2, m64.
     pub(super) fn vmovhp(&mut self, instr: &Instruction) -> super::Result<()> {
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let eaddr = self.resolve_addr(instr);
         let val = self.v_read_qword(seg, eaddr)?;
         let mut result = self.read_xmm_reg(instr.src2());
@@ -1019,7 +1019,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             let low = if instr.mod_c0() {
                 self.read_xmm_reg(instr.src1()).xmm64u(0)
             } else {
-                let seg = BxSegregs::from(instr.seg());
+                let seg = instr.segment_reg();
                 let eaddr = self.resolve_addr(instr);
                 self.v_read_qword(seg, eaddr)?
             };
@@ -1068,7 +1068,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             Ok(self.get_gpr32(instr.src1().into()) as i32)
         } else {
             let eaddr = self.resolve_addr(instr);
-            let seg = BxSegregs::from(instr.seg());
+            let seg = instr.segment_reg();
             Ok(self.v_read_dword(seg, eaddr)? as i32)
         }
     }
@@ -1080,7 +1080,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             Ok(self.get_gpr64(instr.src1() as usize) as i64)
         } else {
             let eaddr = self.resolve_addr64(instr);
-            let seg = BxSegregs::from(instr.seg());
+            let seg = instr.segment_reg();
             Ok(self.read_virtual_qword_64(seg, eaddr)? as i64)
         }
     }

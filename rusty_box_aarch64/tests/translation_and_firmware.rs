@@ -115,7 +115,9 @@ fn mmu_on<S: GuestStorage, I: Instrumentation>(
 }
 
 fn step1<S: GuestStorage, I: Instrumentation>(m: &mut VirtMachine<S, NoEl2, I>) {
-    let out = m.step(RunBudget::Instructions(1));
+    let out = m.step(RunBudget::Instructions(
+        rusty_box_core::InstructionCount::new(1),
+    ));
     assert_eq!(out.stop, StopReason::BudgetExhausted);
 }
 
@@ -565,7 +567,9 @@ fn a_store_exclusive_after_its_load_exclusive_succeeds() {
         .expect("in RAM");
     m.reg_write(Reg::X1, RAM_BASE + 0x1000);
     m.reg_write(Reg::X3, 7);
-    let out = m.step(RunBudget::Instructions(2));
+    let out = m.step(RunBudget::Instructions(
+        rusty_box_core::InstructionCount::new(2),
+    ));
     assert_eq!(out.stop, StopReason::BudgetExhausted);
     assert_eq!(m.reg_read(Reg::X3), 0, "the store succeeded");
 }

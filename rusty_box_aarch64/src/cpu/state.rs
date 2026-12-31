@@ -1,8 +1,7 @@
 //! The processor as a host sees it: named register access, the architectural
 //! state at one moment, reset, and saving and restoring the whole processor.
 
-use rusty_box_core::SnapError;
-use rusty_box_core::snap::{SnapRead, SnapResult, SnapWrite};
+use rusty_box_core::snap::{SnapError, SnapRead, SnapWrite};
 
 use super::debug::Stepped;
 use super::el2::{El2State, El2Storage};
@@ -21,6 +20,7 @@ use super::{
     Activity, Btype, Cpu, El, ExclusiveMonitor, Levels, PC_HISTORY, Pstate, SysRegs, id, pauth,
     reset, sme,
 };
+use crate::snapshot::{ArmSnapshotFault, CpuSnapshotFault, SnapResult};
 
 /// How a snapshot names the processor's activity.
 mod activity_tag {
@@ -220,40 +220,49 @@ impl SysRegs {
         let dbgwvr = [wvr0, wvr1, wvr2, wvr3];
         let dbgwcr = [wcr0, wcr1, wcr2, wcr3];
         if rmr & !RMR_RR != 0 {
-            return Err(SnapError::Invalid("RMR_ELx with a bit other than RR set"));
+            return Err(SnapError::Rejected(ArmSnapshotFault::Cpu(
+                CpuSnapshotFault::RMRELxBitOtherRRSet,
+            )));
         }
         let data_register = |value: u64| {
-            u32::try_from(value)
-                .map_err(|_| SnapError::Invalid("debug channel data register wider than 32 bits"))
+            u32::try_from(value).map_err(|_| {
+                SnapError::Rejected(ArmSnapshotFault::Cpu(
+                    CpuSnapshotFault::DebugChannelDataRegisterWider32Bits,
+                ))
+            })
         };
         let dtrrx = data_register(dtrrx)?;
         let dtrtx = data_register(dtrtx)?;
         if mdscr_el1 & !MDSCR_FIELDS != 0 {
-            return Err(SnapError::Invalid("MDSCR_EL1 with a RES0 bit set"));
+            return Err(SnapError::Rejected(ArmSnapshotFault::Cpu(
+                CpuSnapshotFault::MDSCREL1RES0BitSet,
+            )));
         }
         if dbgbcr.iter().any(|control| control & !DBGBCR_FIELDS != 0) {
-            return Err(SnapError::Invalid("DBGBCR_EL1 with a RES0 bit set"));
+            return Err(SnapError::Rejected(ArmSnapshotFault::Cpu(
+                CpuSnapshotFault::DBGBCREL1RES0BitSet,
+            )));
         }
         if dbgwcr.iter().any(|control| control & !DBGWCR_FIELDS != 0)
             || dbgwvr.iter().any(|value| value & 3 != 0)
         {
-            return Err(SnapError::Invalid(
-                "a watchpoint register with a RES0 bit set",
-            ));
+            return Err(SnapError::Rejected(ArmSnapshotFault::Cpu(
+                CpuSnapshotFault::WatchpointRegisterRES0BitSet,
+            )));
         }
         if oslsr_el1 & !OSLSR_OSLK != id::OSLSR_EL1_RESET & !OSLSR_OSLK {
-            return Err(SnapError::Invalid(
-                "OSLSR_EL1 with a bit other than OSLK changed",
-            ));
+            return Err(SnapError::Rejected(ArmSnapshotFault::Cpu(
+                CpuSnapshotFault::OSLSREL1BitOtherOSLKChanged,
+            )));
         }
         if osdlr_el1 & !OSDLR_DLK != 0
             || oseccr_el1 >> 32 != 0
             || dbgprcr_el1 & !DBGPRCR_CORENPDRQ != 0
             || dbgclaim & !DBGCLAIM_TAGS != 0
         {
-            return Err(SnapError::Invalid(
-                "a debug register with a bit set that no write stores",
-            ));
+            return Err(SnapError::Rejected(ArmSnapshotFault::Cpu(
+                CpuSnapshotFault::DebugRegisterBitSetNoWriteStores,
+            )));
         }
         Ok(Self {
             sctlr_el1,
@@ -529,7 +538,7 @@ impl<L: Levels> Cpu<L> {
     /// entry either way. The trace cache is not saved: it is kept coherent
     /// with memory, so it cannot change an outcome, and a restore empties
     /// it.
-    pub(crate) fn save<W: SnapWrite>(&self, w: &mut W) -> SnapResult {
+    pub(crate) fn save<W: SnapWrite>(&self, w: &mut W) -> SnapResult<(), W::Error> {
         let features = self.imp.features.bits();
         w.write_u64(features as u64)?;
         w.write_u64((features >> 64) as u64)?;
@@ -595,7 +604,7 @@ impl<L: Levels> Cpu<L> {
     /// changes. An image refused
     /// later leaves the TLB as out of reset, so that it holds nothing made
     /// under registers the processor may not hold.
-    pub(crate) fn restore<R: SnapRead>(&mut self, r: &mut R) -> SnapResult {
+    pub(crate) fn restore<R: SnapRead>(&mut self, r: &mut R) -> SnapResult<(), R::Error> {
         self.restore_implementation(r)?;
         let restored = self.restore_parts(r);
         if restored.is_err() {
@@ -606,7 +615,7 @@ impl<L: Levels> Cpu<L> {
 
     /// Read the image's implementation, refusing one that is not this
     /// processor's; nothing changes.
-    fn restore_implementation<R: SnapRead>(&self, r: &mut R) -> SnapResult {
+    fn restore_implementation<R: SnapRead>(&self, r: &mut R) -> SnapResult<(), R::Error> {
         let features = u128::from(r.read_u64()?) | (u128::from(r.read_u64()?) << 64);
         let max_svl = r.read_u32()?;
         let midr = r.read_u64()?;
@@ -615,28 +624,30 @@ impl<L: Levels> Cpu<L> {
         let context_aware = usize::from(r.read_u8()?);
         let watchpoints = usize::from(r.read_u8()?);
         if features != self.imp.features.bits() || max_svl != self.imp.max_svl.bits() {
-            return Err(SnapError::Invalid(
-                "snapshot of a processor implementing other features",
-            ));
+            return Err(SnapError::Rejected(ArmSnapshotFault::Cpu(
+                CpuSnapshotFault::ProcessorImplementingOtherFeatures,
+            )));
         }
         if midr != self.imp.midr || counter_hz != self.imp.counter_hz.get() {
-            return Err(SnapError::Invalid("snapshot of another processor"));
+            return Err(SnapError::Rejected(ArmSnapshotFault::Cpu(
+                CpuSnapshotFault::AnotherProcessor,
+            )));
         }
         let points = self.imp.debug;
         if breakpoints != points.breakpoints()
             || context_aware != points.context_aware()
             || watchpoints != points.watchpoints()
         {
-            return Err(SnapError::Invalid(
-                "snapshot of a processor with other breakpoints or watchpoints",
-            ));
+            return Err(SnapError::Rejected(ArmSnapshotFault::Cpu(
+                CpuSnapshotFault::ProcessorOtherBreakpointsOrWatchpoints,
+            )));
         }
         Ok(())
     }
 
     /// [`Cpu::restore`] past the implementation, leaving what it restored
     /// so far where it refuses the image.
-    fn restore_parts<R: SnapRead>(&mut self, r: &mut R) -> SnapResult {
+    fn restore_parts<R: SnapRead>(&mut self, r: &mut R) -> SnapResult<(), R::Error> {
         let mut x = [0u64; 31];
         for reg in x.iter_mut() {
             *reg = r.read_u64()?;
@@ -644,18 +655,19 @@ impl<L: Levels> Cpu<L> {
         let sp_el0 = r.read_u64()?;
         let sp_el1 = r.read_u64()?;
         let pc = r.read_u64()?;
-        let pstate = Pstate::from_spsr(r.read_u64()?).ok_or(SnapError::Invalid(
-            "processor state names an exception level or mode this core lacks",
-        ))?;
+        let pstate =
+            Pstate::from_spsr(r.read_u64()?).ok_or(SnapError::Rejected(ArmSnapshotFault::Cpu(
+                CpuSnapshotFault::ProcessorStateNamesExceptionLevelOrModeCoreLacks,
+            )))?;
         if pstate.el > self.highest_el() {
-            return Err(SnapError::Invalid(
-                "processor state names an exception level this processor lacks",
-            ));
+            return Err(SnapError::Rejected(ArmSnapshotFault::Cpu(
+                CpuSnapshotFault::ProcessorStateNamesExceptionLevelProcessorLacks,
+            )));
         }
         if self.held(pstate) != pstate {
-            return Err(SnapError::Invalid(
-                "processor state holds a field of a feature this processor lacks",
-            ));
+            return Err(SnapError::Rejected(ArmSnapshotFault::Cpu(
+                CpuSnapshotFault::ProcessorStateHoldsFieldFeatureProcessorLacks,
+            )));
         }
         let mut v = [0u128; 32];
         for reg in v.iter_mut() {
@@ -670,36 +682,36 @@ impl<L: Levels> Cpu<L> {
             *value = r.read_u64()?;
         }
         let el2 = self.read_el2(r)?;
-        let sys = SysRegs::from_array(sys)?;
+        let sys = SysRegs::from_array(sys).map_err(SnapError::with_transport)?;
         if !self.imp.debug.cover(&sys) {
-            return Err(SnapError::Invalid(
-                "snapshot holds a breakpoint or watchpoint this processor does not have",
-            ));
+            return Err(SnapError::Rejected(ArmSnapshotFault::Cpu(
+                CpuSnapshotFault::HoldsBreakpointOrWatchpointProcessorDoesNotHave,
+            )));
         }
         if !self.auxiliary_restorable(&sys) {
-            return Err(SnapError::Invalid(
-                "snapshot holds auxiliary register bits this processor cannot set",
-            ));
+            return Err(SnapError::Rejected(ArmSnapshotFault::Cpu(
+                CpuSnapshotFault::HoldsAuxiliaryRegisterBitsProcessorCannotSet,
+            )));
         }
         if !self.sme_registers_restorable(&sys) {
-            return Err(SnapError::Invalid(
-                "snapshot holds SME register bits this processor cannot set",
-            ));
+            return Err(SnapError::Rejected(ArmSnapshotFault::Cpu(
+                CpuSnapshotFault::HoldsSMERegisterBitsProcessorCannotSet,
+            )));
         }
         if sys.spsr_el1 & !self.spsr_mask() != 0 {
-            return Err(SnapError::Invalid(
-                "snapshot's SPSR_EL1 holds bits this processor cannot set",
-            ));
+            return Err(SnapError::Rejected(ArmSnapshotFault::Cpu(
+                CpuSnapshotFault::SSPSREL1HoldsBitsProcessorCannotSet,
+            )));
         }
         if sys.cntkctl_el1 & !self.cntkctl_mask() != 0 {
-            return Err(SnapError::Invalid(
-                "snapshot's CNTKCTL_EL1 holds bits this processor cannot set",
-            ));
+            return Err(SnapError::Rejected(ArmSnapshotFault::Cpu(
+                CpuSnapshotFault::SCNTKCTLEL1HoldsBitsProcessorCannotSet,
+            )));
         }
         if sys.disr_el1 & !self.disr_mask() != 0 {
-            return Err(SnapError::Invalid(
-                "snapshot's DISR_EL1 holds bits this processor cannot set",
-            ));
+            return Err(SnapError::Rejected(ArmSnapshotFault::Cpu(
+                CpuSnapshotFault::SDISREL1HoldsBitsProcessorCannotSet,
+            )));
         }
         let osdlr_mask = if self.implements(Feature::DoubleLock) {
             OSDLR_DLK
@@ -707,9 +719,9 @@ impl<L: Levels> Cpu<L> {
             0
         };
         if sys.osdlr_el1 & !osdlr_mask != 0 {
-            return Err(SnapError::Invalid(
-                "snapshot's OSDLR_EL1 holds bits this processor cannot set",
-            ));
+            return Err(SnapError::Rejected(ArmSnapshotFault::Cpu(
+                CpuSnapshotFault::SOSDLREL1HoldsBitsProcessorCannotSet,
+            )));
         }
         let monitor = ExclusiveMonitor {
             armed: r.read_bool()?,
@@ -722,9 +734,9 @@ impl<L: Levels> Cpu<L> {
                 && monitor.bytes <= 16
                 && monitor.addr >> id::pa_bits(self.imp.features) == 0)
         {
-            return Err(SnapError::Invalid(
-                "exclusive monitor armed on what no load-exclusive marks",
-            ));
+            return Err(SnapError::Rejected(ArmSnapshotFault::Cpu(
+                CpuSnapshotFault::ExclusiveMonitorArmedWhatNoLoadExclusiveMarks,
+            )));
         }
         let activity = match r.read_u8()? {
             activity_tag::RUNNING => Activity::Running,
@@ -737,9 +749,9 @@ impl<L: Levels> Cpu<L> {
                 Activity::Waiting(Wait::EventUntil(VirtualCount::new(r.read_u64()?)))
             }
             _ => {
-                return Err(SnapError::Invalid(
-                    "processor activity names a wait this core lacks",
-                ));
+                return Err(SnapError::Rejected(ArmSnapshotFault::Cpu(
+                    CpuSnapshotFault::ProcessorActivityNamesWaitCoreLacks,
+                )));
             }
         };
         let timed = matches!(
@@ -747,20 +759,20 @@ impl<L: Levels> Cpu<L> {
             Activity::Waiting(Wait::InterruptUntil(_) | Wait::EventUntil(_))
         );
         if timed && !self.implements(Feature::WfxT) {
-            return Err(SnapError::Invalid(
-                "processor waits with a timeout on a processor without FEAT_WFxT",
-            ));
+            return Err(SnapError::Rejected(ArmSnapshotFault::Cpu(
+                CpuSnapshotFault::ProcessorWaitsTimeoutProcessorWithoutFEATWFxT,
+            )));
         }
         let event = r.read_bool()?;
-        let stepped = Stepped::from_code(r.read_u8()?).ok_or(SnapError::Invalid(
-            "Software Step names no kind of instruction stepped",
+        let stepped = Stepped::from_code(r.read_u8()?).ok_or(SnapError::Rejected(
+            ArmSnapshotFault::Cpu(CpuSnapshotFault::SoftwareStepNamesNoKindInstructionStepped),
         ))?;
         let icount = r.read_u64()?;
         let retired = r.read_u64()?;
         if retired > icount {
-            return Err(SnapError::Invalid(
-                "processor retired more instructions than ticks passed",
-            ));
+            return Err(SnapError::Rejected(ArmSnapshotFault::Cpu(
+                CpuSnapshotFault::ProcessorRetiredMoreInstructionsTicksPassed,
+            )));
         }
         let el2_regs = el2.get().map(|state| &state.regs);
         let tlb_context = TlbContext {
@@ -771,14 +783,14 @@ impl<L: Levels> Cpu<L> {
         self.tlb.restore(r, &tlb_context)?;
         let history_len = usize::from(r.read_u8()?);
         if history_len > PC_HISTORY {
-            return Err(SnapError::Invalid(
-                "processor PC history is longer than it holds",
-            ));
+            return Err(SnapError::Rejected(ArmSnapshotFault::Cpu(
+                CpuSnapshotFault::ProcessorPCHistoryLongerItHolds,
+            )));
         }
         if history_len as u64 > retired {
-            return Err(SnapError::Invalid(
-                "processor PC history is longer than the instructions it retired",
-            ));
+            return Err(SnapError::Rejected(ArmSnapshotFault::Cpu(
+                CpuSnapshotFault::ProcessorPCHistoryLongerInstructionsItRetired,
+            )));
         }
         let mut recent = [0u64; PC_HISTORY];
         for slot in recent.iter_mut().take(history_len) {
@@ -1121,9 +1133,9 @@ mod tests {
         let mut restored = armv9();
         assert_eq!(
             restored.restore(&mut image.as_slice()),
-            Err(SnapError::Invalid(
-                "snapshot's OSDLR_EL1 holds bits this processor cannot set"
-            ))
+            Err(SnapError::Rejected(ArmSnapshotFault::Cpu(
+                CpuSnapshotFault::SOSDLREL1HoldsBitsProcessorCannotSet
+            )))
         );
         assert_eq!(
             restored.sys.to_array(),
@@ -1214,7 +1226,9 @@ mod tests {
             let mut source: &[u8] = &image;
             assert_eq!(
                 other.restore(&mut source),
-                Err(SnapError::Invalid("snapshot of another processor"))
+                Err(SnapError::Rejected(ArmSnapshotFault::Cpu(
+                    CpuSnapshotFault::AnotherProcessor
+                )))
             );
             assert_eq!(other.state(), before);
         }
@@ -1240,9 +1254,9 @@ mod tests {
         let before = other.state();
         assert_eq!(
             other.restore(&mut image.as_slice()),
-            Err(SnapError::Invalid(
-                "snapshot of a processor with other breakpoints or watchpoints"
-            ))
+            Err(SnapError::Rejected(ArmSnapshotFault::Cpu(
+                CpuSnapshotFault::ProcessorOtherBreakpointsOrWatchpoints
+            )))
         );
         assert_eq!(other.state(), before);
     }
@@ -1277,9 +1291,9 @@ mod tests {
             let mut restored = armv9();
             assert_eq!(
                 restored.restore(&mut beyond.as_slice()),
-                Err(SnapError::Invalid(
-                    "snapshot holds a breakpoint or watchpoint this processor does not have"
-                )),
+                Err(SnapError::Rejected(ArmSnapshotFault::Cpu(
+                    CpuSnapshotFault::HoldsBreakpointOrWatchpointProcessorDoesNotHave
+                ))),
                 "slot {index}"
             );
             assert_eq!(

@@ -41,7 +41,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     pub fn mul_eax_ed_m(&mut self, instr: &Instruction) -> Result<()> {
         let op1 = self.get_gpr32(0); // EAX
         let eaddr = self.resolve_addr(instr);
-        let seg = super::decoder::BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let op2 = self.v_read_dword(seg, eaddr)?;
 
         let product_64 = (op1 as u64) * (op2 as u64);
@@ -94,7 +94,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     pub fn imul_eax_ed_m(&mut self, instr: &Instruction) -> Result<()> {
         let op1 = self.get_gpr32(0) as i32; // EAX
         let eaddr = self.resolve_addr(instr);
-        let seg = super::decoder::BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let op2 = self.v_read_dword(seg, eaddr)? as i32;
 
         let product_64 = (op1 as i64) * (op2 as i64);
@@ -150,7 +150,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     /// Matching C++ mult32.cc:DIV_EAXEdM
     pub fn div_eax_ed_m(&mut self, instr: &Instruction) -> Result<()> {
         let eaddr = self.resolve_addr(instr);
-        let seg = super::decoder::BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let op2 = self.v_read_dword(seg, eaddr)?;
 
         if op2 == 0 {
@@ -229,7 +229,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         }
 
         let eaddr = self.resolve_addr(instr);
-        let seg = super::decoder::BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let op2 = self.v_read_dword(seg, eaddr)? as i32;
 
         if op2 == 0 {
@@ -281,7 +281,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
 
         let op1 = self.get_gpr32(dst_reg) as i32;
         let eaddr = self.resolve_addr(instr);
-        let seg = super::decoder::BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let op2 = self.v_read_dword(seg, eaddr)? as i32;
 
         let product_64 = (op1 as i64) * (op2 as i64);
@@ -331,7 +331,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     /// Bochs mult32.cc IMUL_GdEdIdM (loads from memory)
     fn imul_gd_ed_ib_m(&mut self, instr: &Instruction) -> Result<()> {
         let eaddr = self.resolve_addr(instr);
-        let seg = super::decoder::BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let op1 = self.v_read_dword(seg, eaddr)? as i32;
         let op2 = instr.ib() as i8 as i32;
 
@@ -376,7 +376,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     /// Bochs mult32.cc (LOAD_Ed + IMUL_GdEdIdR pattern)
     pub fn imul_gd_ed_id_m(&mut self, instr: &Instruction) -> Result<()> {
         let eaddr = self.resolve_addr(instr);
-        let seg = super::decoder::BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let op2 = self.v_read_dword(seg, eaddr)? as i32;
         let op3 = instr.id() as i32;
 

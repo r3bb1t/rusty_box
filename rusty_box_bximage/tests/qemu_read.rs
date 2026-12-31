@@ -1,0 +1,697 @@
+//! Run ignored tests with the pinned QEMU binaries on PATH, or set QEMU_IMG
+//! and QEMU_IO to their absolute paths.
+
+#![cfg(feature = "qemu-interop")]
+
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::{env, fs};
+
+use rusty_box_bximage::disk::{GuestOffset, ReadDisk};
+use rusty_box_bximage::qcow2::{
+    Auxiliary, CompressionWorkspace, DataFile, DeflateState, Image, Layout, QcowVersion,
+    SnapshotKey, SnapshotName, ViewSize,
+};
+use rusty_box_bximage::storage::{FileLength, FileOffset, ReadStore, SliceError, SliceStore};
+
+struct Qemu(PathBuf);
+
+impl Qemu {
+    fn new() -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let path = env::temp_dir().join(format!(
+            "rusty-box-qcow2-read-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed),
+        ));
+        fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+
+    fn image(&self, args: &[&str]) {
+        self.run("QEMU_IMG", "qemu-img", args);
+    }
+
+    fn io(&self, args: &[&str]) {
+        self.run("QEMU_IO", "qemu-io", args);
+    }
+
+    fn run(&self, key: &str, fallback: &str, args: &[&str]) {
+        let output = Command::new(env::var_os(key).unwrap_or_else(|| fallback.into()))
+            .current_dir(&self.0)
+            .args(args)
+            .output()
+            .unwrap_or_else(|err| panic!("run {fallback} {args:?}: {err}"));
+        assert!(
+            output.status.success(),
+            "{fallback} {args:?}: {}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+    }
+
+    fn bytes(&self, name: &str) -> Vec<u8> {
+        fs::read(self.0.join(name)).unwrap()
+    }
+}
+
+impl Drop for Qemu {
+    fn drop(&mut self) {
+        fs::remove_dir_all(&self.0).unwrap();
+    }
+}
+
+#[test]
+fn standard_reads_and_snapshot_selection() {
+    let qemu = Qemu::new();
+
+    for (compat, version) in [("0.10", QcowVersion::V2), ("1.1", QcowVersion::V3)] {
+        let options = format!("compat={compat},cluster_size=512");
+        qemu.image(&["create", "-f", "qcow2", "-o", &options, "main.qcow2", "8M"]);
+        qemu.io(&["-f", "qcow2", "-c", "write -P 90 32256 1536", "main.qcow2"]);
+        qemu.image(&["snapshot", "-c", "before", "main.qcow2"]);
+        qemu.io(&["-f", "qcow2", "-c", "write -P 107 32768 512", "main.qcow2"]);
+        qemu.image(&["check", "main.qcow2"]);
+
+        let bytes = qemu.bytes("main.qcow2");
+        let mut image = Image::open(SliceStore::new(&bytes)).unwrap();
+        assert_eq!(image.header().version(), version);
+        assert!(matches!(image.header().layout(), Layout::Standard(_)));
+        assert_eq!(image.capacity().bytes(), 8 * 1024 * 1024);
+
+        let mut data = [0; 1536];
+        image
+            .read(GuestOffset::from_bytes(32256), &mut data)
+            .unwrap();
+        assert_eq!(data[..512], [90; 512]);
+        assert_eq!(data[512..1024], [107; 512]);
+        assert_eq!(data[1024..], [90; 512]);
+
+        let key = SnapshotKey::Name(SnapshotName::new(b"before").unwrap());
+        let mut inactive = image.snapshot_view(key, ViewSize::Saved).unwrap();
+        inactive
+            .read(GuestOffset::from_bytes(32256), &mut data)
+            .unwrap();
+        assert_eq!(data, [90; 1536]);
+
+        let mut hosted =
+            rusty_box_bximage::files::open_snapshot(&qemu.0.join("main.qcow2"), key).unwrap();
+        hosted
+            .read(GuestOffset::from_bytes(32256), &mut data)
+            .unwrap();
+        assert_eq!(data, [90; 1536]);
+        drop(hosted);
+
+        fs::remove_file(qemu.0.join("main.qcow2")).unwrap();
+    }
+}
+
+struct BoundMedia<'a> {
+    parent: Option<&'a [u8]>,
+    external: Option<&'a [u8]>,
+}
+
+impl Auxiliary for BoundMedia<'_> {
+    type Error = SliceError;
+
+    fn backing_capacity(&self) -> Option<rusty_box_bximage::disk::GuestCapacity> {
+        self.parent.map(|bytes| {
+            rusty_box_bximage::disk::GuestCapacity::from_bytes(bytes.len() as u64).unwrap()
+        })
+    }
+
+    fn external_length(&self) -> Option<FileLength> {
+        self.external
+            .map(|bytes| FileLength::from_bytes(bytes.len() as u64))
+    }
+
+    fn read_backing(&mut self, at: GuestOffset, out: &mut [u8]) -> Result<(), Self::Error> {
+        SliceStore::new(self.parent.unwrap()).read_exact_at(FileOffset::from_bytes(at.bytes()), out)
+    }
+
+    fn read_external(&mut self, at: FileOffset, out: &mut [u8]) -> Result<(), Self::Error> {
+        SliceStore::new(self.external.unwrap()).read_exact_at(at, out)
+    }
+}
+
+#[test]
+fn extended_zero_masks_parent_and_preserves_partial_subclusters() {
+    let qemu = Qemu::new();
+    fs::write(qemu.0.join("parent.raw"), [0x11; 16384]).unwrap();
+
+    qemu.image(&[
+        "create",
+        "-f",
+        "qcow2",
+        "-F",
+        "raw",
+        "-b",
+        "parent.raw",
+        "-o",
+        "extended_l2=on,cluster_size=65536,lazy_refcounts=on",
+        "ext.qcow2",
+        "8M",
+    ]);
+    qemu.io(&[
+        "-f",
+        "qcow2",
+        "-c",
+        "write -z 2048 2048",
+        "-c",
+        "write -P 51 4608 512",
+        "ext.qcow2",
+    ]);
+    qemu.image(&["check", "ext.qcow2"]);
+
+    let bytes = qemu.bytes("ext.qcow2");
+    let parent = qemu.bytes("parent.raw");
+    let mut image = Image::open_with(
+        SliceStore::new(&bytes),
+        BoundMedia {
+            parent: Some(&parent),
+            external: None,
+        },
+    )
+    .unwrap();
+
+    let mut actual = [0; 6144];
+    image.read(GuestOffset::ZERO, &mut actual).unwrap();
+    assert_eq!(actual[..2048], [0x11; 2048]);
+    assert_eq!(actual[2048..4096], [0; 2048]);
+    assert_eq!(actual[4096..4608], [0x11; 512]);
+    assert_eq!(actual[4608..5120], [0x33; 512]);
+    assert_eq!(actual[5120..], [0x11; 1024]);
+    image
+        .read(GuestOffset::from_bytes(16000), &mut actual)
+        .unwrap();
+    assert_eq!(actual[..384], [0x11; 384]);
+    assert_eq!(actual[384..], [0; 5760]);
+}
+
+#[test]
+fn external_data_physical_offset_zero() {
+    let qemu = Qemu::new();
+    qemu.image(&[
+        "create",
+        "-f",
+        "qcow2",
+        "-o",
+        "data_file=external.raw,data_file_raw=on",
+        "external.qcow2",
+        "8M",
+    ]);
+    qemu.io(&["-f", "qcow2", "-c", "write -P 67 0 512", "external.qcow2"]);
+    qemu.image(&["check", "external.qcow2"]);
+    let bytes = qemu.bytes("external.qcow2");
+    let external = qemu.bytes("external.raw");
+
+    let mut image = Image::open_with(
+        SliceStore::new(&bytes),
+        BoundMedia {
+            parent: None,
+            external: Some(&external),
+        },
+    )
+    .unwrap();
+    assert!(matches!(image.header().data_file(), DataFile::Raw));
+
+    let mut actual = [0; 513];
+    image.read(GuestOffset::ZERO, &mut actual).unwrap();
+    assert_eq!(actual[..512], [67; 512]);
+    assert_eq!(actual[512], 0);
+}
+
+#[test]
+fn compressed_deflate_reads_cross_packed_clusters() {
+    compressed_reads_cross_packed_clusters("compression_type=zlib");
+}
+
+#[test]
+fn compressed_zstd_reads_cross_packed_clusters() {
+    compressed_reads_cross_packed_clusters("compression_type=zstd");
+}
+
+fn compressed_reads_cross_packed_clusters(options: &str) {
+    use rusty_box_bximage::qcow2::ClusterMapping;
+
+    let qemu = Qemu::new();
+    let mut raw = vec![0x11; 65536];
+    raw.extend_from_slice(&vec![0x33; 65536]);
+    fs::write(qemu.0.join("plain.raw"), &raw).unwrap();
+    qemu.image(&[
+        "convert",
+        "-f",
+        "raw",
+        "-O",
+        "qcow2",
+        "-o",
+        options,
+        "-c",
+        "plain.raw",
+        "packed.qcow2",
+    ]);
+    qemu.image(&["check", "packed.qcow2"]);
+    let bytes = qemu.bytes("packed.qcow2");
+    let image = Image::open(SliceStore::new(&bytes)).unwrap();
+    let mut scratch =
+        vec![0; CompressionWorkspace::required(image.header().layout()).bytes() as usize];
+    let mut decoder = DeflateState::new();
+    let mut image = image.with_compression(CompressionWorkspace::new(&mut scratch, &mut decoder));
+    let offset = GuestOffset::from_bytes(65531);
+    assert!(matches!(
+        image.mapping(offset).unwrap().mapping(),
+        ClusterMapping::Compressed(_)
+    ));
+
+    let mut out = [0; 1024];
+    image.read(offset, &mut out).unwrap();
+    assert_eq!(out, raw[65531..65531 + out.len()]);
+}
+
+struct Qmp {
+    child: std::process::Child,
+    input: std::process::ChildStdin,
+    output: std::sync::mpsc::Receiver<String>,
+}
+
+impl Qmp {
+    fn launch(command: &mut Command) -> Self {
+        use std::io::{BufRead, BufReader};
+        use std::process::Stdio;
+        use std::sync::mpsc;
+        use std::thread;
+
+        let mut child = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let input = child.stdin.take().unwrap();
+        let pipe = child.stdout.take().unwrap();
+        let (sender, output) = mpsc::channel();
+
+        thread::spawn(move || {
+            for line in BufReader::new(pipe).lines() {
+                if sender.send(line.unwrap()).is_err() {
+                    break;
+                }
+            }
+        });
+
+        let qmp = Self {
+            child,
+            input,
+            output,
+        };
+        assert!(qmp.line().contains("\"QMP\""));
+        qmp
+    }
+
+    fn line(&self) -> String {
+        self.output
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap()
+    }
+
+    fn execute(&mut self, command: &str) -> String {
+        use std::io::Write;
+        writeln!(self.input, "{command}").unwrap();
+        loop {
+            let line = self.line();
+            assert!(!line.contains("\"error\""), "{command}: {line}");
+            if line.contains("\"return\"") {
+                return line;
+            }
+        }
+    }
+
+    fn finish(mut self) {
+        use std::io::Write;
+        writeln!(self.input, "{{\"execute\":\"quit\"}}").unwrap();
+        assert!(self.child.wait().unwrap().success());
+    }
+}
+
+impl Drop for Qmp {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[derive(Clone, Copy)]
+enum MachineProfile {
+    Pc,
+    Arm,
+}
+
+impl MachineProfile {
+    fn command(self, directory: &std::path::Path) -> Command {
+        let binary = match self {
+            Self::Pc => {
+                env::var_os("QEMU_SYSTEM_X86_64").unwrap_or_else(|| "qemu-system-x86_64".into())
+            }
+            Self::Arm => {
+                env::var_os("QEMU_SYSTEM_AARCH64").unwrap_or_else(|| "qemu-system-aarch64".into())
+            }
+        };
+        let mut command = Command::new(binary);
+        command.current_dir(directory).args([
+            "-accel",
+            "tcg",
+            "-m",
+            "64M",
+            "-smp",
+            "1",
+            "-nodefaults",
+            "-display",
+            "none",
+            "-S",
+            "-qmp",
+            "stdio",
+            "-blockdev",
+            "driver=file,filename=vm.qcow2,node-name=f0",
+            "-blockdev",
+            "driver=qcow2,file=f0,node-name=d0",
+            "-blockdev",
+            "driver=file,filename=peer.qcow2,node-name=f1",
+            "-blockdev",
+            "driver=qcow2,file=f1,node-name=d1",
+        ]);
+        if let Some(data) = env::var_os("QEMU_BIOS_DIR") {
+            command.arg("-L").arg(data);
+        }
+        match self {
+            Self::Pc => command.args([
+                "-machine",
+                "pc-i440fx-11.2",
+                "-cpu",
+                "qemu64",
+                "-device",
+                "ide-hd,bus=ide.0,unit=0,drive=d0",
+                "-device",
+                "ide-hd,bus=ide.0,unit=1,drive=d1",
+            ]),
+            Self::Arm => command.args([
+                "-machine",
+                "virt-11.2,gic-version=2",
+                "-cpu",
+                "cortex-a57",
+                "-device",
+                "virtio-blk-device,drive=d0",
+                "-device",
+                "virtio-blk-device,drive=d1",
+            ]),
+        };
+        command
+    }
+}
+
+#[test]
+fn snapshot_vm_state_is_separate_from_disk_bytes() {
+    use rusty_box_bximage::qcow2::{QcowError, SnapshotFault, VmStateOffset};
+
+    for profile in [MachineProfile::Pc, MachineProfile::Arm] {
+        let qemu = Qemu::new();
+        qemu.image(&["create", "-f", "qcow2", "vm.qcow2", "8M"]);
+        qemu.image(&["create", "-f", "qcow2", "peer.qcow2", "8M"]);
+        let mut qmp = Qmp::launch(&mut profile.command(&qemu.0));
+        qmp.execute(r#"{"execute":"qmp_capabilities"}"#);
+        qmp.execute(r#"{"execute":"snapshot-save","arguments":{"job-id":"save","tag":"anchor","vmstate":"d0","devices":["d0","d1"]}}"#);
+        let mut concluded = false;
+        for _ in 0..100 {
+            let jobs = qmp.execute(r#"{"execute":"query-jobs"}"#);
+            if jobs.contains("\"concluded\"") {
+                assert!(jobs.contains("\"save\""));
+                concluded = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(concluded, "snapshot-save job did not conclude");
+        qmp.execute(r#"{"execute":"job-dismiss","arguments":{"id":"save"}}"#);
+        qmp.finish();
+
+        let name = SnapshotKey::Name(SnapshotName::new(b"anchor").unwrap());
+        let carrier = qemu.bytes("vm.qcow2");
+        let peer = qemu.bytes("peer.qcow2");
+        let mut carrier = Image::open(SliceStore::new(&carrier)).unwrap();
+        let mut peer = Image::open(SliceStore::new(&peer)).unwrap();
+        let mut view = carrier.snapshot_view(name, ViewSize::Saved).unwrap();
+        let mut other = peer.snapshot_view(name, ViewSize::Saved).unwrap();
+        let state_length = view.metadata().vm_state_length().bytes();
+        assert!(state_length > 512);
+        assert_eq!(other.metadata().vm_state_length().bytes(), 0);
+
+        let mut state = [0; 8];
+        view.read_vm_state(VmStateOffset::ZERO, &mut state).unwrap();
+        assert_eq!(state, *b"QEVM\0\0\0\x03");
+        view.read_vm_state(VmStateOffset::from_bytes(state_length - 8), &mut state)
+            .unwrap();
+        assert!(matches!(
+            view.read_vm_state(VmStateOffset::from_bytes(state_length), &mut state),
+            Err(QcowError::Snapshot(SnapshotFault::VmStateOutside { .. }))
+        ));
+        assert!(matches!(
+            other.read_vm_state(VmStateOffset::ZERO, &mut state),
+            Err(QcowError::Snapshot(SnapshotFault::VmStateOutside { .. }))
+        ));
+
+        let mut saved_state = vec![0; usize::try_from(state_length).unwrap()];
+        view.read_vm_state(VmStateOffset::ZERO, &mut saved_state)
+            .unwrap();
+
+        let mut disk = [0x55; 512];
+        view.read(GuestOffset::ZERO, &mut disk).unwrap();
+        assert_eq!(disk, [0; 512]);
+        use rusty_box_bximage::checkpoint::{
+            BoundDisk, CheckpointFault, CheckpointSet, DiskBinding, DiskGeneration, DiskSlot,
+            MediaIdentity, StateOffset,
+        };
+        let boot_slot = DiskSlot::new(0);
+        let peer_slot = DiskSlot::new(1);
+        // The fixture owns and holds the two immutable byte arrays. These
+        // identities identify their exact generations for this test.
+        let boot_binding = DiskBinding::new(
+            boot_slot,
+            MediaIdentity::from_bytes([1; 32]),
+            DiskGeneration::from_bytes([3; 32]),
+        );
+        let peer_binding = DiskBinding::new(
+            peer_slot,
+            MediaIdentity::from_bytes([2; 32]),
+            DiskGeneration::from_bytes([4; 32]),
+        );
+        let expected = [boot_binding, peer_binding];
+        let mut members = [
+            BoundDisk::new(boot_binding, view),
+            BoundDisk::new(peer_binding, other),
+        ];
+        assert!(matches!(
+            CheckpointSet::validate(&expected, boot_slot, &mut members[..1]),
+            Err(CheckpointFault::MissingDisk { slot }) if slot == peer_slot
+        ));
+        use rusty_box_core::snap::qemu::configuration::{
+            CheckpointPrefix, MachineProfile as VmProfile,
+        };
+        use rusty_box_core::snap::{BoundedReader, ByteCount, SnapRead, StreamOffset};
+
+        let vm_profile = match profile {
+            MachineProfile::Pc => VmProfile::PcI440FxV11_2,
+            MachineProfile::Arm => VmProfile::ArmVirtV11_2,
+        };
+        let mut checkpoint = CheckpointSet::validate(&expected, boot_slot, &mut members).unwrap();
+        let inspection = checkpoint
+            .inspect(|state| {
+                let mut source = BoundedReader::new(
+                    ByteCount::new(state.length().bytes()),
+                    |offset: StreamOffset, out: &mut [u8]| {
+                        state.read(StateOffset::from_bytes(offset.bytes()), out)
+                    },
+                );
+                let prefix = CheckpointPrefix::read(&mut source, vm_profile)?;
+                let inspection = prefix.inspect(&mut source, &mut [0; 4096]);
+                assert!(source.position().unwrap().bytes() < state_length);
+                inspection
+            })
+            .unwrap();
+        assert_eq!(inspection.prefix().profile(), vm_profile);
+        assert_eq!(inspection.prefix().page_bits().bits(), 12);
+        assert_eq!(
+            inspection.primary_ram().name().as_bytes(),
+            vm_profile.primary_ram_name()
+        );
+        assert_eq!(inspection.primary_ram().length().bytes(), 64 * 1024 * 1024);
+        assert!(
+            !inspection
+                .first_unsupported_section()
+                .name()
+                .as_bytes()
+                .is_empty()
+        );
+        let prepared = checkpoint
+            .prepare(|state| {
+                assert_eq!(state.length().bytes(), state_length);
+                let mut prefix = [0; 8];
+                state.read(StateOffset::ZERO, &mut prefix)?;
+                Ok::<
+                    _,
+                    rusty_box_bximage::checkpoint::StateReadError<
+                        QcowError<SliceError, core::convert::Infallible>,
+                    >,
+                >(prefix)
+            })
+            .unwrap();
+        prepared.activate(|mut ready| {
+            assert_eq!(ready.machine_mut(), b"QEVM\0\0\0\x03");
+            assert!(ready.disk_mut(peer_slot).is_some());
+        });
+        verify_saved_generations_after_writes(&qemu, profile, name, &saved_state);
+    }
+}
+
+fn verify_saved_generations_after_writes(
+    qemu: &Qemu,
+    profile: MachineProfile,
+    snapshot: SnapshotKey<'_>,
+    saved_state: &[u8],
+) {
+    use rusty_box_bximage::disk::WriteDisk;
+    use rusty_box_bximage::qcow2::VmStateOffset;
+    use rusty_box_bximage::qcow2::write::WritableImage;
+    use rusty_box_bximage::storage::FileStore;
+
+    for (path, role) in [
+        ("vm.qcow2", SavedDiskRole::Carrier),
+        ("peer.qcow2", SavedDiskRole::Participant),
+    ] {
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(qemu.0.join(path))
+            .unwrap();
+        let mut image = WritableImage::open(FileStore::new(file)).unwrap();
+        image.write(GuestOffset::ZERO, &[0xA6; 512]).unwrap();
+        drop(image);
+        qemu.image(&["check", "-f", "qcow2", path]);
+        qemu.io(&["-f", "qcow2", "-c", "read -P 166 0 512", path]);
+
+        let bytes = qemu.bytes(path);
+        let mut image = Image::open(SliceStore::new(&bytes)).unwrap();
+        let mut view = image.snapshot_view(snapshot, ViewSize::Saved).unwrap();
+        let mut unchanged = [0x55; 512];
+        view.read(GuestOffset::ZERO, &mut unchanged).unwrap();
+        assert_eq!(unchanged, [0; 512]);
+        match role {
+            SavedDiskRole::Carrier => {
+                let mut state = vec![0; saved_state.len()];
+                assert_eq!(
+                    view.metadata().vm_state_length().bytes(),
+                    state.len() as u64
+                );
+                view.read_vm_state(VmStateOffset::ZERO, &mut state).unwrap();
+                assert_eq!(state, saved_state);
+            }
+            SavedDiskRole::Participant => {
+                assert_eq!(view.metadata().vm_state_length().bytes(), 0);
+            }
+        }
+    }
+
+    let mut qmp = Qmp::launch(&mut profile.command(&qemu.0));
+    qmp.execute(r#"{"execute":"qmp_capabilities"}"#);
+    qmp.execute(r#"{"execute":"snapshot-load","arguments":{"job-id":"restore","tag":"anchor","vmstate":"d0","devices":["d0","d1"]}}"#);
+    let mut concluded = false;
+    for _ in 0..100 {
+        let jobs = qmp.execute(r#"{"execute":"query-jobs"}"#);
+        if jobs.contains("\"concluded\"") {
+            assert!(jobs.contains("\"restore\""));
+            concluded = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(concluded, "snapshot-load job did not conclude");
+    qmp.execute(r#"{"execute":"job-dismiss","arguments":{"id":"restore"}}"#);
+    qmp.finish();
+    for path in ["vm.qcow2", "peer.qcow2"] {
+        qemu.image(&["check", "-f", "qcow2", path]);
+        qemu.io(&["-f", "qcow2", "-c", "read -P 0 0 512", path]);
+    }
+}
+
+enum SavedDiskRole {
+    Carrier,
+    Participant,
+}
+
+#[test]
+fn snapshot_saved_and_active_sizes_after_qemu_resize() {
+    let qemu = Qemu::new();
+    qemu.image(&["create", "-f", "qcow2", "main.qcow2", "8M"]);
+    qemu.image(&["snapshot", "-c", "prior", "main.qcow2"]);
+    qemu.image(&["resize", "main.qcow2", "16M"]);
+    qemu.image(&["check", "main.qcow2"]);
+
+    let bytes = qemu.bytes("main.qcow2");
+    let mut image = Image::open(SliceStore::new(&bytes)).unwrap();
+    let key = SnapshotKey::Name(SnapshotName::new(b"prior").unwrap());
+    assert_eq!(
+        image
+            .snapshot_view(key, ViewSize::Saved)
+            .unwrap()
+            .capacity()
+            .bytes(),
+        8 * 1024 * 1024
+    );
+    let mut active_size = image.snapshot_view(key, ViewSize::Active).unwrap();
+    assert_eq!(active_size.capacity().bytes(), 16 * 1024 * 1024);
+    let mut data = [1; 512];
+    active_size
+        .read(GuestOffset::from_bytes(12 * 1024 * 1024), &mut data)
+        .unwrap();
+    assert_eq!(data, [0; 512]);
+}
+
+#[test]
+fn malformed_feature_and_subcluster_fields_have_typed_refusals() {
+    use rusty_box_bximage::qcow2::{HeaderFault, MappingFault, QcowError};
+
+    let qemu = Qemu::new();
+    qemu.image(&[
+        "create",
+        "-f",
+        "qcow2",
+        "-o",
+        "extended_l2=on,cluster_size=65536",
+        "main.qcow2",
+        "8M",
+    ]);
+    qemu.io(&["-f", "qcow2", "-c", "write -P 90 0 2048", "main.qcow2"]);
+    let mut bytes = qemu.bytes("main.qcow2");
+
+    bytes[79] |= 1 << 5;
+    assert!(matches!(
+        Image::open(SliceStore::new(&bytes)),
+        Err(QcowError::Header(HeaderFault::UnknownIncompatibleFeatures { bits }))
+            if bits.bits() == 1 << 5
+    ));
+    bytes[79] &= !(1 << 5);
+
+    let header = rusty_box_bximage::qcow2::Header::read(&mut SliceStore::new(&bytes)).unwrap();
+    let entry = header.active_l1().offset().bytes() as usize;
+    let l2 =
+        u64::from_be_bytes(bytes[entry..entry + 8].try_into().unwrap()) & 0x00FF_FFFF_FFFF_FE00;
+    let bitmap = l2 as usize + 8;
+    bytes[bitmap + 3] |= 1;
+
+    let mut image = Image::open(SliceStore::new(&bytes)).unwrap();
+    let mut out = [0; 1];
+    assert!(matches!(
+        image.read(GuestOffset::ZERO, &mut out),
+        Err(QcowError::Mapping(
+            MappingFault::ConflictingSubclusters { .. }
+        ))
+    ));
+}

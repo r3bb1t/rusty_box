@@ -47,6 +47,7 @@ use super::{
 };
 use crate::bus::{AccessWidth, BusFault, CodeEpoch, FetchSource, PhysAddr, PhysBus};
 use crate::instrumentation::{ExceptionKind, NoInstrumentation};
+use crate::snapshot::{ArmSnapshotFault, TlbSnapshotFault};
 
 const HVC: u32 = 0xD402_4682; // hvc #0x1234
 const SMC: u32 = 0xD400_0EE3; // smc #0x77
@@ -265,7 +266,7 @@ impl Machine<WithEl2> {
 pub(super) fn restored<L: Levels>(
     context: &TlbContext,
     image: &[u8],
-) -> Result<Vec<u8>, SnapError> {
+) -> crate::snapshot::SnapResult<Vec<u8>> {
     let mut tlb = Box::new(Tlb::<L>::new());
     tlb.restore(&mut &image[..], context)?;
     let mut saved = Vec::new();
@@ -2025,20 +2026,23 @@ fn a_snapshot_el2_tlb_entry_is_refused_where_no_walk_makes_it() {
     assert_eq!(restore(&image), Ok(image.clone()));
     assert_eq!(
         restored::<NoEl2>(&without, &image),
-        Err(SnapError::Invalid(
-            "TLB entry is of a regime this processor lacks"
-        ))
+        Err(SnapError::Rejected(ArmSnapshotFault::Tlb(
+            TlbSnapshotFault::TLBEntryRegimeProcessorLacks
+        )))
     );
     let mut el0 = image.clone();
     el0[saved.entries_at() + 4 + 8 + 8] |= PERM_EL0_R;
-    assert_eq!(restore(&el0), Err(NOT_WALKED));
+    assert_eq!(
+        restore(&el0),
+        Err(rusty_box_core::snap::SnapError::Rejected(NOT_WALKED))
+    );
     let mut tagged = image;
     tagged[saved.entries_at() + 4 + 6] |= 1 << 4;
     assert_eq!(
         restore(&tagged),
-        Err(SnapError::Invalid(
-            "TLB entry's context is not one the TLB holds"
-        )),
+        Err(SnapError::Rejected(ArmSnapshotFault::Tlb(
+            TlbSnapshotFault::TLBEntrySContextNotOneTLBHolds
+        ))),
         "an EL2 entry tagged with a context"
     );
 }
@@ -3088,16 +3092,19 @@ fn the_tlb_holds_both_stages() {
     // descriptor's.
     let mut odd = image.clone();
     odd[data + ENTRY_S2_PERMS] = 1;
-    assert_eq!(restore(context, &odd), Err(NOT_WALKED));
+    assert_eq!(
+        restore(context, &odd),
+        Err(rusty_box_core::snap::SnapError::Rejected(NOT_WALKED))
+    );
     let without = TlbContext {
         features: Implementation::CORTEX_A57.with_levels::<NoEl2>().features,
         ..context
     };
     assert_eq!(
         restored::<NoEl2>(&without, &image),
-        Err(SnapError::Invalid(
-            "TLB holds a context no processor of its features makes"
-        )),
+        Err(SnapError::Rejected(ArmSnapshotFault::Tlb(
+            TlbSnapshotFault::TLBHoldsContextNoProcessorFeaturesMakes
+        ))),
         "a stage 2 context on a processor without EL2"
     );
     let elsewhere = TlbContext {
@@ -3109,9 +3116,9 @@ fn the_tlb_holds_both_stages() {
     };
     assert_eq!(
         restore(elsewhere, &image),
-        Err(SnapError::Invalid(
-            "TLB's current context is not the registers'"
-        ))
+        Err(SnapError::Rejected(ArmSnapshotFault::Tlb(
+            TlbSnapshotFault::TLBSCurrentContextNotRegisters
+        )))
     );
     // The context, its stage 2 turned off: its entries and kept
     // translations are none its walks make. (Its current tag is cleared,
@@ -3125,14 +3132,14 @@ fn the_tlb_holds_both_stages() {
     unheld[context_at + CONTEXT_VTCR] = 1;
     assert_eq!(
         restore(context, &unheld),
-        Err(SnapError::Invalid(
-            "TLB holds a context no processor of its features makes"
-        )),
+        Err(SnapError::Rejected(ArmSnapshotFault::Tlb(
+            TlbSnapshotFault::TLBHoldsContextNoProcessorFeaturesMakes
+        ))),
         "a context without stage 2 holding a VTCR_EL2"
     );
     assert_eq!(
         restore(context, &stage_2_off),
-        Err(NOT_WALKED),
+        Err(rusty_box_core::snap::SnapError::Rejected(NOT_WALKED)),
         "a stage 2 entry where stage 2 translates nothing"
     );
 
@@ -3149,9 +3156,9 @@ fn the_tlb_holds_both_stages() {
     };
     assert_eq!(
         restore(stage_2_off_now, &el10_unfound),
-        Err(SnapError::Invalid(
-            "TLB's current context is not the registers'"
-        )),
+        Err(SnapError::Rejected(ArmSnapshotFault::Tlb(
+            TlbSnapshotFault::TLBSCurrentContextNotRegisters
+        ))),
         "a stage 2 context current where stage 2 translates nothing"
     );
 
@@ -3191,11 +3198,17 @@ fn the_tlb_holds_both_stages() {
     unheld_stage2.push(0);
     unheld_stage2.extend_from_slice(&kept_only[s2_at + STAGE2_CONTEXT_BYTES..]);
     unheld_stage2[stage2.current_at() - STAGE2_CONTEXT_BYTES] = 0;
-    assert_eq!(restore(context, &unheld_stage2), Err(NO_CONTEXT));
+    assert_eq!(
+        restore(context, &unheld_stage2),
+        Err(rusty_box_core::snap::SnapError::Rejected(NO_CONTEXT))
+    );
     let mut asymmetric = kept_only.clone();
     // The first kept translation's permissions byte, after its IPA and PA.
     asymmetric[saved.entries_at() + 4 + 4 + 16] = 1;
-    assert_eq!(restore(context, &asymmetric), Err(NOT_WALKED));
+    assert_eq!(
+        restore(context, &asymmetric),
+        Err(rusty_box_core::snap::SnapError::Rejected(NOT_WALKED))
+    );
 
     m.ram.put64(
         S2_L2 + 8 * (S2_READ_ONLY >> 21),
@@ -3269,7 +3282,10 @@ fn an_entry_without_stage_1_holds_stage_2s_permissions() {
     let mut stage_1_on = image.clone();
     stage_1_on[context_at + CONTEXT_SCTLR] |= 1;
     stage_1_on[saved.current_at()] = 0;
-    assert_eq!(restore(context, &stage_1_on), Err(NOT_WALKED));
+    assert_eq!(
+        restore(context, &stage_1_on),
+        Err(rusty_box_core::snap::SnapError::Rejected(NOT_WALKED))
+    );
 }
 
 /// A hypervisor's switch from a guest to its own EL1&0 regime and back —
@@ -3399,7 +3415,7 @@ fn a_snapshot_entry_without_stage_2_holds_no_stage_2_leaf() {
         odd[data + at] = value;
         assert_eq!(
             restored::<WithEl2>(&context, &odd),
-            Err(NOT_WALKED),
+            Err(rusty_box_core::snap::SnapError::Rejected(NOT_WALKED)),
             "byte {at} of the entry"
         );
     }
@@ -3430,10 +3446,16 @@ fn a_snapshot_entry_holds_the_memory_its_walk_makes() {
     let mut cached = image.clone();
     cached[data + ENTRY_MEMORY] = WRITE_BACK_SHAREABLE;
     cached[data + ENTRY_COMBINED] = WRITE_BACK_SHAREABLE;
-    assert_eq!(restored::<WithEl2>(&context, &cached), Err(NOT_WALKED));
+    assert_eq!(
+        restored::<WithEl2>(&context, &cached),
+        Err(rusty_box_core::snap::SnapError::Rejected(NOT_WALKED))
+    );
     let mut combined = image.clone();
     combined[data + ENTRY_COMBINED] = DEVICE;
-    assert_eq!(restored::<WithEl2>(&context, &combined), Err(NOT_WALKED));
+    assert_eq!(
+        restored::<WithEl2>(&context, &combined),
+        Err(rusty_box_core::snap::SnapError::Rejected(NOT_WALKED))
+    );
 }
 
 /// A guest's switch between its processes — `TTBR0_EL1` written with

@@ -12,22 +12,42 @@ fn a_timed_sensor_irq_wakes_the_guest_and_drives_gpio() {
     let mut ram = [0; RAM_LEN];
     let mut machine = controller(&mut ram, &rom, ClockHz::new(1_000_000).unwrap()).unwrap();
     assert_eq!(
-        machine.step(RunBudget::Ticks(32)).unwrap().stop,
+        machine
+            .step(RunBudget::Ticks(rusty_box_aarch64::VmDuration::from_ticks(
+                32
+            )))
+            .unwrap()
+            .stop,
         StopReason::Halted
     );
     set_inputs(&mut machine, 90, 5);
-    let early = machine.step(RunBudget::Ticks(3)).unwrap();
-    assert_eq!(early.progress.instructions(), Some(0));
+    let early = machine
+        .step(RunBudget::Ticks(rusty_box_aarch64::VmDuration::from_ticks(
+            3,
+        )))
+        .unwrap();
+    assert_eq!(
+        early.progress.instructions(),
+        Some(rusty_box_aarch64::InstructionCount::new(0))
+    );
     assert_eq!(output(&machine), 0);
 
-    let outcome = machine.step(RunBudget::Ticks(32)).unwrap();
+    let outcome = machine
+        .step(RunBudget::Ticks(rusty_box_aarch64::VmDuration::from_ticks(
+            32,
+        )))
+        .unwrap();
     assert_eq!(outcome.stop, StopReason::Halted);
     assert_eq!(machine.reg_read(Reg::X1), 1, "guest read asserted alarm");
     assert_eq!(output(&machine), 95);
-    let idle = machine.step(RunBudget::Ticks(8)).unwrap();
+    let idle = machine
+        .step(RunBudget::Ticks(rusty_box_aarch64::VmDuration::from_ticks(
+            8,
+        )))
+        .unwrap();
     assert_eq!(
         idle.progress.instructions(),
-        Some(0),
+        Some(rusty_box_aarch64::InstructionCount::new(0)),
         "guest acknowledged the IRQ"
     );
 
@@ -36,7 +56,12 @@ fn a_timed_sensor_irq_wakes_the_guest_and_drives_gpio() {
     assert_eq!(machine.clock().now(), now);
     assert_eq!(output(&machine), 0);
     assert_eq!(
-        machine.step(RunBudget::Ticks(32)).unwrap().stop,
+        machine
+            .step(RunBudget::Ticks(rusty_box_aarch64::VmDuration::from_ticks(
+                32
+            )))
+            .unwrap()
+            .stop,
         StopReason::Halted
     );
 }
@@ -123,24 +148,38 @@ fn two_unconnected_guests_have_independent_peripherals() {
     let mut a = controller(&mut a_ram, &rom, ClockHz::BOCHS_DEFAULT).unwrap();
     let mut b = controller(&mut b_ram, &rom, ClockHz::BOCHS_DEFAULT).unwrap();
     assert_eq!(
-        a.step(RunBudget::Ticks(32)).unwrap().stop,
+        a.step(RunBudget::Ticks(rusty_box_aarch64::VmDuration::from_ticks(
+            32
+        )))
+        .unwrap()
+        .stop,
         StopReason::Halted
     );
     assert_eq!(
-        b.step(RunBudget::Ticks(32)).unwrap().stop,
+        b.step(RunBudget::Ticks(rusty_box_aarch64::VmDuration::from_ticks(
+            32
+        )))
+        .unwrap()
+        .stop,
         StopReason::Halted
     );
     set_inputs(&mut a, 90, 5);
     assert_eq!(
-        a.step(RunBudget::Ticks(64)).unwrap().stop,
+        a.step(RunBudget::Ticks(rusty_box_aarch64::VmDuration::from_ticks(
+            64
+        )))
+        .unwrap()
+        .stop,
         StopReason::Halted
     );
     assert_eq!(
-        b.step(RunBudget::Ticks(64))
-            .unwrap()
-            .progress
-            .instructions(),
-        Some(0)
+        b.step(RunBudget::Ticks(rusty_box_aarch64::VmDuration::from_ticks(
+            64
+        )))
+        .unwrap()
+        .progress
+        .instructions(),
+        Some(rusty_box_aarch64::InstructionCount::new(0))
     );
     assert_eq!(output(&a), 95);
     assert_eq!(output(&b), 0);
@@ -165,12 +204,24 @@ fn a_waiting_guest_can_reach_the_last_representable_tick() {
     let mut ram = [0; RAM_LEN];
     let mut machine = controller(&mut ram, &rom, ClockHz::BOCHS_DEFAULT).unwrap();
     assert_eq!(
-        machine.step(RunBudget::Ticks(32)).unwrap().stop,
+        machine
+            .step(RunBudget::Ticks(rusty_box_aarch64::VmDuration::from_ticks(
+                32
+            )))
+            .unwrap()
+            .stop,
         StopReason::Halted
     );
     let remaining = u64::MAX - machine.clock().now().ticks();
-    let idle = machine.step(RunBudget::Ticks(remaining)).unwrap();
+    let idle = machine
+        .step(RunBudget::Ticks(rusty_box_aarch64::VmDuration::from_ticks(
+            remaining,
+        )))
+        .unwrap();
     assert_eq!(idle.stop, StopReason::Halted);
-    assert_eq!(idle.progress.instructions(), Some(0));
+    assert_eq!(
+        idle.progress.instructions(),
+        Some(rusty_box_aarch64::InstructionCount::new(0))
+    );
     assert_eq!(machine.clock().now().ticks(), u64::MAX);
 }

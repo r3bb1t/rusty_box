@@ -105,8 +105,7 @@
 //! input line change; the machine reads [`GicV3::irq_out`],
 //! [`GicV3::fiq_out`] and [`GicV3::virtual_lines`] between instructions.
 
-use rusty_box_core::SnapError;
-use rusty_box_core::snap::{SnapRead, SnapResult, SnapWrite};
+use rusty_box_core::snap::{SnapError, SnapRead, SnapWrite};
 
 use super::gicv2::{
     Bits, GICD_CTLR_EN_GRP0, GICD_CTLR_EN_GRP1, GicNames, GicShape, IDLE_PRIORITY, MAX_APRS,
@@ -120,6 +119,7 @@ use super::gicv3_virt::{
 use crate::bus::{AccessWidth, GicEl1Traps, GicRegister, IccRegister, RegOffset};
 use crate::cpu::VirtualLines;
 use crate::devices::virtio::queue::GuestRam;
+use crate::snapshot::{ArmSnapshotFault, GicV3SnapshotFault, SnapResult};
 
 /// `GICD_CTLR.ARE`, RAO/WI: affinity routing always.
 const GICD_CTLR_ARE: u32 = 1 << 4;
@@ -1156,7 +1156,7 @@ impl GicV3 {
 
     // ----- snapshots -----
 
-    pub(crate) fn save<W: SnapWrite>(&self, w: &mut W) -> SnapResult {
+    pub(crate) fn save<W: SnapWrite>(&self, w: &mut W) -> SnapResult<(), W::Error> {
         w.write_u32(self.dist_ctlr)?;
         w.write_u8(match self.sleep {
             ProcessorSleep::Awake => 0,
@@ -1201,15 +1201,15 @@ impl GicV3 {
     /// [`GicV3::check_restored`], [`Lpis::restore`] or [`Its::restore`]
     /// does, and only then replaces this GIC's state: a refused or
     /// truncated section changes nothing here.
-    pub(crate) fn restore<R: SnapRead>(&mut self, r: &mut R) -> SnapResult {
+    pub(crate) fn restore<R: SnapRead>(&mut self, r: &mut R) -> SnapResult<(), R::Error> {
         let dist_ctlr = r.read_u32()?;
         let sleep = match r.read_u8()? {
             0 => ProcessorSleep::Awake,
             1 => ProcessorSleep::Asleep,
             _ => {
-                return Err(SnapError::Invalid(
-                    "GICv3 Redistributor sleep state out of range",
-                ));
+                return Err(SnapError::Rejected(ArmSnapshotFault::GicV3(
+                    GicV3SnapshotFault::GICv3RedistributorSleepStateOutRange,
+                )));
             }
         };
         let mut points = [0u8; 3];
@@ -1270,7 +1270,9 @@ impl GicV3 {
             lpis,
             its,
         };
-        restored.check_restored()?;
+        restored
+            .check_restored()
+            .map_err(SnapError::with_transport)?;
         restored.route_all();
         restored.update();
         restored.refresh_virtual();
@@ -1294,28 +1296,28 @@ impl GicV3 {
             || self.igrpen & !groups != 0
             || self.icc_ctlr & !(ICC_CTLR_CBPR | ICC_CTLR_EOIMODE) != 0
         {
-            return Err(SnapError::Invalid(
-                "GICv3 control register with a bit no field holds",
-            ));
+            return Err(SnapError::Rejected(ArmSnapshotFault::GicV3(
+                GicV3SnapshotFault::GICv3ControlRegisterBitNoFieldHolds,
+            )));
         }
         let shape = self.shape;
         let bits = shape.priority_bits;
         if !(bits.min_bpr()..=7).contains(&self.bpr0) || !(bits.min_abpr()..=7).contains(&self.bpr1)
         {
-            return Err(SnapError::Invalid(
-                "GICv3 binary point outside its register's range",
-            ));
+            return Err(SnapError::Rejected(ArmSnapshotFault::GicV3(
+                GicV3SnapshotFault::GICv3BinaryPointOutsideRegisterSRange,
+            )));
         }
         let mask = bits.mask();
         if self.pmr & !mask != 0 || self.priority.iter().any(|p| p & !mask != 0) {
-            return Err(SnapError::Invalid(
-                "GICv3 priority with an unimplemented bit",
-            ));
+            return Err(SnapError::Rejected(ArmSnapshotFault::GicV3(
+                GicV3SnapshotFault::GICv3PriorityUnimplementedBit,
+            )));
         }
         if (0..MAX_APRS).any(|n| (self.ap0r[n] | self.ap1r[n]) & !bits.apr_bits(n) != 0) {
-            return Err(SnapError::Invalid(
-                "GICv3 active priority of a preemption level that does not exist",
-            ));
+            return Err(SnapError::Rejected(ArmSnapshotFault::GicV3(
+                GicV3SnapshotFault::GICv3ActivePriorityPreemptionLevelDoesNotExist,
+            )));
         }
         let absent = |bits: &Bits| (0..WORDS).any(|w| bits.0[w] & !shape.implemented_word(w) != 0);
         let spi_absent = |index: usize| !shape.implemented(index + 32);
@@ -1323,23 +1325,25 @@ impl GicV3 {
             || (0..MAX_IRQ).any(|i| !shape.implemented(i) && self.priority[i] != 0)
             || (0..MAX_SPIS).any(|n| spi_absent(n) && self.route[n] != 0)
         {
-            return Err(SnapError::Invalid(
-                "GICv3 state of an interrupt that does not exist",
-            ));
+            return Err(SnapError::Rejected(ArmSnapshotFault::GicV3(
+                GicV3SnapshotFault::GICv3StateInterruptDoesNotExist,
+            )));
         }
         if self.route.iter().any(|route| route & !IROUTER_MASK != 0) {
-            return Err(SnapError::Invalid("GICv3 route with a bit no field holds"));
+            return Err(SnapError::Rejected(ArmSnapshotFault::GicV3(
+                GicV3SnapshotFault::GICv3RouteBitNoFieldHolds,
+            )));
         }
         if self.edge.0[0] != SGI_BITS || self.level.0[0] & SGI_BITS != 0 {
-            return Err(SnapError::Invalid(
-                "GICv3 SGI or PPI configuration its registers cannot hold",
-            ));
+            return Err(SnapError::Rejected(ArmSnapshotFault::GicV3(
+                GicV3SnapshotFault::GICv3SGIOrPPIConfigurationRegistersCannotHold,
+            )));
         }
         let maintenance = self.el2.as_ref().is_some_and(VirtualInterface::maintenance);
         if self.level.get(MAINTENANCE_INTID as usize) != maintenance {
-            return Err(SnapError::Invalid(
-                "GICv3 maintenance interrupt line disagrees with ICH_MISR_EL2",
-            ));
+            return Err(SnapError::Rejected(ArmSnapshotFault::GicV3(
+                GicV3SnapshotFault::GICv3MaintenanceInterruptLineDisagreesICHMISREL2,
+            )));
         }
         Ok(())
     }

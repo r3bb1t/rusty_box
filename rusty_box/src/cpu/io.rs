@@ -550,7 +550,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     /// OUTSB - Output byte from seg:SI to port DX (16-bit address mode)
     fn outsb16(&mut self, instr: &Instruction) -> super::Result<()> {
         let port = self.dx_port();
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let si = BxEffAddress::from_u16(self.si());
         let value = self.v_read_byte(seg, si)?;
         self.port_out(port, value as u32, 1)?;
@@ -567,7 +567,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     /// OUTSW - Output word from seg:SI to port DX (16-bit address mode)
     fn outsw16(&mut self, instr: &Instruction) -> super::Result<()> {
         let port = self.dx_port();
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let si = BxEffAddress::from_u16(self.si());
         let value = self.v_read_word(seg, si)?;
         self.port_out(port, value as u32, 2)?;
@@ -584,7 +584,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     /// OUTSD - Output dword from seg:SI to port DX (16-bit address mode)
     fn outsd16(&mut self, instr: &Instruction) -> super::Result<()> {
         let port = self.dx_port();
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let si = BxEffAddress::from_u16(self.si());
         let value = self.v_read_dword(seg, si)?;
         self.port_out(port, value, 4)?;
@@ -604,7 +604,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     /// Bochs io.cc OUTSB32_DXXb: writes RSI = ESI ± 1 (clears upper 32 bits)
     fn outsb32(&mut self, instr: &Instruction) -> super::Result<()> {
         let port = self.dx_port();
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let esi = self.esi();
         let value = self.v_read_byte(seg, BxEffAddress::from_u32(esi))?;
         self.port_out(port, value as u32, 1)?;
@@ -620,7 +620,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     /// Bochs io.cc OUTSW32_DXXw: writes RSI = ESI ± 2
     fn outsw32(&mut self, instr: &Instruction) -> super::Result<()> {
         let port = self.dx_port();
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let esi = self.esi();
         let value = self.v_read_word(seg, BxEffAddress::from_u32(esi))?;
         self.port_out(port, value as u32, 2)?;
@@ -636,7 +636,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     /// Bochs io.cc OUTSD32_DXXd: writes RSI = ESI ± 4
     fn outsd32(&mut self, instr: &Instruction) -> super::Result<()> {
         let port = self.dx_port();
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let esi = self.esi();
         let value = self.v_read_dword(seg, BxEffAddress::from_u32(esi))?;
         self.port_out(port, value, 4)?;
@@ -1191,7 +1191,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     /// OUTSB - Output byte from seg:RSI to port DX (64-bit address mode)
     fn outsb64(&mut self, instr: &Instruction) -> super::Result<()> {
         let port = self.dx_port();
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let rsi = self.rsi();
         let laddr = self.get_laddr64(seg as usize, BxEffAddress::new(rsi));
         let value = self.read_virtual_byte_at_laddr(laddr)?;
@@ -1207,7 +1207,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     /// OUTSW - Output word from seg:RSI to port DX (64-bit address mode)
     fn outsw64(&mut self, instr: &Instruction) -> super::Result<()> {
         let port = self.dx_port();
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let rsi = self.rsi();
         let value = self.read_virtual_word_64(seg, BxEffAddress::new(rsi))?;
         self.port_out(port, value as u32, 2)?;
@@ -1222,7 +1222,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     /// OUTSD - Output dword from seg:RSI to port DX (64-bit address mode)
     fn outsd64(&mut self, instr: &Instruction) -> super::Result<()> {
         let port = self.dx_port();
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let rsi = self.rsi();
         let value = self.read_virtual_dword_64(seg, BxEffAddress::new(rsi))?;
         self.port_out(port, value, 4)?;
@@ -1495,21 +1495,21 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             u64::from(u16::MAX)
         };
         let (laddr_seg, offset) = if direction_in {
-            (
-                BxSegregs::Es as u8,
-                BxEffAddress::new(self.rdi() & asize_mask),
-            )
+            (BxSegregs::Es, BxEffAddress::new(self.rdi() & asize_mask))
         } else {
-            (instr.seg(), BxEffAddress::new(self.rsi() & asize_mask))
+            (
+                instr.segment_reg(),
+                BxEffAddress::new(self.rsi() & asize_mask),
+            )
         };
-        let laddr = self.get_laddr(usize::from(laddr_seg), offset);
+        let laddr = self.get_laddr(laddr_seg as usize, offset);
         self.vmexit_check_io_string(
             port,
             size,
             direction_in,
             rep,
             laddr,
-            instr.seg(),
+            instr.segment_reg(),
             as64,
             as32,
         )
@@ -1795,7 +1795,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "std"))]
 mod tests {
     use super::{IoGate, IoInstr};
     use crate::config::BxPhyAddress;

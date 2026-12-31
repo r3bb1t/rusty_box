@@ -76,6 +76,21 @@ When you see `localhost login:`, enter `root`. The live image needs no password.
 The PC has no network adapter. For other guests see
 [recorded PC boots](../rusty_box_gui/README.md#recorded-pc-boots).
 
+## Use a QEMU disk image
+
+Attach a QCOW2 file from **Hardware → Hard Disk** on a PC or Arm VM. To select a
+saved disk view, add `--disk guest.qcow2 --disk-snapshot checkpoint` to the launch
+command. The saved view opens read-only. On a PC, add `--disk-mode volatile` to
+allow guest writes in a temporary journal while keeping the source image intact.
+
+For a new image, select **QCOW2** when creating the disk or use
+`--create-disk guest.qcow2 --disk-format qcow2 --create-disk-size 8G`. Standalone
+QCOW2 images can be opened for writing. Backing chains and external data images
+can be opened read-only. A saved disk view can boot from firmware, while
+continuing a suspended QEMU guest with its CPU and device state requires QEMU.
+Rusty Box's own machine checkpoints need disk-generation binding before they
+can save or restore a machine with a QCOW2 attachment.
+
 ## Open a VM file
 
 To repeat a setup, save one of the files below in the checkout and put its guest

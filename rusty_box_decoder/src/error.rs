@@ -1,6 +1,33 @@
 //! Decoder error types and result alias.
 
 use super::decoder::tables::BxDecodeError;
+use crate::{BxSegregs, EncodedSegment, SegmentDecodeFault};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SegmentMove {
+    ReadSelector,
+    LoadSelector,
+}
+
+impl SegmentMove {
+    pub(super) const fn from_opcode(opcode: u32) -> Option<Self> {
+        match opcode {
+            0x8C => Some(Self::ReadSelector),
+            0x8E => Some(Self::LoadSelector),
+            _ => None,
+        }
+    }
+
+    pub(super) const fn register(
+        self,
+        encoded: EncodedSegment,
+    ) -> Result<BxSegregs, SegmentDecodeFault> {
+        match self {
+            Self::ReadSelector => encoded.decode_source(),
+            Self::LoadSelector => encoded.decode_destination(),
+        }
+    }
+}
 
 pub type DecodeResult<T> = core::result::Result<T, DecodeError>;
 
@@ -66,13 +93,11 @@ pub enum DecodeError {
     /// Maps to: `return(-1)` from `fetchImmediate()` when insufficient bytes for immediate.
     ImmediateBufferUnderflow,
 
-    /// Invalid segment register index
-    ///
-    /// Occurs when decoding MOV r/m16, Sreg (0x8C) or MOV Sreg, r/m16 (0x8E) and the
-    /// ModRM.nnn field contains an invalid segment register index (6 or 7).
-    /// Valid segment registers are: ES(0), CS(1), SS(2), DS(3), FS(4), GS(5).
-    /// Per x86 specification, indices 6 and 7 should cause #UD (Undefined Opcode) exception.
-    InvalidSegmentRegister { index: u8, opcode: u8 },
+    /// MOV references a reserved segment register or tries to load CS.
+    InvalidSegmentRegister {
+        operation: SegmentMove,
+        fault: SegmentDecodeFault,
+    },
 }
 
 impl core::fmt::Display for DecodeError {
@@ -94,11 +119,8 @@ impl core::fmt::Display for DecodeError {
             Self::SibBufferUnderflow => write!(f, "buffer underflow parsing SIB"),
             Self::DisplacementBufferUnderflow => write!(f, "buffer underflow parsing displacement"),
             Self::ImmediateBufferUnderflow => write!(f, "buffer underflow parsing immediate"),
-            Self::InvalidSegmentRegister { index, opcode } => {
-                write!(
-                    f,
-                    "invalid segment register index {index} in opcode {opcode:#04x} (valid: 0-5)"
-                )
+            Self::InvalidSegmentRegister { operation, fault } => {
+                write!(f, "invalid segment for {operation:?}: {fault}")
             }
         }
     }
@@ -109,6 +131,7 @@ impl core::error::Error for DecodeError {
         match self {
             Self::Decoder(e) => Some(e),
             Self::IntegerConversion(e) => Some(e),
+            Self::InvalidSegmentRegister { fault, .. } => Some(fault),
             _ => None,
         }
     }

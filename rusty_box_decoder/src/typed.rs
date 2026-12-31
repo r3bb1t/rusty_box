@@ -30783,24 +30783,36 @@ impl Instruction {
                 if self.mod_c0() {
                     T::MovEwSwR {
                         dst: self.dst_reg(),
-                        seg: BxSegregs::from_u8(self.src1()),
+                        seg: match self.source_segment() {
+                            Ok(seg) => seg,
+                            Err(_) => return T::IaError,
+                        },
                     }
                 } else {
                     T::MovEwSwM {
                         dst: self.memory_operand(),
-                        seg: BxSegregs::from_u8(self.src1()),
+                        seg: match self.source_segment() {
+                            Ok(seg) => seg,
+                            Err(_) => return T::IaError,
+                        },
                     }
                 }
             }
             O::MovSwEw => {
                 if self.mod_c0() {
                     T::MovSwEwR {
-                        seg: BxSegregs::from_u8(self.dst()),
+                        seg: match self.destination_segment() {
+                            Ok(seg) => seg,
+                            Err(_) => return T::IaError,
+                        },
                         src: self.src1_reg(),
                     }
                 } else {
                     T::MovSwEwM {
-                        seg: BxSegregs::from_u8(self.dst()),
+                        seg: match self.destination_segment() {
+                            Ok(seg) => seg,
+                            Err(_) => return T::IaError,
+                        },
                         src: self.memory_operand(),
                     }
                 }
@@ -30997,22 +31009,40 @@ impl Instruction {
             O::PushOp64SIb => T::PushOp64SIb { imm: self.id() },
 
             O::PushOp16Sw => T::PushOp16Sw {
-                seg: BxSegregs::from_u8(self.src1()),
+                seg: match self.source_segment() {
+                    Ok(seg) => seg,
+                    Err(_) => return T::IaError,
+                },
             },
             O::PopOp16Sw => T::PopOp16Sw {
-                seg: BxSegregs::from_u8(self.dst()),
+                seg: match self.destination_segment() {
+                    Ok(seg) => seg,
+                    Err(_) => return T::IaError,
+                },
             },
             O::PushOp32Sw => T::PushOp32Sw {
-                seg: BxSegregs::from_u8(self.src1()),
+                seg: match self.source_segment() {
+                    Ok(seg) => seg,
+                    Err(_) => return T::IaError,
+                },
             },
             O::PopOp32Sw => T::PopOp32Sw {
-                seg: BxSegregs::from_u8(self.dst()),
+                seg: match self.destination_segment() {
+                    Ok(seg) => seg,
+                    Err(_) => return T::IaError,
+                },
             },
             O::PushOp64Sw => T::PushOp64Sw {
-                seg: BxSegregs::from_u8(self.src1()),
+                seg: match self.source_segment() {
+                    Ok(seg) => seg,
+                    Err(_) => return T::IaError,
+                },
             },
             O::PopOp64Sw => T::PopOp64Sw {
-                seg: BxSegregs::from_u8(self.dst()),
+                seg: match self.destination_segment() {
+                    Ok(seg) => seg,
+                    Err(_) => return T::IaError,
+                },
             },
 
             // =================================================================

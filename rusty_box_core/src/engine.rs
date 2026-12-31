@@ -78,65 +78,128 @@ impl HostOffset {
     }
 }
 
-/// What a guest may do with one mapped window.
-///
-/// An access a window does not permit does not fault the guest — it leaves the
-/// engine, so the machine can service it. That is what makes a read-only
-/// window the right shape for a shadowed ROM, and an unmapped range the right
-/// shape for device MMIO.
+/// Which guest accesses a mapped window serves from its host backing.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum GpaAccess {
+    #[default]
+    None,
+    Read,
+    Write,
+    Execute,
+    ReadWrite,
+    ReadExecute,
+    WriteExecute,
+    ReadWriteExecute,
+}
+
+impl GpaAccess {
+    const fn reads(self) -> bool {
+        matches!(
+            self,
+            Self::Read | Self::ReadWrite | Self::ReadExecute | Self::ReadWriteExecute
+        )
+    }
+
+    const fn writes(self) -> bool {
+        matches!(
+            self,
+            Self::Write | Self::ReadWrite | Self::WriteExecute | Self::ReadWriteExecute
+        )
+    }
+
+    const fn executes(self) -> bool {
+        matches!(
+            self,
+            Self::Execute | Self::ReadExecute | Self::WriteExecute | Self::ReadWriteExecute
+        )
+    }
+}
+
+/// Whether writes to the window are recorded for dirty-page reporting.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum DirtyTracking {
+    #[default]
+    Disabled,
+    Enabled,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PermissionFault {
+    DirtyTrackingRequiresWrite { access: GpaAccess },
+}
+
+impl fmt::Display for PermissionFault {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::DirtyTrackingRequiresWrite { access } => {
+                write!(
+                    f,
+                    "dirty-page tracking requires writable access, got {access:?}"
+                )
+            }
+        }
+    }
+}
+
+impl core::error::Error for PermissionFault {}
+
+/// Permissions and dirty-page tracking for a guest-physical mapping. A guest
+/// access outside the allowed operations is serviced by the machine.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct GpaPerms {
-    /// Guest reads are served from host memory.
-    pub read: bool,
-    /// Guest writes are served from host memory. Clear with `read` set means a
-    /// write leaves the engine instead of landing.
-    pub write: bool,
-    /// Guest instruction fetches are served from host memory.
-    pub execute: bool,
-    /// The engine records which pages the guest wrote, for an incremental
-    /// snapshot. Not every engine can, so asking is not the same as getting —
-    /// see the caps an engine reports.
-    pub track_dirty: bool,
+    access: GpaAccess,
+    dirty: DirtyTracking,
 }
 
 impl GpaPerms {
-    /// Nothing is served from host memory; every access leaves the engine.
-    /// This is how device MMIO and the unbacked parts of the address space are
-    /// expressed — as the absence of a window, or a window that permits
-    /// nothing.
+    /// Every access leaves the engine.
     pub const NONE: Self = Self {
-        read: false,
-        write: false,
-        execute: false,
-        track_dirty: false,
+        access: GpaAccess::None,
+        dirty: DirtyTracking::Disabled,
     };
     /// Ordinary guest RAM.
     pub const RWX: Self = Self {
-        read: true,
-        write: true,
-        execute: true,
-        track_dirty: false,
+        access: GpaAccess::ReadWriteExecute,
+        dirty: DirtyTracking::Disabled,
     };
     /// Guest RAM whose writes are being tracked.
     pub const RWX_TRACKED: Self = Self {
-        track_dirty: true,
-        ..Self::RWX
+        access: GpaAccess::ReadWriteExecute,
+        dirty: DirtyTracking::Enabled,
     };
-    /// A shadowed ROM, or a chipset region whose writes the machine must see:
-    /// reads and fetches run at full speed, writes leave the engine.
+    /// A ROM or a chipset region whose writes leave the engine.
     pub const RX: Self = Self {
-        read: true,
-        write: false,
-        execute: true,
-        track_dirty: false,
+        access: GpaAccess::ReadExecute,
+        dirty: DirtyTracking::Disabled,
     };
 
-    /// Whether any access at all is served from host memory. A window that
-    /// permits nothing is indistinguishable from no window, and a plan should
-    /// omit it rather than map it.
+    pub const fn new(access: GpaAccess, dirty: DirtyTracking) -> Result<Self, PermissionFault> {
+        if matches!(dirty, DirtyTracking::Enabled) && !access.writes() {
+            return Err(PermissionFault::DirtyTrackingRequiresWrite { access });
+        }
+        Ok(Self { access, dirty })
+    }
+
+    pub const fn allows_read(self) -> bool {
+        self.access.reads()
+    }
+
+    pub const fn allows_write(self) -> bool {
+        self.access.writes()
+    }
+
+    pub const fn allows_execute(self) -> bool {
+        self.access.executes()
+    }
+
+    pub const fn dirty_tracking(self) -> DirtyTracking {
+        self.dirty
+    }
+
+    /// Does at least one guest access resolve to the host backing?
     #[must_use]
     pub const fn serves_anything(self) -> bool {
-        self.read || self.write || self.execute
+        !matches!(self.access, GpaAccess::None)
     }
 }
 
@@ -319,11 +382,7 @@ impl EngineCaps {
 }
 
 /// The coarse cause of an engine failure.
-///
-/// `#[non_exhaustive]` because it crosses a crate boundary: an engine this
-/// crate has never heard of may fail in a way none of these name.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-#[non_exhaustive]
 pub enum EngineFaultKind {
     /// The engine does not exist on this host or in this build. The one kind a
     /// caller is expected to handle by choosing a different engine.
@@ -344,37 +403,135 @@ pub enum EngineFaultKind {
     Unserviced,
 }
 
+/// The operation an execution engine was performing when it failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EngineOperation {
+    SelectLocalApic,
+    DeriveMemoryMap,
+    ResolveMappedMemory,
+    MapMemory,
+    UnmapMemory,
+    WriteRegisters,
+    ReadRegisters,
+    RunProcessor,
+    CancelProcessorRun,
+    RequestInterrupt,
+    DeliverSmi,
+    StartDeviceWorker,
+    StartProcessorWorker,
+    AcquireMachine,
+    AdvanceDeviceTime,
+    DeriveClock,
+    ResetMachine,
+    RestoreProcessor,
+    RestoreModelSpecificRegister,
+    RestoreInterruptFlag,
+    StartHardwareMachine,
+    StopDevices,
+    ServiceExit(EngineExit),
+    ServiceExitHandler,
+    CompleteInterruptedDelivery,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EngineExit {
+    None,
+    MemoryAccess,
+    IoPortAccess,
+    UnrecoverableException,
+    InvalidRegisterValue,
+    UnsupportedFeature,
+    InterruptWindow,
+    Halt,
+    ApicEoi,
+    SintDeliverable,
+    MsrAccess,
+    Cpuid,
+    Exception,
+    Rdtsc,
+    ApicSmi,
+    Hypercall,
+    ApicInitSipi,
+    ApicWrite,
+    Canceled,
+    Unrecognized(EncodedExitReason),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EncodedExitReason(i32);
+
+impl EncodedExitReason {
+    pub const fn from_backend(raw: i32) -> Self {
+        Self(raw)
+    }
+
+    pub const fn raw(self) -> i32 {
+        self.0
+    }
+}
+
+/// A status reported by an engine backend. Its encoding belongs to that
+/// backend, and absence is represented separately.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BackendCode(i32);
+
+impl BackendCode {
+    pub const fn from_status(raw: i32) -> Self {
+        Self(raw)
+    }
+
+    pub const fn status(self) -> i32 {
+        self.0
+    }
+}
+
 /// An engine refused or failed.
-///
-/// Private fields so context can be added later without breaking callers, and
-/// so the platform code an engine wants to preserve has somewhere to live.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct EngineFault {
     kind: EngineFaultKind,
-    /// The backend's own error number, or zero when it has none. Kept because
-    /// a classified error a reader cannot trace back to the platform is worth
-    /// less than one they can.
-    code: i32,
-    /// The operation that failed, for a message a reader can act on.
-    at: &'static str,
+    operation: EngineOperation,
+    backend_code: Option<BackendCode>,
 }
 
 impl EngineFault {
     #[must_use]
-    pub const fn new(kind: EngineFaultKind, at: &'static str) -> Self {
-        Self { kind, code: 0, at }
+    pub const fn new(kind: EngineFaultKind, operation: EngineOperation) -> Self {
+        Self {
+            kind,
+            operation,
+            backend_code: None,
+        }
     }
 
-    /// The same, carrying the backend's own error number.
     #[must_use]
-    pub const fn with_code(kind: EngineFaultKind, at: &'static str, code: i32) -> Self {
-        Self { kind, code, at }
+    pub const fn with_code(
+        kind: EngineFaultKind,
+        operation: EngineOperation,
+        code: BackendCode,
+    ) -> Self {
+        Self {
+            kind,
+            operation,
+            backend_code: Some(code),
+        }
     }
 
-    /// No engine of this sort is available here.
     #[must_use]
-    pub const fn unsupported(at: &'static str) -> Self {
-        Self::new(EngineFaultKind::Unsupported, at)
+    pub const fn with_backend_status(
+        kind: EngineFaultKind,
+        operation: EngineOperation,
+        backend_code: Option<BackendCode>,
+    ) -> Self {
+        Self {
+            kind,
+            operation,
+            backend_code,
+        }
+    }
+
+    #[must_use]
+    pub const fn unsupported(operation: EngineOperation) -> Self {
+        Self::new(EngineFaultKind::Unsupported, operation)
     }
 
     #[must_use]
@@ -382,16 +539,14 @@ impl EngineFault {
         self.kind
     }
 
-    /// The backend's error number, or zero when it reported none.
     #[must_use]
-    pub const fn code(self) -> i32 {
-        self.code
+    pub const fn backend_code(self) -> Option<BackendCode> {
+        self.backend_code
     }
 
-    /// The operation that failed.
     #[must_use]
-    pub const fn at(self) -> &'static str {
-        self.at
+    pub const fn operation(self) -> EngineOperation {
+        self.operation
     }
 }
 
@@ -405,9 +560,9 @@ impl fmt::Display for EngineFault {
             EngineFaultKind::Host => "the engine's host backing failed",
             EngineFaultKind::Unserviced => "the engine has no service for this exit",
         };
-        write!(f, "{}: {what}", self.at)?;
-        if self.code != 0 {
-            write!(f, " (code {:#010x})", self.code as u32)?;
+        write!(f, "{:?}: {what}", self.operation)?;
+        if let Some(code) = self.backend_code {
+            write!(f, " (code {:#010x})", code.status() as u32)?;
         }
         Ok(())
     }
@@ -505,18 +660,35 @@ mod tests {
 
     #[test]
     fn a_read_only_window_is_distinguishable_from_ram_and_from_nothing() {
-        assert!(GpaPerms::RX.read && !GpaPerms::RX.write && GpaPerms::RX.execute);
-        assert!(GpaPerms::RWX_TRACKED.track_dirty && GpaPerms::RWX_TRACKED.write);
+        assert!(
+            GpaPerms::RX.allows_read()
+                && !GpaPerms::RX.allows_write()
+                && GpaPerms::RX.allows_execute()
+        );
+        assert!(
+            GpaPerms::RWX_TRACKED.dirty_tracking() == DirtyTracking::Enabled
+                && GpaPerms::RWX_TRACKED.allows_write()
+        );
         assert_ne!(GpaPerms::RX, GpaPerms::RWX);
     }
 
     #[test]
     fn a_fault_keeps_the_backend_s_own_error_number() {
-        let fault = EngineFault::with_code(EngineFaultKind::Memory, "map", 0x8007_0057_u32 as i32);
+        let fault = EngineFault::with_code(
+            EngineFaultKind::Memory,
+            EngineOperation::MapMemory,
+            BackendCode::from_status(0x8007_0057_u32 as i32),
+        );
         assert_eq!(fault.kind(), EngineFaultKind::Memory);
-        assert_eq!(fault.code(), 0x8007_0057_u32 as i32);
-        assert_eq!(fault.at(), "map");
-        assert_eq!(EngineFault::unsupported("x").code(), 0);
+        assert_eq!(
+            fault.backend_code(),
+            Some(BackendCode::from_status(0x8007_0057_u32 as i32))
+        );
+        assert_eq!(fault.operation(), EngineOperation::MapMemory);
+        assert_eq!(
+            EngineFault::unsupported(EngineOperation::MapMemory).backend_code(),
+            None
+        );
     }
 
     #[test]

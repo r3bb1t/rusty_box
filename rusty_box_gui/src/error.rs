@@ -39,6 +39,38 @@ fn display_dimension(value: Option<u32>) -> String {
     value.map_or_else(|| "unset".to_owned(), |value| value.to_string())
 }
 
+/// How a machine uses an input file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MediaKind {
+    Disk,
+    Cdrom,
+    Bios,
+    VgaBios,
+    Variables,
+    Firmware,
+    Kernel,
+    Initrd,
+    DeviceTree,
+    TraceLog,
+}
+
+impl core::fmt::Display for MediaKind {
+    fn fmt(&self, out: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        out.write_str(match self {
+            Self::Disk => "disk",
+            Self::Cdrom => "CD-ROM",
+            Self::Bios => "BIOS",
+            Self::VgaBios => "VGA BIOS",
+            Self::Variables => "UEFI variable store",
+            Self::Firmware => "firmware",
+            Self::Kernel => "kernel",
+            Self::Initrd => "initrd",
+            Self::DeviceTree => "device tree",
+            Self::TraceLog => "guest-trace log",
+        })
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum RunError {
     #[error("failed to read config {}: {source}", path.display())]
@@ -162,6 +194,28 @@ pub enum RunError {
     #[error("failed to write the UEFI variable store back to {}: {source}", path.display())]
     VariableStoreWrite { path: PathBuf, source: io::Error },
 
+    #[cfg(not(target_arch = "wasm32"))]
+    #[error(transparent)]
+    GuestDiskGeometry(#[from] rusty_box::emulator::DiskGeometryFault),
+
+    #[error("a disk format or saved snapshot requires a disk path")]
+    DiskSourceWithoutPath,
+
+    #[error("an internal snapshot requires a QCOW2 disk")]
+    SnapshotRequiresQcow,
+
+    #[error("cannot select an existing snapshot when creating a disk")]
+    SnapshotWithCreate,
+
+    #[error("invalid snapshot selector: {0}")]
+    SnapshotSelector(#[source] rusty_box_bximage::qcow2::SnapshotFault),
+
+    #[error("failed to open disk image {}: {source}", path.display())]
+    DiskImage {
+        path: PathBuf,
+        source: rusty_box_bximage::files::FileImageError,
+    },
+
     #[error("failed to make what the guest wrote to the disk {} durable: {source}", path.display())]
     DiskFlush { path: PathBuf, source: io::Error },
 
@@ -202,13 +256,13 @@ pub enum RunError {
 
     #[error("failed to read {kind} file {}: {source}", path.display())]
     FileRead {
-        kind: &'static str,
+        kind: MediaKind,
         path: PathBuf,
         source: io::Error,
     },
 
     #[error("{kind} file is empty: {}", path.display())]
-    EmptyFile { kind: &'static str, path: PathBuf },
+    EmptyFile { kind: MediaKind, path: PathBuf },
 
     #[error("the platform gave the app no storage directory for its ROMs and settings")]
     NoAppStorage,
@@ -220,7 +274,7 @@ pub enum RunError {
 
     #[error("failed to place the carried {kind} at {}: {source}", path.display())]
     StageFile {
-        kind: &'static str,
+        kind: MediaKind,
         path: PathBuf,
         source: io::Error,
     },
@@ -274,12 +328,23 @@ pub enum RunError {
     #[error("path must be valid UTF-8 for current emulator media API: {path:?}")]
     NonUtf8Path { path: PathBuf },
 
+    #[cfg(not(target_arch = "wasm32"))]
+    #[error("the ATA slot {slot:?} for {} already holds the hard disk", path.display())]
+    AtaSlotOccupied {
+        slot: rusty_box::emulator::AtaSlot,
+        path: PathBuf,
+    },
+
     #[error("failed to attach {kind} {}: {source}", path.display())]
     MediaAttach {
-        kind: &'static str,
+        kind: MediaKind,
         path: PathBuf,
         source: io::Error,
     },
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[error(transparent)]
+    VolatileDisk(#[from] rusty_box::emulator::VolatileDiskFault),
 
     #[error("failed to start emulator thread: {source}")]
     ThreadStart { source: io::Error },

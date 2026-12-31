@@ -1337,7 +1337,8 @@ impl BxDevicesC {
                 ide.read(port, io_len, irq)
             }
             DevSlot::PORT92 => dm.port92_read(port, io_len),
-            DevSlot::PCI => dm.pci_read(port, io_len),
+            DevSlot::PCI => rusty_box_devices::api::IoLen::from_bytes(io_len)
+                .map_or(u32::MAX, |width| dm.pci_read(port, width)),
             DevSlot::FW_CFG => dm.fw_cfg.read_port_mut(port, io_len),
             // A registered slot that neither path claims is a wiring mistake,
             // and it presents to the guest as a dead port rather than a
@@ -1370,7 +1371,11 @@ impl BxDevicesC {
                 ide.write(port, value, io_len, irq)
             }
             DevSlot::PORT92 => dm.port92_write(port, value, io_len),
-            DevSlot::PCI => dm.pci_write(port, value, io_len),
+            DevSlot::PCI => {
+                if let Some(width) = rusty_box_devices::api::IoLen::from_bytes(io_len) {
+                    dm.pci_write(port, value, width);
+                }
+            }
             DevSlot::FW_CFG => dm.fw_cfg_write(port, value, io_len, mem),
             // See `dispatch_read`.
             _ => tracing::warn!(
@@ -1388,15 +1393,10 @@ const PORT_E9_SNAPSHOT_CAPACITY: usize = 65_536;
 const PORT80_SNAPSHOT_CAPACITY: usize = 4_096;
 
 #[cfg(feature = "std")]
-fn invalid_bx_devices_snapshot(message: &'static str) -> SnapError {
-    SnapError::Invalid(message)
-}
-
-#[cfg(feature = "std")]
 fn timer_request_snapshot_len(request: TimerRequest) -> SnapResult<u64> {
     match request {
         TimerRequest::Unchanged | TimerRequest::Deactivate => Ok(1),
-        TimerRequest::Activate { .. } => checked_snapshot_len_add(1, 17),
+        TimerRequest::Activate { .. } => Ok(checked_snapshot_len_add(1, 17)?),
     }
 }
 
@@ -1404,10 +1404,10 @@ fn timer_request_snapshot_len(request: TimerRequest) -> SnapResult<u64> {
 fn write_timer_request_snapshot<W: SnapWrite>(
     writer: &mut W,
     request: TimerRequest,
-) -> SnapResult<()> {
+) -> SnapResult<(), W::Error> {
     match request {
-        TimerRequest::Unchanged => writer.write_u8(0),
-        TimerRequest::Deactivate => writer.write_u8(1),
+        TimerRequest::Unchanged => Ok(writer.write_u8(0)?),
+        TimerRequest::Deactivate => Ok(writer.write_u8(1)?),
         TimerRequest::Activate {
             deadline_ticks,
             period_ticks,
@@ -1416,13 +1416,13 @@ fn write_timer_request_snapshot<W: SnapWrite>(
             writer.write_u8(2)?;
             writer.write_u64(deadline_ticks)?;
             writer.write_u64(period_ticks)?;
-            writer.write_bool(repeat.is_periodic())
+            Ok(writer.write_bool(repeat.is_periodic())?)
         }
     }
 }
 
 #[cfg(feature = "std")]
-fn read_timer_request_snapshot<R: SnapRead>(reader: &mut R) -> SnapResult<TimerRequest> {
+fn read_timer_request_snapshot<R: SnapRead>(reader: &mut R) -> SnapResult<TimerRequest, R::Error> {
     match reader.read_u8()? {
         0 => Ok(TimerRequest::Unchanged),
         1 => Ok(TimerRequest::Deactivate),
@@ -1431,8 +1431,10 @@ fn read_timer_request_snapshot<R: SnapRead>(reader: &mut R) -> SnapResult<TimerR
             period_ticks: reader.read_u64()?,
             repeat: Repeat::periodic_if(reader.read_bool()?),
         }),
-        _ => Err(invalid_bx_devices_snapshot(
-            "snapshot device timer request tag is invalid",
+        _ => Err(SnapError::Rejected(
+            crate::snapshot::PcSnapshotFault::Devices(
+                crate::snapshot::DevicesSnapshotFault::DeviceTimerRequestTagInvalid,
+            ),
         )),
     }
 }
@@ -1456,21 +1458,29 @@ impl BxDevicesC {
         len = checked_snapshot_len_add(
             len,
             u64::try_from(self.port_e9_output.len()).map_err(|_| {
-                invalid_bx_devices_snapshot("snapshot debug-console queue length does not fit")
+                SnapError::Rejected(crate::snapshot::PcSnapshotFault::Devices(
+                    crate::snapshot::DevicesSnapshotFault::DebugConsoleQueueLengthDoesNotFit,
+                ))
             })?,
         )?;
-        checked_snapshot_len_add(
+        Ok(checked_snapshot_len_add(
             len,
             u64::try_from(self.port80_output.len()).map_err(|_| {
-                invalid_bx_devices_snapshot("snapshot POST-code queue length does not fit")
+                SnapError::Rejected(crate::snapshot::PcSnapshotFault::Devices(
+                    crate::snapshot::DevicesSnapshotFault::POSTCodeQueueLengthDoesNotFit,
+                ))
             })?,
-        )
+        )?)
     }
 
     /// Stream guest-visible controller continuation state without draining
     /// queues or serializing live handler/pointer topology.
-    pub(crate) fn save_snapshot_v3_body<W: SnapWrite>(&self, writer: &mut W) -> SnapResult<()> {
-        self.validate_snapshot_v3_state()?;
+    pub(crate) fn save_snapshot_v3_body<W: SnapWrite>(
+        &self,
+        writer: &mut W,
+    ) -> SnapResult<(), W::Error> {
+        self.validate_snapshot_v3_state()
+            .map_err(crate::snapshot::SnapError::with_transport)?;
 
         writer.write_bool(self.pci_enabled)?;
         writer.write_bool(self.pic_intr_level.is_some())?;
@@ -1486,10 +1496,14 @@ impl BxDevicesC {
             write_timer_request_snapshot(writer, request)?;
         }
         writer.write_u32(u32::try_from(self.port_e9_output.len()).map_err(|_| {
-            invalid_bx_devices_snapshot("snapshot debug-console queue length does not fit u32")
+            SnapError::Rejected(crate::snapshot::PcSnapshotFault::Devices(
+                crate::snapshot::DevicesSnapshotFault::DebugConsoleQueueLengthDoesNotFitU32,
+            ))
         })?)?;
         writer.write_u32(u32::try_from(self.port80_output.len()).map_err(|_| {
-            invalid_bx_devices_snapshot("snapshot POST-code queue length does not fit u32")
+            SnapError::Rejected(crate::snapshot::PcSnapshotFault::Devices(
+                crate::snapshot::DevicesSnapshotFault::POSTCodeQueueLengthDoesNotFitU32,
+            ))
         })?)?;
         for byte in self.port_e9_output.iter() {
             writer.write_u8(byte)?;
@@ -1506,13 +1520,11 @@ impl BxDevicesC {
     pub(crate) fn restore_snapshot_v3_body<R: SnapRead>(
         &mut self,
         reader: &mut R,
-    ) -> SnapResult<()> {
+    ) -> SnapResult<(), R::Error> {
         let live_pci_enabled = self.pci_enabled;
         let pci_enabled = reader.read_bool()?;
         if pci_enabled != live_pci_enabled {
-            return Err(invalid_bx_devices_snapshot(
-                "snapshot PCI enablement does not match live configuration",
-            ));
+            return Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Devices(crate::snapshot::DevicesSnapshotFault::PCIEnablementDoesNotMatchLiveConfiguration)));
         }
         let pic_intr_level = if reader.read_bool()? {
             Some(reader.read_bool()?)
@@ -1532,13 +1544,23 @@ impl BxDevicesC {
             has_timer_request |= *request != TimerRequest::Unchanged;
         }
         if has_timer_request && !scheduler_boundary_requested {
-            return Err(invalid_bx_devices_snapshot(
-                "snapshot timer request lacks scheduler-boundary latch",
+            return Err(SnapError::Rejected(
+                crate::snapshot::PcSnapshotFault::Devices(
+                    crate::snapshot::DevicesSnapshotFault::TimerRequestLacksSchedulerBoundaryLatch,
+                ),
             ));
         }
 
-        let port_e9_len = reader.read_count(PORT_E9_SNAPSHOT_CAPACITY)?;
-        let port80_len = reader.read_count(PORT80_SNAPSHOT_CAPACITY)?;
+        let port_e9_len = reader
+            .read_count(rusty_box_core::snap::ItemLimit::new(
+                PORT_E9_SNAPSHOT_CAPACITY,
+            ))?
+            .items();
+        let port80_len = reader
+            .read_count(rusty_box_core::snap::ItemLimit::new(
+                PORT80_SNAPSHOT_CAPACITY,
+            ))?
+            .items();
 
         // The queue counts have been bounded before either live queue changes.
         // Fixed storage avoids untrusted allocation; a later truncated stream
@@ -1566,8 +1588,10 @@ impl BxDevicesC {
         if self.port_e9_output.len() > PORT_E9_SNAPSHOT_CAPACITY
             || self.port80_output.len() > PORT80_SNAPSHOT_CAPACITY
         {
-            return Err(invalid_bx_devices_snapshot(
-                "snapshot output queue exceeds fixed capacity",
+            return Err(SnapError::Rejected(
+                crate::snapshot::PcSnapshotFault::Devices(
+                    crate::snapshot::DevicesSnapshotFault::OutputQueueExceedsFixedCapacity,
+                ),
             ));
         }
         let has_timer_request = self
@@ -1576,17 +1600,15 @@ impl BxDevicesC {
             .iter()
             .any(|request| *request != TimerRequest::Unchanged);
         if has_timer_request && !self.scheduler_boundary_requested {
-            return Err(invalid_bx_devices_snapshot(
-                "device timer request lacks scheduler-boundary latch",
-            ));
+            return Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Devices(crate::snapshot::DevicesSnapshotFault::DeviceTimerRequestLacksSchedulerBoundaryLatch)));
         }
         Ok(())
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "std"))]
 mod tests {
-    use rusty_box_devices::pci::PciDevice;
+    use rusty_box_devices::pci::{ConfigOffset, ConfigValue, PciDevice};
 
     use super::*;
 
@@ -1637,7 +1659,9 @@ mod tests {
             // SMRAME|DOPEN: open and unrestricted. SMRAM is a memory mapping,
             // not a BAR, so the write asks for a PAM/SMRAM re-derive and no
             // port re-registration.
-            let effects = dm.pci_bridge.pci_write(0x72, 0x48, 1);
+            let effects = dm
+                .pci_bridge
+                .pci_write(ConfigOffset::new(0x72), ConfigValue::Byte(0x48));
             assert!(effects.smram_changed && !effects.pam_changed);
             let first = dm.pci_bridge.smram_effect();
             assert_eq!(

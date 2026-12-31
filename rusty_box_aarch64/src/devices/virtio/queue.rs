@@ -34,10 +34,13 @@
 //! - A buffer of no bytes is a buffer, which section 2.7 does not forbid;
 //!   QEMU's `virtqueue_map_desc` breaks the device for one.
 
-use rusty_box_core::snap::{SnapError, SnapRead, SnapResult, SnapWrite};
+use rusty_box_core::snap::{SnapError, SnapRead, SnapWrite};
 
 use crate::board::RAM_BASE;
 use crate::bus::{PhysAddr, Writes};
+use crate::snapshot::{
+    ArmSnapshotFault, ChainCount, EncodedQueueSize, QueueCapacity, QueueSnapshotFault, SnapResult,
+};
 
 /// A rule the driver broke, each one of QEMU's `virtio_error` reports. The
 /// device stops using its queues until it is reset (virtio 1.2 2.1.2,
@@ -178,7 +181,6 @@ impl<'a> GuestRam<'a> {
     }
 
     /// The `len` bytes at `addr`, if they are all RAM.
-    #[cfg(feature = "alloc")]
     pub fn bytes(&self, addr: u64, len: u64) -> Option<&[u8]> {
         let range = self.range(addr, len)?;
         Some(&self.ram[range])
@@ -187,7 +189,6 @@ impl<'a> GuestRam<'a> {
     /// The `len` bytes at `addr` to store into, if they are all RAM: a
     /// buffer a device fills in place, as QEMU's block layer fills a request's
     /// mapped buffers.
-    #[cfg(feature = "alloc")]
     pub fn bytes_mut(&mut self, addr: u64, len: u64) -> Option<&mut [u8]> {
         let range = self.range(addr, len)?;
         self.written.add(PhysAddr::new(addr), len);
@@ -251,7 +252,6 @@ const VRING_DESC_F_NEXT: u16 = 1;
 const VRING_DESC_F_WRITE: u16 = 2;
 const VRING_DESC_F_INDIRECT: u16 = 4;
 const VRING_AVAIL_F_NO_INTERRUPT: u16 = 1;
-#[cfg(feature = "alloc")]
 const VRING_USED_F_NO_NOTIFY: u16 = 1;
 
 /// One descriptor as the driver wrote it.
@@ -368,6 +368,15 @@ struct Span {
     len: u64,
 }
 
+/// Temporary span storage sized for a validated descriptor chain.
+pub(super) struct ZeroScratch([Span; VIRTQUEUE_MAX_SIZE as usize]);
+
+impl ZeroScratch {
+    pub(super) const fn new() -> Self {
+        Self([Span { addr: 0, len: 0 }; VIRTQUEUE_MAX_SIZE as usize])
+    }
+}
+
 /// Which of a chain's buffers a walk of spans covers: the device-readable
 /// ones, which come first, or the device-writable ones after them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -437,7 +446,6 @@ impl Spans {
 }
 
 /// One buffer of a chain, as the driver described it.
-#[cfg(feature = "alloc")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Buffer {
     pub addr: u64,
@@ -448,12 +456,10 @@ pub struct Buffer {
 /// A walk over a chain's buffers in order. It holds no borrow of guest
 /// memory between steps, so a device can fill one buffer before it looks at
 /// the next.
-#[cfg(feature = "alloc")]
 pub struct Buffers {
     walk: Walk,
 }
 
-#[cfg(feature = "alloc")]
 impl Buffers {
     /// The next buffer that has bytes, or `None` past the last.
     pub fn next_buffer(&mut self, ram: &GuestRam<'_>) -> Option<Buffer> {
@@ -477,7 +483,6 @@ impl Chain {
     }
 
     /// Its buffers, one at a time.
-    #[cfg(feature = "alloc")]
     pub fn buffers(&self) -> Buffers {
         Buffers { walk: self.walk() }
     }
@@ -495,7 +500,6 @@ impl Chain {
 
     /// QEMU `iov_to_buf` over the device-readable buffers: copy what lies
     /// `offset` bytes in into `out`, returning how many bytes there were.
-    #[cfg(feature = "alloc")]
     pub fn read(&self, ram: &GuestRam<'_>, offset: usize, out: &mut [u8]) -> usize {
         let mut spans = self.spans(Side::Readable, offset as u64, out.len() as u64);
         while let Some(placed) = spans.next(ram) {
@@ -515,31 +519,25 @@ impl Chain {
     /// Buffers may overlap, and zeroing a byte twice leaves what zeroing it
     /// once does, so the memory they cover is zeroed once: the cost is
     /// bounded by guest RAM, not by how often a chain names the same bytes.
-    #[cfg(feature = "alloc")]
-    pub fn zero(&self, ram: &mut GuestRam<'_>, offset: u64, len: u64) -> u64 {
-        // One span, the usual case, is zeroed as it is; only a second one
-        // has the spans gathered to be merged.
-        let mut first = None;
-        let mut spans = alloc::vec::Vec::new();
+    pub(super) fn zero(
+        &self,
+        ram: &mut GuestRam<'_>,
+        offset: u64,
+        len: u64,
+        scratch: &mut ZeroScratch,
+    ) -> Result<u64, QueueFault> {
+        let mut count = 0;
         let mut walk = self.spans(Side::Writable, offset, len);
         while let Some(placed) = walk.next(ram) {
-            match first {
-                None => first = Some(placed.span),
-                Some(_) => spans.push(placed.span),
-            }
+            let slot = scratch.0.get_mut(count).ok_or(QueueFault::TooManyBuffers)?;
+            *slot = placed.span;
+            count += 1;
         }
         let done = walk.done;
-        let Some(first) = first else {
-            return done;
-        };
-        if spans.is_empty() {
-            Self::fill_zero(ram, first);
-            return done;
-        }
-        spans.push(first);
+        let spans = &mut scratch.0[..count];
         spans.sort_unstable_by_key(|span| span.addr);
         let mut run: Option<Span> = None;
-        for span in spans {
+        for &span in spans.iter() {
             run = match run {
                 // Each span lies in RAM, so neither end overflows.
                 Some(r) if span.addr <= r.addr + r.len => Some(Span {
@@ -556,13 +554,12 @@ impl Chain {
         if let Some(r) = run {
             Self::fill_zero(ram, r);
         }
-        done
+        Ok(done)
     }
 
     /// Zero a run of touching spans a walk of [`Spans`] found in RAM.
     /// Guest RAM is one range, so a run of ranges in it with no gap between
     /// them is in it too, and the run is always zeroed.
-    #[cfg(feature = "alloc")]
     fn fill_zero(ram: &mut GuestRam<'_>, run: Span) {
         if let Some(bytes) = ram.bytes_mut(run.addr, run.len) {
             bytes.fill(0);
@@ -875,7 +872,6 @@ impl Queue {
     /// QEMU `virtio_queue_set_notification` for a split ring: with event
     /// indices, publish the available index just read (once notifications
     /// are on again); without, set or clear `VRING_USED_F_NO_NOTIFY`.
-    #[cfg(feature = "alloc")]
     pub fn set_notification(
         &mut self,
         ram: &mut GuestRam<'_>,
@@ -902,7 +898,6 @@ impl Queue {
 
     /// QEMU `virtqueue_detach_element`: forget a chain taken from the queue
     /// without returning it.
-    #[cfg(feature = "alloc")]
     pub fn detach(&mut self) {
         self.inuse = self.inuse.wrapping_sub(1);
     }
@@ -986,7 +981,7 @@ impl Queue {
         !valid || vring_need_event(used_event, new, old)
     }
 
-    pub fn save<W: SnapWrite>(&self, w: &mut W) -> SnapResult {
+    pub fn save<W: SnapWrite>(&self, w: &mut W) -> SnapResult<(), W::Error> {
         w.write_u16(self.num)?;
         w.write_u64(self.desc)?;
         w.write_u64(self.avail)?;
@@ -1002,33 +997,33 @@ impl Queue {
             w.write_u16(v)?;
         }
         w.write_bool(self.signalled_used_valid)
+            .map_err(rusty_box_core::snap::SnapError::from)
     }
 
-    pub fn restore<R: SnapRead>(&mut self, r: &mut R) -> SnapResult {
-        let num = r.read_u16()?;
-        // A queue the device has is never sized to nothing, and one it does
-        // not have never to anything else.
-        if (num == 0) != (self.num_default == 0) || num > self.num_default {
-            return Err(SnapError::Invalid(
-                "virtqueue size the device does not allow",
-            ));
+    pub fn restore<R: SnapRead>(&mut self, r: &mut R) -> SnapResult<(), R::Error> {
+        let capacity = EncodedQueueSize::from_wire(r.read_u16()?)
+            .validate(QueueCapacity::from_device(self.num_default))
+            .map_err(|source| SnapError::Rejected(ArmSnapshotFault::Queue(source)))?;
+        // Preserve the live queue if any field or the stream itself is invalid.
+        let mut restored = *self;
+        restored.num = capacity.entries();
+        restored.desc = r.read_u64()?;
+        restored.avail = r.read_u64()?;
+        restored.used = r.read_u64()?;
+        restored.mapped = r.read_bool()?;
+        restored.last_avail_idx = r.read_u16()?;
+        restored.shadow_avail_idx = r.read_u16()?;
+        restored.used_idx = r.read_u16()?;
+        restored.signalled_used = r.read_u16()?;
+        let in_use = ChainCount::from_wire(r.read_u16()?);
+        if in_use.chains() > capacity.entries() {
+            return Err(SnapError::Rejected(ArmSnapshotFault::Queue(
+                QueueSnapshotFault::TooManyChains { in_use, capacity },
+            )));
         }
-        self.num = num;
-        self.desc = r.read_u64()?;
-        self.avail = r.read_u64()?;
-        self.used = r.read_u64()?;
-        self.mapped = r.read_bool()?;
-        self.last_avail_idx = r.read_u16()?;
-        self.shadow_avail_idx = r.read_u16()?;
-        self.used_idx = r.read_u16()?;
-        self.signalled_used = r.read_u16()?;
-        self.inuse = r.read_u16()?;
-        if self.inuse > self.num {
-            return Err(SnapError::Invalid(
-                "virtqueue with more chains in use than it holds",
-            ));
-        }
-        self.signalled_used_valid = r.read_bool()?;
+        restored.inuse = in_use.chains();
+        restored.signalled_used_valid = r.read_bool()?;
+        *self = restored;
         Ok(())
     }
 }
@@ -1037,4 +1032,32 @@ impl Queue {
 /// moving the used index from `old` to `new` passed `event_idx`.
 fn vring_need_event(event_idx: u16, new: u16, old: u16) -> bool {
     new.wrapping_sub(event_idx).wrapping_sub(1) < new.wrapping_sub(old)
+}
+
+#[cfg(test)]
+mod snapshot_tests {
+    use super::*;
+
+    #[test]
+    fn rejected_restore_does_not_change_live_queue() {
+        let mut live = Queue::new(8);
+        let mut invalid = Queue::new(4);
+        invalid.desc = 0x1000;
+        invalid.inuse = 5;
+        let mut before = std::vec::Vec::new();
+        live.save(&mut before).unwrap();
+        let mut image = std::vec::Vec::new();
+        invalid.save(&mut image).unwrap();
+
+        assert!(matches!(
+            live.restore(&mut image.as_slice()),
+            Err(SnapError::Rejected(ArmSnapshotFault::Queue(
+                QueueSnapshotFault::TooManyChains { in_use, capacity }
+            ))) if in_use.chains() == 5 && capacity.entries() == 4
+        ));
+
+        let mut after = std::vec::Vec::new();
+        live.save(&mut after).unwrap();
+        assert_eq!(before, after);
+    }
 }

@@ -1,6 +1,6 @@
 //! 32-bit bit scan instructions: BSF, BSR
 //! Matching Bochs bit32.cc
-use super::decoder::{BxSegregs, Instruction};
+use super::decoder::Instruction;
 
 impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::ExecCtx<'_, T> {
     // =========================================================================
@@ -14,7 +14,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             self.get_gpr32(instr.src() as usize)
         } else {
             let eaddr = self.resolve_addr(instr);
-            let seg = BxSegregs::from(instr.seg());
+            let seg = instr.segment_reg();
             self.v_read_dword(seg, eaddr)?
         };
         if op2 == 0 {
@@ -35,7 +35,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             self.get_gpr32(instr.src() as usize)
         } else {
             let eaddr = self.resolve_addr(instr);
-            let seg = BxSegregs::from(instr.seg());
+            let seg = instr.segment_reg();
             self.v_read_dword(seg, eaddr)?
         };
         if op2 == 0 {
@@ -61,7 +61,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             self.get_gpr32(instr.src() as usize)
         } else {
             let eaddr = self.resolve_addr(instr);
-            let seg = BxSegregs::from(instr.seg());
+            let seg = instr.segment_reg();
             self.v_read_dword(seg, eaddr)?
         };
         let result = op2.count_ones();
@@ -81,7 +81,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             self.get_gpr32(instr.src() as usize) as u16
         } else {
             let eaddr = self.resolve_addr(instr);
-            let seg = BxSegregs::from(instr.seg());
+            let seg = instr.segment_reg();
             self.v_read_word(seg, eaddr)?
         };
         let result = op2.count_ones() as u16;
@@ -107,7 +107,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             self.get_gpr32(instr.src() as usize)
         } else {
             let eaddr = self.resolve_addr(instr);
-            let seg = BxSegregs::from(instr.seg());
+            let seg = instr.segment_reg();
             self.v_read_dword(seg, eaddr)?
         };
         let result = op2.leading_zeros();
@@ -125,7 +125,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             self.get_gpr32(instr.src() as usize) as u16
         } else {
             let eaddr = self.resolve_addr(instr);
-            let seg = BxSegregs::from(instr.seg());
+            let seg = instr.segment_reg();
             self.v_read_word(seg, eaddr)?
         };
         let result = op2.leading_zeros() as u16;
@@ -148,7 +148,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             self.get_gpr32(instr.src() as usize)
         } else {
             let eaddr = self.resolve_addr(instr);
-            let seg = BxSegregs::from(instr.seg());
+            let seg = instr.segment_reg();
             self.v_read_dword(seg, eaddr)?
         };
         let result = op2.trailing_zeros();
@@ -165,7 +165,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             self.get_gpr32(instr.src() as usize) as u16
         } else {
             let eaddr = self.resolve_addr(instr);
-            let seg = BxSegregs::from(instr.seg());
+            let seg = instr.segment_reg();
             self.v_read_word(seg, eaddr)?
         };
         let result = op2.trailing_zeros() as u16;
@@ -188,7 +188,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             self.read_8bit_regx(instr.src() as usize, instr.extend8bit_l())
         } else {
             let eaddr = self.resolve_addr(instr);
-            let seg = BxSegregs::from(instr.seg());
+            let seg = instr.segment_reg();
             self.v_read_byte(seg, eaddr)?
         };
         let crc = self.get_gpr32(instr.dst() as usize);
@@ -203,7 +203,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             self.get_gpr32(instr.src() as usize)
         } else {
             let eaddr = self.resolve_addr(instr);
-            let seg = BxSegregs::from(instr.seg());
+            let seg = instr.segment_reg();
             self.v_read_dword(seg, eaddr)?
         };
         let crc = self.get_gpr32(instr.dst() as usize);
@@ -218,7 +218,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             self.get_gpr32(instr.src() as usize) as u16
         } else {
             let eaddr = self.resolve_addr(instr);
-            let seg = BxSegregs::from(instr.seg());
+            let seg = instr.segment_reg();
             self.v_read_word(seg, eaddr)?
         };
         let crc = self.get_gpr32(instr.dst() as usize);
@@ -234,7 +234,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     /// MOVBE r32, m32 — load with byte swap
     pub fn movbe_gd_md(&mut self, instr: &Instruction) -> super::Result<()> {
         let eaddr = self.resolve_addr(instr);
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let val = self.v_read_dword(seg, eaddr)?;
         self.set_gpr32(instr.dst() as usize, val.swap_bytes());
         Ok(())
@@ -245,7 +245,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     pub fn movbe_md_gd(&mut self, instr: &Instruction) -> super::Result<()> {
         let val = self.get_gpr32(instr.dst() as usize);
         let eaddr = self.resolve_addr(instr);
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         self.v_write_dword(seg, eaddr, val.swap_bytes())?;
         Ok(())
     }
@@ -253,7 +253,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     /// MOVBE r16, m16 — load with byte swap (16-bit)
     pub fn movbe_gw_mw(&mut self, instr: &Instruction) -> super::Result<()> {
         let eaddr = self.resolve_addr(instr);
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let val = self.v_read_word(seg, eaddr)?;
         let dst = instr.dst() as usize;
         let current = self.get_gpr32(dst);
@@ -266,7 +266,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     pub fn movbe_mw_gw(&mut self, instr: &Instruction) -> super::Result<()> {
         let val = self.get_gpr32(instr.dst() as usize) as u16;
         let eaddr = self.resolve_addr(instr);
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         self.v_write_word(seg, eaddr, val.swap_bytes())?;
         Ok(())
     }

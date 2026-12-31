@@ -26,7 +26,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     /// Based on Bochs stack16.cc PUSH_EwM
     pub fn push_ew_m(&mut self, instr: &Instruction) -> super::Result<()> {
         let eaddr = self.resolve_addr(instr);
-        let seg = super::decoder::BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let value = self.v_read_word(seg, eaddr)?;
         self.push_16(value)?;
         Ok(())
@@ -72,7 +72,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         self.rsp_speculative();
         let value = self.pop_16()?;
         let eaddr = self.resolve_addr(instr);
-        let seg = super::decoder::BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         self.v_write_word(seg, eaddr, value)?;
         self.rsp_commit();
         Ok(())
@@ -282,8 +282,10 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     /// PUSH Sw (16-bit opsize) - Push segment register
     /// Used by the PushOp16Sw opcode. Bochs: i->src() for PUSH Sw
     pub fn push_op16_sw(&mut self, instr: &Instruction) -> super::Result<()> {
-        let seg = instr.src() as usize;
-        let val = self.sregs[seg].selector.value;
+        let Ok(seg) = instr.source_segment() else {
+            return self.bx_error(instr);
+        };
+        let val = self.sregs[seg as usize].selector.value;
         self.push_16(val)?;
         Ok(())
     }
@@ -292,9 +294,11 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     /// Used by the PopOp16Sw opcode. Bochs stack16.cc POP16_Sw: the pop is
     /// speculative, so a selector the load refuses leaves SP where it was.
     pub fn pop_op16_sw(&mut self, instr: &Instruction) -> super::Result<()> {
+        let Ok(seg) = instr.destination_segment() else {
+            return self.bx_error(instr);
+        };
         self.rsp_speculative();
         let selector_value = self.pop_16()?;
-        let seg = super::decoder::BxSegregs::from(instr.dst());
 
         self.load_seg_reg(seg, selector_value)?;
         self.rsp_commit();

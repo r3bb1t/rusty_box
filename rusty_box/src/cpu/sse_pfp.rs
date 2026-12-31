@@ -18,7 +18,7 @@
 //! unmasked exception leaves the destination untouched; the `?` on
 //! [`Self::check_exceptions_sse`] reproduces that.
 
-use super::decoder::{BxSegregs, Instruction};
+use super::decoder::Instruction;
 use super::i387::BxPackedRegister;
 use super::simd_pfp::{
     xmm_addpd, xmm_addpd_mask, xmm_addps, xmm_addps_mask, xmm_addsubpd, xmm_addsubps, xmm_cmppd,
@@ -138,7 +138,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             Ok(self.read_xmm_reg(instr.src1()).xmm32u(0))
         } else {
             let eaddr = self.resolve_addr(instr);
-            let seg = BxSegregs::from(instr.seg());
+            let seg = instr.segment_reg();
             self.v_read_dword(seg, eaddr)
         }
     }
@@ -151,7 +151,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             Ok(self.read_xmm_reg(instr.src1()).xmm64u(0))
         } else {
             let eaddr = self.resolve_addr(instr);
-            let seg = BxSegregs::from(instr.seg());
+            let seg = instr.segment_reg();
             self.v_read_qword(seg, eaddr)
         }
     }
@@ -663,7 +663,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             Ok(self.get_gpr32(instr.src1().into()) as i32)
         } else {
             let eaddr = self.resolve_addr(instr);
-            let seg = BxSegregs::from(instr.seg());
+            let seg = instr.segment_reg();
             Ok(self.v_read_dword(seg, eaddr)? as i32)
         }
     }
@@ -675,7 +675,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             Ok(self.get_gpr64(instr.src1() as usize) as i64)
         } else {
             let eaddr = self.resolve_addr64(instr);
-            let seg = BxSegregs::from(instr.seg());
+            let seg = instr.segment_reg();
             Ok(self.read_virtual_qword_64(seg, eaddr)? as i64)
         }
     }
@@ -842,7 +842,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             Ok(self.read_xmm_reg(instr.src1()))
         } else {
             let eaddr = self.resolve_addr(instr);
-            let seg = BxSegregs::from(instr.seg());
+            let seg = instr.segment_reg();
             let lo = self.v_read_qword(seg, eaddr)?;
             let mut tmp = BxPackedXmmRegister::default();
             tmp.set_xmm64u(0, lo);
@@ -915,7 +915,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             Ok(self.read_mmx_reg(instr.src1()))
         } else {
             let eaddr = self.resolve_addr(instr);
-            let seg = BxSegregs::from(instr.seg());
+            let seg = instr.segment_reg();
             Ok(BxPackedRegister {
                 bytes: self.v_read_qword(seg, eaddr)?.to_le_bytes(),
             })

@@ -88,7 +88,9 @@ fn machine<'a>(
 
 /// Run `machine` to the guest's power-off.
 fn run_to_power_off(machine: &mut VirtMachine<LentStorage<'_>, WithEl2>) {
-    let out = machine.step(RunBudget::Ticks(GIVE_UP_AFTER));
+    let out = machine.step(RunBudget::Ticks(rusty_box_core::VmDuration::from_ticks(
+        GIVE_UP_AFTER,
+    )));
     assert_eq!(
         out.stop,
         StopReason::PoweredOff,
@@ -276,7 +278,9 @@ fn a_snapshot_with_a_virtual_interrupt_active_restores_to_the_same_end() {
         let mut ram = vec![0u8; RAM_LEN];
         let mut m = machine(cpu, &mut ram, VIRTUAL_IRQ);
         m.set_exits(&[VIRTUAL_IRQ_EOI]).expect("one exit");
-        let out = m.step(RunBudget::Ticks(GIVE_UP_AFTER));
+        let out = m.step(RunBudget::Ticks(rusty_box_core::VmDuration::from_ticks(
+            GIVE_UP_AFTER,
+        )));
         assert_eq!(out.stop, StopReason::ExitReached, "{cpu:?}");
         assert_eq!(m.reg_read(Reg::X24), 42, "{cpu:?}: acknowledged");
         m.set_exits(&[]).expect("none");

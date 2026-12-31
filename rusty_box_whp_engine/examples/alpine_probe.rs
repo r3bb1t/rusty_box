@@ -266,7 +266,11 @@ impl<E: SliceEngine<()>> Arm for Stepped<E> {
     }
 
     fn advance(&mut self) -> Advance {
-        let outcome = match self.0.step(RunBudget::Ticks(SLICE_TICKS)) {
+        let outcome = match self
+            .0
+            .step(RunBudget::Ticks(rusty_box_core::VmDuration::from_ticks(
+                SLICE_TICKS,
+            ))) {
             Ok(outcome) => outcome,
             Err(error) => {
                 return Advance {
@@ -329,7 +333,11 @@ impl Arm for Adopted {
     }
 
     fn advance(&mut self) -> Advance {
-        let outcome = match self.0.step(RunBudget::Ticks(SLICE_TICKS)) {
+        let outcome = match self
+            .0
+            .step(RunBudget::Ticks(rusty_box_core::VmDuration::from_ticks(
+                SLICE_TICKS,
+            ))) {
             Ok(outcome) => outcome,
             Err(FastMachineFault::Wedged { waited }) => {
                 return Advance {

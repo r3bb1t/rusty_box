@@ -15,7 +15,7 @@ use no_panic::no_panic;
 
 use crate::identity::{Guid, ModuleIdentity, PdbId, PeImageId};
 use crate::read::{Bytes, ReadError, copy_prefix};
-use crate::units::Rva;
+use crate::units::{FileOffset, Rva, VirtualAddress};
 
 /// `IMAGE_DOS_SIGNATURE`.
 const MZ: u16 = 0x5A4D;
@@ -77,7 +77,7 @@ pub struct DataDirectory {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FileHeader {
     pub machine: u16,
-    pub number_of_sections: u16,
+    pub number_of_sections: SectionCount,
     pub time_date_stamp: u32,
     pub size_of_optional_header: u16,
 }
@@ -88,7 +88,7 @@ pub struct FileHeader {
 pub struct OptionalHeader {
     pub kind: OptionalHeaderKind,
     /// The address the image is linked to load at.
-    pub image_base: u64,
+    pub image_base: VirtualAddress,
     /// Where sections start in the image: a multiple of this.
     pub section_alignment: u32,
     pub size_of_image: u32,
@@ -124,7 +124,7 @@ pub struct SectionHeader {
     pub virtual_size: u32,
     pub virtual_address: Rva,
     pub size_of_raw_data: u32,
-    pub pointer_to_raw_data: u32,
+    pub pointer_to_raw_data: FileOffset,
     pub characteristics: u32,
 }
 
@@ -156,8 +156,8 @@ impl SectionHeader {
 pub struct DebugEntry {
     pub kind: u32,
     pub size_of_data: u32,
-    pub address_of_raw_data: u32,
-    pub pointer_to_raw_data: u32,
+    pub address_of_raw_data: Option<Rva>,
+    pub pointer_to_raw_data: FileOffset,
 }
 
 /// A CodeView record's PDB reference, its path borrowed from the record.
@@ -176,7 +176,7 @@ pub enum CodeView<'a> {
         path: &'a [u8],
     },
     Malformed {
-        reason: &'static str,
+        fault: CodeViewFault,
     },
     Unknown {
         signature: [u8; 4],
@@ -189,7 +189,7 @@ pub struct PeHeaders {
     pub machine: u16,
     pub time_date_stamp: u32,
     pub kind: OptionalHeaderKind,
-    pub image_base: u64,
+    pub image_base: VirtualAddress,
     pub section_alignment: u32,
     pub size_of_image: u32,
     pub size_of_headers: u32,
@@ -214,33 +214,132 @@ impl PeHeaders {
     }
 }
 
-/// Why an image's headers did not parse: the module has no identity.
+/// The number of section headers declared by the COFF file header.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SectionCount(u16);
+
+impl SectionCount {
+    #[must_use]
+    pub const fn from_encoded(count: u16) -> Self {
+        Self(count)
+    }
+
+    #[must_use]
+    pub const fn get(self) -> u16 {
+        self.0
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PeReadLength(usize);
+
+impl PeReadLength {
+    #[must_use]
+    pub const fn from_bytes(bytes: usize) -> Self {
+        Self(bytes)
+    }
+
+    #[must_use]
+    pub const fn bytes(self) -> usize {
+        self.0
+    }
+}
+
+/// A header block or a particular field of the PE/COFF headers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PeField {
+    DosHeader,
+    DosMagic,
+    NtHeaderOffset,
+    NtHeaders,
+    PeSignature,
+    Machine,
+    SectionCount,
+    Timestamp,
+    OptionalHeaderSize,
+    OptionalHeader,
+    OptionalMagic,
+    ImageBase,
+    SectionAlignment,
+    ImageSize,
+    HeaderSize,
+    SectionHeader,
+}
+
+impl core::fmt::Display for PeField {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(match self {
+            Self::DosHeader => "DOS header",
+            Self::DosMagic => "DOS magic",
+            Self::NtHeaderOffset => "NT header offset",
+            Self::NtHeaders => "NT headers",
+            Self::PeSignature => "PE signature",
+            Self::Machine => "machine field",
+            Self::SectionCount => "section count",
+            Self::Timestamp => "timestamp",
+            Self::OptionalHeaderSize => "optional header size",
+            Self::OptionalHeader => "optional header",
+            Self::OptionalMagic => "optional header magic",
+            Self::ImageBase => "preferred image base",
+            Self::SectionAlignment => "section alignment",
+            Self::ImageSize => "image size",
+            Self::HeaderSize => "header size",
+            Self::SectionHeader => "section header",
+        })
+    }
+}
+
+/// Why an image's headers did not parse.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum HeaderError {
-    #[error("the {what} ({len} bytes at RVA {:#x}) did not read", rva.0)]
+    #[error("the {field} ({} bytes at RVA {:#x}) did not read", len.bytes(), rva.bytes())]
     Unreadable {
-        what: &'static str,
+        field: PeField,
         rva: Rva,
-        len: usize,
+        len: PeReadLength,
     },
-    #[error("the {what} is cut short: {source}")]
+    #[error("the {field} is cut short ({source})")]
     Short {
-        what: &'static str,
+        field: PeField,
         #[source]
         source: ReadError,
     },
     #[error("no MZ signature (found {found:#06x})")]
     BadDosMagic { found: u16 },
-    #[error("e_lfanew {e_lfanew:#x} is out of range")]
-    BadLfanew { e_lfanew: u32 },
+    #[error("e_lfanew {:#x} is out of range", e_lfanew.bytes())]
+    BadLfanew { e_lfanew: FileOffset },
     #[error("no PE signature (found {found:02x?})")]
     BadPeSignature { found: [u8; 4] },
     #[error("unknown optional-header magic {found:#06x}")]
     BadOptionalMagic { found: u16 },
-    #[error("{count} sections is not a real image's")]
-    TooManySections { count: u16 },
-    #[error("no memory for {count} {what}")]
-    Allocation { what: &'static str, count: usize },
+    #[error("{} sections exceeds the PE limit", count.get())]
+    TooManySections { count: SectionCount },
+    #[error("no memory for {} section headers", count.get())]
+    Allocation { count: SectionCount },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum CodeViewFault {
+    #[error("record is shorter than its signature")]
+    ShortSignature {
+        #[source]
+        source: ReadError,
+    },
+    #[error("RSDS record is shorter than 24 bytes")]
+    ShortRsds {
+        #[source]
+        source: ReadError,
+    },
+    #[error("NB10 record is shorter than 16 bytes")]
+    ShortNb10 {
+        #[source]
+        source: ReadError,
+    },
+    #[error("record read needs {} bytes and the buffer has {}", requested.bytes(), available.bytes())]
+    RecordBuffer {
+        requested: PeReadLength,
+        available: PeReadLength,
+    },
 }
 
 /// Why an image's PDB identity is not known.
@@ -252,12 +351,15 @@ pub enum PdbUnavailable {
     DebugDirectoryUnreadable { rva: Rva, size: u32 },
     #[error("the debug directory has no CodeView entry")]
     NoCodeViewEntry,
-    #[error("the CodeView record is in the file only (file offset {pointer_to_raw_data:#x})")]
-    CodeViewNotMapped { pointer_to_raw_data: u32 },
+    #[error("the CodeView record is in the file only (file offset {:#x})", pointer_to_raw_data.bytes())]
+    CodeViewNotMapped { pointer_to_raw_data: FileOffset },
     #[error("the CodeView record ({size} bytes at RVA {:#x}) did not read", rva.0)]
     CodeViewUnreadable { rva: Rva, size: u32 },
-    #[error("the CodeView record is malformed: {reason}")]
-    CodeViewMalformed { reason: &'static str },
+    #[error("the CodeView record is malformed ({fault})")]
+    CodeViewMalformed {
+        #[source]
+        fault: CodeViewFault,
+    },
     #[error("the CodeView record's signature {signature:02x?} is not RSDS or NB10")]
     UnknownCodeViewSignature { signature: [u8; 4] },
     /// A PDB 2.0 reference: a timestamp, no GUID, so no symbol-store key.
@@ -303,52 +405,59 @@ impl PeIdentity {
 
 /// [`HeaderError::Short`] for the named header part.
 #[cfg_attr(all(test, not(debug_assertions)), no_panic)]
-fn cut_short(what: &'static str, source: ReadError) -> HeaderError {
-    HeaderError::Short { what, source }
+fn cut_short(field: PeField, source: ReadError) -> HeaderError {
+    HeaderError::Short { field, source }
 }
 
 /// The DOS header: its magic, and `e_lfanew`, where the NT headers start.
 #[cfg_attr(all(test, not(debug_assertions)), no_panic)]
-pub fn decode_dos_header(dos: Bytes<'_>) -> Result<u32, HeaderError> {
+pub fn decode_dos_header(dos: Bytes<'_>) -> Result<FileOffset, HeaderError> {
     let magic = dos
         .u16_le(0)
-        .map_err(|source| cut_short("DOS header", source))?;
+        .map_err(|source| cut_short(PeField::DosMagic, source))?;
     if magic != MZ {
         return Err(HeaderError::BadDosMagic { found: magic });
     }
     let e_lfanew = dos
         .u32_le(0x3C)
-        .map_err(|source| cut_short("DOS header", source))?;
+        .map_err(|source| cut_short(PeField::NtHeaderOffset, source))?;
     if !(0x40..=MAX_LFANEW).contains(&e_lfanew) {
-        return Err(HeaderError::BadLfanew { e_lfanew });
+        return Err(HeaderError::BadLfanew {
+            e_lfanew: FileOffset::from_bytes(u64::from(e_lfanew)),
+        });
     }
-    Ok(e_lfanew)
+    Ok(FileOffset::from_bytes(u64::from(e_lfanew)))
 }
 
 /// `PE\0\0` and `IMAGE_FILE_HEADER`.
 #[cfg_attr(all(test, not(debug_assertions)), no_panic)]
 pub fn decode_file_header(prefix: Bytes<'_>) -> Result<FileHeader, HeaderError> {
-    let what = "NT headers";
     let signature = prefix
         .array::<4>(0)
-        .map_err(|source| cut_short(what, source))?;
+        .map_err(|source| cut_short(PeField::PeSignature, source))?;
     if &signature != b"PE\0\0" {
         return Err(HeaderError::BadPeSignature { found: signature });
     }
-    let machine = prefix.u16_le(4).map_err(|source| cut_short(what, source))?;
-    let number_of_sections = prefix.u16_le(6).map_err(|source| cut_short(what, source))?;
-    let time_date_stamp = prefix.u32_le(8).map_err(|source| cut_short(what, source))?;
+    let machine = prefix
+        .u16_le(4)
+        .map_err(|source| cut_short(PeField::Machine, source))?;
+    let number_of_sections = prefix
+        .u16_le(6)
+        .map_err(|source| cut_short(PeField::SectionCount, source))?;
+    let time_date_stamp = prefix
+        .u32_le(8)
+        .map_err(|source| cut_short(PeField::Timestamp, source))?;
     let size_of_optional_header = prefix
         .u16_le(20)
-        .map_err(|source| cut_short(what, source))?;
+        .map_err(|source| cut_short(PeField::OptionalHeaderSize, source))?;
     if number_of_sections > MAX_SECTIONS {
         return Err(HeaderError::TooManySections {
-            count: number_of_sections,
+            count: SectionCount::from_encoded(number_of_sections),
         });
     }
     Ok(FileHeader {
         machine,
-        number_of_sections,
+        number_of_sections: SectionCount::from_encoded(number_of_sections),
         time_date_stamp,
         size_of_optional_header,
     })
@@ -363,10 +472,9 @@ pub fn decode_optional_header(
     optional: Bytes<'_>,
     declared_size: u16,
 ) -> Result<OptionalHeader, HeaderError> {
-    let what = "optional header";
     let magic = optional
         .u16_le(0)
-        .map_err(|source| cut_short(what, source))?;
+        .map_err(|source| cut_short(PeField::OptionalMagic, source))?;
     let layout = match magic {
         0x10B => OptionalLayout {
             kind: OptionalHeaderKind::Pe32,
@@ -386,17 +494,17 @@ pub fn decode_optional_header(
         ImageBaseField::Narrow => optional.u32_le(28).map(u64::from),
         ImageBaseField::Wide => optional.array::<8>(24).map(u64::from_le_bytes),
     }
-    .map_err(|source| cut_short(what, source))?;
+    .map_err(|source| cut_short(PeField::ImageBase, source))?;
     // `SectionAlignment` sits at +32 in both kinds.
     let section_alignment = optional
         .u32_le(32)
-        .map_err(|source| cut_short(what, source))?;
+        .map_err(|source| cut_short(PeField::SectionAlignment, source))?;
     let size_of_image = optional
         .u32_le(56)
-        .map_err(|source| cut_short(what, source))?;
+        .map_err(|source| cut_short(PeField::ImageSize, source))?;
     let size_of_headers = optional
         .u32_le(60)
-        .map_err(|source| cut_short(what, source))?;
+        .map_err(|source| cut_short(PeField::HeaderSize, source))?;
     let rva_count = optional.u32_le(layout.rva_count_at).unwrap_or(0);
     let directories = Directories {
         optional,
@@ -406,7 +514,7 @@ pub fn decode_optional_header(
     };
     Ok(OptionalHeader {
         kind: layout.kind,
-        image_base,
+        image_base: VirtualAddress::from_bytes(image_base),
         section_alignment,
         size_of_image,
         size_of_headers,
@@ -461,7 +569,7 @@ pub fn decode_section(raw: Bytes<'_>) -> Result<SectionHeader, ReadError> {
         virtual_size: raw.u32_le(8)?,
         virtual_address: Rva(u64::from(raw.u32_le(12)?)),
         size_of_raw_data: raw.u32_le(16)?,
-        pointer_to_raw_data: raw.u32_le(20)?,
+        pointer_to_raw_data: FileOffset::from_bytes(u64::from(raw.u32_le(20)?)),
         characteristics: raw.u32_le(36)?,
     })
 }
@@ -469,11 +577,14 @@ pub fn decode_section(raw: Bytes<'_>) -> Result<SectionHeader, ReadError> {
 /// One `IMAGE_DEBUG_DIRECTORY` entry (28 bytes).
 #[cfg_attr(all(test, not(debug_assertions)), no_panic)]
 pub fn decode_debug_entry(raw: Bytes<'_>) -> Result<DebugEntry, ReadError> {
+    let kind = raw.u32_le(12)?;
+    let size_of_data = raw.u32_le(16)?;
+    let address = raw.u32_le(20)?;
     Ok(DebugEntry {
-        kind: raw.u32_le(12)?,
-        size_of_data: raw.u32_le(16)?,
-        address_of_raw_data: raw.u32_le(20)?,
-        pointer_to_raw_data: raw.u32_le(24)?,
+        kind,
+        size_of_data,
+        address_of_raw_data: (address != 0).then_some(Rva::from_bytes(u64::from(address))),
+        pointer_to_raw_data: FileOffset::from_bytes(u64::from(raw.u32_le(24)?)),
     })
 }
 
@@ -491,32 +602,61 @@ fn until_nul(bytes: &[u8]) -> &[u8] {
 /// NB10 (PDB 2.0) is reported, since it carries no GUID.
 #[cfg_attr(all(test, not(debug_assertions)), no_panic)]
 pub fn decode_codeview(record: Bytes<'_>) -> CodeView<'_> {
-    let Ok(signature) = record.array::<4>(0) else {
-        return CodeView::Malformed {
-            reason: "shorter than its signature",
-        };
+    let signature = match record.array::<4>(0) {
+        Ok(signature) => signature,
+        Err(source) => {
+            return CodeView::Malformed {
+                fault: CodeViewFault::ShortSignature { source },
+            };
+        }
     };
     match &signature {
-        b"RSDS" => match (record.array::<16>(4), record.u32_le(20)) {
-            (Ok(guid), Ok(age)) => CodeView::Rsds {
-                guid: Guid::from_le_bytes(guid),
+        b"RSDS" => {
+            let guid = match record.array::<16>(4) {
+                Ok(guid) => Guid::from_le_bytes(guid),
+                Err(source) => {
+                    return CodeView::Malformed {
+                        fault: CodeViewFault::ShortRsds { source },
+                    };
+                }
+            };
+            let age = match record.u32_le(20) {
+                Ok(age) => age,
+                Err(source) => {
+                    return CodeView::Malformed {
+                        fault: CodeViewFault::ShortRsds { source },
+                    };
+                }
+            };
+            CodeView::Rsds {
+                guid,
                 age,
                 path: until_nul(record.tail(24).map_or(&[][..], Bytes::as_slice)),
-            },
-            (Ok(_) | Err(_), Ok(_) | Err(_)) => CodeView::Malformed {
-                reason: "RSDS shorter than 24 bytes",
-            },
-        },
-        b"NB10" => match (record.u32_le(8), record.u32_le(12)) {
-            (Ok(signature), Ok(age)) => CodeView::Nb10 {
+            }
+        }
+        b"NB10" => {
+            let signature = match record.u32_le(8) {
+                Ok(signature) => signature,
+                Err(source) => {
+                    return CodeView::Malformed {
+                        fault: CodeViewFault::ShortNb10 { source },
+                    };
+                }
+            };
+            let age = match record.u32_le(12) {
+                Ok(age) => age,
+                Err(source) => {
+                    return CodeView::Malformed {
+                        fault: CodeViewFault::ShortNb10 { source },
+                    };
+                }
+            };
+            CodeView::Nb10 {
                 signature,
                 age,
                 path: until_nul(record.tail(16).map_or(&[][..], Bytes::as_slice)),
-            },
-            (Ok(_) | Err(_), Ok(_) | Err(_)) => CodeView::Malformed {
-                reason: "NB10 shorter than 16 bytes",
-            },
-        },
+            }
+        }
         _ => CodeView::Unknown { signature },
     }
 }
@@ -528,29 +668,24 @@ pub fn pdb_file_name(path: &str) -> &str {
 }
 
 /// Fills `buf` from `rva`, or says what did not read.
-fn read_exact<R>(
-    read: &mut R,
-    what: &'static str,
-    rva: u64,
-    buf: &mut [u8],
-) -> Result<(), HeaderError>
+fn read_exact<R>(read: &mut R, field: PeField, rva: Rva, buf: &mut [u8]) -> Result<(), HeaderError>
 where
     R: FnMut(Rva, &mut [u8]) -> ImageRead,
 {
-    match read(Rva(rva), buf) {
+    match read(rva, buf) {
         ImageRead::Read => Ok(()),
         ImageRead::Unreadable => Err(HeaderError::Unreadable {
-            what,
-            rva: Rva(rva),
-            len: buf.len(),
+            field,
+            rva,
+            len: PeReadLength::from_bytes(buf.len()),
         }),
     }
 }
 
 /// `base + index * size`, which the header limits keep far below `u64`'s.
-fn nth(base: u64, index: u16, size: usize) -> Option<u64> {
+fn nth(base: Rva, index: u16, size: usize) -> Option<Rva> {
     let size = u64::try_from(size).ok()?;
-    base.checked_add(u64::from(index).checked_mul(size)?)
+    base.checked_add_bytes(u64::from(index).checked_mul(size)?)
 }
 
 /// The DOS header, the NT headers and the section table.
@@ -559,40 +694,41 @@ where
     R: FnMut(Rva, &mut [u8]) -> ImageRead,
 {
     let mut dos = [0u8; DOS_HEADER_BYTES];
-    read_exact(read, "DOS header", 0, &mut dos)?;
-    let nt_rva = u64::from(decode_dos_header(Bytes::new(&dos))?);
+    read_exact(read, PeField::DosHeader, Rva::from_bytes(0), &mut dos)?;
+    // The loader maps PE headers at their original offsets from the image base.
+    let nt_offset = decode_dos_header(Bytes::new(&dos))?;
+    let nt_rva = Rva::from_bytes(nt_offset.bytes());
     let mut prefix = [0u8; NT_PREFIX_BYTES];
-    read_exact(read, "NT headers", nt_rva, &mut prefix)?;
+    read_exact(read, PeField::NtHeaders, nt_rva, &mut prefix)?;
     let file = decode_file_header(Bytes::new(&prefix))?;
     let unreadable = HeaderError::Unreadable {
-        what: "optional header",
-        rva: Rva(nt_rva),
-        len: usize::from(file.size_of_optional_header),
+        field: PeField::OptionalHeader,
+        rva: nt_rva,
+        len: PeReadLength::from_bytes(usize::from(file.size_of_optional_header)),
     };
     // `nt_rva` is at most MAX_LFANEW, so neither sum can overflow.
-    let optional_rva = nt_rva.checked_add(24).ok_or(unreadable)?;
+    let optional_rva = nt_rva.checked_add_bytes(24).ok_or(unreadable)?;
     let mut optional_bytes = [0u8; OPTIONAL_READ_BYTES];
     let wanted = usize::from(file.size_of_optional_header).min(OPTIONAL_READ_BYTES);
     let optional_part = optional_bytes.get_mut(..wanted).ok_or(unreadable)?;
-    read_exact(read, "optional header", optional_rva, optional_part)?;
+    read_exact(read, PeField::OptionalHeader, optional_rva, optional_part)?;
     let optional = decode_optional_header(Bytes::new(optional_part), file.size_of_optional_header)?;
     let table_rva = optional_rva
-        .checked_add(u64::from(file.size_of_optional_header))
+        .checked_add_bytes(u64::from(file.size_of_optional_header))
         .ok_or(unreadable)?;
-    let count = usize::from(file.number_of_sections);
+    let count = usize::from(file.number_of_sections.get());
     let mut sections = Vec::new();
     sections
         .try_reserve_exact(count)
         .map_err(|_| HeaderError::Allocation {
-            what: "section headers",
-            count,
+            count: file.number_of_sections,
         })?;
-    for index in 0..file.number_of_sections {
+    for index in 0..file.number_of_sections.get() {
         let at = nth(table_rva, index, SECTION_HEADER_BYTES).ok_or(unreadable)?;
         let mut raw = [0u8; SECTION_HEADER_BYTES];
-        read_exact(read, "section header", at, &mut raw)?;
+        read_exact(read, PeField::SectionHeader, at, &mut raw)?;
         let section = decode_section(Bytes::new(&raw))
-            .map_err(|source| cut_short("section header", source))?;
+            .map_err(|source| cut_short(PeField::SectionHeader, source))?;
         sections.push(section);
     }
     Ok(PeHeaders {
@@ -649,18 +785,20 @@ where
     let Some(entry) = codeview else {
         return PdbLookup::Unavailable(PdbUnavailable::NoCodeViewEntry);
     };
-    if entry.address_of_raw_data == 0 {
+    let Some(rva) = entry.address_of_raw_data else {
         return PdbLookup::Unavailable(PdbUnavailable::CodeViewNotMapped {
             pointer_to_raw_data: entry.pointer_to_raw_data,
         });
-    }
-    let rva = Rva(u64::from(entry.address_of_raw_data));
+    };
     let size = usize::try_from(entry.size_of_data)
         .map_or(MAX_CODEVIEW_BYTES, |size| size.min(MAX_CODEVIEW_BYTES));
     let mut raw_record = [0u8; MAX_CODEVIEW_BYTES];
     let Some(record) = raw_record.get_mut(..size) else {
         return PdbLookup::Unavailable(PdbUnavailable::CodeViewMalformed {
-            reason: "larger than its buffer",
+            fault: CodeViewFault::RecordBuffer {
+                requested: PeReadLength::from_bytes(size),
+                available: PeReadLength::from_bytes(MAX_CODEVIEW_BYTES),
+            },
         });
     };
     match read(rva, record) {
@@ -690,8 +828,8 @@ where
             age,
             pdb_path: String::from_utf8_lossy(path).into_owned(),
         }),
-        CodeView::Malformed { reason } => {
-            PdbLookup::Unavailable(PdbUnavailable::CodeViewMalformed { reason })
+        CodeView::Malformed { fault } => {
+            PdbLookup::Unavailable(PdbUnavailable::CodeViewMalformed { fault })
         }
         CodeView::Unknown { signature } => {
             PdbLookup::Unavailable(PdbUnavailable::UnknownCodeViewSignature { signature })
@@ -716,8 +854,8 @@ where
 }
 
 /// `buf.len()` bytes of `file` at offset `at`, or unreadable.
-fn read_file(file: &[u8], at: u64, buf: &mut [u8]) -> ImageRead {
-    let source = usize::try_from(at)
+fn read_file(file: &[u8], at: FileOffset, buf: &mut [u8]) -> ImageRead {
+    let source = usize::try_from(at.bytes())
         .ok()
         .and_then(|at| Bytes::new(file).slice(at, buf.len()).ok());
     match source {
@@ -745,7 +883,9 @@ impl<B: AsRef<[u8]>> FileImage<B> {
     /// the image the loader makes of it.
     pub fn new(bytes: B) -> Result<FileImage<B>, HeaderError> {
         let headers = {
-            let mut read = |rva: Rva, buf: &mut [u8]| read_file(bytes.as_ref(), rva.0, buf);
+            let mut read = |rva: Rva, buf: &mut [u8]| {
+                read_file(bytes.as_ref(), FileOffset::from_bytes(rva.bytes()), buf)
+            };
             read_headers(&mut read)?
         };
         Ok(FileImage { bytes, headers })
@@ -772,7 +912,7 @@ impl<B: AsRef<[u8]>> FileImage<B> {
         while filled < buf.len() {
             let Some(cursor) = u64::try_from(filled)
                 .ok()
-                .and_then(|filled| rva.0.checked_add(filled))
+                .and_then(|filled| rva.checked_add_bytes(filled))
             else {
                 return ImageRead::Unreadable;
             };
@@ -780,19 +920,19 @@ impl<B: AsRef<[u8]>> FileImage<B> {
                 return ImageRead::Unreadable;
             };
             let want = u64::try_from(rest.len()).unwrap_or(u64::MAX);
-            let took = if cursor < headers_end {
-                let take = want.min(headers_end.wrapping_sub(cursor));
-                self.copy_from_file(cursor, take, 0, rest)
+            let took = if cursor.bytes() < headers_end {
+                let take = want.min(headers_end.wrapping_sub(cursor.bytes()));
+                self.copy_from_file(FileOffset::from_bytes(cursor.bytes()), take, 0, rest)
             } else {
-                let Some(section) = self.headers.section_of(Rva(cursor)) else {
+                let Some(section) = self.headers.section_of(cursor) else {
                     return ImageRead::Unreadable;
                 };
                 // `contains` held, so `within < span` and `take >= 1`.
-                let within = cursor.wrapping_sub(section.virtual_address.0);
+                let within = cursor.bytes().wrapping_sub(section.virtual_address.bytes());
                 let take = want.min(section.span().wrapping_sub(within));
                 let from_file =
                     take.min(u64::from(section.size_of_raw_data).saturating_sub(within));
-                let file_at = u64::from(section.pointer_to_raw_data).checked_add(within);
+                let file_at = section.pointer_to_raw_data.checked_add_bytes(within);
                 match file_at {
                     Some(file_at) => {
                         self.copy_from_file(file_at, from_file, take.wrapping_sub(from_file), rest)
@@ -813,7 +953,7 @@ impl<B: AsRef<[u8]>> FileImage<B> {
     /// or `None` when the file is too short.
     fn copy_from_file(
         &self,
-        file_at: u64,
+        file_at: FileOffset,
         from_file: u64,
         zeros: u64,
         out: &mut [u8],
@@ -953,9 +1093,9 @@ mod tests {
         assert_eq!(
             read_pe_identity(&mut read),
             Err(HeaderError::Unreadable {
-                what: "DOS header",
+                field: PeField::DosHeader,
                 rva: Rva(0),
-                len: 0x40
+                len: PeReadLength::from_bytes(0x40)
             })
         );
     }
@@ -1062,14 +1202,16 @@ mod tests {
         assert_eq!(
             read_pe_identity(&mut |rva, buf: &mut [u8]| whole(&image, rva, buf)),
             Err(HeaderError::BadLfanew {
-                e_lfanew: 0x2000_0000
+                e_lfanew: FileOffset::from_bytes(0x2000_0000)
             })
         );
         let mut image = loaded_image(&rsds(GUID, 1, "a.pdb"));
         put16(&mut image, 0x80 + 6, 97);
         assert_eq!(
             read_pe_identity(&mut |rva, buf: &mut [u8]| whole(&image, rva, buf)),
-            Err(HeaderError::TooManySections { count: 97 })
+            Err(HeaderError::TooManySections {
+                count: SectionCount::from_encoded(97)
+            })
         );
         let mut image = loaded_image(&rsds(GUID, 1, "a.pdb"));
         put16(&mut image, 0x80 + 24, 0x30B);
@@ -1080,17 +1222,51 @@ mod tests {
     }
 
     #[test]
+    fn short_image_size_names_the_field_and_preserves_the_read_failure() {
+        let mut bytes = [0; 56];
+        put16(&mut bytes, 0, 0x20B);
+        assert!(matches!(
+            decode_optional_header(Bytes::new(&bytes), 56),
+            Err(HeaderError::Short {
+                field: PeField::ImageSize,
+                source: ReadError::Truncated { at: 56, len: 4 },
+            })
+        ));
+    }
+
+    #[test]
+    fn debug_entry_distinguishes_file_and_image_locations() {
+        let mut bytes = [0; DEBUG_ENTRY_BYTES];
+        put32(&mut bytes, 20, 0x2100);
+        put32(&mut bytes, 24, 0x700);
+        let entry = decode_debug_entry(Bytes::new(&bytes)).unwrap();
+        assert_eq!(entry.address_of_raw_data, Some(Rva(0x2100)));
+        assert_eq!(entry.pointer_to_raw_data, FileOffset::from_bytes(0x700));
+        put32(&mut bytes, 20, 0);
+        assert_eq!(
+            decode_debug_entry(Bytes::new(&bytes))
+                .unwrap()
+                .address_of_raw_data,
+            None
+        );
+    }
+
+    #[test]
     fn a_malformed_codeview_record_is_reported() {
         assert_eq!(
             decode_codeview(Bytes::new(b"RS")),
             CodeView::Malformed {
-                reason: "shorter than its signature"
+                fault: CodeViewFault::ShortSignature {
+                    source: ReadError::Truncated { at: 0, len: 4 },
+                }
             }
         );
         assert_eq!(
             decode_codeview(Bytes::new(b"RSDS\x01\x02")),
             CodeView::Malformed {
-                reason: "RSDS shorter than 24 bytes"
+                fault: CodeViewFault::ShortRsds {
+                    source: ReadError::Truncated { at: 4, len: 16 },
+                }
             }
         );
         assert_eq!(

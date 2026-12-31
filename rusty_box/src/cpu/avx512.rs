@@ -15,7 +15,7 @@ use rusty_box_core::FloatExt;
 use super::avx512_bw::write_zmm_masked_w;
 use super::avx512_load::cut_opmask_to;
 use super::cpu::BxCpuC;
-use super::decoder::{BxSegregs, Instruction};
+use super::decoder::Instruction;
 use super::softfloat3e::f32_addsub::{f32_add, f32_sub};
 use super::softfloat3e::f32_compare::{f32_max, f32_min};
 use super::softfloat3e::f32_div::f32_div;
@@ -186,7 +186,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             1 => 32,
             _ => 64,
         };
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let laddr = self.get_laddr64(seg as usize, eaddr);
         if !laddr.is_aligned(len_in_bytes) {
             return self.exception(super::cpu::Exception::Gp, 0);
@@ -577,7 +577,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             read_zmm(self, instr.src()).zmm32u(0)
         } else if (mask & cut_opmask_to(nelements)) != 0 {
             let laddr = self.resolve_addr(instr);
-            self.v_read_dword(BxSegregs::from(instr.seg()), laddr)?
+            self.v_read_dword(instr.segment_reg(), laddr)?
         } else {
             // Bochs avx512_broadcast.cc VPBROADCASTD_MASK_VdqWdM guards the
             // read on a non-empty opmask, so a fully masked-off broadcast
@@ -603,7 +603,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             read_zmm(self, instr.src()).zmm64u(0)
         } else if (mask & cut_opmask_to(nelements)) != 0 {
             let laddr = self.resolve_addr(instr);
-            self.v_read_qword(BxSegregs::from(instr.seg()), laddr)?
+            self.v_read_qword(instr.segment_reg(), laddr)?
         } else {
             // Bochs avx512_broadcast.cc VPBROADCASTQ_MASK_VdqWqM: no read at
             // all when the opmask selects nothing.
@@ -944,7 +944,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         } else {
             // Memory form — write 16 bytes
             let eaddr = self.resolve_addr(instr);
-            let seg = BxSegregs::from(instr.seg());
+            let seg = instr.segment_reg();
             let mask = read_opmask_for_write(self, instr);
             for i in 0..4u64 {
                 if (mask >> i) & 1 != 0 {

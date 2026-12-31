@@ -26,7 +26,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     /// Based on Bochs stack32.cc PUSH_EdM
     pub fn push_ed_m(&mut self, instr: &Instruction) -> super::Result<()> {
         let eaddr = self.resolve_addr(instr);
-        let seg = super::decoder::BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let value = self.v_read_dword(seg, eaddr)?;
         self.push_32(value)?;
         Ok(())
@@ -62,7 +62,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         self.rsp_speculative();
         let value = self.pop_32()?;
         let eaddr = self.resolve_addr(instr);
-        let seg = super::decoder::BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         self.v_write_dword(seg, eaddr, value)?;
         self.rsp_commit();
         Ok(())
@@ -74,9 +74,11 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     /// selector the load refuses leaves the stack untouched, and no more than
     /// the word is read.
     pub fn pop32_sw(&mut self, instr: &Instruction) -> Result<(), super::error::CpuError> {
+        let Ok(seg) = instr.destination_segment() else {
+            return self.bx_error(instr);
+        };
         use crate::cpu::decoder::BxSegregs;
 
-        let seg = BxSegregs::from(instr.dst());
         if self.get_segment_d_b(BxSegregs::Ss) {
             let esp = self.esp();
             let selector_value = self.stack_read_word(esp)?;
@@ -302,8 +304,10 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     /// Based on Bochs stack32.cc PUSH32_Sw
     /// Pushes 4 bytes (only lower 16 bits are meaningful)
     pub fn push_op32_sw(&mut self, instr: &Instruction) -> super::Result<()> {
-        let seg_idx = instr.src() as usize; // Bochs: i->src() for PUSH Sw
-        let val_16 = self.sregs[seg_idx].selector.value;
+        let Ok(seg) = instr.source_segment() else {
+            return self.bx_error(instr);
+        };
+        let val_16 = self.sregs[seg as usize].selector.value;
         // Bochs writes only a word at ESP-4, not a full dword
         // SAFETY: segment cache populated during segment load; union read matches descriptor type
         let ss_d_b = self.sregs[super::decoder::BxSegregs::Ss as usize]

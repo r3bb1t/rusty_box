@@ -14,22 +14,20 @@
 //! - a drive given `readonly=on` refuses every write (`bdrv_co_write_req_prepare`
 //!   returning `-EPERM`) and has nothing to flush (`bdrv_co_flush`).
 //!
-//! A disk is held in host memory, or (with `std`) is a host file read and
-//! written in place. Either way it is the host's memory or the host's file,
-//! hence `alloc`, as for the virtio-gpu's resources.
+//! A disk can be an attached image without an allocator. Hosted builds can
+//! additionally create owned memory and raw file disks.
 
-use alloc::boxed::Box;
-#[cfg(feature = "std")]
-use alloc::vec;
-use alloc::vec::Vec;
+#[cfg(feature = "alloc")]
+use alloc::{boxed::Box, vec::Vec};
+
+use rusty_box_bximage::disk::{Attachment, AttachmentError, DiskAccess, GuestOffset, ReadDisk};
 
 /// QEMU's `BDRV_SECTOR_SIZE`: the unit a disk's size and every request are
 /// counted in.
 pub const SECTOR_SIZE: u64 = 512;
 
 /// The most zeros written to a file at once.
-#[cfg(feature = "std")]
-const ZERO_CHUNK: u64 = 1 << 20;
+const ZERO_CHUNK: u64 = 4096;
 
 /// A position in a disk, in bytes from its start (R4: not a guest address).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -72,6 +70,7 @@ pub enum Access {
 pub struct Disk {
     backing: Backing,
     access: Access,
+    image_error: Option<AttachmentError>,
     /// The most recent host error the guest was told of, not yet taken.
     #[cfg(feature = "std")]
     io_error: Option<std::io::Error>,
@@ -81,19 +80,45 @@ pub struct Disk {
 ///
 /// Closed (R5): every kind of disk a machine can be given.
 enum Backing {
+    Image(Attachment),
     /// Host memory, a whole number of sectors long.
+    #[cfg(feature = "alloc")]
     Memory(Box<[u8]>),
     /// A host file, and its length: QEMU reads a raw image's length when it
     /// opens it, and a write past the end extends it.
     #[cfg(feature = "std")]
-    File { file: std::fs::File, len: u64 },
+    File {
+        file: std::fs::File,
+        len: u64,
+    },
 }
 
 impl Disk {
+    pub fn from_attachment(image: Attachment) -> Self {
+        let access = match image.access() {
+            DiskAccess::ReadOnly => Access::ReadOnly,
+            DiskAccess::ReadWrite => Access::ReadWrite,
+        };
+        Self {
+            access,
+            ..Self::with(Backing::Image(image))
+        }
+    }
+
+    pub(crate) fn uses_image_attachment(&self) -> bool {
+        matches!(&self.backing, Backing::Image(_))
+    }
+
+    /// Take the latest failure from an image-backed request.
+    pub fn take_image_error(&mut self) -> Option<AttachmentError> {
+        self.image_error.take()
+    }
+
     /// A disk held in host memory, starting as `image`; what the guest
     /// writes stays in it ([`Disk::memory_bytes`]). An image that is not a
     /// whole number of sectors is padded with zeros to the next one, which
     /// is what its last sector reads as on QEMU.
+    #[cfg(feature = "alloc")]
     pub fn memory(image: Vec<u8>) -> Self {
         let mut image = image;
         let len = (image.len() as u64).next_multiple_of(SECTOR_SIZE);
@@ -120,6 +145,7 @@ impl Disk {
         Self {
             backing,
             access: Access::ReadWrite,
+            image_error: None,
             #[cfg(feature = "std")]
             io_error: None,
         }
@@ -141,6 +167,8 @@ impl Disk {
     /// How many sectors the guest sees (QEMU `blk_get_geometry`).
     pub fn sectors(&self) -> u64 {
         match &self.backing {
+            Backing::Image(image) => image.capacity().sectors().count(),
+            #[cfg(feature = "alloc")]
             Backing::Memory(bytes) => bytes.len() as u64 / SECTOR_SIZE,
             #[cfg(feature = "std")]
             Backing::File { len, .. } => len.div_ceil(SECTOR_SIZE),
@@ -151,6 +179,8 @@ impl Disk {
     /// for a file.
     pub fn memory_bytes(&self) -> Option<&[u8]> {
         match &self.backing {
+            Backing::Image(_) => None,
+            #[cfg(feature = "alloc")]
             Backing::Memory(bytes) => Some(bytes),
             #[cfg(feature = "std")]
             Backing::File { .. } => None,
@@ -166,9 +196,14 @@ impl Disk {
     /// The host's error syncing the file.
     #[cfg(feature = "std")]
     pub fn flush(&mut self) -> std::io::Result<()> {
-        match (&self.backing, self.access) {
-            (Backing::File { file, .. }, Access::ReadWrite) => file.sync_data(),
-            (Backing::Memory(_), _) | (Backing::File { .. }, Access::ReadOnly) => Ok(()),
+        if self.access == Access::ReadOnly {
+            return Ok(());
+        }
+        match &mut self.backing {
+            Backing::Image(image) => image.flush().map_err(std::io::Error::other),
+            #[cfg(feature = "alloc")]
+            Backing::Memory(_) => Ok(()),
+            Backing::File { file, .. } => file.sync_data(),
         }
     }
 
@@ -186,6 +221,11 @@ impl Disk {
     /// range outside a memory disk is refused rather than read.
     pub(crate) fn read_at(&mut self, at: DiskOffset, out: &mut [u8]) -> Result<(), IoFailed> {
         match &mut self.backing {
+            Backing::Image(image) => {
+                let result = image.read(GuestOffset::from_bytes(at.get()), out);
+                self.record_image(result)
+            }
+            #[cfg(feature = "alloc")]
             Backing::Memory(bytes) => {
                 let span = span(at, out.len() as u64, bytes.len()).ok_or(IoFailed)?;
                 out.copy_from_slice(&bytes[span]);
@@ -205,6 +245,11 @@ impl Disk {
             return Err(IoFailed);
         }
         match &mut self.backing {
+            Backing::Image(image) => {
+                let result = image.write(GuestOffset::from_bytes(at.get()), data);
+                self.record_image(result)
+            }
+            #[cfg(feature = "alloc")]
             Backing::Memory(bytes) => {
                 let span = span(at, data.len() as u64, bytes.len()).ok_or(IoFailed)?;
                 bytes[span].copy_from_slice(data);
@@ -227,37 +272,54 @@ impl Disk {
             return Err(IoFailed);
         }
         match &mut self.backing {
+            #[cfg(feature = "alloc")]
             Backing::Memory(image) => {
                 let span = span(at, bytes, image.len()).ok_or(IoFailed)?;
                 image[span].fill(0);
                 Ok(())
             }
+            Backing::Image(_) => self.zero_by_writing(at, bytes),
             #[cfg(feature = "std")]
-            Backing::File { .. } => {
-                let zeros = vec![0u8; bytes.min(ZERO_CHUNK) as usize];
-                let mut done = 0;
-                while done < bytes {
-                    let n = (bytes - done).min(ZERO_CHUNK) as usize;
-                    self.write_at(at.after(done), &zeros[..n])?;
-                    done += n as u64;
-                }
-                Ok(())
+            Backing::File { .. } => self.zero_by_writing(at, bytes),
+        }
+    }
+
+    fn zero_by_writing(&mut self, at: DiskOffset, bytes: u64) -> Result<(), IoFailed> {
+        const ZEROS: [u8; ZERO_CHUNK as usize] = [0; ZERO_CHUNK as usize];
+        let mut done = 0;
+        while done < bytes {
+            let n = (bytes - done).min(ZERO_CHUNK) as usize;
+            self.write_at(at.after(done), &ZEROS[..n])?;
+            done += n as u64;
+        }
+        Ok(())
+    }
+
+    /// Make every completed write durable (QEMU `blk_aio_flush`).
+    pub(crate) fn sync(&mut self) -> Result<(), IoFailed> {
+        if self.access == Access::ReadOnly {
+            return Ok(());
+        }
+        match &mut self.backing {
+            Backing::Image(image) => {
+                let result = image.flush();
+                self.record_image(result)
+            }
+            #[cfg(feature = "alloc")]
+            Backing::Memory(_) => Ok(()),
+            #[cfg(feature = "std")]
+            Backing::File { file, .. } => {
+                let result = file.sync_data();
+                self.record(result)
             }
         }
     }
 
-    /// Make every completed write durable (QEMU `blk_aio_flush`).
-    #[cfg(feature = "std")]
-    pub(crate) fn sync(&mut self) -> Result<(), IoFailed> {
-        let result = self.flush();
-        self.record(result)
-    }
-
-    /// Make every completed write durable: without `std` every disk is in
-    /// memory, where a write is as durable as it gets.
-    #[cfg(not(feature = "std"))]
-    pub(crate) fn sync(&mut self) -> Result<(), IoFailed> {
-        Ok(())
+    fn record_image(&mut self, result: Result<(), AttachmentError>) -> Result<(), IoFailed> {
+        result.map_err(|error| {
+            self.image_error = Some(error);
+            IoFailed
+        })
     }
 
     /// Keep a failed host operation's error for the host to take.
@@ -272,6 +334,7 @@ impl Disk {
 
 /// The bytes of a memory disk of `total` bytes that `len` bytes from `at`
 /// cover, if they all lie in it.
+#[cfg(feature = "alloc")]
 fn span(at: DiskOffset, len: u64, total: usize) -> Option<core::ops::Range<usize>> {
     let start = usize::try_from(at.get()).ok()?;
     let end = start.checked_add(usize::try_from(len).ok()?)?;

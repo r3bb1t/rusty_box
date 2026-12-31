@@ -836,7 +836,8 @@ impl<'a, T: Instrumentation, E: SliceEngine<T>> Emulator<T, E> {
             RunBudget::Ticks(_) => machine.pc_system.time_ticks().saturating_sub(started_at),
         };
         let ceiling = match budget {
-            RunBudget::Instructions(count) | RunBudget::Ticks(count) => count,
+            RunBudget::Instructions(count) => count.get(),
+            RunBudget::Ticks(duration) => duration.ticks(),
         };
         self.run_until_budget_spent(ceiling, spent)
     }
@@ -1013,7 +1014,9 @@ impl<'a, T: Instrumentation, E: SliceEngine<T>> Emulator<T, E> {
         Ok(BatchOutcome {
             // A run that never reached a batch advanced nothing, and no
             // instructions is the reading both units spell the same way.
-            progress: total.unwrap_or(Progress::Instructions(0)),
+            progress: total.unwrap_or(Progress::Instructions(
+                rusty_box_core::InstructionCount::new(0),
+            )),
             stop: self.classify_batch_stop(),
         })
     }

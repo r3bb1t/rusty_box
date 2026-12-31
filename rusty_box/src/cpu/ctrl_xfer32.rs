@@ -93,7 +93,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         let dst = instr.dst() as usize;
         let new_eip = self.get_gpr32(dst);
         self.branch_near32(new_eip)?;
-        self.track_indirect_if_not_suppressed(instr.seg_override_cet(), self.cs_rpl());
+        self.track_indirect_if_not_suppressed(instr.cet_branch_tracking(), self.cs_rpl());
         let rip = self.rip();
         self.on_ucnear_branch(super::instrumentation::BranchType::JmpIndirect, rip);
         Ok(())
@@ -103,10 +103,10 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     /// Matching Bochs ctrl_xfer32.cc JMP_EdM
     pub fn jmp_ed_m(&mut self, instr: &Instruction) -> Result<()> {
         let eaddr = self.resolve_addr(instr);
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let new_eip = self.v_read_dword(seg, eaddr)?;
         self.branch_near32(new_eip)?;
-        self.track_indirect_if_not_suppressed(instr.seg_override_cet(), self.cs_rpl());
+        self.track_indirect_if_not_suppressed(instr.cet_branch_tracking(), self.cs_rpl());
         let rip = self.rip();
         self.on_ucnear_branch(super::instrumentation::BranchType::JmpIndirect, rip);
         Ok(())
@@ -164,7 +164,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         }
         self.branch_near32(new_eip)?;
         self.rsp_commit();
-        self.track_indirect_if_not_suppressed(instr.seg_override_cet(), cpl);
+        self.track_indirect_if_not_suppressed(instr.cet_branch_tracking(), cpl);
         let rip = self.rip();
         self.on_ucnear_branch(super::instrumentation::BranchType::CallIndirect, rip);
         Ok(())
@@ -174,7 +174,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     /// Matching Bochs ctrl_xfer32.cc CALL_EdM
     pub fn call_ed_m(&mut self, instr: &Instruction) -> Result<()> {
         let eaddr = self.resolve_addr(instr);
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let new_eip = self.v_read_dword(seg, eaddr)?;
         let eip = self.eip();
 
@@ -195,7 +195,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         }
         self.branch_near32(new_eip)?;
         self.rsp_commit();
-        self.track_indirect_if_not_suppressed(instr.seg_override_cet(), cpl);
+        self.track_indirect_if_not_suppressed(instr.cet_branch_tracking(), cpl);
         let rip = self.rip();
         self.on_ucnear_branch(super::instrumentation::BranchType::CallIndirect, rip);
         Ok(())
@@ -609,7 +609,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         let eaddr = self.resolve_addr(instr);
 
         // Read offset and segment from memory
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let op1_32 = self.v_read_dword(seg, eaddr)?;
         let cs_raw = self.v_read_word(
             seg,
@@ -634,7 +634,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         let eaddr = self.resolve_addr(instr);
 
         // Read offset and segment from memory
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let op1_32 = self.v_read_dword(seg, eaddr)?;
         let cs_raw = self.v_read_word(
             seg,

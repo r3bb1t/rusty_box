@@ -915,7 +915,8 @@ mod tests {
     use rusty_box_symbols_fixtures::elf::{BUILD_ID, ElfSpec, Symtab, TEXT_RVA, build_elf};
     use rusty_box_symbols_fixtures::pdb::{FixturePublic, PdbFixture, PublicKind, build_pdb};
     use rusty_box_symbols_fixtures::pe::{
-        PAGE_ALIGNED, Pe64Spec, SECTION_CODE, SpecSection, pe32_file, pe64_file, rsds,
+        FixtureRva, FixtureVa, PAGE_ALIGNED, Pe64Spec, SECTION_CODE, SpecSection, pe32_file,
+        pe64_file, rsds,
     };
 
     use super::*;
@@ -1621,11 +1622,11 @@ mod tests {
         pe64_file(&Pe64Spec {
             time_date_stamp: image.time_date_stamp,
             size_of_image: image.size_of_image,
-            image_base: 0x7FF_0000_0000,
+            image_base: FixtureVa::new(0x7FF_0000_0000),
             section_alignment: PAGE_ALIGNED,
             sections: vec![SpecSection {
                 name: b".text",
-                rva: 0x1000,
+                rva: FixtureRva::new(0x1000),
                 bytes: vec![0xC3; 0x10],
                 characteristics: SECTION_CODE,
             }],
@@ -1715,7 +1716,11 @@ mod tests {
         };
         let mut code = [0u8; 4];
         assert_eq!(
-            file.read_loaded(0x7FF_0000_0000, Rva(0x1000), &mut code),
+            file.read_loaded(
+                crate::units::VirtualAddress::from_bytes(0x7FF_0000_0000),
+                Rva(0x1000),
+                &mut code
+            ),
             ImageRead::Read
         );
         assert_eq!(code, [0xC3; 4]);

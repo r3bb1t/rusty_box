@@ -566,7 +566,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "std"))]
 mod tests {
     // Only the debug-only alignment-check tests name a linear address.
     #[cfg(debug_assertions)]

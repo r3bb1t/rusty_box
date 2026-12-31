@@ -23,6 +23,7 @@ use core::marker::PhantomData;
 
 use rusty_box_core::GpaPerms;
 
+use crate::WhpOperation;
 use crate::caps::{MsrExits, SyntheticFeatures};
 use crate::sys::{
     self, ApicStatePage, Exit, GvaTranslation, InternalActivity, InterruptRequest,
@@ -61,6 +62,44 @@ impl LocalApicMode {
     }
 }
 
+/// A positive count of whole pages, independent of byte length.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PageCount(core::num::NonZeroUsize);
+
+impl PageCount {
+    pub const ONE: Self = Self(core::num::NonZeroUsize::MIN);
+
+    pub const fn new(pages: usize) -> Option<Self> {
+        match core::num::NonZeroUsize::new(pages) {
+            Some(pages) => Some(Self(pages)),
+            None => None,
+        }
+    }
+
+    pub const fn pages(self) -> usize {
+        self.0.get()
+    }
+}
+
+/// A partition's positive processor count.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProcessorCount(core::num::NonZeroU32);
+
+impl ProcessorCount {
+    pub const ONE: Self = Self(core::num::NonZeroU32::MIN);
+
+    pub const fn new(count: u32) -> Option<Self> {
+        match core::num::NonZeroU32::new(count) {
+            Some(count) => Some(Self(count)),
+            None => None,
+        }
+    }
+
+    pub const fn processors(self) -> u32 {
+        self.0.get()
+    }
+}
+
 /// A page-aligned host allocation to back a guest-physical range.
 ///
 /// WHP requires the host address it is handed to be page-aligned, and requires
@@ -82,15 +121,22 @@ impl HostPages {
     /// Allocate `pages` zeroed guest pages.
     ///
     /// # Errors
-    /// [`crate::WhpErrorKind::HostMemory`] if `pages` is zero or the aligned
-    /// window cannot be placed.
-    pub fn new(pages: usize) -> WhpResult<Self> {
-        const CALL: &str = "HostPages::new";
-        if pages == 0 {
-            return Err(WhpError::host_memory(CALL));
-        }
-        let len = pages * PAGE_SIZE;
-        let storage = vec![0u8; len + PAGE_SIZE];
+    /// [`crate::WhpErrorKind::HostMemory`] if the allocation cannot be made
+    /// or the aligned window cannot be placed.
+    pub fn new(pages: PageCount) -> WhpResult<Self> {
+        const CALL: WhpOperation = WhpOperation::AllocatePages;
+        let len = pages
+            .pages()
+            .checked_mul(PAGE_SIZE)
+            .ok_or(WhpError::host_memory(CALL))?;
+        let capacity = len
+            .checked_add(PAGE_SIZE)
+            .ok_or(WhpError::host_memory(CALL))?;
+        let mut storage = Vec::new();
+        storage
+            .try_reserve_exact(capacity)
+            .map_err(|_| WhpError::host_memory(CALL))?;
+        storage.resize(capacity, 0);
         let offset = storage.as_ptr().align_offset(PAGE_SIZE);
         if offset > PAGE_SIZE || offset + len > storage.len() {
             return Err(WhpError::host_memory(CALL));
@@ -182,11 +228,11 @@ impl PartitionConfig {
     ///
     /// # Errors
     /// [`crate::WhpErrorKind::Platform`] if the platform refuses the count.
-    pub fn processor_count(&mut self, count: u32) -> WhpResult<&mut Self> {
+    pub fn processor_count(&mut self, count: ProcessorCount) -> WhpResult<&mut Self> {
         sys::set_property(
             self.handle.0,
             PropertyCode::ProcessorCount,
-            u64::from(count),
+            u64::from(count.processors()),
         )?;
         Ok(self)
     }
@@ -255,11 +301,11 @@ impl PartitionConfig {
     ///
     /// # Errors
     /// [`crate::WhpErrorKind::Platform`] if the host refuses.
-    pub fn separate_security_domain(&mut self, separate: bool) -> WhpResult<&mut Self> {
+    pub fn separate_security_domain(&mut self, domain: SecurityDomain) -> WhpResult<&mut Self> {
         sys::set_property(
             self.handle.0,
             PropertyCode::SeparateSecurityDomain,
-            u64::from(separate),
+            domain.as_word(),
         )?;
         Ok(self)
     }
@@ -542,7 +588,7 @@ impl Partition {
     /// [`crate::WhpErrorKind::Contract`] if `gpa` is not page-aligned,
     /// otherwise [`crate::WhpErrorKind::Platform`].
     pub fn map(&mut self, gpa: u64, mut pages: HostPages, perms: GpaPerms) -> WhpResult<()> {
-        const CALL: &str = "Partition::map";
+        const CALL: WhpOperation = WhpOperation::MapOwnedPages;
         if gpa % PAGE_SIZE as u64 != 0 {
             return Err(WhpError::contract(CALL));
         }
@@ -586,7 +632,7 @@ impl Partition {
         host: &mut [u8],
         perms: GpaPerms,
     ) -> WhpResult<()> {
-        const CALL: &str = "Partition::map_borrowed";
+        const CALL: WhpOperation = WhpOperation::MapBorrowedPages;
         if gpa % PAGE_SIZE as u64 != 0 || host.is_empty() || host.len() % PAGE_SIZE != 0 {
             return Err(WhpError::contract(CALL));
         }
@@ -601,7 +647,7 @@ impl Partition {
     /// [`crate::WhpErrorKind::Contract`] if nothing is mapped at `gpa`,
     /// otherwise [`crate::WhpErrorKind::Platform`].
     pub fn remap(&mut self, gpa: u64, perms: GpaPerms) -> WhpResult<()> {
-        const CALL: &str = "Partition::remap";
+        const CALL: WhpOperation = WhpOperation::RemapPages;
         let handle = self.handle.0;
         let region = self
             .regions
@@ -619,7 +665,7 @@ impl Partition {
     /// [`crate::WhpErrorKind::Contract`] if nothing is mapped at `gpa`,
     /// otherwise [`crate::WhpErrorKind::Platform`].
     pub fn unmap(&mut self, gpa: u64) -> WhpResult<HostPages> {
-        const CALL: &str = "Partition::unmap";
+        const CALL: WhpOperation = WhpOperation::UnmapPages;
         let at = self
             .regions
             .iter()
@@ -675,7 +721,7 @@ impl Partition {
     /// caller error the partition can detect from its own record, without
     /// asking the platform.
     pub fn canceller(&self, index: u32) -> WhpResult<Canceller> {
-        const CALL: &str = "Partition::canceller";
+        const CALL: WhpOperation = WhpOperation::GetCanceller;
         if !self.processors.contains(&index) {
             return Err(WhpError::contract(CALL));
         }
@@ -762,7 +808,7 @@ impl Partition {
     /// partition's own record, without asking the platform, because the
     /// partition is the authority on both.
     pub fn take_vcpu(&mut self, index: u32) -> WhpResult<Vcpu> {
-        const CALL: &str = "Partition::take_vcpu";
+        const CALL: WhpOperation = WhpOperation::TakeProcessor;
         if !self.processors.contains(&index) || self.taken.contains(&index) {
             return Err(WhpError::contract(CALL));
         }
@@ -786,7 +832,7 @@ impl Partition {
     /// [`crate::WhpErrorKind::Contract`] if `index` names a processor that was
     /// never created.
     pub fn vp_counters(&self, index: u32) -> WhpResult<VpCounters> {
-        const CALL: &str = "Partition::vp_counters";
+        const CALL: WhpOperation = WhpOperation::ReadProcessorCounters;
         if !self.processors.contains(&index) {
             return Err(WhpError::contract(CALL));
         }
@@ -819,8 +865,26 @@ impl Partition {
     /// # Errors
     /// [`crate::WhpErrorKind::Platform`] carrying the platform's own refusal,
     /// which is the answer a caller asking the question wants.
-    pub fn set_property_late(&mut self, code: LateProperty, value: u64) -> WhpResult<()> {
-        sys::set_property(self.handle.0, code.into_code(), value)
+    pub fn set_property_late(&mut self, property: LateProperty) -> WhpResult<()> {
+        let handle = self.handle.0;
+        match property {
+            LateProperty::ProcessorCount(count) => sys::set_property(
+                handle,
+                PropertyCode::ProcessorCount,
+                u64::from(count.processors()),
+            ),
+            LateProperty::ExtendedVmExits(exits) => {
+                sys::set_property(handle, PropertyCode::ExtendedVmExits, exits.as_word())
+            }
+            LateProperty::SeparateSecurityDomain(domain) => sys::set_property(
+                handle,
+                PropertyCode::SeparateSecurityDomain,
+                domain.as_word(),
+            ),
+            LateProperty::LocalApicEmulationMode(mode) => {
+                sys::set_property(handle, PropertyCode::LocalApicEmulationMode, mode.as_word())
+            }
+        }
     }
 
     /// The partition's reference time, in the platform's own 100-nanosecond
@@ -1130,7 +1194,7 @@ impl Vcpu {
     /// [`crate::WhpErrorKind::Platform`] if the host refuses — which it does
     /// when the partition has no APIC to have state.
     pub fn read_apic_state(&self, page: &mut ApicStatePage) -> WhpResult<()> {
-        const CALL: &str = "WHvGetVirtualProcessorState(InterruptControllerState2)";
+        const CALL: WhpOperation = WhpOperation::GetVirtualProcessorStateInterruptControllerState2;
         let written = sys::get_vp_state(
             self.handle,
             self.index,
@@ -1172,7 +1236,7 @@ impl Vcpu {
     /// [`crate::WhpErrorKind::Contract`] if `reg` is not 128 bits wide,
     /// otherwise [`crate::WhpErrorKind::Platform`].
     pub fn read_words128(&self, reg: Reg) -> WhpResult<[u64; 2]> {
-        const CALL: &str = "WHvGetVirtualProcessorRegisters(128-bit)";
+        const CALL: WhpOperation = WhpOperation::GetVirtualProcessorRegisters128Bit;
         let mut out = [RegisterValue::Words128([0; 2])];
         sys::get_registers(self.handle, self.index, &[reg], &mut out)?;
         match out[0] {
@@ -1189,7 +1253,7 @@ impl Vcpu {
     /// [`crate::WhpErrorKind::Contract`] if `reg` is not 128 bits wide,
     /// otherwise [`crate::WhpErrorKind::Platform`].
     pub fn write_words128(&self, reg: Reg, words: [u64; 2]) -> WhpResult<()> {
-        const CALL: &str = "WHvSetVirtualProcessorRegisters(128-bit)";
+        const CALL: WhpOperation = WhpOperation::SetVirtualProcessorRegisters128Bit;
         if !reg.is_words128() {
             return Err(WhpError::contract(CALL));
         }
@@ -1239,7 +1303,7 @@ impl VpCounters {
     /// [`crate::WhpErrorKind::Contract`] if it answers with fewer counters than
     /// its own structure holds.
     pub fn intercept_counters(&self) -> WhpResult<InterceptCounters> {
-        const CALL: &str = "WHvGetVirtualProcessorCounters(Intercepts)";
+        const CALL: WhpOperation = WhpOperation::GetVirtualProcessorCountersIntercepts;
         let mut words = [0u64; InterceptCounters::WORDS];
         let written = sys::get_counters(
             self.handle,
@@ -1257,7 +1321,7 @@ impl VpCounters {
     /// # Errors
     /// As [`VpCounters::intercept_counters`].
     pub fn runtime_counters(&self) -> WhpResult<RuntimeCounters> {
-        const CALL: &str = "WHvGetVirtualProcessorCounters(Runtime)";
+        const CALL: WhpOperation = WhpOperation::GetVirtualProcessorCountersRuntime;
         let mut words = [0u64; RuntimeCounters::WORDS];
         let written = sys::get_counters(
             self.handle,
@@ -1321,24 +1385,30 @@ impl InterruptRequester {
     }
 }
 
-/// The properties [`Partition::set_property_late`] will attempt.
+/// Whether the hypervisor puts the partition in a separate security domain.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum LateProperty {
-    ProcessorCount,
-    ExtendedVmExits,
-    SeparateSecurityDomain,
-    LocalApicEmulationMode,
+pub enum SecurityDomain {
+    Shared,
+    Separate,
 }
 
-impl LateProperty {
-    const fn into_code(self) -> PropertyCode {
+impl SecurityDomain {
+    const fn as_word(self) -> u64 {
         match self {
-            Self::ProcessorCount => PropertyCode::ProcessorCount,
-            Self::ExtendedVmExits => PropertyCode::ExtendedVmExits,
-            Self::SeparateSecurityDomain => PropertyCode::SeparateSecurityDomain,
-            Self::LocalApicEmulationMode => PropertyCode::LocalApicEmulationMode,
+            Self::Shared => 0,
+            Self::Separate => 1,
         }
     }
+}
+
+/// The properties [`Partition::set_property_late`] will attempt, with their
+/// respective value types.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum LateProperty {
+    ProcessorCount(ProcessorCount),
+    ExtendedVmExits(crate::caps::ExtendedVmExits),
+    SeparateSecurityDomain(SecurityDomain),
+    LocalApicEmulationMode(LocalApicMode),
 }
 
 #[cfg(test)]
@@ -1347,7 +1417,8 @@ mod tests {
 
     #[test]
     fn host_pages_hand_out_a_page_aligned_window_of_exactly_the_size_asked_for() {
-        let mut pages = HostPages::new(3).expect("three pages");
+        let mut pages = HostPages::new(PageCount::new(3).expect("positive static page count"))
+            .expect("three pages");
         assert_eq!(pages.len(), 3 * PAGE_SIZE);
         assert_eq!(pages.bytes().len(), 3 * PAGE_SIZE);
         assert_eq!(pages.bytes_mut().as_ptr() as usize % PAGE_SIZE, 0);
@@ -1359,16 +1430,23 @@ mod tests {
     /// live mapping silently.
     #[test]
     fn the_window_address_survives_moving_the_owner() {
-        let mut pages = HostPages::new(1).expect("one page");
+        let mut pages = HostPages::new(PageCount::ONE).expect("one page");
         let before = pages.bytes_mut().as_ptr() as usize;
         let mut moved = pages;
         assert_eq!(moved.bytes_mut().as_ptr() as usize, before);
     }
 
     #[test]
-    fn a_zero_page_allocation_is_refused_rather_than_producing_an_empty_window() {
-        let refused = HostPages::new(0).expect_err("zero pages");
+    fn page_and_processor_counts_reject_zero() {
+        assert_eq!(PageCount::new(0), None);
+        assert_eq!(ProcessorCount::new(0), None);
+    }
+
+    #[test]
+    fn allocation_byte_length_is_checked() {
+        let refused = HostPages::new(PageCount::new(usize::MAX).unwrap()).unwrap_err();
         assert_eq!(refused.kind(), crate::WhpErrorKind::HostMemory);
+        assert_eq!(refused.operation(), WhpOperation::AllocatePages);
     }
 
     /// Where a fresh processor's `CS` is based, and so where a guest reached
@@ -1404,10 +1482,12 @@ mod tests {
     #[cfg(test)]
     fn a_halting_guest() -> WhpResult<HaltingGuest> {
         let mut config = PartitionConfig::new()?;
-        config.processor_count(1)?.local_apic(LocalApicMode::None)?;
+        config
+            .processor_count(ProcessorCount::ONE)?
+            .local_apic(LocalApicMode::None)?;
         let mut partition = config.setup()?;
 
-        let mut pages = HostPages::new(2)?;
+        let mut pages = HostPages::new(PageCount::new(2).expect("positive static page count"))?;
         pages.bytes_mut()[GUEST_IP as usize] = 0xF4;
         partition.map(RESET_CS_BASE, pages, GpaPerms::RWX)?;
         partition.create_processor(0)?;
@@ -1613,7 +1693,7 @@ mod tests {
         let wanted = crate::SyntheticFeatures::OPENVMM_VTL0.intersection(allowed);
         let mut config = PartitionConfig::new().expect("a partition");
         config
-            .processor_count(1)
+            .processor_count(ProcessorCount::ONE)
             .expect("one processor")
             .synthetic_features(wanted)
             .expect("the host accepts the bank it just said it allows");
@@ -1688,7 +1768,7 @@ mod tests {
         let _turn = a_turn_on_the_hardware();
         let mut config = PartitionConfig::new().expect("a partition");
         config
-            .processor_count(1)
+            .processor_count(ProcessorCount::ONE)
             .expect("one processor")
             .local_apic(LocalApicMode::X2Apic)
             .expect("an x2APIC");
@@ -1781,14 +1861,14 @@ mod tests {
         let _turn = a_turn_on_the_hardware();
         let mut config = PartitionConfig::new().expect("a partition");
         config
-            .processor_count(1)
+            .processor_count(ProcessorCount::ONE)
             .expect("one processor")
             .local_apic(LocalApicMode::X2Apic)
             .expect("an x2APIC");
         let mut partition = config.setup().expect("setup");
         // Mapping is where the platform materialises the partition underneath,
         // so an APIC request before it has nothing to arbitrate against.
-        let pages = HostPages::new(1).expect("one page");
+        let pages = HostPages::new(PageCount::ONE).expect("one page");
         partition
             .map(RESET_CS_BASE, pages, GpaPerms::RWX)
             .expect("a mapped page");
@@ -2114,7 +2194,7 @@ mod tests {
 
         let mut config = PartitionConfig::new().expect("a configurable partition");
         config
-            .processor_count(1)
+            .processor_count(ProcessorCount::ONE)
             .expect("the processor count")
             .processor_features(features)
             .expect("the single-word ProcessorFeatures property, set to the host's own bank")
@@ -2124,7 +2204,8 @@ mod tests {
             .setup()
             .expect("setup succeeds with the banked features offered");
 
-        let mut pages = HostPages::new(2).expect("guest pages");
+        let mut pages = HostPages::new(PageCount::new(2).expect("positive static page count"))
+            .expect("guest pages");
         pages.bytes_mut()[GUEST_IP as usize] = 0xF4;
         partition
             .map(RESET_CS_BASE, pages, GpaPerms::RWX)

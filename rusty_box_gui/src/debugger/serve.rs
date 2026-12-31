@@ -355,7 +355,9 @@ impl<'a, T: Instrumentation, E: SliceEngine<T>> MachineStepper<'a, T, E> {
             if self.cancelled() {
                 return RunStop::Cancelled;
             }
-            match self.run(RunBudget::Instructions(RUN_CHUNK)) {
+            match self.run(RunBudget::Instructions(
+                rusty_box::emulator::InstructionCount::new(RUN_CHUNK),
+            )) {
                 Some(StopReason::Breakpoint(hit)) => {
                     if hit.cpu == self.cpu && targets.contains(&hit.linear) {
                         return RunStop::AtTarget;
@@ -446,7 +448,9 @@ impl<T: Instrumentation, E: SliceEngine<T>> Stepper for MachineStepper<'_, T, E>
 
     fn single_step(&mut self) -> Stepped {
         loop {
-            match self.run(RunBudget::Instructions(1)) {
+            match self.run(RunBudget::Instructions(
+                rusty_box::emulator::InstructionCount::new(1),
+            )) {
                 Some(StopReason::Breakpoint(hit)) if owners_stop(self.emu, self.control, &hit) => {
                     return Stepped::UserBreakpoint(hit);
                 }
@@ -1095,7 +1099,9 @@ mod tests {
         .expect("apply");
         let stop = calling
             .machine
-            .step(RunBudget::Instructions(1_000))
+            .step(RunBudget::Instructions(
+                rusty_box::emulator::InstructionCount::new(1_000),
+            ))
             .expect("run")
             .stop;
         assert!(

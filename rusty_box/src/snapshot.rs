@@ -3,10 +3,18 @@
 #[cfg(feature = "std")]
 use std::io::{self, Error, ErrorKind, Read, Write};
 
-#[cfg(feature = "std")]
-pub(crate) use rusty_box_core::snap::{
-    SnapError, SnapRead, SnapResult, SnapWrite, SnapshotSection,
+mod fault;
+pub use fault::*;
+pub use rusty_box_core::snap::StreamError;
+use rusty_box_core::snap::{
+    ByteCount, ItemCount, LengthFault, SectionLength, SectionTag, StreamOffset, StreamResult,
 };
+pub(crate) use rusty_box_core::snap::{SnapRead, SnapWrite, SnapshotSection};
+
+pub type SnapError<E = core::convert::Infallible> =
+    rusty_box_core::snap::SnapError<PcSnapshotFault, E>;
+pub type SnapResult<T = (), E = core::convert::Infallible> = Result<T, SnapError<E>>;
+pub type PcSnapshotError = SnapError<io::Error>;
 
 #[cfg(feature = "std")]
 use crate::{
@@ -126,165 +134,110 @@ pub(crate) const SNAPSHOT_V3_SECTION_ORDER: [u32; 17] = [
     SEC_HPET,
 ];
 
-#[cfg(feature = "std")]
-fn invalid_snapshot(message: &'static str) -> Error {
-    Error::new(ErrorKind::InvalidData, message)
-}
-
-/// The same rejection, said with context the container assembled — which
-/// device slot inside a shared section, which section of the stream. A device
-/// cannot phrase this: it does not know where in the container it sits.
-///
-/// The kind is the original's, so wrapping a truncation in context does not
-/// turn it into a malformed-data report.
-#[cfg(feature = "std")]
-fn snapshot_io_error_because(error: SnapError, message: String) -> Error {
-    Error::new(snapshot_io_error(error).kind(), message)
-}
-
-/// As above, for context added around an error that already crossed.
-#[cfg(feature = "std")]
-fn io_error_because(error: &Error, message: String) -> Error {
-    Error::new(error.kind(), message)
-}
-
-/// State a device rejected, stated as this container's own error.
-///
-/// Devices speak [`SnapError`] so they need no host; the container speaks
-/// `io::Error` because that is what a caller handed it a file for. This is the
-/// one place the two meet.
-///
-/// The kind distinction survives the crossing: a stream that simply ended is
-/// `UnexpectedEof`, which is what tells a caller "this file was cut short"
-/// rather than "this file is not a snapshot" — two different things to do
-/// about it. [`SnapError::Host`] normally never arrives here with anything to
-/// say, because the adapter that produced it parked the real host error and
-/// [`IoSink::host_result`] / [`IoSource::prefer_host`] put it back.
-#[cfg(feature = "std")]
-pub(crate) fn snapshot_io_error(error: SnapError) -> Error {
-    let kind = match error {
-        SnapError::Truncated => ErrorKind::UnexpectedEof,
-        SnapError::Host => ErrorKind::Other,
-        _ => ErrorKind::InvalidData,
-    };
-    Error::new(kind, error.to_string())
-}
-
-#[cfg(feature = "std")]
-pub(crate) fn checked_snapshot_len_add(lhs: u64, rhs: u64) -> SnapResult<u64> {
+pub(crate) fn checked_snapshot_len_add(lhs: u64, rhs: u64) -> Result<u64, LengthFault> {
     rusty_box_core::snap::checked_len_add(lhs, rhs, MAX_SNAPSHOT_SECTION_LEN)
 }
 
-#[cfg(feature = "std")]
-pub(crate) fn checked_snapshot_len_mul(lhs: u64, rhs: u64) -> SnapResult<u64> {
+pub(crate) fn checked_snapshot_len_mul(lhs: u64, rhs: u64) -> Result<u64, LengthFault> {
     rusty_box_core::snap::checked_len_mul(lhs, rhs, MAX_SNAPSHOT_SECTION_LEN)
 }
 
-/// A host writer, seen as somewhere a snapshot body can go.
-///
-/// The host's own error is KEPT rather than folded into the opaque
-/// [`SnapError::Host`] that stands for it in the stream: "the disk is full" is
-/// the answer a caller wants, and `SnapError` is deliberately allocation-free
-/// and cannot carry it. The adapter parks it and hands it back at the boundary
-/// that speaks `io::Error`.
-#[cfg(feature = "std")]
 pub(crate) struct IoSink<W> {
     inner: W,
-    host: Option<Error>,
+    position: StreamOffset,
 }
 
-#[cfg(feature = "std")]
 impl<W: Write> IoSink<W> {
     pub(crate) fn new(inner: W) -> Self {
-        Self { inner, host: None }
-    }
-
-    /// Restate a snapshot outcome as a host one, preferring the host error this
-    /// sink parked over the `SnapError::Host` that merely marks where it was.
-    pub(crate) fn host_result(&mut self, outcome: SnapResult) -> io::Result<()> {
-        match (outcome, self.host.take()) {
-            (Ok(()), _) => Ok(()),
-            (Err(_), Some(host)) => Err(host),
-            (Err(error), None) => Err(snapshot_io_error(error)),
+        Self {
+            inner,
+            position: StreamOffset::new(0),
         }
     }
 }
 
-#[cfg(feature = "std")]
 impl<W: Write> SnapWrite for IoSink<W> {
-    fn write_bytes(&mut self, bytes: &[u8]) -> SnapResult {
-        self.inner.write_all(bytes).map_err(|error| {
-            self.host.get_or_insert(error);
-            SnapError::Host
-        })
+    type Error = Error;
+
+    fn write_bytes(&mut self, bytes: &[u8]) -> StreamResult<Self::Error> {
+        let start = self.position;
+        // A failed host write may have written a prefix. Report the start of
+        // the failed operation and preserve the original host error.
+        self.inner
+            .write_all(bytes)
+            .map_err(|source| StreamError::Write {
+                at: Some(start),
+                source,
+            })?;
+        self.position = StreamOffset::new(start.bytes().saturating_add(bytes.len() as u64));
+        Ok(())
     }
 }
 
-/// A host reader, seen as somewhere a snapshot body comes from. Same rule.
-#[cfg(feature = "std")]
 pub(crate) struct IoSource<R> {
     inner: R,
-    host: Option<Error>,
+    position: StreamOffset,
 }
 
-#[cfg(feature = "std")]
 impl<R: Read> IoSource<R> {
     pub(crate) fn new(inner: R) -> Self {
-        Self { inner, host: None }
-    }
-
-    /// A parked host error is the true cause of any failure that reached here:
-    /// whatever context the container built around it says where the failure
-    /// was noticed, not what went wrong. Applied once, at the outermost
-    /// boundary, which is why the restore path can keep its own framing.
-    pub(crate) fn prefer_host(&mut self, outcome: io::Result<()>) -> io::Result<()> {
-        match (outcome, self.host.take()) {
-            (Err(_), Some(host)) => Err(host),
-            (other, _) => other,
+        Self {
+            inner,
+            position: StreamOffset::new(0),
         }
     }
 
-    /// Whether anything at all is left, which is how the container refuses a
-    /// stream with bytes after its last declared section.
-    pub(crate) fn at_end(&mut self) -> io::Result<bool> {
+    pub(crate) fn at_end(&mut self) -> StreamResult<Error, bool> {
         let mut trailing = [0u8; 1];
-        Ok(self.inner.read(&mut trailing)? == 0)
-    }
-}
-
-/// A snapshot outcome, restated in the terms the container reports in.
-///
-/// One conversion site rather than a `map_err` spelled out at every device
-/// call, so the container's own `format!` context is what varies and the
-/// translation never does.
-#[cfg(feature = "std")]
-pub(crate) trait Restated<T> {
-    fn restated(self) -> io::Result<T>;
-}
-
-#[cfg(feature = "std")]
-impl<T> Restated<T> for SnapResult<T> {
-    #[inline]
-    fn restated(self) -> io::Result<T> {
-        self.map_err(snapshot_io_error)
-    }
-}
-
-#[cfg(feature = "std")]
-impl<R: Read> SnapRead for IoSource<R> {
-    fn read_bytes(&mut self, out: &mut [u8]) -> SnapResult {
-        self.inner.read_exact(out).map_err(|error| {
-            let truncated = error.kind() == ErrorKind::UnexpectedEof;
-            self.host.get_or_insert(error);
-            if truncated {
-                // A file that simply ended is a truncated snapshot, not a
-                // failing host: say which, and drop the host's phrasing for it.
-                self.host = None;
-                SnapError::Truncated
-            } else {
-                SnapError::Host
+        loop {
+            match self.inner.read(&mut trailing) {
+                Ok(n) => return Ok(n == 0),
+                Err(source) if source.kind() == ErrorKind::Interrupted => continue,
+                Err(source) => {
+                    return Err(StreamError::Read {
+                        at: Some(self.position),
+                        source,
+                    });
+                }
             }
-        })
+        }
+    }
+}
+
+impl<R: Read> SnapRead for IoSource<R> {
+    type Error = Error;
+
+    fn position(&self) -> Option<StreamOffset> {
+        Some(self.position)
+    }
+
+    fn read_bytes(&mut self, out: &mut [u8]) -> StreamResult<Self::Error> {
+        let start = self.position;
+        let mut available = 0;
+        while available < out.len() {
+            match self.inner.read(&mut out[available..]) {
+                Ok(0) => {
+                    return Err(StreamError::Truncated {
+                        at: Some(start),
+                        requested: ByteCount::new(out.len() as u64),
+                        available: ByteCount::new(available as u64),
+                    });
+                }
+                Ok(n) => {
+                    available += n;
+                    self.position =
+                        StreamOffset::new(start.bytes().saturating_add(available as u64));
+                }
+                Err(source) if source.kind() == ErrorKind::Interrupted => continue,
+                Err(source) => {
+                    return Err(StreamError::Read {
+                        at: Some(self.position),
+                        source,
+                    });
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -297,23 +250,35 @@ impl<R: Read> SnapRead for IoSource<R> {
 pub(crate) struct SnapshotReader<R> {
     inner: R,
     remaining: u64,
+    section: Option<SectionTag>,
 }
-#[cfg(feature = "std")]
+
 impl<R: SnapRead> SnapshotReader<R> {
-    pub(crate) fn new(inner: R, remaining: u64) -> SnapResult<Self> {
+    pub(crate) fn new(inner: R, remaining: u64) -> Result<Self, LengthFault> {
         Self::new_with_limit(inner, remaining, MAX_SNAPSHOT_SECTION_LEN)
     }
 
-    fn new_with_limit(inner: R, remaining: u64, maximum: u64) -> SnapResult<Self> {
+    fn new_with_limit(inner: R, remaining: u64, maximum: u64) -> Result<Self, LengthFault> {
         if remaining > maximum {
-            return Err(SnapError::LengthOutOfRange);
+            return Err(LengthFault::BytesExceedLimit {
+                found: ByteCount::new(remaining),
+                limit: ByteCount::new(maximum),
+            });
         }
-        Ok(Self { inner, remaining })
+        Ok(Self {
+            inner,
+            remaining,
+            section: None,
+        })
     }
 
-    /// Consume whatever this section still holds — how a section from a newer
-    /// writer, which this build does not know, is skipped rather than misread.
-    pub(crate) fn discard(&mut self) -> SnapResult {
+    fn tagged(mut self, section: SectionTag) -> Self {
+        self.section = Some(section);
+        self
+    }
+
+    /// Skip a bounded extension without interpreting its payload.
+    pub(crate) fn discard(&mut self) -> StreamResult<R::Error> {
         let mut scratch = [0u8; 64 * 1024];
         while self.remaining != 0 {
             let n = self.remaining.min(scratch.len() as u64) as usize;
@@ -322,23 +287,34 @@ impl<R: SnapRead> SnapshotReader<R> {
         Ok(())
     }
 
-    /// A device must consume its section exactly. Bytes left over mean the
-    /// device and the writer disagree about the layout, which every later field
-    /// would decode from the wrong place.
-    pub(crate) fn finish_exact(&self) -> SnapResult {
+    pub(crate) fn finish_exact(&self) -> StreamResult<R::Error> {
         if self.remaining == 0 {
             Ok(())
         } else {
-            Err(SnapError::TrailingBytes)
+            Err(StreamError::TrailingBytes {
+                section: self.section,
+                remaining: ByteCount::new(self.remaining),
+            })
         }
     }
 }
-#[cfg(feature = "std")]
+
 impl<R: SnapRead> SnapRead for SnapshotReader<R> {
-    fn read_bytes(&mut self, bytes: &mut [u8]) -> SnapResult {
-        let len = u64::try_from(bytes.len()).map_err(|_| SnapError::LengthOutOfRange)?;
+    type Error = R::Error;
+
+    fn position(&self) -> Option<StreamOffset> {
+        self.inner.position()
+    }
+
+    fn read_bytes(&mut self, bytes: &mut [u8]) -> StreamResult<Self::Error> {
+        let len =
+            u64::try_from(bytes.len()).map_err(|_| LengthFault::BufferLengthDoesNotFitWire)?;
         if len > self.remaining {
-            return Err(SnapError::Truncated);
+            return Err(StreamError::Truncated {
+                at: self.position(),
+                requested: ByteCount::new(len),
+                available: ByteCount::new(self.remaining),
+            });
         }
         self.inner.read_bytes(bytes)?;
         self.remaining -= len;
@@ -346,18 +322,30 @@ impl<R: SnapRead> SnapRead for SnapshotReader<R> {
     }
 }
 
-#[cfg(feature = "std")]
 struct SectionWriter<'a, W> {
     inner: &'a mut W,
-    id: u32,
+    id: SectionTag,
+    declared: SectionLength,
     remaining: u64,
 }
-#[cfg(feature = "std")]
+
 impl<W: SnapWrite> SnapWrite for SectionWriter<'_, W> {
-    fn write_bytes(&mut self, bytes: &[u8]) -> SnapResult {
-        let len = u64::try_from(bytes.len()).map_err(|_| SnapError::LengthOutOfRange)?;
+    type Error = W::Error;
+
+    fn write_bytes(&mut self, bytes: &[u8]) -> StreamResult<Self::Error> {
+        let len =
+            u64::try_from(bytes.len()).map_err(|_| LengthFault::BufferLengthDoesNotFitWire)?;
         if len > self.remaining {
-            return Err(SnapError::Overran { section: self.id });
+            return Err(StreamError::SectionOverrun {
+                section: self.id,
+                declared: self.declared,
+                attempted: SectionLength::new(
+                    self.declared
+                        .bytes()
+                        .saturating_sub(self.remaining)
+                        .saturating_add(len),
+                ),
+            });
         }
         self.inner.write_bytes(bytes)?;
         self.remaining -= len;
@@ -365,50 +353,70 @@ impl<W: SnapWrite> SnapWrite for SectionWriter<'_, W> {
     }
 }
 
-#[cfg(feature = "std")]
 fn write_section_with_limit<W: SnapWrite>(
     writer: &mut W,
-    id: u32,
-    len: u64,
-    maximum: u64,
-    body: impl FnOnce(&mut SectionWriter<'_, W>) -> SnapResult,
-) -> SnapResult {
+    id: SectionTag,
+    len: SectionLength,
+    maximum: SectionLength,
+    body: impl FnOnce(&mut SectionWriter<'_, W>) -> SnapResult<(), W::Error>,
+) -> SnapResult<(), W::Error> {
     if len > maximum {
-        return Err(SnapError::LengthOutOfRange);
+        return Err(LengthFault::BytesExceedLimit {
+            found: ByteCount::new(len.bytes()),
+            limit: ByteCount::new(maximum.bytes()),
+        }
+        .into());
     }
-    writer.write_u32(id)?;
-    writer.write_u64(len)?;
+    writer.write_u32(id.wire())?;
+    writer.write_u64(len.bytes())?;
     let mut section = SectionWriter {
         inner: writer,
         id,
-        remaining: len,
+        declared: len,
+        remaining: len.bytes(),
     };
     body(&mut section)?;
     if section.remaining == 0 {
         Ok(())
     } else {
-        Err(SnapError::UnderRan { section: id })
+        Err(StreamError::SectionUnderrun {
+            section: id,
+            declared: len,
+            written: SectionLength::new(len.bytes() - section.remaining),
+        }
+        .into())
     }
 }
 
-#[cfg(feature = "std")]
 fn write_section<W: SnapWrite>(
     writer: &mut W,
-    id: u32,
-    len: u64,
-    body: impl FnOnce(&mut SectionWriter<'_, W>) -> SnapResult,
-) -> SnapResult {
-    write_section_with_limit(writer, id, len, MAX_SNAPSHOT_SECTION_LEN, body)
+    id: SectionTag,
+    len: SectionLength,
+    body: impl FnOnce(&mut SectionWriter<'_, W>) -> SnapResult<(), W::Error>,
+) -> SnapResult<(), W::Error> {
+    write_section_with_limit(
+        writer,
+        id,
+        len,
+        SectionLength::new(MAX_SNAPSHOT_SECTION_LEN),
+        body,
+    )
 }
 
-/// Writes one device's whole section: its tag, its declared length, its body.
-#[cfg(feature = "std")]
 fn write_device_section<W: SnapWrite, D: SnapshotSection>(
     writer: &mut W,
     device: &D,
-) -> SnapResult {
-    write_section(writer, D::TAG, device.snapshot_len()?, |section| {
-        device.save(section)
+) -> SnapResult<(), W::Error>
+where
+    D::Fault: Into<PcSnapshotFault>,
+{
+    let len = device
+        .snapshot_len()
+        .map_err(|error| error.map_fault(Into::into).with_transport())?;
+    write_section(writer, D::TAG, len, |section| {
+        device
+            .save(section)
+            .map_err(|error| error.map_fault(Into::into))
     })
 }
 
@@ -416,10 +424,16 @@ fn write_device_section<W: SnapWrite, D: SnapshotSection>(
 fn memory_block_len(geometry: MemorySnapshotGeometry, block: u32) -> SnapResult<u64> {
     let start = u64::from(block)
         .checked_mul(geometry.block_size)
-        .ok_or(SnapError::Invalid("snapshot memory block offset overflows"))?;
+        .ok_or(SnapError::Rejected(
+            crate::snapshot::PcSnapshotFault::Container(
+                crate::snapshot::ContainerSnapshotFault::MemoryBlockOffsetOverflows,
+            ),
+        ))?;
     if start >= geometry.guest_len {
-        return Err(SnapError::Invalid(
-            "snapshot memory block exceeds guest RAM",
+        return Err(SnapError::Rejected(
+            crate::snapshot::PcSnapshotFault::Container(
+                crate::snapshot::ContainerSnapshotFault::MemoryBlockExceedsGuestRAM,
+            ),
         ));
     }
     Ok((geometry.guest_len - start).min(geometry.block_size))
@@ -428,14 +442,18 @@ fn memory_block_len(geometry: MemorySnapshotGeometry, block: u32) -> SnapResult<
 fn memory_payload_len_for_geometry(geometry: MemorySnapshotGeometry) -> SnapResult<u64> {
     let descriptors = u64::from(geometry.num_blocks)
         .checked_mul(5)
-        .ok_or(SnapError::Invalid(
-            "snapshot memory descriptor length overflows",
+        .ok_or(SnapError::Rejected(
+            crate::snapshot::PcSnapshotFault::Container(
+                crate::snapshot::ContainerSnapshotFault::MemoryDescriptorLengthOverflows,
+            ),
         ))?;
     44u64
         .checked_add(descriptors)
         .and_then(|len| len.checked_add(geometry.guest_len))
-        .ok_or(SnapError::Invalid(
-            "snapshot memory payload length overflows",
+        .ok_or(SnapError::Rejected(
+            crate::snapshot::PcSnapshotFault::Container(
+                crate::snapshot::ContainerSnapshotFault::MemoryPayloadLengthOverflows,
+            ),
         ))
 }
 
@@ -444,7 +462,7 @@ fn memory_payload_len(memory: &BxMemC) -> SnapResult<u64> {
     memory_payload_len_for_geometry(memory.snapshot_geometry())
 }
 #[cfg(feature = "std")]
-fn save_memory<W: SnapWrite>(memory: &mut BxMemC, writer: &mut W) -> SnapResult {
+fn save_memory<W: SnapWrite>(memory: &mut BxMemC, writer: &mut W) -> SnapResult<(), W::Error> {
     let g = memory.snapshot_geometry();
     writer.write_u32(SNAPSHOT_SECTION_VERSION)?;
     writer.write_u64(g.guest_len)?;
@@ -455,7 +473,10 @@ fn save_memory<W: SnapWrite>(memory: &mut BxMemC, writer: &mut W) -> SnapResult 
     writer.write_u32(g.used_blocks)?;
     writer.write_u32(g.next_swapout_guest_block)?;
     for block in 0..g.num_blocks {
-        match memory.snapshot_residency(block)? {
+        match memory
+            .snapshot_residency(block)
+            .map_err(crate::snapshot::SnapError::with_transport)?
+        {
             MemorySnapshotResidency::Swapped => {
                 writer.write_u8(0)?;
                 writer.write_u32(u32::MAX)?;
@@ -470,10 +491,15 @@ fn save_memory<W: SnapWrite>(memory: &mut BxMemC, writer: &mut W) -> SnapResult 
     Ok(())
 }
 #[cfg(feature = "std")]
-fn restore_memory<R: SnapRead>(memory: &mut BxMemC, reader: &mut SnapshotReader<R>) -> SnapResult {
+fn restore_memory<R: SnapRead>(
+    memory: &mut BxMemC,
+    reader: &mut SnapshotReader<R>,
+) -> SnapResult<(), R::Error> {
     if reader.read_u32()? != SNAPSHOT_SECTION_VERSION {
-        return Err(SnapError::Invalid(
-            "unsupported memory snapshot section version",
+        return Err(SnapError::Rejected(
+            crate::snapshot::PcSnapshotFault::Container(
+                crate::snapshot::ContainerSnapshotFault::UnsupportedMemorySectionVersion,
+            ),
         ));
     }
     let saved = MemorySnapshotGeometry {
@@ -488,13 +514,16 @@ fn restore_memory<R: SnapRead>(memory: &mut BxMemC, reader: &mut SnapshotReader<
     let live = memory.snapshot_geometry();
     let rounded = saved
         .guest_len
-        .checked_add(
-            saved
-                .block_size
-                .checked_sub(1)
-                .ok_or(SnapError::Invalid("snapshot memory block size is zero"))?,
-        )
-        .ok_or(SnapError::Invalid("snapshot memory geometry overflows"))?
+        .checked_add(saved.block_size.checked_sub(1).ok_or(SnapError::Rejected(
+            crate::snapshot::PcSnapshotFault::Container(
+                crate::snapshot::ContainerSnapshotFault::MemoryBlockSizeZero,
+            ),
+        ))?)
+        .ok_or(SnapError::Rejected(
+            crate::snapshot::PcSnapshotFault::Container(
+                crate::snapshot::ContainerSnapshotFault::MemoryGeometryOverflows,
+            ),
+        ))?
         / saved.block_size;
     if saved.guest_len != live.guest_len
         || saved.host_ram_len != live.host_ram_len
@@ -507,20 +536,38 @@ fn restore_memory<R: SnapRead>(memory: &mut BxMemC, reader: &mut SnapshotReader<
         || (saved.num_blocks == 0 && saved.next_swapout_guest_block != 0)
         || (saved.num_blocks != 0 && saved.next_swapout_guest_block >= saved.num_blocks)
     {
-        return Err(SnapError::Invalid(
-            "snapshot memory geometry does not match machine",
+        return Err(SnapError::Rejected(
+            crate::snapshot::PcSnapshotFault::Container(
+                crate::snapshot::ContainerSnapshotFault::MemoryGeometryDoesNotMatchMachine,
+            ),
         ));
     }
-    let count = usize::try_from(saved.num_blocks)
-        .map_err(|_| SnapError::Invalid("snapshot memory block count does not fit usize"))?;
-    let slots = usize::try_from(saved.resident_capacity)
-        .map_err(|_| SnapError::Invalid("snapshot resident capacity does not fit usize"))?;
+    let count = usize::try_from(saved.num_blocks).map_err(|_| {
+        SnapError::Rejected(crate::snapshot::PcSnapshotFault::Container(
+            crate::snapshot::ContainerSnapshotFault::MemoryBlockCountDoesNotFitUsize,
+        ))
+    })?;
+    let slots = usize::try_from(saved.resident_capacity).map_err(|_| {
+        SnapError::Rejected(crate::snapshot::PcSnapshotFault::Container(
+            crate::snapshot::ContainerSnapshotFault::ResidentCapacityDoesNotFitUsize,
+        ))
+    })?;
     let mut map = Vec::new();
-    map.try_reserve_exact(count)
-        .map_err(|_| SnapError::Invalid("unable to allocate snapshot memory descriptors"))?;
+    map.try_reserve_exact(count).map_err(|source| {
+        SnapError::Rejected(PcSnapshotFault::Reservation {
+            resource: SnapshotReservation::BlockDescriptors,
+            count: ItemCount::new(count),
+            source,
+        })
+    })?;
     let mut seen = Vec::new();
-    seen.try_reserve_exact(slots)
-        .map_err(|_| SnapError::Invalid("unable to allocate snapshot resident slots"))?;
+    seen.try_reserve_exact(slots).map_err(|source| {
+        SnapError::Rejected(PcSnapshotFault::Reservation {
+            resource: SnapshotReservation::ResidentSlots,
+            count: ItemCount::new(slots),
+            source,
+        })
+    })?;
     seen.resize(slots, false);
     let mut used = 0usize;
     for block in 0..saved.num_blocks {
@@ -531,34 +578,49 @@ fn restore_memory<R: SnapRead>(memory: &mut BxMemC, reader: &mut SnapshotReader<
                 (0, u32::MAX) => MemorySnapshotResidency::Swapped,
                 (1, slot) => {
                     let index = usize::try_from(slot).map_err(|_| {
-                        SnapError::Invalid("snapshot resident slot does not fit usize")
+                        SnapError::Rejected(crate::snapshot::PcSnapshotFault::Container(
+                            crate::snapshot::ContainerSnapshotFault::ResidentSlotDoesNotFitUsize,
+                        ))
                     })?;
                     if index >= slots || seen[index] {
-                        return Err(SnapError::Invalid(
-                            "snapshot resident slot is invalid or duplicate",
-                        ));
+                        return Err(SnapError::Rejected(
+                        crate::snapshot::PcSnapshotFault::Container(
+                            crate::snapshot::ContainerSnapshotFault::ResidentSlotInvalidOrDuplicate,
+                        ),
+                    ));
                     }
-                    let offset =
-                        u64::from(slot)
-                            .checked_mul(saved.block_size)
-                            .ok_or(SnapError::Invalid(
-                                "snapshot resident slot offset overflows",
-                            ))?;
-                    if offset.checked_add(memory_block_len(saved, block)?).ok_or(
-                        SnapError::Invalid("snapshot resident slot extent overflows"),
-                    )? > saved.host_ram_len
-                    {
-                        return Err(SnapError::Invalid(
-                            "snapshot resident slot exceeds host RAM",
-                        ));
-                    }
+                    let offset = u64::from(slot).checked_mul(saved.block_size).ok_or(
+                        SnapError::Rejected(crate::snapshot::PcSnapshotFault::Container(
+                            crate::snapshot::ContainerSnapshotFault::ResidentSlotOffsetOverflows,
+                        )),
+                    )?;
+                    if offset
+                    .checked_add(
+                        memory_block_len(saved, block)
+                            .map_err(crate::snapshot::SnapError::with_transport)?,
+                    )
+                    .ok_or(SnapError::Rejected(
+                        crate::snapshot::PcSnapshotFault::Container(
+                            crate::snapshot::ContainerSnapshotFault::ResidentSlotExtentOverflows,
+                        ),
+                    ))?
+                    > saved.host_ram_len
+                {
+                    return Err(SnapError::Rejected(
+                        crate::snapshot::PcSnapshotFault::Container(
+                            crate::snapshot::ContainerSnapshotFault::ResidentSlotExceedsHostRAM,
+                        ),
+                    ));
+                }
                     seen[index] = true;
                     used += 1;
                     MemorySnapshotResidency::Resident { slot }
                 }
                 _ => {
-                    return Err(SnapError::Invalid(
-                        "snapshot memory residency tag is invalid",
+                    return Err(SnapError::Rejected(
+                        crate::snapshot::PcSnapshotFault::Container(
+                            crate::snapshot::ContainerSnapshotFault::MemoryResidencyTagInvalid,
+                        ),
                     ));
                 }
             };
@@ -566,23 +628,33 @@ fn restore_memory<R: SnapRead>(memory: &mut BxMemC, reader: &mut SnapshotReader<
         memory.read_snapshot_block(block, residency, reader)?;
     }
     if used
-        != usize::try_from(saved.used_blocks)
-            .map_err(|_| SnapError::Invalid("snapshot used count does not fit usize"))?
+        != usize::try_from(saved.used_blocks).map_err(|_| {
+            SnapError::Rejected(crate::snapshot::PcSnapshotFault::Container(
+                crate::snapshot::ContainerSnapshotFault::UsedCountDoesNotFitUsize,
+            ))
+        })?
         || seen[..used].iter().any(|present| !present)
     {
-        return Err(SnapError::Invalid(
-            "snapshot memory residency count is inconsistent",
+        return Err(SnapError::Rejected(
+            crate::snapshot::PcSnapshotFault::Container(
+                crate::snapshot::ContainerSnapshotFault::MemoryResidencyCountInconsistent,
+            ),
         ));
     }
-    memory.finish_snapshot_restore(saved, &map)
+    memory
+        .finish_snapshot_restore(saved, &map)
+        .map_err(SnapError::with_transport)
 }
 
 #[cfg(feature = "std")]
 fn cpu_len<T: crate::cpu::instrumentation::Instrumentation, E: SliceEngine<T>>(
     emu: &Emulator<T, E>,
 ) -> SnapResult<u64> {
-    let count = u32::try_from(emu.cpu_count())
-        .map_err(|_| SnapError::Invalid("CPU count does not fit snapshot"))?;
+    let count = u32::try_from(emu.cpu_count()).map_err(|_| {
+        SnapError::Rejected(crate::snapshot::PcSnapshotFault::Container(
+            crate::snapshot::ContainerSnapshotFault::CPUCountDoesNotFit,
+        ))
+    })?;
     let mut len = 8u64;
     for index in 0..count as usize {
         len = checked_snapshot_len_add(
@@ -596,16 +668,20 @@ fn cpu_len<T: crate::cpu::instrumentation::Instrumentation, E: SliceEngine<T>>(
 fn save_cpus<T: crate::cpu::instrumentation::Instrumentation, E: SliceEngine<T>, W: SnapWrite>(
     emu: &Emulator<T, E>,
     writer: &mut W,
-) -> SnapResult {
+) -> SnapResult<(), W::Error> {
     writer.write_u32(SNAPSHOT_SECTION_VERSION)?;
-    writer.write_u32(
-        u32::try_from(emu.cpu_count())
-            .map_err(|_| SnapError::Invalid("CPU count does not fit snapshot"))?,
-    )?;
+    writer.write_u32(u32::try_from(emu.cpu_count()).map_err(|_| {
+        SnapError::Rejected(crate::snapshot::PcSnapshotFault::Container(
+            crate::snapshot::ContainerSnapshotFault::CPUCountDoesNotFit,
+        ))
+    })?)?;
     for index in 0..emu.cpu_count() {
         let cpu = emu.cpu_ref(index);
         writer.write_u32(cpu.snapshot_cpu_id())?;
-        writer.write_u64(cpu.snapshot_v3_body_len()?)?;
+        writer.write_u64(
+            cpu.snapshot_v3_body_len()
+                .map_err(crate::snapshot::SnapError::with_transport)?,
+        )?;
         cpu.save_snapshot_v3_body(writer)?;
     }
     Ok(())
@@ -627,16 +703,21 @@ fn lapic_len<T: crate::cpu::instrumentation::Instrumentation, E: SliceEngine<T>>
 fn save_lapics<T: crate::cpu::instrumentation::Instrumentation, E: SliceEngine<T>, W: SnapWrite>(
     emu: &Emulator<T, E>,
     writer: &mut W,
-) -> SnapResult {
+) -> SnapResult<(), W::Error> {
     writer.write_u32(SNAPSHOT_SECTION_VERSION)?;
-    writer.write_u32(
-        u32::try_from(emu.cpu_count())
-            .map_err(|_| SnapError::Invalid("CPU count does not fit snapshot"))?,
-    )?;
+    writer.write_u32(u32::try_from(emu.cpu_count()).map_err(|_| {
+        SnapError::Rejected(crate::snapshot::PcSnapshotFault::Container(
+            crate::snapshot::ContainerSnapshotFault::CPUCountDoesNotFit,
+        ))
+    })?)?;
     for index in 0..emu.cpu_count() {
         let cpu = emu.cpu_ref(index);
         writer.write_u32(cpu.snapshot_cpu_id())?;
-        writer.write_u64(cpu.lapic.snapshot_v3_body_len()?)?;
+        writer.write_u64(
+            cpu.lapic
+                .snapshot_v3_body_len()
+                .map_err(crate::snapshot::SnapError::with_transport)?,
+        )?;
         cpu.lapic.save_snapshot_v3_body(writer)?;
     }
     Ok(())
@@ -645,39 +726,60 @@ fn save_lapics<T: crate::cpu::instrumentation::Instrumentation, E: SliceEngine<T
 #[cfg(feature = "std")]
 impl<T: crate::cpu::instrumentation::Instrumentation, E: SliceEngine<T>> Emulator<T, E> {
     /// Save the built-in machine. Remove all host MMIO mappings before saving.
-    pub fn save_snapshot<W: Write>(&mut self, writer: &mut W) -> io::Result<()> {
+    pub fn save_snapshot<W: Write>(&mut self, writer: &mut W) -> Result<(), PcSnapshotError> {
         self.check_snapshot_attachments()?;
         let mut sink = IoSink::new(writer);
-        let outcome = self.save_snapshot_body(&mut sink);
-        sink.host_result(outcome)
+        self.save_snapshot_body(&mut sink)
     }
 
-    fn save_snapshot_body<W: SnapWrite>(&mut self, writer: &mut W) -> SnapResult {
+    fn save_snapshot_body<W: SnapWrite>(&mut self, writer: &mut W) -> SnapResult<(), W::Error> {
         writer.write_bytes(SNAPSHOT_MAGIC)?;
         writer.write_u32(SNAPSHOT_V3_VERSION)?;
         writer.write_u32(SNAPSHOT_V3_SECTION_ORDER.len() as u32)?;
-        let memory_len = memory_payload_len(&self.memory)?;
-        write_section_with_limit(writer, SEC_MEMORY, memory_len, memory_len, |s| {
-            save_memory(&mut self.memory, s)
-        })?;
+        let memory_len =
+            memory_payload_len(&self.memory).map_err(crate::snapshot::SnapError::with_transport)?;
+        write_section_with_limit(
+            writer,
+            SectionTag::new(SEC_MEMORY),
+            SectionLength::new(memory_len),
+            SectionLength::new(memory_len),
+            |s| save_memory(&mut self.memory, s),
+        )?;
         write_device_section(writer, &self.pc_system)?;
         let platform_len = checked_snapshot_len_add(
             4,
             checked_snapshot_len_add(
-                self.device_manager.fw_cfg.snapshot_v3_body_len()?,
+                self.device_manager
+                    .fw_cfg
+                    .snapshot_v3_body_len()
+                    .map_err(crate::snapshot::SnapError::with_transport)?,
                 checked_snapshot_len_add(
-                    self.devices.snapshot_v3_body_len()?,
-                    self.device_manager.snapshot_v3_body_len()?,
+                    self.devices
+                        .snapshot_v3_body_len()
+                        .map_err(crate::snapshot::SnapError::with_transport)?,
+                    self.device_manager
+                        .snapshot_v3_body_len()
+                        .map_err(crate::snapshot::SnapError::with_transport)?,
                 )?,
             )?,
         )?;
-        write_section(writer, SEC_PLATFORM, platform_len, |s| {
-            s.write_u32(SNAPSHOT_SECTION_VERSION)?;
-            self.device_manager.fw_cfg.save_snapshot_v3_body(s)?;
-            self.devices.save_snapshot_v3_body(s)?;
-            self.device_manager.save_snapshot_v3_body(s)
-        })?;
-        write_section(writer, SEC_CPU, cpu_len(self)?, |s| save_cpus(self, s))?;
+        write_section(
+            writer,
+            SectionTag::new(SEC_PLATFORM),
+            SectionLength::new(platform_len),
+            |s| {
+                s.write_u32(SNAPSHOT_SECTION_VERSION)?;
+                self.device_manager.fw_cfg.save_snapshot_v3_body(s)?;
+                self.devices.save_snapshot_v3_body(s)?;
+                self.device_manager.save_snapshot_v3_body(s)
+            },
+        )?;
+        write_section(
+            writer,
+            SectionTag::new(SEC_CPU),
+            SectionLength::new(cpu_len(self).map_err(crate::snapshot::SnapError::with_transport)?),
+            |s| save_cpus(self, s),
+        )?;
         write_device_section(writer, self.device_manager.irq.pic())?;
         write_device_section(writer, &self.device_manager.pit)?;
         write_device_section(writer, &self.device_manager.cmos)?;
@@ -688,36 +790,53 @@ impl<T: crate::cpu::instrumentation::Instrumentation, E: SliceEngine<T>> Emulato
         let pci_len = checked_snapshot_len_add(
             4,
             checked_snapshot_len_add(
-                self.device_manager.pci_bridge.snapshot_v3_body_len()?,
+                self.device_manager
+                    .pci_bridge
+                    .snapshot_v3_body_len()
+                    .map_err(crate::snapshot::SnapError::with_transport)?,
                 checked_snapshot_len_add(
-                    self.device_manager.pci2isa.snapshot_v3_body_len()?,
-                    self.device_manager.ide.bus_master.snapshot_v3_body_len()?,
+                    self.device_manager
+                        .pci2isa
+                        .snapshot_v3_body_len()
+                        .map_err(crate::snapshot::SnapError::with_transport)?,
+                    self.device_manager
+                        .ide
+                        .bus_master
+                        .snapshot_v3_body_len()
+                        .map_err(crate::snapshot::SnapError::with_transport)?,
                 )?,
             )?,
         )?;
-        write_section(writer, SEC_PCI, pci_len, |s| {
-            s.write_u32(SNAPSHOT_SECTION_VERSION)?;
-            self.device_manager.pci_bridge.save_snapshot_v3_body(s)?;
-            self.device_manager.pci2isa.save_snapshot_v3_body(s)?;
-            self.device_manager.ide.bus_master.save_snapshot_v3_body(s)
-        })?;
+        write_section(
+            writer,
+            SectionTag::new(SEC_PCI),
+            SectionLength::new(pci_len),
+            |s| {
+                s.write_u32(SNAPSHOT_SECTION_VERSION)?;
+                self.device_manager.pci_bridge.save_snapshot_v3_body(s)?;
+                self.device_manager.pci2isa.save_snapshot_v3_body(s)?;
+                self.device_manager.ide.bus_master.save_snapshot_v3_body(s)
+            },
+        )?;
         write_device_section(writer, &self.device_manager.acpi)?;
         write_device_section(writer, &self.device_manager.vga)?;
         write_device_section(writer, self.device_manager.irq.ioapic())?;
-        write_section(writer, SEC_LAPIC, lapic_len(self)?, |s| {
-            save_lapics(self, s)
-        })?;
+        write_section(
+            writer,
+            SectionTag::new(SEC_LAPIC),
+            SectionLength::new(
+                lapic_len(self).map_err(crate::snapshot::SnapError::with_transport)?,
+            ),
+            |s| save_lapics(self, s),
+        )?;
         write_device_section(writer, &self.device_manager.hpet)
     }
 
     /// Restore the built-in machine. Remove all host MMIO mappings before restoring.
-    pub fn restore_snapshot<R: Read>(&mut self, reader: &mut R) -> io::Result<()> {
+    pub fn restore_snapshot<R: Read>(&mut self, reader: &mut R) -> Result<(), PcSnapshotError> {
         self.check_snapshot_attachments()?;
         let mut source = IoSource::new(reader);
         let result = self.restore_snapshot_inner(&mut source);
-        // A parked host error outranks whatever context was built around the
-        // opaque `SnapError::Host` that stood in for it.
-        let result = source.prefer_host(result);
         if result.is_err() {
             self.mark_snapshot_restore_failed();
         } else {
@@ -728,30 +847,61 @@ impl<T: crate::cpu::instrumentation::Instrumentation, E: SliceEngine<T>> Emulato
         result
     }
 
-    fn check_snapshot_attachments(&self) -> io::Result<()> {
+    fn check_snapshot_attachments(&self) -> Result<(), PcSnapshotError> {
         if !self.cpu().mmio.is_empty() {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "snapshots require host MMIO mappings to be removed",
-            ));
+            return Err(SnapError::Rejected(PcSnapshotFault::HostMappingsPresent));
+        }
+        for slot in [
+            crate::emulator::AtaSlot::PRIMARY_MASTER,
+            crate::emulator::AtaSlot::PRIMARY_SLAVE,
+            crate::emulator::AtaSlot::SECONDARY_MASTER,
+            crate::emulator::AtaSlot::SECONDARY_SLAVE,
+        ] {
+            if self.device_manager.ide.drives.channels[slot.channel()].drives[slot.drive()]
+                .uses_image_attachment()
+            {
+                return Err(SnapError::Rejected(PcSnapshotFault::UnboundDisk { slot }));
+            }
         }
         Ok(())
     }
 
-    fn restore_snapshot_inner<R: Read>(&mut self, reader: &mut IoSource<R>) -> io::Result<()> {
+    fn restore_snapshot_inner<R: Read>(
+        &mut self,
+        reader: &mut IoSource<R>,
+    ) -> Result<(), PcSnapshotError> {
         let mut magic = [0u8; 8];
-        reader.read_bytes(&mut magic).restated()?;
+        reader.read_bytes(&mut magic)?;
         if magic != *SNAPSHOT_MAGIC {
-            return Err(invalid_snapshot("not a valid snapshot file"));
+            return Err(SnapError::Rejected(
+                crate::snapshot::PcSnapshotFault::Container(
+                    crate::snapshot::ContainerSnapshotFault::BadMagic { found: magic },
+                ),
+            ));
         }
-        let version = reader.read_u32().restated()?;
+        let version = reader.read_u32()?;
         if version != SNAPSHOT_V3_VERSION {
-            return Err(invalid_snapshot("snapshot version is not supported"));
+            return Err(SnapError::Rejected(
+                crate::snapshot::PcSnapshotFault::Container(
+                    ContainerSnapshotFault::UnsupportedVersion {
+                        found: rusty_box_core::snap::EncodedSnapshotVersion::new(version),
+                    },
+                ),
+            ));
         }
-        let count = usize::try_from(reader.read_u32().restated()?)
-            .map_err(|_| invalid_snapshot("snapshot section count does not fit usize"))?;
+        let count = usize::try_from(reader.read_u32()?).map_err(|_| {
+            SnapError::Rejected(crate::snapshot::PcSnapshotFault::Container(
+                crate::snapshot::ContainerSnapshotFault::SectionCountDoesNotFitUsize,
+            ))
+        })?;
         if !(SNAPSHOT_V3_SECTION_ORDER.len()..=MAX_SNAPSHOT_COUNT).contains(&count) {
-            return Err(invalid_snapshot("snapshot section count is invalid"));
+            return Err(SnapError::Rejected(
+                crate::snapshot::PcSnapshotFault::Container(
+                    ContainerSnapshotFault::SectionCountOutOfRange {
+                        found: rusty_box_core::snap::ItemCount::new(count),
+                    },
+                ),
+            ));
         }
         let live_bmdma = self.device_manager.bmdma_ports_base;
         let live_pm = self.device_manager.pm_ports_base;
@@ -773,211 +923,201 @@ impl<T: crate::cpu::instrumentation::Instrumentation, E: SliceEngine<T>> Emulato
         let mut pci = None;
         let mut vga = None;
         for _ in 0..count {
-            let id = reader.read_u32().restated()?;
-            let len = reader.read_u64().restated()?;
+            let id = reader.read_u32()?;
+            let len = reader.read_u64()?;
             if expected == SNAPSHOT_V3_SECTION_ORDER.len()
                 || id != SNAPSHOT_V3_SECTION_ORDER[expected]
             {
                 if SNAPSHOT_V3_SECTION_ORDER.contains(&id) {
-                    return Err(invalid_snapshot(
-                        "snapshot known section is duplicate or out of order",
+                    return Err(SnapError::Rejected(
+                        crate::snapshot::PcSnapshotFault::Container(
+                            ContainerSnapshotFault::SectionOutOfOrder {
+                                found: SectionTag::new(id),
+                                expected: SNAPSHOT_V3_SECTION_ORDER
+                                    .get(expected)
+                                    .copied()
+                                    .map(SectionTag::new),
+                            },
+                        ),
                     ));
                 }
-                let mut extension = SnapshotReader::new(&mut *reader, len).restated()?;
-                extension.discard().restated()?;
+                let mut extension = SnapshotReader::new(&mut *reader, len)?;
+                extension.discard()?;
                 continue;
             }
             let mut section = if id == SEC_MEMORY {
                 SnapshotReader::new_with_limit(
                     &mut *reader,
                     len,
-                    memory_payload_len(&self.memory).restated()?,
+                    memory_payload_len(&self.memory)
+                        .map_err(crate::snapshot::SnapError::with_transport)?,
                 )
             } else {
                 SnapshotReader::new(&mut *reader, len)
-            }
-            .restated()?;
-            let decoded = (|| -> io::Result<()> {
+            }?
+            .tagged(SectionTag::new(id));
+            let decoded = (|| -> Result<(), PcSnapshotError> {
                 match id {
-                    SEC_MEMORY => restore_memory(&mut self.memory, &mut section).restated()?,
-                    SEC_PC_SYSTEM => self.pc_system.restore(&mut section).restated()?,
+                    SEC_MEMORY => restore_memory(&mut self.memory, &mut section)?,
+                    SEC_PC_SYSTEM => self.pc_system.restore(&mut section)?,
                     SEC_PLATFORM => {
-                        if section.read_u32().restated()? != SNAPSHOT_SECTION_VERSION {
-                            return Err(invalid_snapshot(
-                                "unsupported platform snapshot section version",
-                            ));
+                        if section.read_u32()? != SNAPSHOT_SECTION_VERSION {
+                            return Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Container(crate::snapshot::ContainerSnapshotFault::UnsupportedPlatformSectionVersion)));
                         }
                         self.device_manager
                             .fw_cfg
-                            .restore_snapshot_v3_body(&mut section)
-                            .map_err(|error| {
-                                snapshot_io_error_because(
-                                    error,
-                                    format!("fw_cfg platform state is invalid: {error}"),
-                                )
-                            })?;
-                        self.devices
-                            .restore_snapshot_v3_body(&mut section)
-                            .map_err(|error| {
-                                snapshot_io_error_because(
-                                    error,
-                                    format!("I/O platform state is invalid: {error}"),
-                                )
-                            })?;
+                            .restore_snapshot_v3_body(&mut section)?;
+                        self.devices.restore_snapshot_v3_body(&mut section)?;
                         io_platform_decoded = true;
-                        platform = Some(
-                            self.device_manager
-                                .restore_snapshot_v3_body(&mut section)
-                                .map_err(|error| {
-                                    snapshot_io_error_because(
-                                        error,
-                                        format!(
-                                            "device-manager platform state is invalid: {error}"
-                                        ),
-                                    )
-                                })?,
-                        );
+                        platform =
+                            Some(self.device_manager.restore_snapshot_v3_body(&mut section)?);
                     }
-                    SEC_CPU => self.restore_cpus(&mut section).restated()?,
+                    SEC_CPU => self.restore_cpus(&mut section)?,
                     SEC_PIC => {
-                        deferred_edges = Some(
-                            self.device_manager
-                                .irq
-                                .pic_mut()
-                                .restore(&mut section)
-                                .restated()?,
-                        );
+                        deferred_edges =
+                            Some(self.device_manager.irq.pic_mut().restore(&mut section)?);
                     }
                     SEC_PIT => {
-                        self.device_manager.pit.restore(&mut section).restated()?;
+                        self.device_manager.pit.restore(&mut section)?;
                         pit_decoded = true;
                     }
                     SEC_CMOS => {
-                        self.device_manager.cmos.restore(&mut section).restated()?;
+                        self.device_manager.cmos.restore(&mut section)?;
                         cmos_decoded = true;
                     }
-                    SEC_DMA => self.device_manager.dma.restore(&mut section).restated()?,
+                    SEC_DMA => self.device_manager.dma.restore(&mut section)?,
                     SEC_KEYBOARD => {
-                        keyboard = Some(
-                            self.device_manager
-                                .keyboard
-                                .restore(&mut section)
-                                .restated()?,
-                        );
+                        keyboard = Some(self.device_manager.keyboard.restore(&mut section)?);
                     }
-                    SEC_SERIAL => self
-                        .device_manager
-                        .serial
-                        .restore(&mut section)
-                        .restated()?,
-                    SEC_HARDDRV => self
-                        .device_manager
-                        .ide
-                        .drives
-                        .restore(&mut section)
-                        .restated()?,
+                    SEC_SERIAL => self.device_manager.serial.restore(&mut section)?,
+                    SEC_HARDDRV => self.device_manager.ide.drives.restore(&mut section)?,
                     SEC_PCI => {
-                        if section.read_u32().restated()? != SNAPSHOT_SECTION_VERSION {
-                            return Err(invalid_snapshot(
-                                "unsupported PCI snapshot section version",
-                            ));
+                        if section.read_u32()? != SNAPSHOT_SECTION_VERSION {
+                            return Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Container(crate::snapshot::ContainerSnapshotFault::UnsupportedPCISectionVersion)));
                         }
                         self.device_manager
                             .pci_bridge
-                            .restore_snapshot_v3_body(&mut section)
-                            .restated()?;
+                            .restore_snapshot_v3_body(&mut section)?;
                         self.device_manager
                             .pci2isa
-                            .restore_snapshot_v3_body(&mut section)
-                            .restated()?;
+                            .restore_snapshot_v3_body(&mut section)?;
                         pci = Some(
                             self.device_manager
                                 .ide
                                 .bus_master
-                                .restore_snapshot_v3_body(&mut section)
-                                .restated()?,
+                                .restore_snapshot_v3_body(&mut section)?,
                         );
                     }
                     SEC_ACPI => {
-                        acpi = Some(self.device_manager.acpi.restore(&mut section).restated()?);
+                        acpi = Some(self.device_manager.acpi.restore(&mut section)?);
                     }
                     SEC_VGA => {
-                        vga = Some(self.device_manager.vga.restore(&mut section).restated()?);
+                        vga = Some(
+                            self.device_manager
+                                .vga
+                                .restore(&mut section)
+                                .map_err(|error| error.map_fault(PcSnapshotFault::Vga))?,
+                        );
                     }
-                    SEC_IOAPIC => self
-                        .device_manager
-                        .irq
-                        .ioapic_mut()
-                        .restore(&mut section)
-                        .restated()?,
-                    SEC_LAPIC => self.restore_lapics(&mut section).restated()?,
-                    SEC_HPET => self.device_manager.hpet.restore(&mut section).restated()?,
+                    SEC_IOAPIC => self.device_manager.irq.ioapic_mut().restore(&mut section)?,
+                    SEC_LAPIC => self.restore_lapics(&mut section)?,
+                    SEC_HPET => self.device_manager.hpet.restore(&mut section)?,
                     _ => unreachable!(),
                 }
                 Ok(())
             })();
-            decoded.map_err(|error| {
-                io_error_because(
-                    &error,
-                    format!("snapshot section {id} could not be restored: {error}"),
-                )
-            })?;
-            section.finish_exact().map_err(|error| {
-                snapshot_io_error_because(
-                    error,
-                    format!("snapshot section {id} was not consumed exactly: {error}"),
-                )
-            })?;
+            decoded?;
+            section.finish_exact()?;
             expected += 1;
         }
         if expected != SNAPSHOT_V3_SECTION_ORDER.len() {
-            return Err(invalid_snapshot("snapshot is missing a required section"));
+            return Err(SnapError::Rejected(
+                crate::snapshot::PcSnapshotFault::Container(
+                    ContainerSnapshotFault::MissingRequiredSection {
+                        expected: SectionTag::new(SNAPSHOT_V3_SECTION_ORDER[expected]),
+                    },
+                ),
+            ));
         }
         if !reader.at_end()? {
-            return Err(invalid_snapshot("snapshot has trailing bytes"));
+            return Err(SnapError::Rejected(
+                crate::snapshot::PcSnapshotFault::Container(
+                    crate::snapshot::ContainerSnapshotFault::TrailingBytes,
+                ),
+            ));
         }
-        let platform = platform
-            .ok_or_else(|| invalid_snapshot("snapshot platform section was not decoded"))?;
+        let platform = platform.ok_or_else(|| {
+            SnapError::Rejected(crate::snapshot::PcSnapshotFault::Container(
+                crate::snapshot::ContainerSnapshotFault::PlatformSectionNotDecoded,
+            ))
+        })?;
         if !pit_decoded {
-            return Err(invalid_snapshot("snapshot PIT section was not decoded"));
+            return Err(SnapError::Rejected(
+                crate::snapshot::PcSnapshotFault::Container(
+                    crate::snapshot::ContainerSnapshotFault::PITSectionNotDecoded,
+                ),
+            ));
         }
         if !cmos_decoded {
-            return Err(invalid_snapshot("snapshot CMOS section was not decoded"));
+            return Err(SnapError::Rejected(
+                crate::snapshot::PcSnapshotFault::Container(
+                    crate::snapshot::ContainerSnapshotFault::CMOSSectionNotDecoded,
+                ),
+            ));
         }
-        let keyboard = keyboard
-            .ok_or_else(|| invalid_snapshot("snapshot keyboard section was not decoded"))?;
-        let acpi = acpi.ok_or_else(|| invalid_snapshot("snapshot ACPI section was not decoded"))?;
-        let pci = pci.ok_or_else(|| invalid_snapshot("snapshot PCI section was not decoded"))?;
-        let vga = vga.ok_or_else(|| invalid_snapshot("snapshot VGA section was not decoded"))?;
+        let keyboard = keyboard.ok_or_else(|| {
+            SnapError::Rejected(crate::snapshot::PcSnapshotFault::Container(
+                crate::snapshot::ContainerSnapshotFault::KeyboardSectionNotDecoded,
+            ))
+        })?;
+        let acpi = acpi.ok_or_else(|| {
+            SnapError::Rejected(crate::snapshot::PcSnapshotFault::Container(
+                crate::snapshot::ContainerSnapshotFault::ACPISectionNotDecoded,
+            ))
+        })?;
+        let pci = pci.ok_or_else(|| {
+            SnapError::Rejected(crate::snapshot::PcSnapshotFault::Container(
+                crate::snapshot::ContainerSnapshotFault::PCISectionNotDecoded,
+            ))
+        })?;
+        let vga = vga.ok_or_else(|| {
+            SnapError::Rejected(crate::snapshot::PcSnapshotFault::Container(
+                crate::snapshot::ContainerSnapshotFault::VGASectionNotDecoded,
+            ))
+        })?;
         if !io_platform_decoded {
-            return Err(invalid_snapshot(
-                "snapshot I/O platform state was not decoded",
+            return Err(SnapError::Rejected(
+                crate::snapshot::PcSnapshotFault::Container(
+                    crate::snapshot::ContainerSnapshotFault::IOPlatformStateNotDecoded,
+                ),
             ));
         }
         for index in 0..self.cpu_count() {
             let cpu = self.cpu_ref(index);
             if cpu.snapshot_a20_mask() != self.pc_system.a20_mask().bits() {
-                return Err(invalid_snapshot(
-                    "snapshot CPU and PC-system A20 masks disagree",
+                return Err(SnapError::Rejected(
+                    crate::snapshot::PcSnapshotFault::Container(
+                        crate::snapshot::ContainerSnapshotFault::CPUAndPCSystemA20MasksDisagree,
+                    ),
                 ));
             }
             cpu.validate_snapshot_lapic_binding(
                 cpu.lapic.get_base().get(),
                 cpu.lapic.get_mode() as u64,
             )
-            .restated()?;
+            .map_err(crate::snapshot::SnapError::with_transport)?;
         }
         let pit = self.device_manager.pit.post_restore_snapshot_v3();
         let cmos = self.device_manager.cmos.post_restore_snapshot_v3();
         self.memory.set_a20_mask(self.pc_system.a20_mask());
         self.invalidate_all_cpu_host_mappings();
         self.validate_post_restore_handles(pit, cmos, keyboard, acpi)
-            .restated()?;
+            .map_err(crate::snapshot::SnapError::with_transport)?;
         self.device_manager
             .ide
             .bus_master
             .validate_snapshot_v3_timer_owners(&self.pc_system)
-            .restated()?;
+            .map_err(crate::snapshot::SnapError::with_transport)?;
         self.device_manager
             .serial
             .validate_snapshot_v3_timer_handles(
@@ -990,8 +1130,9 @@ impl<T: crate::cpu::instrumentation::Instrumentation, E: SliceEngine<T>> Emulato
                         .validate_timer_handle_owner(handle, TimerOwner::SerialTx(port))
                 },
             )
-            .restated()?;
-        self.reanchor_slowdown_after_restore()?;
+            .map_err(crate::snapshot::SnapError::with_transport)?;
+        self.reanchor_slowdown_after_restore()
+            .map_err(SnapError::with_transport)?;
         // Both interrupt controllers are restored now, so an older image's
         // unforwarded edges can finish the trip the fabric would have made
         // synchronously. Empty for anything this build wrote.
@@ -1006,32 +1147,46 @@ impl<T: crate::cpu::instrumentation::Instrumentation, E: SliceEngine<T>> Emulato
             || platform.desired_vga_lfb_base != vga.lfb_base
             || platform.desired_vga_mmio_base != vga.mmio_base
         {
-            return Err(invalid_snapshot(
-                "snapshot mapping targets disagree across sections",
+            return Err(SnapError::Rejected(
+                crate::snapshot::PcSnapshotFault::Container(
+                    crate::snapshot::ContainerSnapshotFault::MappingTargetsDisagreeAcrossSections,
+                ),
             ));
         }
         self.finish_snapshot_restore_v3(
             live_bmdma, live_pm, live_sm, live_vga, platform, keyboard, cmos, acpi, vga, pci,
         )
+        .map_err(SnapError::with_transport)
     }
 
-    fn restore_cpus<R: SnapRead>(&mut self, section: &mut SnapshotReader<R>) -> SnapResult {
+    fn restore_cpus<R: SnapRead>(
+        &mut self,
+        section: &mut SnapshotReader<R>,
+    ) -> SnapResult<(), R::Error> {
         if section.read_u32()? != SNAPSHOT_SECTION_VERSION {
-            return Err(SnapError::Invalid(
-                "unsupported CPU snapshot section version",
+            return Err(SnapError::Rejected(
+                crate::snapshot::PcSnapshotFault::Container(
+                    crate::snapshot::ContainerSnapshotFault::UnsupportedCPUSectionVersion,
+                ),
             ));
         }
-        let count = section.read_count(self.cpu_count())?;
+        let count = section
+            .read_count(rusty_box_core::snap::ItemLimit::new(self.cpu_count()))?
+            .items();
         if count != self.cpu_count() {
-            return Err(SnapError::Invalid(
-                "snapshot CPU count does not match machine",
+            return Err(SnapError::Rejected(
+                crate::snapshot::PcSnapshotFault::Container(
+                    crate::snapshot::ContainerSnapshotFault::CPUCountDoesNotMatchMachine,
+                ),
             ));
         }
         for index in 0..count {
             let id = section.read_u32()?;
             if id != self.cpu_ref(index).snapshot_cpu_id() {
-                return Err(SnapError::Invalid(
-                    "snapshot CPU ID is not in configured order",
+                return Err(SnapError::Rejected(
+                    crate::snapshot::PcSnapshotFault::Container(
+                        crate::snapshot::ContainerSnapshotFault::CPUIDNotConfiguredOrder,
+                    ),
                 ));
             }
             let len = section.read_u64()?;
@@ -1043,23 +1198,34 @@ impl<T: crate::cpu::instrumentation::Instrumentation, E: SliceEngine<T>> Emulato
         Ok(())
     }
 
-    fn restore_lapics<R: SnapRead>(&mut self, section: &mut SnapshotReader<R>) -> SnapResult {
+    fn restore_lapics<R: SnapRead>(
+        &mut self,
+        section: &mut SnapshotReader<R>,
+    ) -> SnapResult<(), R::Error> {
         if section.read_u32()? != SNAPSHOT_SECTION_VERSION {
-            return Err(SnapError::Invalid(
-                "unsupported LAPIC snapshot section version",
+            return Err(SnapError::Rejected(
+                crate::snapshot::PcSnapshotFault::Container(
+                    crate::snapshot::ContainerSnapshotFault::UnsupportedLAPICSectionVersion,
+                ),
             ));
         }
-        let count = section.read_count(self.cpu_count())?;
+        let count = section
+            .read_count(rusty_box_core::snap::ItemLimit::new(self.cpu_count()))?
+            .items();
         if count != self.cpu_count() {
-            return Err(SnapError::Invalid(
-                "snapshot LAPIC count does not match machine",
+            return Err(SnapError::Rejected(
+                crate::snapshot::PcSnapshotFault::Container(
+                    crate::snapshot::ContainerSnapshotFault::LAPICCountDoesNotMatchMachine,
+                ),
             ));
         }
         for index in 0..count {
             let id = section.read_u32()?;
             if id != self.cpu_ref(index).snapshot_cpu_id() {
-                return Err(SnapError::Invalid(
-                    "snapshot LAPIC CPU ID is not in configured order",
+                return Err(SnapError::Rejected(
+                    crate::snapshot::PcSnapshotFault::Container(
+                        crate::snapshot::ContainerSnapshotFault::LAPICCPUIDNotConfiguredOrder,
+                    ),
                 ));
             }
             let len = section.read_u64()?;
@@ -1078,7 +1244,8 @@ impl<T: crate::cpu::instrumentation::Instrumentation, E: SliceEngine<T>> Emulato
             .flatten()
             {
                 self.pc_system
-                    .validate_timer_handle_owner(handle, TimerOwner::Lapic(index))?;
+                    .validate_timer_handle_owner(handle, TimerOwner::Lapic(index))
+                    .map_err(crate::snapshot::SnapError::with_transport)?;
             }
         }
         Ok(())
@@ -1128,7 +1295,7 @@ mod tests {
     const TEST_STACK_SIZE: usize = 64 * 1024 * 1024;
     use std::io::Cursor;
 
-    use rusty_box_devices::pci::PciDevice;
+    use rusty_box_devices::pci::{ConfigOffset, ConfigValue, PciDevice};
 
     use super::*;
     use crate::cpu::X86Reg;
@@ -1161,12 +1328,12 @@ mod tests {
 
         for (index, tag) in claimed.iter().enumerate() {
             assert!(
-                SNAPSHOT_V3_SECTION_ORDER.contains(tag),
-                "section tag {tag} is claimed by a device but never written"
+                SNAPSHOT_V3_SECTION_ORDER.contains(&tag.wire()),
+                "section tag {tag:?} is claimed by a device but never written"
             );
             assert!(
                 !claimed[..index].contains(tag),
-                "section tag {tag} is claimed by two devices"
+                "section tag {tag:?} is claimed by two devices"
             );
         }
     }
@@ -1268,16 +1435,12 @@ mod tests {
         snapshot[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
     }
 
-    fn assert_restore_error(snapshot: &[u8], kind: io::ErrorKind, expected_message: &str) {
+    fn assert_restore_error<F: FnOnce(&PcSnapshotError) -> bool>(snapshot: &[u8], check: F) {
         let mut emu = machine();
         let error = emu
             .restore_snapshot(&mut Cursor::new(snapshot))
             .unwrap_err();
-        assert_eq!(error.kind(), kind, "{error}");
-        assert!(
-            error.to_string().contains(expected_message),
-            "expected {expected_message:?} in {error:?}"
-        );
+        assert!(check(&error), "unexpected restore error: {error:?}");
         let execution_error = emu.run_cpu_batch(1).unwrap_err();
         assert!(
             matches!(execution_error, crate::cpu::CpuError::CpuNotInitialized),
@@ -1292,16 +1455,66 @@ mod tests {
     /// A sink that keeps the container header and then refuses, so a section
     /// whose declared length exceeds what any host would hold can be observed
     /// at the point it is declared rather than after 4 GiB of writing.
+    #[derive(Debug)]
+    struct HeaderCaptured;
+
     impl SnapWrite for SnapshotHeaderWriter {
-        fn write_bytes(&mut self, bytes: &[u8]) -> SnapResult {
+        type Error = HeaderCaptured;
+
+        fn write_bytes(&mut self, bytes: &[u8]) -> StreamResult<Self::Error> {
             const HEADER_LEN: usize = 28;
             let remaining = HEADER_LEN.saturating_sub(self.bytes.len());
             if bytes.len() > remaining {
-                return Err(SnapError::Host);
+                return Err(StreamError::Write {
+                    at: Some(StreamOffset::new(self.bytes.len() as u64)),
+                    source: HeaderCaptured,
+                });
             }
             self.bytes.extend_from_slice(bytes);
             Ok(())
         }
+    }
+
+    #[test]
+    fn host_transport_preserves_errno_and_stream_position() {
+        struct BrokenReader {
+            prefix: bool,
+        }
+
+        impl Read for BrokenReader {
+            fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+                if self.prefix {
+                    self.prefix = false;
+                    out[0] = 0xFF;
+                    Ok(1)
+                } else {
+                    Err(io::Error::from_raw_os_error(5))
+                }
+            }
+        }
+
+        struct BrokenWriter;
+
+        impl Write for BrokenWriter {
+            fn write(&mut self, _bytes: &[u8]) -> io::Result<usize> {
+                Err(io::Error::from_raw_os_error(28))
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        assert!(matches!(
+            IoSource::new(BrokenReader { prefix: true }).read_u16(),
+            Err(StreamError::Read { at: Some(at), source })
+                if at.bytes() == 1 && source.raw_os_error() == Some(5)
+        ));
+        assert!(matches!(
+            IoSink::new(BrokenWriter).write_u16(42),
+            Err(StreamError::Write { at: Some(at), source })
+                if at.bytes() == 0 && source.raw_os_error() == Some(28)
+        ));
     }
 
     #[test]
@@ -1363,13 +1576,22 @@ mod tests {
         writer
             .bytes
             .extend_from_slice(&(SNAPSHOT_V3_SECTION_ORDER.len() as u32).to_le_bytes());
-        let write_error =
-            write_section_with_limit(&mut writer, SEC_MEMORY, declared, declared, |section| {
-                section.write_u32(SNAPSHOT_SECTION_VERSION)
-            })
-            .unwrap_err();
+        let write_error = write_section_with_limit(
+            &mut writer,
+            SectionTag::new(SEC_MEMORY),
+            SectionLength::new(declared),
+            SectionLength::new(declared),
+            |section| Ok(section.write_u32(SNAPSHOT_SECTION_VERSION)?),
+        )
+        .unwrap_err();
 
-        assert_eq!(write_error, SnapError::Host);
+        assert!(matches!(
+            write_error,
+            SnapError::Stream(StreamError::Write {
+                source: HeaderCaptured,
+                ..
+            })
+        ));
         assert_eq!(writer.bytes.len(), 28);
         assert_eq!(
             u32::from_le_bytes(writer.bytes[16..20].try_into().unwrap()),
@@ -1382,7 +1604,10 @@ mod tests {
 
         let mut empty: &[u8] = &[];
         let mut section = SnapshotReader::new_with_limit(&mut empty, declared, declared).unwrap();
-        assert_eq!(section.read_u32().unwrap_err(), SnapError::Truncated);
+        assert!(matches!(
+            section.read_u32(),
+            Err(StreamError::Truncated { .. })
+        ));
     }
 
     #[test]
@@ -1583,11 +1808,14 @@ mod tests {
             // Payload: section_version u32, then guest_len u64.
             write_u64_at(&mut saved, memory.payload + 4, (4 * 1024 * 1024) + 4096);
 
-            assert_restore_error(
-                &saved,
-                io::ErrorKind::InvalidData,
-                "snapshot memory geometry does not match machine",
-            );
+            assert_restore_error(&saved, |error| {
+                matches!(
+                    error,
+                    SnapError::Rejected(PcSnapshotFault::Container(
+                        ContainerSnapshotFault::MemoryGeometryDoesNotMatchMachine
+                    ))
+                )
+            });
         });
     }
 
@@ -1612,11 +1840,12 @@ mod tests {
             let mut saved = Vec::new();
             source.save_snapshot(&mut saved).unwrap();
 
-            assert_restore_error(
-                &saved,
-                io::ErrorKind::InvalidData,
-                "restored keyboard IRQ1 level disagrees with restored PIC line",
-            );
+            assert_restore_error(&saved, |error| {
+                matches!(
+                    error,
+                    SnapError::Rejected(PcSnapshotFault::IrqMismatch(SnapshotIrq::Keyboard))
+                )
+            });
         });
     }
 
@@ -1749,15 +1978,21 @@ mod tests {
                     .device_manager
                     .ide
                     .bus_master
-                    .pci_write(0x20, BMDMA | 1, 4)
+                    .pci_write(ConfigOffset::new(0x20), ConfigValue::Dword(BMDMA | 1))
                     .bmdma_base_changed
             );
             source
                 .device_manager
                 .pending
                 .insert(PendingPlatformWork::PCI_IDE_BAR4);
-            let pm = source.device_manager.acpi.pci_write(0x40, PM | 1, 4);
-            let sm = source.device_manager.acpi.pci_write(0x90, SM | 1, 4);
+            let pm = source
+                .device_manager
+                .acpi
+                .pci_write(ConfigOffset::new(0x40), ConfigValue::Dword(PM | 1));
+            let sm = source
+                .device_manager
+                .acpi
+                .pci_write(ConfigOffset::new(0x90), ConfigValue::Dword(SM | 1));
             assert!(pm.pm_base_changed && sm.sm_base_changed);
             source
                 .device_manager
@@ -1767,8 +2002,14 @@ mod tests {
                 .device_manager
                 .pending
                 .insert(PendingPlatformWork::ACPI_SM_PORTS);
-            let lfb_change = source.device_manager.vga.pci_write(0x10, LFB, 4);
-            let mmio_change = source.device_manager.vga.pci_write(0x18, MMIO, 4);
+            let lfb_change = source
+                .device_manager
+                .vga
+                .pci_write(ConfigOffset::new(0x10), ConfigValue::Dword(LFB));
+            let mmio_change = source
+                .device_manager
+                .vga
+                .pci_write(ConfigOffset::new(0x18), ConfigValue::Dword(MMIO));
             assert!(lfb_change.lfb && mmio_change.mmio);
             source
                 .device_manager
@@ -1887,11 +2128,14 @@ mod tests {
             // the v4 container requires every known section at version 1.
             write_u32_at(&mut saved, platform.payload, 2);
 
-            assert_restore_error(
-                &saved,
-                io::ErrorKind::InvalidData,
-                "unsupported platform snapshot section version",
-            );
+            assert_restore_error(&saved, |error| {
+                matches!(
+                    error,
+                    SnapError::Rejected(PcSnapshotFault::Container(
+                        ContainerSnapshotFault::UnsupportedPlatformSectionVersion
+                    ))
+                )
+            });
         });
     }
 
@@ -1903,11 +2147,14 @@ mod tests {
             a20_source.pc_system.set_enable_a20(false);
             let mut a20_snapshot = Vec::new();
             a20_source.save_snapshot(&mut a20_snapshot).unwrap();
-            assert_restore_error(
-                &a20_snapshot,
-                io::ErrorKind::InvalidData,
-                "CPU and PC-system A20 masks disagree",
-            );
+            assert_restore_error(&a20_snapshot, |error| {
+                matches!(
+                    error,
+                    SnapError::Rejected(PcSnapshotFault::Container(
+                        ContainerSnapshotFault::CPUAndPCSystemA20MasksDisagree
+                    ))
+                )
+            });
 
             let mut apic_source = machine();
             apic_source.service_scheduler_boundary(0).unwrap();
@@ -1929,11 +2176,14 @@ mod tests {
             // the decoder base. Corrupt only that base.
             let base_offset = lapic.payload + 4 + 4 + 4 + 8;
             write_u64_at(&mut apic_snapshot, base_offset, 0xFEE2_0000);
-            assert_restore_error(
-                &apic_snapshot,
-                io::ErrorKind::InvalidData,
-                "APIC-base MSR disagrees",
-            );
+            assert_restore_error(&apic_snapshot, |error| {
+                matches!(
+                    error,
+                    SnapError::Rejected(PcSnapshotFault::Cpu(
+                        CpuSnapshotFault::APICBaseMSRDisagreesRestoredLAPIC
+                    ))
+                )
+            });
 
             let mut elcr_source = machine();
             elcr_source.service_scheduler_boundary(0).unwrap();
@@ -1944,11 +2194,12 @@ mod tests {
                 .set_mode(true, 0x20);
             let mut elcr_snapshot = Vec::new();
             elcr_source.save_snapshot(&mut elcr_snapshot).unwrap();
-            assert_restore_error(
-                &elcr_snapshot,
-                io::ErrorKind::InvalidData,
-                "PIIX and PIC trigger modes disagree",
-            );
+            assert_restore_error(&elcr_snapshot, |error| {
+                matches!(
+                    error,
+                    SnapError::Rejected(PcSnapshotFault::PicTriggerMismatch)
+                )
+            });
         });
     }
 
@@ -1968,8 +2219,7 @@ mod tests {
             write_u32_at(&mut wrong_version, 8, SNAPSHOT_V3_VERSION - 1);
             assert_restore_error(
                 &wrong_version,
-                io::ErrorKind::InvalidData,
-                "version is not supported",
+                |error| matches!(error, SnapError::Rejected(PcSnapshotFault::Container(ContainerSnapshotFault::UnsupportedVersion { found })) if found.wire() == SNAPSHOT_V3_VERSION - 1),
             );
 
             let mut bad_count = saved.clone();
@@ -1980,39 +2230,45 @@ mod tests {
             );
             assert_restore_error(
                 &bad_count,
-                io::ErrorKind::InvalidData,
-                "section count is invalid",
+                |error| matches!(error, SnapError::Rejected(PcSnapshotFault::Container(ContainerSnapshotFault::SectionCountOutOfRange { found })) if found.items() == SNAPSHOT_V3_SECTION_ORDER.len() - 1),
             );
 
             let mut duplicate = saved.clone();
             write_u32_at(&mut duplicate, second.header, first.id);
-            assert_restore_error(
-                &duplicate,
-                io::ErrorKind::InvalidData,
-                "duplicate or out of order",
-            );
+            assert_restore_error(&duplicate, |error| {
+                matches!(
+                    error,
+                    SnapError::Rejected(PcSnapshotFault::Container(
+                        ContainerSnapshotFault::SectionOutOfOrder { .. }
+                    ))
+                )
+            });
 
             let mut out_of_order = saved.clone();
             write_u32_at(&mut out_of_order, first.header, second.id);
-            assert_restore_error(
-                &out_of_order,
-                io::ErrorKind::InvalidData,
-                "duplicate or out of order",
-            );
+            assert_restore_error(&out_of_order, |error| {
+                matches!(
+                    error,
+                    SnapError::Rejected(PcSnapshotFault::Container(
+                        ContainerSnapshotFault::SectionOutOfOrder { .. }
+                    ))
+                )
+            });
 
             let mut missing = saved.clone();
             write_u32_at(&mut missing, last.header, 0xFFFF_0001);
-            assert_restore_error(
-                &missing,
-                io::ErrorKind::InvalidData,
-                "missing a required section",
-            );
+            assert_restore_error(&missing, |error| {
+                matches!(
+                    error,
+                    SnapError::Rejected(PcSnapshotFault::Container(
+                        ContainerSnapshotFault::MissingRequiredSection { .. }
+                    ))
+                )
+            });
 
-            assert_restore_error(
-                &saved[..saved.len() - 1],
-                io::ErrorKind::UnexpectedEof,
-                "could not be restored",
-            );
+            assert_restore_error(&saved[..saved.len() - 1], |error| {
+                matches!(error, SnapError::Stream(StreamError::Truncated { .. }))
+            });
 
             let mut oversized = saved.clone();
             write_u64_at(
@@ -2020,11 +2276,12 @@ mod tests {
                 first.header + 4,
                 MAX_SNAPSHOT_SECTION_LEN + 1,
             );
-            assert_restore_error(
-                &oversized,
-                io::ErrorKind::InvalidData,
-                "snapshot length is out of range",
-            );
+            assert_restore_error(&oversized, |error| {
+                matches!(
+                    error,
+                    SnapError::Stream(StreamError::Length(LengthFault::BytesExceedLimit { .. }))
+                )
+            });
 
             let mut short_section = saved.clone();
             write_u64_at(
@@ -2032,11 +2289,9 @@ mod tests {
                 last.header + 4,
                 u64::try_from(last.len - 1).unwrap(),
             );
-            assert_restore_error(
-                &short_section,
-                io::ErrorKind::UnexpectedEof,
-                "could not be restored",
-            );
+            assert_restore_error(&short_section, |error| {
+                matches!(error, SnapError::Stream(StreamError::Truncated { .. }))
+            });
 
             let mut under_consumed = saved.clone();
             write_u64_at(
@@ -2047,13 +2302,19 @@ mod tests {
             under_consumed.push(0);
             assert_restore_error(
                 &under_consumed,
-                io::ErrorKind::InvalidData,
-                "was not consumed exactly",
+                |error| matches!(error, SnapError::Stream(StreamError::TrailingBytes { section: Some(tag), .. }) if tag.wire() == SEC_HPET),
             );
 
             let mut trailing = saved;
             trailing.push(0);
-            assert_restore_error(&trailing, io::ErrorKind::InvalidData, "trailing bytes");
+            assert_restore_error(&trailing, |error| {
+                matches!(
+                    error,
+                    SnapError::Rejected(PcSnapshotFault::Container(
+                        ContainerSnapshotFault::TrailingBytes
+                    ))
+                )
+            });
         });
     }
 
@@ -2074,18 +2335,20 @@ mod tests {
             let pci_enabled = platform.payload + 4 + fw_cfg_len;
             let mut pci_enable_mismatch = saved.clone();
             pci_enable_mismatch[pci_enabled] ^= 1;
-            assert_restore_error(
-                &pci_enable_mismatch,
-                io::ErrorKind::InvalidData,
-                "PCI enablement does not match",
-            );
+            assert_restore_error(&pci_enable_mismatch, |error| {
+                matches!(
+                    error,
+                    SnapError::Rejected(PcSnapshotFault::Devices(
+                        DevicesSnapshotFault::PCIEnablementDoesNotMatchLiveConfiguration
+                    ))
+                )
+            });
 
             assert!(saved[pci_enabled] <= 1);
             saved[pci_enabled] = 2;
             assert_restore_error(
                 &saved,
-                io::ErrorKind::InvalidData,
-                "boolean is not canonical",
+                |error| matches!(error, SnapError::Stream(StreamError::NonCanonicalBoolean { found, .. }) if found.byte() == 2),
             );
 
             let mut enum_source = machine();
@@ -2111,11 +2374,14 @@ mod tests {
             assert_eq!(invalid_enum[port92 + 3], 1);
             assert_eq!(invalid_enum[port92 + 4], 0);
             invalid_enum[port92 + 4] = 2;
-            assert_restore_error(
-                &invalid_enum,
-                io::ErrorKind::InvalidData,
-                "reset reason is invalid",
-            );
+            assert_restore_error(&invalid_enum, |error| {
+                matches!(
+                    error,
+                    SnapError::Rejected(PcSnapshotFault::IoBus(
+                        IoBusSnapshotFault::Port92hResetReasonInvalid
+                    ))
+                )
+            });
         });
     }
 

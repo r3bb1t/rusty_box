@@ -630,7 +630,9 @@ fn lpis_come_through_the_its() {
         for layout in DeviceLayout::ALL {
             let mut ram = vec![0u8; RAM_LEN];
             let mut m = machine(&mut ram, config(cpu, layout), LPIS);
-            let out = m.step(RunBudget::Ticks(GIVE_UP_AFTER));
+            let out = m.step(RunBudget::Ticks(rusty_box_core::VmDuration::from_ticks(
+                GIVE_UP_AFTER,
+            )));
             assert_eq!(
                 out.stop,
                 StopReason::PoweredOff,
@@ -660,7 +662,9 @@ fn a_snapshot_keeps_a_pending_lpi() {
         config(CpuModel::CortexA57, DeviceLayout::Board),
         PENDING,
     );
-    let waiting = m.step(RunBudget::Ticks(200_000));
+    let waiting = m.step(RunBudget::Ticks(rusty_box_core::VmDuration::from_ticks(
+        200_000,
+    )));
     assert_eq!(
         waiting.stop,
         StopReason::BudgetExhausted,
@@ -670,7 +674,9 @@ fn a_snapshot_keeps_a_pending_lpi() {
     m.save_snapshot(&mut image).expect("save");
     let finish = |m: &mut VirtMachine<LentStorage<'_>, NoEl2>| {
         m.mem_write(FLAG, &1u64.to_le_bytes()).expect("in RAM");
-        let out = m.step(RunBudget::Ticks(GIVE_UP_AFTER));
+        let out = m.step(RunBudget::Ticks(rusty_box_core::VmDuration::from_ticks(
+            GIVE_UP_AFTER,
+        )));
         (out.stop, m.reg_read(Reg::X20))
     };
     assert_eq!(finish(&mut m), (StopReason::PoweredOff, 8224));

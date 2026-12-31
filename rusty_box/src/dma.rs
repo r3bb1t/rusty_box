@@ -912,25 +912,31 @@ impl BxDmaC {
 
 #[cfg(feature = "std")]
 impl crate::snapshot::SnapshotSection for BxDmaC {
+    type Fault = crate::snapshot::PcSnapshotFault;
     type Restored = ();
 
-    const TAG: u32 = crate::snapshot::SEC_DMA;
+    const TAG: rusty_box_core::snap::SectionTag =
+        rusty_box_core::snap::SectionTag::new(crate::snapshot::SEC_DMA);
 
-    fn snapshot_len(&self) -> SnapResult<u64> {
-        for controller in &self.s {
-            validate_dma_controller(controller)?;
-        }
+    fn snapshot_len(&self) -> SnapResult<rusty_box_core::snap::SectionLength> {
+        let len = (|| -> SnapResult<u64> {
+            for controller in &self.s {
+                validate_dma_controller(controller)?;
+            }
 
-        let channels = checked_snapshot_len_mul(4, 14)?;
-        let controller = checked_snapshot_len_add(16, channels)?;
-        let controllers = checked_snapshot_len_mul(2, controller)?;
-        let prefix_and_controllers = checked_snapshot_len_add(4, controllers)?;
-        let tail = if self.hrq_request.is_some() { 20 } else { 19 };
-        checked_snapshot_len_add(prefix_and_controllers, tail)
+            let channels = checked_snapshot_len_mul(4, 14)?;
+            let controller = checked_snapshot_len_add(16, channels)?;
+            let controllers = checked_snapshot_len_mul(2, controller)?;
+            let prefix_and_controllers = checked_snapshot_len_add(4, controllers)?;
+            let tail = if self.hrq_request.is_some() { 20 } else { 19 };
+            Ok(checked_snapshot_len_add(prefix_and_controllers, tail)?)
+        })()?;
+        Ok(rusty_box_core::snap::SectionLength::new(len))
     }
 
-    fn save<W: SnapWrite>(&self, writer: &mut W) -> SnapResult<()> {
-        self.snapshot_len()?;
+    fn save<W: SnapWrite>(&self, writer: &mut W) -> SnapResult<(), W::Error> {
+        self.snapshot_len()
+            .map_err(crate::snapshot::SnapError::with_transport)?;
         writer.write_u32(SNAPSHOT_SECTION_VERSION)?;
 
         for controller in &self.s {
@@ -946,11 +952,11 @@ impl crate::snapshot::SnapshotSection for BxDmaC {
         Ok(())
     }
 
-    fn restore<R: SnapRead>(&mut self, reader: &mut R) -> SnapResult<()> {
+    fn restore<R: SnapRead>(&mut self, reader: &mut R) -> SnapResult<(), R::Error> {
         if reader.read_u32()? != SNAPSHOT_SECTION_VERSION {
-            return Err(dma_snapshot_invalid(
-                "unsupported DMA snapshot section version",
-            ));
+            return Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Dma(
+                crate::snapshot::DmaSnapshotFault::UnsupportedDMASectionVersion,
+            )));
         }
 
         let mut controllers = [Dma8237::new(), Dma8237::new()];
@@ -972,13 +978,14 @@ impl crate::snapshot::SnapshotSection for BxDmaC {
                 saved.chan.iter().zip(live.chan.iter()).enumerate()
             {
                 if saved_channel.used != live_channel.used {
-                    return Err(dma_snapshot_invalid(
-                        if controller_index == 0 || channel_index != 0 {
-                            "DMA snapshot channel ownership does not match live handlers"
-                        } else {
-                            "DMA snapshot cascade ownership is invalid"
-                        },
-                    ));
+                    let fault = if controller_index == 0 || channel_index != 0 {
+                        crate::snapshot::DmaSnapshotFault::ChannelOwnershipMismatch
+                    } else {
+                        crate::snapshot::DmaSnapshotFault::CascadeOwnershipMismatch
+                    };
+                    return Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Dma(
+                        fault,
+                    )));
                 }
             }
         }
@@ -995,32 +1002,34 @@ impl crate::snapshot::SnapshotSection for BxDmaC {
 }
 
 #[cfg(feature = "std")]
-fn dma_snapshot_invalid(message: &'static str) -> SnapError {
-    SnapError::Invalid(message)
-}
-
-#[cfg(feature = "std")]
 fn validate_dma_controller(controller: &Dma8237) -> SnapResult<()> {
     if controller.ctrl_disabled != (controller.command_reg & 0x04 != 0) {
-        return Err(dma_snapshot_invalid(
-            "DMA disabled flag disagrees with command register",
-        ));
+        return Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Dma(
+            crate::snapshot::DmaSnapshotFault::DisabledFlagDisagreesCommandRegister,
+        )));
     }
 
     for channel in &controller.chan {
         if channel.mode.mode_type > DMA_MODE_CASCADE {
-            return Err(dma_snapshot_invalid("DMA transfer mode is invalid"));
+            return Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Dma(
+                crate::snapshot::DmaSnapshotFault::TransferModeInvalid,
+            )));
         }
         if channel.mode.transfer_type > 2 {
-            return Err(dma_snapshot_invalid("DMA transfer type is invalid"));
+            return Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Dma(
+                crate::snapshot::DmaSnapshotFault::TransferTypeInvalid,
+            )));
         }
     }
     Ok(())
 }
 
 #[cfg(feature = "std")]
-fn save_dma_controller<W: SnapWrite>(writer: &mut W, controller: &Dma8237) -> SnapResult<()> {
-    validate_dma_controller(controller)?;
+fn save_dma_controller<W: SnapWrite>(
+    writer: &mut W,
+    controller: &Dma8237,
+) -> SnapResult<(), W::Error> {
+    validate_dma_controller(controller).map_err(crate::snapshot::SnapError::with_transport)?;
     for value in &controller.drq {
         writer.write_bool(*value)?;
     }
@@ -1051,7 +1060,7 @@ fn save_dma_controller<W: SnapWrite>(writer: &mut W, controller: &Dma8237) -> Sn
 }
 
 #[cfg(feature = "std")]
-fn restore_dma_controller<R: SnapRead>(reader: &mut R) -> SnapResult<Dma8237> {
+fn restore_dma_controller<R: SnapRead>(reader: &mut R) -> SnapResult<Dma8237, R::Error> {
     let mut controller = Dma8237::new();
     for value in &mut controller.drq {
         *value = reader.read_bool()?;
@@ -1079,11 +1088,11 @@ fn restore_dma_controller<R: SnapRead>(reader: &mut R) -> SnapResult<Dma8237> {
         channel.page_reg = reader.read_u8()?;
         channel.used = reader.read_bool()?;
     }
-    validate_dma_controller(&controller)?;
+    validate_dma_controller(&controller).map_err(crate::snapshot::SnapError::with_transport)?;
     Ok(controller)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "std"))]
 mod tests {
     use super::*;
     use crate::config::A20Mask;
@@ -1300,7 +1309,7 @@ mod tests {
         let mut reader = SnapshotReader::new(saved.as_slice(), saved.len() as u64).unwrap();
         let error = target.restore(&mut reader).unwrap_err();
         assert!(
-            matches!(error, SnapError::Invalid(_)),
+            matches!(error, SnapError::Rejected(_)),
             "a rejected device state names what was wrong: {error:?}"
         );
         assert!(error.to_string().contains("ownership"));

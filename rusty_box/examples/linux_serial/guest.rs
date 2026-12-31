@@ -74,7 +74,9 @@ where
     let mut command = WORKLOAD;
     let mut console = Vec::new();
     for _ in 0..6_000 {
-        let outcome = guest.step(RunBudget::Ticks(2_000_000))?;
+        let outcome = guest.step(RunBudget::Ticks(rusty_box_core::VmDuration::from_ticks(
+            2_000_000,
+        )))?;
         if guest.instrumentation().delivery? == ExecutionRequest::Stop {
             return Ok(());
         }

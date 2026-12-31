@@ -30,7 +30,11 @@ let emu = MachineBuilder::new(config)
     .vga_bios(VGA_BIOS)
     .boot_order(BootOrder::just(BootDevice::Disk))
     .disk_static(AtaSlot::PRIMARY_MASTER, DLX_DISK,
-                 DiskGeometry::new(DLX_CYLINDERS.into(), DLX_HEADS, DLX_SPT))
+                 DiskGeometry::decode(rusty_box::emulator::EncodedChs {
+                     cylinders: DLX_CYLINDERS.into(),
+                     heads: DLX_HEADS,
+                     sectors_per_track: DLX_SPT,
+                 }).unwrap())
     .build_at(emu_storage, cpus, mem_stub)?;
 ```
 
@@ -52,7 +56,7 @@ run is over.
    scancode set, before POST. It answers no prompt: Bochs rombios asks for no
    F1, and its POST reads a key only in `interactive_bootkey`, which first
    discards every pending keystroke.
-4. Runs the guest with `emu.step(RunBudget::Instructions(100_000))`, up to
+4. Runs the guest with `emu.step(RunBudget::Instructions(rusty_box::emulator::InstructionCount::new(100_000)))`, up to
    20,000,000,000 instructions in total. After every step it prints what the
    guest wrote to the BIOS debug port (0xE9) and to COM1 on the UEFI console.
 5. After 50,000,000 instructions, taps `root` and Enter the same way. They

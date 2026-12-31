@@ -1282,7 +1282,9 @@ impl<'a, T: crate::cpu::instrumentation::Instrumentation, E: SliceEngine<T>> Emu
             let outcome = if bounded {
                 self.step_exactly(budget)?
             } else {
-                self.step(crate::emulator::RunBudget::Instructions(budget))?
+                self.step(crate::emulator::RunBudget::Instructions(
+                    rusty_box_core::InstructionCount::new(budget),
+                ))?
             };
 
             // The addresses this wrapper watches are its own business, and they

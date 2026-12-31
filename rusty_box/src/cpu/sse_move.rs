@@ -17,7 +17,7 @@
 //! (`state_resolve_opcode`) does, once, as Bochs `assignHandler` does.
 //! Legacy SSE (non-VEX) preserves upper bits: uses `write_xmm_reg_lo128`.
 
-use super::decoder::{BxSegregs, Instruction};
+use super::decoder::Instruction;
 use super::xmm::BxPackedXmmRegister;
 
 impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::ExecCtx<'_, T> {
@@ -33,7 +33,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     /// Bochs: MOVAPS_WpsVpsM
     /// Non-temporal hint is ignored in emulation.
     pub(super) fn movaps_wps_vps_m(&mut self, instr: &Instruction) -> super::Result<()> {
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let eaddr = self.resolve_addr(instr);
         let val = self.read_xmm_reg(instr.src1());
         self.v_write_xmmword_aligned(seg, eaddr, &val)?;
@@ -60,7 +60,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             let val = self.read_xmm_reg(instr.src1());
             self.write_xmm_reg_lo128(instr.dst(), val);
         } else {
-            let seg = BxSegregs::from(instr.seg());
+            let seg = instr.segment_reg();
             let eaddr = self.resolve_addr(instr);
             let val = self.v_read_xmmword_aligned(seg, eaddr)?;
             self.write_xmm_reg_lo128(instr.dst(), val);
@@ -85,7 +85,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             let val = self.read_xmm_reg(instr.src1());
             self.write_xmm_reg_lo128(instr.dst(), val);
         } else {
-            let seg = BxSegregs::from(instr.seg());
+            let seg = instr.segment_reg();
             let eaddr = self.resolve_addr(instr);
             let val = self.v_read_xmmword(seg, eaddr)?;
             self.write_xmm_reg_lo128(instr.dst(), val);
@@ -130,7 +130,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     /// MOVSS memory load — dst = zero-extend(mem32)
     /// Bochs: MOVSS_VssWssM
     pub(super) fn movss_vss_wss_m(&mut self, instr: &Instruction) -> super::Result<()> {
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let eaddr = self.resolve_addr(instr);
         let val32 = self.v_read_dword(seg, eaddr)?;
 
@@ -157,7 +157,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     /// MOVSS memory store — mem32 = src.lo_dword
     /// Bochs: MOVSS_WssVssM
     pub(super) fn movss_wss_vss_m(&mut self, instr: &Instruction) -> super::Result<()> {
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let eaddr = self.resolve_addr(instr);
         let val = self.xmm_lo_dword(instr.src1());
         self.v_write_dword(seg, eaddr, val)?;
@@ -183,7 +183,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     /// MOVSD memory load — dst = zero-extend(mem64)
     /// Bochs: MOVSD_VsdWsdM
     pub(super) fn movsd_vsd_wsd_m(&mut self, instr: &Instruction) -> super::Result<()> {
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let eaddr = self.resolve_addr(instr);
         let val64 = self.v_read_qword(seg, eaddr)?;
 
@@ -205,7 +205,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     /// MOVSD memory store — mem64 = src.lo_qword
     /// Bochs: MOVSD_WsdVsdM  (also used for MOVLPS/MOVLPD stores)
     pub(super) fn movsd_wsd_vsd_m(&mut self, instr: &Instruction) -> super::Result<()> {
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let eaddr = self.resolve_addr(instr);
         let val = self.xmm_lo_qword(instr.src1());
         self.v_write_qword(seg, eaddr, val)?;
@@ -222,7 +222,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     /// MOVLPS/MOVLPD load — dst.lo_qword = mem64, high qword preserved
     /// Bochs: MOVLPS_VpsMq
     pub(super) fn movlps_vps_mq(&mut self, instr: &Instruction) -> super::Result<()> {
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let eaddr = self.resolve_addr(instr);
         let val64 = self.v_read_qword(seg, eaddr)?;
         self.write_xmm_lo_qword(instr.dst(), val64);
@@ -238,7 +238,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     /// MOVLPS/MOVLPD store — mem64 = src.lo_qword
     /// Bochs: MOVSD_WsdVsdM (same handler — stores low qword)
     pub(super) fn movlps_mq_vps(&mut self, instr: &Instruction) -> super::Result<()> {
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let eaddr = self.resolve_addr(instr);
         let val = self.xmm_lo_qword(instr.src1());
         self.v_write_qword(seg, eaddr, val)?;
@@ -255,7 +255,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     /// MOVHPS/MOVHPD load — dst.hi_qword = mem64, low qword preserved
     /// Bochs: MOVHPS_VpsMq
     pub(super) fn movhps_vps_mq(&mut self, instr: &Instruction) -> super::Result<()> {
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let eaddr = self.resolve_addr(instr);
         let val64 = self.v_read_qword(seg, eaddr)?;
         self.write_xmm_hi_qword(instr.dst(), val64);
@@ -271,7 +271,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     /// MOVHPS/MOVHPD store — mem64 = src.hi_qword
     /// Bochs: MOVHPS_MqVps
     pub(super) fn movhps_mq_vps(&mut self, instr: &Instruction) -> super::Result<()> {
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let eaddr = self.resolve_addr(instr);
         let val = self.xmm_hi_qword(instr.src1());
         self.v_write_qword(seg, eaddr, val)?;
@@ -363,7 +363,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
 
     /// MOVD memory form — XMM[31:0] = mem32, XMM[127:32] = 0
     pub(super) fn movd_vdq_ed_m(&mut self, instr: &Instruction) -> super::Result<()> {
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let eaddr = self.resolve_addr(instr);
         let val32 = self.v_read_dword(seg, eaddr)?;
         let mut op = BxPackedXmmRegister::default();
@@ -385,7 +385,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
 
     /// MOVD memory form — mem32 = XMM[31:0]
     pub(super) fn movd_ed_vdq_m(&mut self, instr: &Instruction) -> super::Result<()> {
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let eaddr = self.resolve_addr(instr);
         let val = self.xmm_lo_dword(instr.src1());
         self.v_write_dword(seg, eaddr, val)?;
@@ -411,7 +411,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
 
     /// MOVQ memory load (F3 0F 7E) — dst[63:0] = mem64, dst[127:64] = 0
     pub(super) fn movq_vq_wq_m(&mut self, instr: &Instruction) -> super::Result<()> {
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let eaddr = self.resolve_addr(instr);
         let val64 = self.v_read_qword(seg, eaddr)?;
         let mut op = BxPackedXmmRegister::default();
@@ -435,7 +435,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
 
     /// MOVQ memory store (66 0F D6) — mem64 = src[63:0]
     pub(super) fn movq_wq_vq_m(&mut self, instr: &Instruction) -> super::Result<()> {
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let eaddr = self.resolve_addr(instr);
         let val = self.xmm_lo_qword(instr.src1());
         self.v_write_qword(seg, eaddr, val)?;
@@ -452,7 +452,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     /// MOVNTI — mem32 = GPR (non-temporal hint ignored in emulation)
     /// Bochs: MOV32_EdGdM
     pub(super) fn movnti_md_gd(&mut self, instr: &Instruction) -> super::Result<()> {
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let eaddr = self.resolve_addr(instr);
         let val = self.get_gpr32(instr.src1().into());
         self.v_write_dword(seg, eaddr, val)?;
@@ -465,7 +465,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
 
     /// MOVNTI Op64 — mem32 = GPR32 (non-temporal hint, 64-bit addressing)
     pub(super) fn movnti_op64_md_gd(&mut self, instr: &Instruction) -> super::Result<()> {
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let eaddr = self.resolve_addr64(instr);
         let val = self.get_gpr32(instr.src1().into());
         self.write_virtual_dword_64(seg, eaddr, val)?;
@@ -474,7 +474,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
 
     /// MOVNTI — mem64 = GPR64 (non-temporal hint, 64-bit)
     pub(super) fn movnti_mq_gq(&mut self, instr: &Instruction) -> super::Result<()> {
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let eaddr = self.resolve_addr64(instr);
         let val = self.get_gpr64(instr.src1() as usize);
         self.write_virtual_qword_64(seg, eaddr, val)?;
@@ -494,7 +494,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             self.get_gpr64(instr.src1() as usize)
         } else {
             let eaddr = self.resolve_addr64(instr);
-            let seg = BxSegregs::from(instr.seg());
+            let seg = instr.segment_reg();
             self.read_virtual_qword_64(seg, eaddr)?
         };
         let mut op = BxPackedXmmRegister::default();
@@ -514,7 +514,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             self.set_gpr64(instr.dst() as usize, val);
         } else {
             let eaddr = self.resolve_addr64(instr);
-            let seg = BxSegregs::from(instr.seg());
+            let seg = instr.segment_reg();
             self.write_virtual_qword_64(seg, eaddr, val)?;
         }
         Ok(())
@@ -579,7 +579,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
 
     /// MOVDDUP memory — dst = { mem64, mem64 }
     pub(super) fn movddup_vpd_wq_m(&mut self, instr: &Instruction) -> super::Result<()> {
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let eaddr = self.resolve_addr(instr);
         let val64 = self.v_read_qword(seg, eaddr)?;
         let mut op = BxPackedXmmRegister::default();
@@ -658,7 +658,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
 
     /// PMOVSXBW — memory form
     pub(super) fn pmovsxbw_vdq_wq_m(&mut self, instr: &Instruction) -> super::Result<()> {
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let eaddr = self.resolve_addr(instr);
         let val64 = self.v_read_qword(seg, eaddr)?;
         let src_bytes = val64.to_le_bytes();
@@ -690,7 +690,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
 
     /// PMOVSXWD — memory form
     pub(super) fn pmovsxwd_vdq_wq_m(&mut self, instr: &Instruction) -> super::Result<()> {
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let eaddr = self.resolve_addr(instr);
         let val64 = self.v_read_qword(seg, eaddr)?;
         let words = [
@@ -721,7 +721,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
 
     /// PMOVSXDQ — memory form
     pub(super) fn pmovsxdq_vdq_wq_m(&mut self, instr: &Instruction) -> super::Result<()> {
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let eaddr = self.resolve_addr(instr);
         let val64 = self.v_read_qword(seg, eaddr)?;
         let mut result = BxPackedXmmRegister::default();
@@ -751,7 +751,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
 
     /// PMOVZXBW — memory form
     pub(super) fn pmovzxbw_vdq_wq_m(&mut self, instr: &Instruction) -> super::Result<()> {
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let eaddr = self.resolve_addr(instr);
         let val64 = self.v_read_qword(seg, eaddr)?;
         let src_bytes = val64.to_le_bytes();
@@ -783,7 +783,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
 
     /// PMOVZXWD — memory form
     pub(super) fn pmovzxwd_vdq_wq_m(&mut self, instr: &Instruction) -> super::Result<()> {
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let eaddr = self.resolve_addr(instr);
         let val64 = self.v_read_qword(seg, eaddr)?;
         let mut result = BxPackedXmmRegister::default();
@@ -808,7 +808,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
 
     /// PMOVZXDQ — memory form
     pub(super) fn pmovzxdq_vdq_wq_m(&mut self, instr: &Instruction) -> super::Result<()> {
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let eaddr = self.resolve_addr(instr);
         let val64 = self.v_read_qword(seg, eaddr)?;
         let mut result = BxPackedXmmRegister::default();
@@ -839,7 +839,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
 
     /// PMOVSXBD — memory form
     pub(super) fn pmovsxbd_vdq_wd_m(&mut self, instr: &Instruction) -> super::Result<()> {
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let eaddr = self.resolve_addr(instr);
         let val32 = self.v_read_dword(seg, eaddr)?;
         let mut result = BxPackedXmmRegister::default();
@@ -865,7 +865,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
 
     /// PMOVSXBQ — memory form
     pub(super) fn pmovsxbq_vdq_ww_m(&mut self, instr: &Instruction) -> super::Result<()> {
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let eaddr = self.resolve_addr(instr);
         let val16 = self.v_read_word(seg, eaddr)?;
         let mut result = BxPackedXmmRegister::default();
@@ -888,7 +888,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
 
     /// PMOVSXWQ — memory form
     pub(super) fn pmovsxwq_vdq_wd_m(&mut self, instr: &Instruction) -> super::Result<()> {
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let eaddr = self.resolve_addr(instr);
         let val32 = self.v_read_dword(seg, eaddr)?;
         let mut result = BxPackedXmmRegister::default();
@@ -913,7 +913,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
 
     /// PMOVZXBD — memory form
     pub(super) fn pmovzxbd_vdq_wd_m(&mut self, instr: &Instruction) -> super::Result<()> {
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let eaddr = self.resolve_addr(instr);
         let val32 = self.v_read_dword(seg, eaddr)?;
         let mut result = BxPackedXmmRegister::default();
@@ -939,7 +939,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
 
     /// PMOVZXBQ — memory form
     pub(super) fn pmovzxbq_vdq_ww_m(&mut self, instr: &Instruction) -> super::Result<()> {
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let eaddr = self.resolve_addr(instr);
         let val16 = self.v_read_word(seg, eaddr)?;
         let mut result = BxPackedXmmRegister::default();
@@ -962,7 +962,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
 
     /// PMOVZXWQ — memory form
     pub(super) fn pmovzxwq_vdq_wd_m(&mut self, instr: &Instruction) -> super::Result<()> {
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let eaddr = self.resolve_addr(instr);
         let val32 = self.v_read_dword(seg, eaddr)?;
         let mut result = BxPackedXmmRegister::default();

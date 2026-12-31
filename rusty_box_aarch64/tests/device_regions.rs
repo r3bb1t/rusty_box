@@ -71,7 +71,9 @@ fn access<S: GuestStorage, I: Instrumentation>(
     }
     m.reg_write(Reg::X1, address);
     m.reg_write(Reg::X2, UNTOUCHED);
-    let out = m.step(RunBudget::Instructions(1));
+    let out = m.step(RunBudget::Instructions(
+        rusty_box_core::InstructionCount::new(1),
+    ));
     assert_eq!(out.stop, StopReason::BudgetExhausted);
 }
 

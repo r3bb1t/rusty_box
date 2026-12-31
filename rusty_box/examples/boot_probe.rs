@@ -220,11 +220,12 @@ fn parse_chs(spec: &str) -> std::result::Result<DiskGeometry, String> {
         return Err(format!("--chs takes C,H,S, not {spec}"));
     };
     let bad = |e: std::num::ParseIntError| format!("--chs {spec}: {e}");
-    Ok(DiskGeometry::new(
-        cylinders.parse().map_err(bad)?,
-        heads.parse().map_err(bad)?,
-        sectors.parse().map_err(bad)?,
-    ))
+    DiskGeometry::decode(rusty_box::emulator::EncodedChs {
+        cylinders: cylinders.parse().map_err(bad)?,
+        heads: heads.parse().map_err(bad)?,
+        sectors_per_track: sectors.parse().map_err(bad)?,
+    })
+    .map_err(|error| error.to_string())
 }
 
 struct Options {
@@ -342,7 +343,9 @@ fn main() -> Result<()> {
     let mut last_screen = String::new();
 
     loop {
-        let outcome = machine.step(RunBudget::Instructions(chunk))?;
+        let outcome = machine.step(RunBudget::Instructions(
+            rusty_box_core::InstructionCount::new(chunk),
+        ))?;
         let at = machine.ticks() as f64 / f64::from(options.ips);
 
         let watch = machine.instrumentation_mut();

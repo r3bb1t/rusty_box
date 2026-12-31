@@ -112,18 +112,22 @@ fn replay_reproduces_guest_timestamp_random_value_and_calendar() {
 
     let mut first = boot();
     let log = [
-        Action::Step(RunBudget::Instructions(2))
-            .record(&mut *first)
-            .unwrap(),
+        Action::Step(RunBudget::Instructions(
+            rusty_box_core::InstructionCount::new(2),
+        ))
+        .record(&mut *first)
+        .unwrap(),
         Action::Serial {
             port: 0,
             bytes: b"abc",
         }
         .record(&mut *first)
         .unwrap(),
-        Action::Step(RunBudget::Instructions(5))
-            .record(&mut *first)
-            .unwrap(),
+        Action::Step(RunBudget::Instructions(
+            rusty_box_core::InstructionCount::new(5),
+        ))
+        .record(&mut *first)
+        .unwrap(),
     ];
     let mut next = boot();
     replay(&mut *next, &log).unwrap();
@@ -452,16 +456,20 @@ fn snapshots_refuse_live_callback_mappings_before_they_touch_the_stream() {
     let mut pc = board();
     pc.mmio_map(phy(BASE), 4096, Box::new(|_, _| 42), Box::new(|_, _, _| {}));
     let mut output = Vec::new();
-    assert_eq!(
-        pc.save_snapshot(&mut output).unwrap_err().kind(),
-        std::io::ErrorKind::Unsupported
-    );
+    assert!(matches!(
+        pc.save_snapshot(&mut output).unwrap_err(),
+        rusty_box::snapshot::SnapError::Rejected(
+            rusty_box::snapshot::PcSnapshotFault::HostMappingsPresent
+        )
+    ));
     assert!(output.is_empty());
     let mut input = [0u8; 64].as_slice();
-    assert_eq!(
-        pc.restore_snapshot(&mut input).unwrap_err().kind(),
-        std::io::ErrorKind::Unsupported
-    );
+    assert!(matches!(
+        pc.restore_snapshot(&mut input).unwrap_err(),
+        rusty_box::snapshot::SnapError::Rejected(
+            rusty_box::snapshot::PcSnapshotFault::HostMappingsPresent
+        )
+    ));
     assert_eq!(input.len(), 64);
     assert_eq!(read(&mut pc, BASE), 42);
 }
@@ -648,10 +656,12 @@ fn cross_window_guest_accesses_route_both_bytes_in_order() {
     start(&mut pc, &load, 1);
     assert_eq!(pc.regs().read(EAX), 0x1234);
     let mut snapshot = Vec::new();
-    assert_eq!(
-        pc.save_snapshot(&mut snapshot).unwrap_err().kind(),
-        std::io::ErrorKind::Unsupported
-    );
+    assert!(matches!(
+        pc.save_snapshot(&mut snapshot).unwrap_err(),
+        rusty_box::snapshot::SnapError::Rejected(
+            rusty_box::snapshot::PcSnapshotFault::HostMappingsPresent
+        )
+    ));
     assert!(
         snapshot.is_empty(),
         "register-only routes also own device state"

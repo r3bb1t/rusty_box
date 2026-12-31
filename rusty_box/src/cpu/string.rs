@@ -308,7 +308,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         let si = BxEffAddress::from_u16(self.si());
         let di = BxEffAddress::from_u16(self.di());
 
-        let byte = self.read_virtual_byte(BxSegregs::from(instr.seg()), si)?;
+        let byte = self.read_virtual_byte(instr.segment_reg(), si)?;
         self.write_virtual_byte(BxSegregs::Es, di, byte)?;
 
         if self.get_df() {
@@ -332,8 +332,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         let esi = self.esi();
         let edi = self.edi();
 
-        let byte =
-            self.read_virtual_byte(BxSegregs::from(instr.seg()), BxEffAddress::from_u32(esi))?;
+        let byte = self.read_virtual_byte(instr.segment_reg(), BxEffAddress::from_u32(esi))?;
         self.write_virtual_byte(BxSegregs::Es, BxEffAddress::from_u32(edi), byte)?;
 
         let increment: u32 = if self.get_df() { 0xFFFFFFFF } else { 1 };
@@ -348,7 +347,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         let si = BxEffAddress::from_u16(self.si());
         let di = BxEffAddress::from_u16(self.di());
 
-        let word = self.read_virtual_word(BxSegregs::from(instr.seg()), si)?;
+        let word = self.read_virtual_word(instr.segment_reg(), si)?;
         self.write_virtual_word(BxSegregs::Es, di, word)?;
 
         if self.get_df() {
@@ -371,8 +370,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         let esi = self.esi();
         let edi = self.edi();
 
-        let word =
-            self.read_virtual_word(BxSegregs::from(instr.seg()), BxEffAddress::from_u32(esi))?;
+        let word = self.read_virtual_word(instr.segment_reg(), BxEffAddress::from_u32(esi))?;
         self.write_virtual_word(BxSegregs::Es, BxEffAddress::from_u32(edi), word)?;
 
         let increment: u32 = if self.get_df() { 0xFFFFFFFE } else { 2 };
@@ -387,7 +385,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         let si = BxEffAddress::from_u16(self.si());
         let di = BxEffAddress::from_u16(self.di());
 
-        let dword = self.read_virtual_dword(BxSegregs::from(instr.seg()), si)?;
+        let dword = self.read_virtual_dword(instr.segment_reg(), si)?;
         self.write_virtual_dword(BxSegregs::Es, di, dword)?;
 
         if self.get_df() {
@@ -410,8 +408,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         let esi = self.esi();
         let edi = self.edi();
 
-        let dword =
-            self.read_virtual_dword(BxSegregs::from(instr.seg()), BxEffAddress::from_u32(esi))?;
+        let dword = self.read_virtual_dword(instr.segment_reg(), BxEffAddress::from_u32(esi))?;
         self.write_virtual_dword(BxSegregs::Es, BxEffAddress::from_u32(edi), dword)?;
 
         let increment: u32 = if self.get_df() { 0xFFFFFFFC } else { 4 };
@@ -526,7 +523,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     pub fn lodsb16(&mut self, instr: &Instruction) -> super::Result<()> {
         let si = BxEffAddress::from_u16(self.si());
 
-        let byte = self.read_virtual_byte(BxSegregs::from(instr.seg()), si)?;
+        let byte = self.read_virtual_byte(instr.segment_reg(), si)?;
 
         self.set_al(byte);
 
@@ -545,8 +542,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     pub fn lodsb32(&mut self, instr: &Instruction) -> super::Result<()> {
         let esi = self.esi();
 
-        let byte =
-            self.read_virtual_byte(BxSegregs::from(instr.seg()), BxEffAddress::from_u32(esi))?;
+        let byte = self.read_virtual_byte(instr.segment_reg(), BxEffAddress::from_u32(esi))?;
         self.set_al(byte);
 
         let increment: u32 = if self.get_df() { 0xFFFFFFFF } else { 1 };
@@ -559,7 +555,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     pub fn lodsw16(&mut self, instr: &Instruction) -> super::Result<()> {
         let si = BxEffAddress::from_u16(self.si());
 
-        let word = self.read_virtual_word(BxSegregs::from(instr.seg()), si)?;
+        let word = self.read_virtual_word(instr.segment_reg(), si)?;
 
         self.set_ax(word);
 
@@ -578,8 +574,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     pub fn lodsw32(&mut self, instr: &Instruction) -> super::Result<()> {
         let esi = self.esi();
 
-        let word =
-            self.read_virtual_word(BxSegregs::from(instr.seg()), BxEffAddress::from_u32(esi))?;
+        let word = self.read_virtual_word(instr.segment_reg(), BxEffAddress::from_u32(esi))?;
         self.set_ax(word);
 
         let increment: u32 = if self.get_df() { 0xFFFFFFFE } else { 2 };
@@ -592,7 +587,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     pub fn lodsd16(&mut self, instr: &Instruction) -> super::Result<()> {
         let si = BxEffAddress::from_u16(self.si());
 
-        let dword = self.read_virtual_dword(BxSegregs::from(instr.seg()), si)?;
+        let dword = self.read_virtual_dword(instr.segment_reg(), si)?;
 
         self.set_eax(dword);
 
@@ -611,8 +606,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     pub fn lodsd32(&mut self, instr: &Instruction) -> super::Result<()> {
         let esi = self.esi();
 
-        let dword =
-            self.read_virtual_dword(BxSegregs::from(instr.seg()), BxEffAddress::from_u32(esi))?;
+        let dword = self.read_virtual_dword(instr.segment_reg(), BxEffAddress::from_u32(esi))?;
         self.set_eax(dword);
 
         let increment: u32 = if self.get_df() { 0xFFFFFFFC } else { 4 };
@@ -630,7 +624,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         let si = BxEffAddress::from_u16(self.si());
         let di = BxEffAddress::from_u16(self.di());
 
-        let op1 = self.read_virtual_byte(BxSegregs::from(instr.seg()), si)?;
+        let op1 = self.read_virtual_byte(instr.segment_reg(), si)?;
         let op2 = self.read_virtual_byte(BxSegregs::Es, di)?;
 
         let result = op1.wrapping_sub(op2);
@@ -656,8 +650,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         let esi = self.esi();
         let edi = self.edi();
 
-        let op1 =
-            self.read_virtual_byte(BxSegregs::from(instr.seg()), BxEffAddress::from_u32(esi))?;
+        let op1 = self.read_virtual_byte(instr.segment_reg(), BxEffAddress::from_u32(esi))?;
         let op2 = self.read_virtual_byte(BxSegregs::Es, BxEffAddress::from_u32(edi))?;
 
         let result = op1.wrapping_sub(op2);
@@ -675,7 +668,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         let si = BxEffAddress::from_u16(self.si());
         let di = BxEffAddress::from_u16(self.di());
 
-        let op1 = self.read_virtual_word(BxSegregs::from(instr.seg()), si)?;
+        let op1 = self.read_virtual_word(instr.segment_reg(), si)?;
         let op2 = self.read_virtual_word(BxSegregs::Es, di)?;
 
         let result = op1.wrapping_sub(op2);
@@ -701,8 +694,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         let esi = self.esi();
         let edi = self.edi();
 
-        let op1 =
-            self.read_virtual_word(BxSegregs::from(instr.seg()), BxEffAddress::from_u32(esi))?;
+        let op1 = self.read_virtual_word(instr.segment_reg(), BxEffAddress::from_u32(esi))?;
         let op2 = self.read_virtual_word(BxSegregs::Es, BxEffAddress::from_u32(edi))?;
 
         let result = op1.wrapping_sub(op2);
@@ -720,7 +712,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         let si = BxEffAddress::from_u16(self.si());
         let di = BxEffAddress::from_u16(self.di());
 
-        let op1 = self.read_virtual_dword(BxSegregs::from(instr.seg()), si)?;
+        let op1 = self.read_virtual_dword(instr.segment_reg(), si)?;
         let op2 = self.read_virtual_dword(BxSegregs::Es, di)?;
 
         let result = op1.wrapping_sub(op2);
@@ -746,8 +738,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         let esi = self.esi();
         let edi = self.edi();
 
-        let op1 =
-            self.read_virtual_dword(BxSegregs::from(instr.seg()), BxEffAddress::from_u32(esi))?;
+        let op1 = self.read_virtual_dword(instr.segment_reg(), BxEffAddress::from_u32(esi))?;
         let op2 = self.read_virtual_dword(BxSegregs::Es, BxEffAddress::from_u32(edi))?;
 
         let result = op1.wrapping_sub(op2);
@@ -1442,7 +1433,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     pub fn rep_movsb32(&mut self, instr: &Instruction) -> super::Result<()> {
         let mut ecx = self.ecx();
         let df = self.get_df();
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
 
         // FastRep direct chunks are proved in full before copying.
         while ecx != 0 && !df {
@@ -1508,7 +1499,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     pub fn rep_movsw32(&mut self, instr: &Instruction) -> super::Result<()> {
         let mut ecx = self.ecx();
         let df = self.get_df();
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
 
         // FastRep direct chunks are proved in full before copying.
         while ecx != 0 && !df {
@@ -1574,7 +1565,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     pub fn rep_movsd32(&mut self, instr: &Instruction) -> super::Result<()> {
         let mut ecx = self.ecx();
         let df = self.get_df();
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
 
         // FastRep direct chunks are proved in full before copying.
         while ecx != 0 && !df {
@@ -2699,8 +2690,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     pub fn movsb64(&mut self, instr: &Instruction) -> super::Result<()> {
         let rsi = self.rsi();
         let rdi = self.rdi();
-        let byte =
-            self.read_virtual_byte_64(BxSegregs::from(instr.seg()), BxEffAddress::new(rsi))?;
+        let byte = self.read_virtual_byte_64(instr.segment_reg(), BxEffAddress::new(rsi))?;
         self.write_virtual_byte_64(BxSegregs::Es, BxEffAddress::new(rdi), byte)?;
         let delta: u64 = if self.get_df() { u64::MAX } else { 1 };
         self.set_rsi(rsi.wrapping_add(delta));
@@ -2711,7 +2701,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     pub fn rep_movsb64(&mut self, instr: &Instruction) -> super::Result<()> {
         let mut rcx = self.rcx();
         let df = self.get_df();
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
 
         // FastRep direct chunks are proved in full before copying.
         while rcx != 0 && !df {
@@ -2777,8 +2767,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     pub fn movsw64(&mut self, instr: &Instruction) -> super::Result<()> {
         let rsi = self.rsi();
         let rdi = self.rdi();
-        let val =
-            self.read_virtual_word_64(BxSegregs::from(instr.seg()), BxEffAddress::new(rsi))?;
+        let val = self.read_virtual_word_64(instr.segment_reg(), BxEffAddress::new(rsi))?;
         self.write_virtual_word_64(BxSegregs::Es, BxEffAddress::new(rdi), val)?;
         let delta: u64 = if self.get_df() { (-2i64) as u64 } else { 2 };
         self.set_rsi(rsi.wrapping_add(delta));
@@ -2789,7 +2778,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     pub fn rep_movsw64(&mut self, instr: &Instruction) -> super::Result<()> {
         let mut rcx = self.rcx();
         let df = self.get_df();
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
 
         // FastRep direct chunks are proved in full before copying.
         while rcx != 0 && !df {
@@ -2855,8 +2844,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     pub fn movsd64(&mut self, instr: &Instruction) -> super::Result<()> {
         let rsi = self.rsi();
         let rdi = self.rdi();
-        let val =
-            self.read_virtual_dword_64(BxSegregs::from(instr.seg()), BxEffAddress::new(rsi))?;
+        let val = self.read_virtual_dword_64(instr.segment_reg(), BxEffAddress::new(rsi))?;
         self.write_virtual_dword_64(BxSegregs::Es, BxEffAddress::new(rdi), val)?;
         let delta: u64 = if self.get_df() { (-4i64) as u64 } else { 4 };
         self.set_rsi(rsi.wrapping_add(delta));
@@ -2867,7 +2855,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     pub fn rep_movsd64(&mut self, instr: &Instruction) -> super::Result<()> {
         let mut rcx = self.rcx();
         let df = self.get_df();
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
 
         // FastRep direct chunks are proved in full before copying.
         while rcx != 0 && !df {
@@ -3140,8 +3128,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     /// LODSB with 64-bit addressing
     pub fn lodsb64(&mut self, instr: &Instruction) -> super::Result<()> {
         let rsi = self.rsi();
-        let byte =
-            self.read_virtual_byte_64(BxSegregs::from(instr.seg()), BxEffAddress::new(rsi))?;
+        let byte = self.read_virtual_byte_64(instr.segment_reg(), BxEffAddress::new(rsi))?;
         self.set_al(byte);
         let delta: u64 = if self.get_df() { u64::MAX } else { 1 };
         self.set_rsi(rsi.wrapping_add(delta));
@@ -3177,8 +3164,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     /// LODSW with 64-bit addressing
     pub fn lodsw64(&mut self, instr: &Instruction) -> super::Result<()> {
         let rsi = self.rsi();
-        let val =
-            self.read_virtual_word_64(BxSegregs::from(instr.seg()), BxEffAddress::new(rsi))?;
+        let val = self.read_virtual_word_64(instr.segment_reg(), BxEffAddress::new(rsi))?;
         self.set_ax(val);
         let delta: u64 = if self.get_df() { (-2i64) as u64 } else { 2 };
         self.set_rsi(rsi.wrapping_add(delta));
@@ -3214,8 +3200,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     /// LODSD with 64-bit addressing
     pub fn lodsd64(&mut self, instr: &Instruction) -> super::Result<()> {
         let rsi = self.rsi();
-        let val =
-            self.read_virtual_dword_64(BxSegregs::from(instr.seg()), BxEffAddress::new(rsi))?;
+        let val = self.read_virtual_dword_64(instr.segment_reg(), BxEffAddress::new(rsi))?;
         // Bochs: RAX = val (zero-extends 32-bit to 64-bit)
         self.set_rax(val as u64);
         let delta: u64 = if self.get_df() { (-4i64) as u64 } else { 4 };
@@ -3255,8 +3240,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     pub fn cmpsb64(&mut self, instr: &Instruction) -> super::Result<()> {
         let rsi = self.rsi();
         let rdi = self.rdi();
-        let op1 =
-            self.read_virtual_byte_64(BxSegregs::from(instr.seg()), BxEffAddress::new(rsi))?;
+        let op1 = self.read_virtual_byte_64(instr.segment_reg(), BxEffAddress::new(rsi))?;
         let op2 = self.read_virtual_byte_64(BxSegregs::Es, BxEffAddress::new(rdi))?;
         let result = op1.wrapping_sub(op2);
         self.update_flags_sub8(op1, op2, result);
@@ -3320,8 +3304,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     pub fn cmpsw64(&mut self, instr: &Instruction) -> super::Result<()> {
         let rsi = self.rsi();
         let rdi = self.rdi();
-        let op1 =
-            self.read_virtual_word_64(BxSegregs::from(instr.seg()), BxEffAddress::new(rsi))?;
+        let op1 = self.read_virtual_word_64(instr.segment_reg(), BxEffAddress::new(rsi))?;
         let op2 = self.read_virtual_word_64(BxSegregs::Es, BxEffAddress::new(rdi))?;
         let result = op1.wrapping_sub(op2);
         self.update_flags_sub16(op1, op2, result);
@@ -3385,8 +3368,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     pub fn cmpsd64(&mut self, instr: &Instruction) -> super::Result<()> {
         let rsi = self.rsi();
         let rdi = self.rdi();
-        let op1 =
-            self.read_virtual_dword_64(BxSegregs::from(instr.seg()), BxEffAddress::new(rsi))?;
+        let op1 = self.read_virtual_dword_64(instr.segment_reg(), BxEffAddress::new(rsi))?;
         let op2 = self.read_virtual_dword_64(BxSegregs::Es, BxEffAddress::new(rdi))?;
         let result = op1.wrapping_sub(op2);
         self.update_flags_sub32(op1, op2, result);
@@ -3643,8 +3625,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     pub fn movsq64(&mut self, instr: &Instruction) -> super::Result<()> {
         let rsi = self.rsi();
         let rdi = self.rdi();
-        let val =
-            self.read_virtual_qword_64(BxSegregs::from(instr.seg()), BxEffAddress::new(rsi))?;
+        let val = self.read_virtual_qword_64(instr.segment_reg(), BxEffAddress::new(rsi))?;
         self.write_virtual_qword_64(BxSegregs::Es, BxEffAddress::new(rdi), val)?;
         let delta: u64 = if self.get_df() { (-8i64) as u64 } else { 8 };
         self.set_rsi(rsi.wrapping_add(delta));
@@ -3656,7 +3637,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     pub fn rep_movsq64(&mut self, instr: &Instruction) -> super::Result<()> {
         let mut rcx = self.rcx();
         let df = self.get_df();
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
 
         // FastRep direct chunks are proved in full before copying.
         while rcx != 0 && !df {
@@ -3791,8 +3772,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     /// LODSQ -- Load qword from [RSI] into RAX (64-bit addressing)
     pub fn lodsq64(&mut self, instr: &Instruction) -> super::Result<()> {
         let rsi = self.rsi();
-        let val =
-            self.read_virtual_qword_64(BxSegregs::from(instr.seg()), BxEffAddress::new(rsi))?;
+        let val = self.read_virtual_qword_64(instr.segment_reg(), BxEffAddress::new(rsi))?;
         self.set_rax(val);
         let delta: u64 = if self.get_df() { (-8i64) as u64 } else { 8 };
         self.set_rsi(rsi.wrapping_add(delta));
@@ -3830,8 +3810,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     pub fn cmpsq64(&mut self, instr: &Instruction) -> super::Result<()> {
         let rsi = self.rsi();
         let rdi = self.rdi();
-        let op1 =
-            self.read_virtual_qword_64(BxSegregs::from(instr.seg()), BxEffAddress::new(rsi))?;
+        let op1 = self.read_virtual_qword_64(instr.segment_reg(), BxEffAddress::new(rsi))?;
         let op2 = self.read_virtual_qword_64(BxSegregs::Es, BxEffAddress::new(rdi))?;
         let result = op1.wrapping_sub(op2);
         self.update_flags_sub64(op1, op2, result);

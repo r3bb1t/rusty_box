@@ -130,17 +130,10 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
 
     /// MOV r/m16, Sreg - Move segment register to r/m16
     pub fn mov_ew_sw(&mut self, instr: &Instruction) -> super::Result<()> {
-        let src_seg = instr.src1() as usize;
-
-        // Decoder should never give us invalid segment registers (6-7)
-        // Valid segment registers: ES(0), CS(1), SS(2), DS(3), FS(4), GS(5)
-        debug_assert!(
-            src_seg <= 5,
-            "Invalid segment register {} from decoder",
-            src_seg
-        );
-
-        let seg_val = self.sregs[src_seg].selector.value;
+        let Ok(src_seg) = instr.source_segment() else {
+            return self.bx_error(instr);
+        };
+        let seg_val = self.sregs[src_seg as usize].selector.value;
 
         if instr.mod_c0() {
             // Register form: MOV r16/r32, sreg
@@ -154,7 +147,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         } else {
             // Memory form: MOV [mem], sreg
             let eaddr = self.resolve_addr(instr);
-            let seg = BxSegregs::from(instr.seg());
+            let seg = instr.segment_reg();
             self.v_write_word(seg, eaddr, seg_val)?;
         }
         Ok(())
@@ -162,15 +155,9 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
 
     /// MOV Sreg, r/m16 - Move r/m16 to segment register
     pub fn mov_sw_ew(&mut self, instr: &Instruction) -> Result<()> {
-        let dst_seg = instr.dst() as usize;
-
-        // Decoder should never give us invalid segment registers (6-7)
-        // Valid segment registers: ES(0), CS(1), SS(2), DS(3), FS(4), GS(5)
-        debug_assert!(
-            dst_seg <= 5,
-            "Invalid segment register {} from decoder",
-            dst_seg
-        );
+        let Ok(dst_seg) = instr.destination_segment() else {
+            return self.bx_error(instr);
+        };
 
         let new_sel = if instr.mod_c0() {
             // Register form: MOV sreg, r16
@@ -179,26 +166,15 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         } else {
             // Memory form: MOV sreg, [mem]
             let eaddr = self.resolve_addr(instr);
-            let seg = BxSegregs::from(instr.seg());
+            let seg = instr.segment_reg();
             self.v_read_word(seg, eaddr)?
         };
 
-        // Don't allow loading CS directly (would need special handling)
-        if dst_seg == BxSegregs::Cs as usize {
-            tracing::warn!("MOV to CS not allowed");
-            return Err(super::error::CpuError::UnsupportedCpuOperation {
-                operation: "MOV CS, reg (use far jump/call instead)",
-            });
-        }
-
-        let seg = BxSegregs::from(dst_seg as u8);
-
-        // Call load_seg_reg which handles both real and protected mode
-        self.load_seg_reg(seg, new_sel)?;
+        self.load_seg_reg(dst_seg, new_sel)?;
 
         // MOV SS inhibits interrupts until next instruction boundary
         // (same as POP SS - Bochs data_xfer16.cc)
-        if dst_seg == BxSegregs::Ss as usize {
+        if dst_seg == BxSegregs::Ss {
             self.inhibit_interrupts(BxCpuC::<T>::BX_INHIBIT_INTERRUPTS_BY_MOVSS);
         }
 
@@ -248,7 +224,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     /// XLAT - Translate byte (AL = [seg:BX+AL])
     /// Based on Bochs data_xfer8.cc XLAT (lines 84-97)
     pub fn xlat(&mut self, instr: &Instruction) -> super::Result<()> {
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let new_al = if instr.as64_l() != 0 {
             let eaddr = BxEffAddress::new(self.rbx().wrapping_add(u64::from(self.al())));
             let laddr = self.get_laddr64(seg as usize, eaddr);
@@ -349,7 +325,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     /// Matching C++ data_xfer8.cc MOV_EbIbM
     pub fn mov_eb_ib_m(&mut self, instr: &Instruction) -> super::Result<()> {
         let eaddr = self.resolve_addr(instr);
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
 
         self.v_write_byte(seg, eaddr, instr.ib())?;
         Ok(())
@@ -360,7 +336,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     /// 8-bit: no decoder swap, operands.dst=nnn=source register, dst()=operands.dst
     pub fn mov_eb_gb_m(&mut self, instr: &Instruction) -> super::Result<()> {
         let eaddr = self.resolve_addr(instr);
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let src_reg = instr.dst() as usize; // dst()=[0]=nnn=source register for 8-bit store
         let extend8bit_l = instr.extend8bit_l();
         let val8 = self.read_8bit_regx(src_reg, extend8bit_l);
@@ -373,7 +349,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     /// Matching C++ data_xfer8.cc MOV_GbEbM
     pub fn mov_gb_eb_m(&mut self, instr: &Instruction) -> super::Result<()> {
         let eaddr = self.resolve_addr(instr);
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let val8 = self.v_read_byte(seg, eaddr)?;
         let dst_reg = instr.dst() as usize;
         let extend8bit_l = instr.extend8bit_l();
@@ -387,7 +363,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     /// Note: always locked (read_RMW_virtual_byte)
     pub fn xchg_eb_gb_m(&mut self, instr: &Instruction) -> super::Result<()> {
         let eaddr = self.resolve_addr(instr);
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let op1 = self.v_read_rmw_byte(seg, eaddr)?; // always locked
         let src_reg = instr.dst() as usize; // dst()=[0]=nnn=register (8-bit XCHG not in decoder swap list)
         let extend8bit_l = instr.extend8bit_l();
@@ -441,7 +417,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     /// Matching C++ data_xfer16.cc MOV_EwIwM
     pub fn mov_ew_iw_m(&mut self, instr: &Instruction) -> super::Result<()> {
         let eaddr = self.resolve_addr(instr);
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
 
         self.v_write_word(seg, eaddr, instr.iw())?;
         Ok(())
@@ -452,7 +428,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     /// Decoder swaps for 16/32-bit store: src() = operands.src1 = nnn = SOURCE register
     pub fn mov_ew_gw_m(&mut self, instr: &Instruction) -> super::Result<()> {
         let eaddr = self.resolve_addr(instr);
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let src_reg = instr.src() as usize;
         let val16 = self.get_gpr16(src_reg);
 
@@ -466,7 +442,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     /// Matching C++ data_xfer16.cc MOV_GwEwM
     pub fn mov_gw_ew_m(&mut self, instr: &Instruction) -> super::Result<()> {
         let eaddr = self.resolve_addr(instr);
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let val16 = self.v_read_word(seg, eaddr)?;
         let dst_reg = instr.dst() as usize;
         self.set_gpr16(dst_reg, val16);
@@ -479,7 +455,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     /// reg field (dst()) = register operand for XCHG memory form
     pub fn xchg_ew_gw_m(&mut self, instr: &Instruction) -> super::Result<()> {
         let eaddr = self.resolve_addr(instr);
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let op1 = self.v_read_rmw_word(seg, eaddr)?; // always locked
         let src_reg = instr.dst() as usize;
         let op2 = self.get_gpr16(src_reg);
@@ -494,7 +470,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     /// Zero extend byte op2 into word op1
     pub fn movzx_gw_eb_m(&mut self, instr: &Instruction) -> super::Result<()> {
         let eaddr = self.resolve_addr(instr);
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let op2_8 = self.v_read_byte(seg, eaddr)?;
         let dst_reg = instr.dst() as usize;
 
@@ -519,7 +495,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     /// Sign extend byte op2 into word op1
     pub fn movsx_gw_eb_m(&mut self, instr: &Instruction) -> super::Result<()> {
         let eaddr = self.resolve_addr(instr);
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let op2_8 = self.v_read_byte(seg, eaddr)?;
         let dst_reg = instr.dst() as usize;
         let val16 = (op2_8 as i8 as i16) as u16; // sign extend byte to word
@@ -732,7 +708,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     /// XCHG 0x87 is NOT in decoder swap list, so [0]=nnn=register, [1]=rm
     pub fn xchg_ed_gd_m(&mut self, instr: &Instruction) -> super::Result<()> {
         let eaddr = self.resolve_addr(instr);
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let op1 = self.v_read_rmw_dword(seg, eaddr)?; // always locked
         let src_reg = instr.dst() as usize; // dst()=[0]=nnn=register operand
         let op2 = self.get_gpr32(src_reg);
@@ -747,7 +723,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     /// Sign extend byte op2 into dword op1
     pub fn movsx_gd_eb_m(&mut self, instr: &Instruction) -> super::Result<()> {
         let eaddr = self.resolve_addr(instr);
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let op2_8 = self.v_read_byte(seg, eaddr)?;
         let dst_reg = instr.dst() as usize;
         let val32 = (op2_8 as i8 as i32) as u32; // sign extend byte to dword
@@ -774,7 +750,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     /// Sign extend word op2 into dword op1
     pub fn movsx_gd_ew_m(&mut self, instr: &Instruction) -> super::Result<()> {
         let eaddr = self.resolve_addr(instr);
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let op2_16 = self.v_read_word(seg, eaddr)?;
         let dst_reg = instr.dst() as usize;
         let val32 = (op2_16 as i16 as i32) as u32; // sign extend word to dword
@@ -1019,7 +995,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
 
     pub fn cmovo_gd_ed_m(&mut self, instr: &Instruction) -> super::Result<()> {
         let eaddr = self.resolve_addr(instr);
-        let op2 = self.v_read_dword(BxSegregs::from(instr.seg()), eaddr)?;
+        let op2 = self.v_read_dword(instr.segment_reg(), eaddr)?;
         if self.get_of() {
             self.set_gpr32(instr.dst() as usize, op2);
         }
@@ -1029,7 +1005,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
 
     pub fn cmovno_gd_ed_m(&mut self, instr: &Instruction) -> super::Result<()> {
         let eaddr = self.resolve_addr(instr);
-        let op2 = self.v_read_dword(BxSegregs::from(instr.seg()), eaddr)?;
+        let op2 = self.v_read_dword(instr.segment_reg(), eaddr)?;
         if !self.get_of() {
             self.set_gpr32(instr.dst() as usize, op2);
         }
@@ -1039,7 +1015,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
 
     pub fn cmovb_gd_ed_m(&mut self, instr: &Instruction) -> super::Result<()> {
         let eaddr = self.resolve_addr(instr);
-        let op2 = self.v_read_dword(BxSegregs::from(instr.seg()), eaddr)?;
+        let op2 = self.v_read_dword(instr.segment_reg(), eaddr)?;
         if self.get_cf() {
             self.set_gpr32(instr.dst() as usize, op2);
         }
@@ -1049,7 +1025,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
 
     pub fn cmovnb_gd_ed_m(&mut self, instr: &Instruction) -> super::Result<()> {
         let eaddr = self.resolve_addr(instr);
-        let op2 = self.v_read_dword(BxSegregs::from(instr.seg()), eaddr)?;
+        let op2 = self.v_read_dword(instr.segment_reg(), eaddr)?;
         if !self.get_cf() {
             self.set_gpr32(instr.dst() as usize, op2);
         }
@@ -1059,7 +1035,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
 
     pub fn cmovz_gd_ed_m(&mut self, instr: &Instruction) -> super::Result<()> {
         let eaddr = self.resolve_addr(instr);
-        let op2 = self.v_read_dword(BxSegregs::from(instr.seg()), eaddr)?;
+        let op2 = self.v_read_dword(instr.segment_reg(), eaddr)?;
         if self.get_zf() {
             self.set_gpr32(instr.dst() as usize, op2);
         }
@@ -1069,7 +1045,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
 
     pub fn cmovnz_gd_ed_m(&mut self, instr: &Instruction) -> super::Result<()> {
         let eaddr = self.resolve_addr(instr);
-        let op2 = self.v_read_dword(BxSegregs::from(instr.seg()), eaddr)?;
+        let op2 = self.v_read_dword(instr.segment_reg(), eaddr)?;
         if !self.get_zf() {
             self.set_gpr32(instr.dst() as usize, op2);
         }
@@ -1079,7 +1055,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
 
     pub fn cmovbe_gd_ed_m(&mut self, instr: &Instruction) -> super::Result<()> {
         let eaddr = self.resolve_addr(instr);
-        let op2 = self.v_read_dword(BxSegregs::from(instr.seg()), eaddr)?;
+        let op2 = self.v_read_dword(instr.segment_reg(), eaddr)?;
         if self.get_cf() || self.get_zf() {
             self.set_gpr32(instr.dst() as usize, op2);
         }
@@ -1089,7 +1065,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
 
     pub fn cmovnbe_gd_ed_m(&mut self, instr: &Instruction) -> super::Result<()> {
         let eaddr = self.resolve_addr(instr);
-        let op2 = self.v_read_dword(BxSegregs::from(instr.seg()), eaddr)?;
+        let op2 = self.v_read_dword(instr.segment_reg(), eaddr)?;
         if !self.get_cf() && !self.get_zf() {
             self.set_gpr32(instr.dst() as usize, op2);
         }
@@ -1099,7 +1075,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
 
     pub fn cmovs_gd_ed_m(&mut self, instr: &Instruction) -> super::Result<()> {
         let eaddr = self.resolve_addr(instr);
-        let op2 = self.v_read_dword(BxSegregs::from(instr.seg()), eaddr)?;
+        let op2 = self.v_read_dword(instr.segment_reg(), eaddr)?;
         if self.get_sf() {
             self.set_gpr32(instr.dst() as usize, op2);
         }
@@ -1109,7 +1085,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
 
     pub fn cmovns_gd_ed_m(&mut self, instr: &Instruction) -> super::Result<()> {
         let eaddr = self.resolve_addr(instr);
-        let op2 = self.v_read_dword(BxSegregs::from(instr.seg()), eaddr)?;
+        let op2 = self.v_read_dword(instr.segment_reg(), eaddr)?;
         if !self.get_sf() {
             self.set_gpr32(instr.dst() as usize, op2);
         }
@@ -1119,7 +1095,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
 
     pub fn cmovp_gd_ed_m(&mut self, instr: &Instruction) -> super::Result<()> {
         let eaddr = self.resolve_addr(instr);
-        let op2 = self.v_read_dword(BxSegregs::from(instr.seg()), eaddr)?;
+        let op2 = self.v_read_dword(instr.segment_reg(), eaddr)?;
         if self.get_pf() {
             self.set_gpr32(instr.dst() as usize, op2);
         }
@@ -1129,7 +1105,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
 
     pub fn cmovnp_gd_ed_m(&mut self, instr: &Instruction) -> super::Result<()> {
         let eaddr = self.resolve_addr(instr);
-        let op2 = self.v_read_dword(BxSegregs::from(instr.seg()), eaddr)?;
+        let op2 = self.v_read_dword(instr.segment_reg(), eaddr)?;
         if !self.get_pf() {
             self.set_gpr32(instr.dst() as usize, op2);
         }
@@ -1139,7 +1115,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
 
     pub fn cmovl_gd_ed_m(&mut self, instr: &Instruction) -> super::Result<()> {
         let eaddr = self.resolve_addr(instr);
-        let op2 = self.v_read_dword(BxSegregs::from(instr.seg()), eaddr)?;
+        let op2 = self.v_read_dword(instr.segment_reg(), eaddr)?;
         if self.get_sf() != self.get_of() {
             self.set_gpr32(instr.dst() as usize, op2);
         }
@@ -1149,7 +1125,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
 
     pub fn cmovnl_gd_ed_m(&mut self, instr: &Instruction) -> super::Result<()> {
         let eaddr = self.resolve_addr(instr);
-        let op2 = self.v_read_dword(BxSegregs::from(instr.seg()), eaddr)?;
+        let op2 = self.v_read_dword(instr.segment_reg(), eaddr)?;
         if self.get_sf() == self.get_of() {
             self.set_gpr32(instr.dst() as usize, op2);
         }
@@ -1159,7 +1135,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
 
     pub fn cmovle_gd_ed_m(&mut self, instr: &Instruction) -> super::Result<()> {
         let eaddr = self.resolve_addr(instr);
-        let op2 = self.v_read_dword(BxSegregs::from(instr.seg()), eaddr)?;
+        let op2 = self.v_read_dword(instr.segment_reg(), eaddr)?;
         if self.get_zf() || self.get_sf() != self.get_of() {
             self.set_gpr32(instr.dst() as usize, op2);
         }
@@ -1169,7 +1145,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
 
     pub fn cmovnle_gd_ed_m(&mut self, instr: &Instruction) -> super::Result<()> {
         let eaddr = self.resolve_addr(instr);
-        let op2 = self.v_read_dword(BxSegregs::from(instr.seg()), eaddr)?;
+        let op2 = self.v_read_dword(instr.segment_reg(), eaddr)?;
         if !self.get_zf() && self.get_sf() == self.get_of() {
             self.set_gpr32(instr.dst() as usize, op2);
         }
@@ -1330,7 +1306,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     // =========================================================================
     pub fn cmovo_gw_ew_m(&mut self, instr: &Instruction) -> super::Result<()> {
         let eaddr = self.resolve_addr(instr);
-        let op2 = self.v_read_word(BxSegregs::from(instr.seg()), eaddr)?;
+        let op2 = self.v_read_word(instr.segment_reg(), eaddr)?;
         if self.get_of() {
             self.set_gpr16(instr.dst() as usize, op2);
         }
@@ -1339,7 +1315,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
 
     pub fn cmovno_gw_ew_m(&mut self, instr: &Instruction) -> super::Result<()> {
         let eaddr = self.resolve_addr(instr);
-        let op2 = self.v_read_word(BxSegregs::from(instr.seg()), eaddr)?;
+        let op2 = self.v_read_word(instr.segment_reg(), eaddr)?;
         if !self.get_of() {
             self.set_gpr16(instr.dst() as usize, op2);
         }
@@ -1348,7 +1324,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
 
     pub fn cmovb_gw_ew_m(&mut self, instr: &Instruction) -> super::Result<()> {
         let eaddr = self.resolve_addr(instr);
-        let op2 = self.v_read_word(BxSegregs::from(instr.seg()), eaddr)?;
+        let op2 = self.v_read_word(instr.segment_reg(), eaddr)?;
         if self.get_cf() {
             self.set_gpr16(instr.dst() as usize, op2);
         }
@@ -1357,7 +1333,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
 
     pub fn cmovnb_gw_ew_m(&mut self, instr: &Instruction) -> super::Result<()> {
         let eaddr = self.resolve_addr(instr);
-        let op2 = self.v_read_word(BxSegregs::from(instr.seg()), eaddr)?;
+        let op2 = self.v_read_word(instr.segment_reg(), eaddr)?;
         if !self.get_cf() {
             self.set_gpr16(instr.dst() as usize, op2);
         }
@@ -1366,7 +1342,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
 
     pub fn cmovz_gw_ew_m(&mut self, instr: &Instruction) -> super::Result<()> {
         let eaddr = self.resolve_addr(instr);
-        let op2 = self.v_read_word(BxSegregs::from(instr.seg()), eaddr)?;
+        let op2 = self.v_read_word(instr.segment_reg(), eaddr)?;
         if self.get_zf() {
             self.set_gpr16(instr.dst() as usize, op2);
         }
@@ -1375,7 +1351,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
 
     pub fn cmovnz_gw_ew_m(&mut self, instr: &Instruction) -> super::Result<()> {
         let eaddr = self.resolve_addr(instr);
-        let op2 = self.v_read_word(BxSegregs::from(instr.seg()), eaddr)?;
+        let op2 = self.v_read_word(instr.segment_reg(), eaddr)?;
         if !self.get_zf() {
             self.set_gpr16(instr.dst() as usize, op2);
         }
@@ -1384,7 +1360,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
 
     pub fn cmovbe_gw_ew_m(&mut self, instr: &Instruction) -> super::Result<()> {
         let eaddr = self.resolve_addr(instr);
-        let op2 = self.v_read_word(BxSegregs::from(instr.seg()), eaddr)?;
+        let op2 = self.v_read_word(instr.segment_reg(), eaddr)?;
         if self.get_cf() || self.get_zf() {
             self.set_gpr16(instr.dst() as usize, op2);
         }
@@ -1393,7 +1369,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
 
     pub fn cmovnbe_gw_ew_m(&mut self, instr: &Instruction) -> super::Result<()> {
         let eaddr = self.resolve_addr(instr);
-        let op2 = self.v_read_word(BxSegregs::from(instr.seg()), eaddr)?;
+        let op2 = self.v_read_word(instr.segment_reg(), eaddr)?;
         if !self.get_cf() && !self.get_zf() {
             self.set_gpr16(instr.dst() as usize, op2);
         }
@@ -1402,7 +1378,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
 
     pub fn cmovs_gw_ew_m(&mut self, instr: &Instruction) -> super::Result<()> {
         let eaddr = self.resolve_addr(instr);
-        let op2 = self.v_read_word(BxSegregs::from(instr.seg()), eaddr)?;
+        let op2 = self.v_read_word(instr.segment_reg(), eaddr)?;
         if self.get_sf() {
             self.set_gpr16(instr.dst() as usize, op2);
         }
@@ -1411,7 +1387,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
 
     pub fn cmovns_gw_ew_m(&mut self, instr: &Instruction) -> super::Result<()> {
         let eaddr = self.resolve_addr(instr);
-        let op2 = self.v_read_word(BxSegregs::from(instr.seg()), eaddr)?;
+        let op2 = self.v_read_word(instr.segment_reg(), eaddr)?;
         if !self.get_sf() {
             self.set_gpr16(instr.dst() as usize, op2);
         }
@@ -1420,7 +1396,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
 
     pub fn cmovp_gw_ew_m(&mut self, instr: &Instruction) -> super::Result<()> {
         let eaddr = self.resolve_addr(instr);
-        let op2 = self.v_read_word(BxSegregs::from(instr.seg()), eaddr)?;
+        let op2 = self.v_read_word(instr.segment_reg(), eaddr)?;
         if self.get_pf() {
             self.set_gpr16(instr.dst() as usize, op2);
         }
@@ -1429,7 +1405,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
 
     pub fn cmovnp_gw_ew_m(&mut self, instr: &Instruction) -> super::Result<()> {
         let eaddr = self.resolve_addr(instr);
-        let op2 = self.v_read_word(BxSegregs::from(instr.seg()), eaddr)?;
+        let op2 = self.v_read_word(instr.segment_reg(), eaddr)?;
         if !self.get_pf() {
             self.set_gpr16(instr.dst() as usize, op2);
         }
@@ -1438,7 +1414,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
 
     pub fn cmovl_gw_ew_m(&mut self, instr: &Instruction) -> super::Result<()> {
         let eaddr = self.resolve_addr(instr);
-        let op2 = self.v_read_word(BxSegregs::from(instr.seg()), eaddr)?;
+        let op2 = self.v_read_word(instr.segment_reg(), eaddr)?;
         if self.get_sf() != self.get_of() {
             self.set_gpr16(instr.dst() as usize, op2);
         }
@@ -1447,7 +1423,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
 
     pub fn cmovnl_gw_ew_m(&mut self, instr: &Instruction) -> super::Result<()> {
         let eaddr = self.resolve_addr(instr);
-        let op2 = self.v_read_word(BxSegregs::from(instr.seg()), eaddr)?;
+        let op2 = self.v_read_word(instr.segment_reg(), eaddr)?;
         if self.get_sf() == self.get_of() {
             self.set_gpr16(instr.dst() as usize, op2);
         }
@@ -1456,7 +1432,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
 
     pub fn cmovle_gw_ew_m(&mut self, instr: &Instruction) -> super::Result<()> {
         let eaddr = self.resolve_addr(instr);
-        let op2 = self.v_read_word(BxSegregs::from(instr.seg()), eaddr)?;
+        let op2 = self.v_read_word(instr.segment_reg(), eaddr)?;
         if self.get_zf() || self.get_sf() != self.get_of() {
             self.set_gpr16(instr.dst() as usize, op2);
         }
@@ -1465,7 +1441,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
 
     pub fn cmovnle_gw_ew_m(&mut self, instr: &Instruction) -> super::Result<()> {
         let eaddr = self.resolve_addr(instr);
-        let op2 = self.v_read_word(BxSegregs::from(instr.seg()), eaddr)?;
+        let op2 = self.v_read_word(instr.segment_reg(), eaddr)?;
         if !self.get_zf() && self.get_sf() == self.get_of() {
             self.set_gpr16(instr.dst() as usize, op2);
         }
@@ -1731,7 +1707,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     /// within the instruction's address size (`(eaddr + 2) & asize_mask`).
     fn load_segw(&mut self, instr: &Instruction, target_seg: BxSegregs) -> Result<()> {
         let eaddr = self.resolve_addr(instr);
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let segsel = self.v_read_word(seg, eaddr.wrapping_add(2).masked(instr.asize_mask()))?;
         let reg_16 = self.v_read_word(seg, eaddr)?;
 
@@ -1744,7 +1720,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     /// Same ordering and masking rules as [`Self::load_segw`].
     fn load_segd(&mut self, instr: &Instruction, target_seg: BxSegregs) -> Result<()> {
         let eaddr = self.resolve_addr(instr);
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let segsel = self.v_read_word(seg, eaddr.wrapping_add(4).masked(instr.asize_mask()))?;
         let reg_32 = self.v_read_dword(seg, eaddr)?;
 

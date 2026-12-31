@@ -3,14 +3,14 @@
 `rusty_box_linux_user` runs a static ELF32/i386 executable with the x86 interpreter. The adapter supplies an initial process stack, page tables and the `exit`, `read`, and `write` calls through `int $0x80`. It uses the CPU-only owner and requires no firmware, Linux kernel or PC devices. The library is `no_std` with `alloc`.
 
 ```rust
-use rusty_box_linux_user::{BufferedIo, Image, Launch, Stop};
+use rusty_box_linux_user::{BufferedIo, DispatchBudget, Image, Launch, Stop};
 
 let image = Image::parse(&elf_bytes)?;
 let mut process = image.launch(
     Launch { args: &[b"filter"], env: &[b"LANG=C"] },
     BufferedIo::new(b"hello from rusty_box\n"),
 )?;
-let run = process.run(50_000)?;
+let run = process.run(DispatchBudget::new(50_000))?;
 if let Stop::Exited(exit) = run.stop {
     println!("Exit status {}", exit.status);
     println!("{}", String::from_utf8_lossy(process.into_io().stdout()));

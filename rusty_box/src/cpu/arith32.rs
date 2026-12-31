@@ -3,7 +3,7 @@
 // 32-bit arithmetic operations: ADD, SUB, etc.
 // Mirrors Bochs cpp/cpu/arith32.cc
 
-use crate::cpu::decoder::{BxSegregs, Instruction};
+use crate::cpu::decoder::Instruction;
 
 /// ADD_GdEd_R: ADD r32, r/m32 (register form)
 /// Opcode: 0x03, ModRM: r32, r/m32 (register)
@@ -206,7 +206,7 @@ pub fn ADD_EdGd_M<T: crate::cpu::instrumentation::Instrumentation>(
     instr: &Instruction,
 ) -> Result<(), crate::cpu::CpuError> {
     let eaddr = cpu.resolve_addr(instr);
-    let seg = BxSegregs::from(instr.seg());
+    let seg = instr.segment_reg();
     let op1 = cpu.v_read_rmw_dword(seg, eaddr)?;
     let op2 = cpu.get_gpr32(instr.src() as usize);
     let result = op1.wrapping_add(op2);
@@ -221,7 +221,7 @@ pub fn ADD_GdEd_M<T: crate::cpu::instrumentation::Instrumentation>(
     instr: &Instruction,
 ) -> Result<(), crate::cpu::CpuError> {
     let eaddr = cpu.resolve_addr(instr);
-    let seg = BxSegregs::from(instr.seg());
+    let seg = instr.segment_reg();
     let op1 = cpu.get_gpr32(instr.dst() as usize);
     let op2 = cpu.v_read_dword(seg, eaddr)?;
     let result = op1.wrapping_add(op2);
@@ -236,7 +236,7 @@ pub fn ADD_EdId_M<T: crate::cpu::instrumentation::Instrumentation>(
     instr: &Instruction,
 ) -> Result<(), crate::cpu::CpuError> {
     let eaddr = cpu.resolve_addr(instr);
-    let seg = BxSegregs::from(instr.seg());
+    let seg = instr.segment_reg();
     let op1 = cpu.v_read_rmw_dword(seg, eaddr)?;
     let op2 = instr.id();
     let result = op1.wrapping_add(op2);
@@ -252,7 +252,7 @@ pub fn SUB_EdGd_M<T: crate::cpu::instrumentation::Instrumentation>(
     instr: &Instruction,
 ) -> Result<(), crate::cpu::CpuError> {
     let eaddr = cpu.resolve_addr(instr);
-    let seg = BxSegregs::from(instr.seg());
+    let seg = instr.segment_reg();
     let op1 = cpu.v_read_rmw_dword(seg, eaddr)?;
     let op2 = cpu.get_gpr32(instr.src() as usize);
     let result = op1.wrapping_sub(op2);
@@ -267,7 +267,7 @@ pub fn SUB_GdEd_M<T: crate::cpu::instrumentation::Instrumentation>(
     instr: &Instruction,
 ) -> Result<(), crate::cpu::CpuError> {
     let eaddr = cpu.resolve_addr(instr);
-    let seg = BxSegregs::from(instr.seg());
+    let seg = instr.segment_reg();
     let op1 = cpu.get_gpr32(instr.dst() as usize);
     let op2 = cpu.v_read_dword(seg, eaddr)?;
     let result = op1.wrapping_sub(op2);
@@ -282,7 +282,7 @@ pub fn SUB_EdId_M<T: crate::cpu::instrumentation::Instrumentation>(
     instr: &Instruction,
 ) -> Result<(), crate::cpu::CpuError> {
     let eaddr = cpu.resolve_addr(instr);
-    let seg = BxSegregs::from(instr.seg());
+    let seg = instr.segment_reg();
     let op1 = cpu.v_read_rmw_dword(seg, eaddr)?;
     let op2 = instr.id();
     let result = op1.wrapping_sub(op2);
@@ -298,7 +298,7 @@ pub fn CMP_EdGd_M<T: crate::cpu::instrumentation::Instrumentation>(
     instr: &Instruction,
 ) -> Result<(), crate::cpu::CpuError> {
     let eaddr = cpu.resolve_addr(instr);
-    let seg = BxSegregs::from(instr.seg());
+    let seg = instr.segment_reg();
     let op1 = cpu.v_read_dword(seg, eaddr)?;
     let op2 = cpu.get_gpr32(instr.src() as usize);
     let result = op1.wrapping_sub(op2);
@@ -312,7 +312,7 @@ pub fn CMP_GdEd_M<T: crate::cpu::instrumentation::Instrumentation>(
     instr: &Instruction,
 ) -> Result<(), crate::cpu::CpuError> {
     let eaddr = cpu.resolve_addr(instr);
-    let seg = BxSegregs::from(instr.seg());
+    let seg = instr.segment_reg();
     let op1 = cpu.get_gpr32(instr.dst() as usize);
     let op2 = cpu.v_read_dword(seg, eaddr)?;
     let result = op1.wrapping_sub(op2);
@@ -326,7 +326,7 @@ pub fn CMP_EdId_M<T: crate::cpu::instrumentation::Instrumentation>(
     instr: &Instruction,
 ) -> Result<(), crate::cpu::CpuError> {
     let eaddr = cpu.resolve_addr(instr);
-    let seg = BxSegregs::from(instr.seg());
+    let seg = instr.segment_reg();
     let op1 = cpu.v_read_dword(seg, eaddr)?;
     let op2 = instr.id();
     let result = op1.wrapping_sub(op2);
@@ -341,7 +341,7 @@ pub fn ADC_EdGd_M<T: crate::cpu::instrumentation::Instrumentation>(
     instr: &Instruction,
 ) -> Result<(), crate::cpu::CpuError> {
     let eaddr = cpu.resolve_addr(instr);
-    let seg = BxSegregs::from(instr.seg());
+    let seg = instr.segment_reg();
     let op1 = cpu.v_read_rmw_dword(seg, eaddr)?;
     let op2 = cpu.get_gpr32(instr.src() as usize);
     let cf = cpu.get_cf() as u32;
@@ -357,7 +357,7 @@ pub fn ADC_GdEd_M<T: crate::cpu::instrumentation::Instrumentation>(
     instr: &Instruction,
 ) -> Result<(), crate::cpu::CpuError> {
     let eaddr = cpu.resolve_addr(instr);
-    let seg = BxSegregs::from(instr.seg());
+    let seg = instr.segment_reg();
     let op1 = cpu.get_gpr32(instr.dst() as usize);
     let op2 = cpu.v_read_dword(seg, eaddr)?;
     let cf = cpu.get_cf() as u32;
@@ -551,7 +551,7 @@ pub fn ADC_EdId_M<T: crate::cpu::instrumentation::Instrumentation>(
     instr: &Instruction,
 ) -> Result<(), crate::cpu::CpuError> {
     let eaddr = cpu.resolve_addr(instr);
-    let seg = BxSegregs::from(instr.seg());
+    let seg = instr.segment_reg();
     let op1 = cpu.v_read_rmw_dword(seg, eaddr)?;
     let op2 = instr.id();
     let cf = cpu.get_cf() as u32;
@@ -593,7 +593,7 @@ pub fn ADC_EdIb_M<T: crate::cpu::instrumentation::Instrumentation>(
     instr: &Instruction,
 ) -> Result<(), crate::cpu::CpuError> {
     let eaddr = cpu.resolve_addr(instr);
-    let seg = BxSegregs::from(instr.seg());
+    let seg = instr.segment_reg();
     let op1 = cpu.v_read_rmw_dword(seg, eaddr)?;
     let op2 = instr.ib() as i8 as i32 as u32;
     let cf = cpu.get_cf() as u32;
@@ -622,7 +622,7 @@ pub fn SBB_EdId_M<T: crate::cpu::instrumentation::Instrumentation>(
     instr: &Instruction,
 ) -> Result<(), crate::cpu::CpuError> {
     let eaddr = cpu.resolve_addr(instr);
-    let seg = BxSegregs::from(instr.seg());
+    let seg = instr.segment_reg();
     let op1 = cpu.v_read_rmw_dword(seg, eaddr)?;
     let op2 = instr.id();
     let cf = cpu.get_cf() as u32;
@@ -651,7 +651,7 @@ pub fn SBB_EdIb_M<T: crate::cpu::instrumentation::Instrumentation>(
     instr: &Instruction,
 ) -> Result<(), crate::cpu::CpuError> {
     let eaddr = cpu.resolve_addr(instr);
-    let seg = BxSegregs::from(instr.seg());
+    let seg = instr.segment_reg();
     let op1 = cpu.v_read_rmw_dword(seg, eaddr)?;
     let op2 = instr.ib() as i8 as i32 as u32;
     let cf = cpu.get_cf() as u32;
@@ -697,7 +697,7 @@ pub fn NEG_EdM<T: crate::cpu::instrumentation::Instrumentation>(
     instr: &Instruction,
 ) -> Result<(), crate::cpu::CpuError> {
     let eaddr = cpu.resolve_addr(instr);
-    let seg = BxSegregs::from(instr.seg());
+    let seg = instr.segment_reg();
     let op1 = cpu.v_read_rmw_dword(seg, eaddr)?;
     let result = 0u32.wrapping_sub(op1);
     cpu.write_rmw_linear_dword(result);
@@ -741,7 +741,7 @@ pub fn SBB_EdGd_M<T: crate::cpu::instrumentation::Instrumentation>(
     instr: &Instruction,
 ) -> Result<(), crate::cpu::CpuError> {
     let eaddr = cpu.resolve_addr(instr);
-    let seg = BxSegregs::from(instr.seg());
+    let seg = instr.segment_reg();
     let op1 = cpu.v_read_rmw_dword(seg, eaddr)?;
     let op2 = cpu.get_gpr32(instr.src() as usize);
     let cf = cpu.get_cf() as u32;
@@ -783,7 +783,7 @@ pub fn SBB_GdEd_M<T: crate::cpu::instrumentation::Instrumentation>(
     instr: &Instruction,
 ) -> Result<(), crate::cpu::CpuError> {
     let eaddr = cpu.resolve_addr(instr);
-    let seg = BxSegregs::from(instr.seg());
+    let seg = instr.segment_reg();
     let op1 = cpu.get_gpr32(instr.dst() as usize);
     let op2 = cpu.v_read_dword(seg, eaddr)?;
     let cf = cpu.get_cf() as u32;
@@ -880,7 +880,7 @@ pub fn CMPXCHG_EdGd_M<T: crate::cpu::instrumentation::Instrumentation>(
     instr: &Instruction,
 ) -> Result<(), crate::cpu::CpuError> {
     let eaddr = cpu.resolve_addr(instr);
-    let seg = BxSegregs::from(instr.seg());
+    let seg = instr.segment_reg();
     let op1_32 = cpu.v_read_rmw_dword(seg, eaddr)?;
     let diff_32 = cpu.eax().wrapping_sub(op1_32);
     let eax = cpu.eax();
@@ -907,7 +907,7 @@ pub fn CMPXCHG8B<T: crate::cpu::instrumentation::Instrumentation>(
     instr: &Instruction,
 ) -> Result<(), crate::cpu::CpuError> {
     let eaddr = cpu.resolve_addr(instr);
-    let seg = BxSegregs::from(instr.seg());
+    let seg = instr.segment_reg();
 
     // Read the qword as two dwords (RMW access)
     let lo = cpu.v_read_rmw_dword(seg, eaddr)?;
@@ -1001,7 +1001,7 @@ pub fn XADD_EdGd_M<T: crate::cpu::instrumentation::Instrumentation>(
     instr: &Instruction,
 ) -> Result<(), crate::cpu::CpuError> {
     let eaddr = cpu.resolve_addr(instr);
-    let seg = BxSegregs::from(instr.seg());
+    let seg = instr.segment_reg();
     let op1_32 = cpu.v_read_rmw_dword(seg, eaddr)?;
     let op2_32 = cpu.get_gpr32(instr.src() as usize);
     let sum_32 = op1_32.wrapping_add(op2_32);

@@ -1376,6 +1376,7 @@ mod tests {
                     device_tree: None,
                 },
                 disk: Some(crate::config::VirtDisk {
+                    source: crate::config::DiskSource::default(),
                     path: PathBuf::from("disks/alpine.img"),
                     access: crate::config::DiskAccess::ReadOnly,
                 }),
@@ -1398,6 +1399,7 @@ mod tests {
         assert_eq!(
             saved.disk,
             Some(crate::config::VirtDisk {
+                source: crate::config::DiskSource::default(),
                 path: cwd.join("disks/alpine.img"),
                 access: crate::config::DiskAccess::ReadOnly,
             })

@@ -1486,7 +1486,7 @@ impl<T: Instrumentation> crate::cpu::exec_ctx::ExecCtx<'_, T> {
             }
 
             // Operand is a 64-bit physical address of the VMXON region.
-            let seg = BxSegregs::from(instr.seg());
+            let seg = instr.segment_reg();
             let eaddr = self.resolve_addr(instr);
             let paddr = if self.long64_mode() {
                 self.read_virtual_qword_64(seg, eaddr)?
@@ -1589,7 +1589,7 @@ impl<T: Instrumentation> crate::cpu::exec_ctx::ExecCtx<'_, T> {
             return self.exception(Exception::Gp, 0);
         }
 
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let eaddr = self.resolve_addr(instr);
         let paddr = if self.long64_mode() {
             self.read_virtual_qword_64(seg, eaddr)?
@@ -1643,7 +1643,7 @@ impl<T: Instrumentation> crate::cpu::exec_ctx::ExecCtx<'_, T> {
             return self.exception(Exception::Gp, 0);
         }
 
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let eaddr = self.resolve_addr(instr);
         let paddr = if self.long64_mode() {
             self.read_virtual_qword_64(seg, eaddr)?
@@ -1699,7 +1699,7 @@ impl<T: Instrumentation> crate::cpu::exec_ctx::ExecCtx<'_, T> {
             return self.exception(Exception::Gp, 0);
         }
 
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let eaddr = self.resolve_addr(instr);
         let val = self.vmcsptr.get();
         if self.long64_mode() {
@@ -2778,7 +2778,7 @@ impl<T: Instrumentation> crate::cpu::exec_ctx::ExecCtx<'_, T> {
         if instr.mod_c0() {
             self.set_gpr32(instr.dst() as usize, val as u32);
         } else {
-            let seg = BxSegregs::from(instr.seg());
+            let seg = instr.segment_reg();
             let eaddr = self.resolve_addr(instr);
             self.write_virtual_dword(seg, eaddr, val as u32)?;
         }
@@ -2791,7 +2791,7 @@ impl<T: Instrumentation> crate::cpu::exec_ctx::ExecCtx<'_, T> {
         if instr.mod_c0() {
             self.set_gpr64(instr.dst() as usize, val);
         } else {
-            let seg = BxSegregs::from(instr.seg());
+            let seg = instr.segment_reg();
             let eaddr = self.resolve_addr(instr);
             self.write_virtual_qword_64(seg, eaddr, val)?;
         }
@@ -2803,7 +2803,7 @@ impl<T: Instrumentation> crate::cpu::exec_ctx::ExecCtx<'_, T> {
         let src = if instr.mod_c0() {
             self.get_gpr32(instr.src() as usize) as u64
         } else {
-            let seg = BxSegregs::from(instr.seg());
+            let seg = instr.segment_reg();
             let eaddr = self.resolve_addr(instr);
             u64::from(self.read_virtual_dword(seg, eaddr)?)
         };
@@ -2815,7 +2815,7 @@ impl<T: Instrumentation> crate::cpu::exec_ctx::ExecCtx<'_, T> {
         let src = if instr.mod_c0() {
             self.get_gpr64(instr.src() as usize)
         } else {
-            let seg = BxSegregs::from(instr.seg());
+            let seg = instr.segment_reg();
             let eaddr = self.resolve_addr(instr);
             self.read_virtual_qword_64(seg, eaddr)?
         };
@@ -7232,7 +7232,7 @@ impl<T: Instrumentation> crate::cpu::exec_ctx::ExecCtx<'_, T> {
         direction_in: bool,
         rep: bool,
         linear_addr: BxLinAddress,
-        seg: u8,
+        seg: BxSegregs,
         as64: bool,
         as32: bool,
     ) -> Result<bool> {
@@ -7241,7 +7241,7 @@ impl<T: Instrumentation> crate::cpu::exec_ctx::ExecCtx<'_, T> {
         }
         let qual = Self::io_qualification(port, size, direction_in, true, rep, false);
         self.vmcs.guest_linear_addr = linear_addr.get();
-        let mut info: u32 = u32::from(seg) << 15;
+        let mut info: u32 = u32::from(seg.encoded()) << 15;
         if as64 {
             info |= 1 << 8;
         } else if as32 {
@@ -7253,7 +7253,7 @@ impl<T: Instrumentation> crate::cpu::exec_ctx::ExecCtx<'_, T> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "std"))]
 mod tests {
     use super::*;
     use crate::config::A20Mask;

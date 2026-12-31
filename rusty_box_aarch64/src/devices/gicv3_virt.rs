@@ -51,12 +51,12 @@
 //! the least binary point is its whole priority, and its active priority
 //! bit is the priority shifted down past the bits not implemented.
 
-use rusty_box_core::SnapError;
-use rusty_box_core::snap::{SnapRead, SnapResult, SnapWrite};
+use rusty_box_core::snap::{SnapError, SnapRead, SnapWrite};
 
 use super::gicv2::{IDLE_PRIORITY, MAX_APRS, PriorityBits, SPURIOUS, group_mask, preempts};
 use crate::bus::{ApIndex, IchRegister, IcvRegister, LrIndex};
 use crate::cpu::VirtualLines;
+use crate::snapshot::{ArmSnapshotFault, GicV3VirtualSnapshotFault, SnapResult};
 
 /// INTID 25, the maintenance interrupt: "Arm strongly recommends that
 /// maintenance interrupts are configured to use INTID 25" (IHI 0069G
@@ -843,7 +843,7 @@ impl VirtualInterface {
 
     // ----- snapshots -----
 
-    pub(crate) fn save<W: SnapWrite>(&self, w: &mut W) -> SnapResult {
+    pub(crate) fn save<W: SnapWrite>(&self, w: &mut W) -> SnapResult<(), W::Error> {
         w.write_u64(self.hcr)?;
         w.write_u64(self.vmcr)?;
         for word in self.ap0r.iter().chain(self.ap1r.iter()) {
@@ -853,6 +853,7 @@ impl VirtualInterface {
             w.write_u64(*lr)?;
         }
         w.write_u64(self.sre_el2)
+            .map_err(rusty_box_core::snap::SnapError::from)
     }
 
     /// Reads the interface's section of the image, of an interface of
@@ -861,7 +862,7 @@ impl VirtualInterface {
     pub(crate) fn restore<R: SnapRead>(
         shape: VirtualInterfaceShape,
         r: &mut R,
-    ) -> Result<Self, SnapError> {
+    ) -> SnapResult<Self, R::Error> {
         let mut restored = Self::new(shape);
         let hcr = r.read_u64()?;
         let vmcr = r.read_u64()?;
@@ -876,27 +877,31 @@ impl VirtualInterface {
         }
         let sre_el2 = r.read_u64()?;
         if hcr & !restored.hcr_mask() != 0 {
-            return Err(SnapError::Invalid("ICH_HCR_EL2 with a bit no field holds"));
+            return Err(SnapError::Rejected(ArmSnapshotFault::GicV3Virtual(
+                GicV3VirtualSnapshotFault::ICHHCREL2BitNoFieldHolds,
+            )));
         }
         restored.set_vmcr(vmcr);
         if restored.vmcr != vmcr {
-            return Err(SnapError::Invalid(
-                "ICH_VMCR_EL2 with a value its fields cannot hold",
-            ));
+            return Err(SnapError::Rejected(ArmSnapshotFault::GicV3Virtual(
+                GicV3VirtualSnapshotFault::ICHVMCREL2ValueFieldsCannotHold,
+            )));
         }
         let bits = shape.priority_bits();
         if (0..MAX_APRS).any(|n| (ap0r[n] | ap1r[n]) & !bits.apr_bits(n) != 0) {
-            return Err(SnapError::Invalid(
-                "virtual active priority of a preemption level that does not exist",
-            ));
+            return Err(SnapError::Rejected(ArmSnapshotFault::GicV3Virtual(
+                GicV3VirtualSnapshotFault::VirtualActivePriorityPreemptionLevelDoesNotExist,
+            )));
         }
         if lr.iter().any(|&lr| lr & !restored.lr_mask() != 0) {
-            return Err(SnapError::Invalid(
-                "List register with a bit no field holds",
-            ));
+            return Err(SnapError::Rejected(ArmSnapshotFault::GicV3Virtual(
+                GicV3VirtualSnapshotFault::ListRegisterBitNoFieldHolds,
+            )));
         }
         if sre_el2 & !(SRE_EL2_RAO | SRE_EL2_ENABLE) != 0 || sre_el2 & SRE_EL2_RAO != SRE_EL2_RAO {
-            return Err(SnapError::Invalid("ICC_SRE_EL2 its fields cannot hold"));
+            return Err(SnapError::Rejected(ArmSnapshotFault::GicV3Virtual(
+                GicV3VirtualSnapshotFault::ICCSREEL2FieldsCannotHold,
+            )));
         }
         restored.hcr = hcr;
         restored.ap0r = ap0r;

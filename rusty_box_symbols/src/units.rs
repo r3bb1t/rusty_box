@@ -7,6 +7,74 @@
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Rva(pub u64);
 
+impl Rva {
+    #[must_use]
+    pub const fn from_bytes(offset: u64) -> Self {
+        Self(offset)
+    }
+
+    #[must_use]
+    pub const fn bytes(self) -> u64 {
+        self.0
+    }
+
+    pub(crate) fn checked_add_bytes(self, bytes: u64) -> Option<Self> {
+        self.0.checked_add(bytes).map(Self)
+    }
+}
+
+/// A byte position in an unopened or on-disk executable file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(transparent)]
+pub struct FileOffset(u64);
+
+impl FileOffset {
+    #[must_use]
+    pub const fn from_bytes(offset: u64) -> Self {
+        Self(offset)
+    }
+
+    #[must_use]
+    pub const fn bytes(self) -> u64 {
+        self.0
+    }
+
+    pub(crate) fn checked_add_bytes(self, bytes: u64) -> Option<Self> {
+        self.0.checked_add(bytes).map(Self)
+    }
+}
+
+/// An absolute virtual address, including a PE image's preferred load base.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(transparent)]
+pub struct VirtualAddress(u64);
+
+impl VirtualAddress {
+    #[must_use]
+    pub const fn from_bytes(address: u64) -> Self {
+        Self(address)
+    }
+
+    #[must_use]
+    pub const fn bytes(self) -> u64 {
+        self.0
+    }
+
+    #[must_use]
+    pub fn rva_from(self, base: Self) -> Option<Rva> {
+        self.0.checked_sub(base.0).map(Rva)
+    }
+
+    #[must_use]
+    pub fn checked_add_rva(self, rva: Rva) -> Option<Self> {
+        self.0.checked_add(rva.bytes()).map(Self)
+    }
+
+    pub(crate) const fn relocation_delta_from(self, preferred: Self) -> u64 {
+        self.0.wrapping_sub(preferred.0)
+    }
+}
+
 /// A member's byte offset from the start of the structure that holds it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct FieldOffset(pub u64);

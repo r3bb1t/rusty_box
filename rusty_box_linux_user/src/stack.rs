@@ -1,6 +1,7 @@
 use alloc::vec;
 use alloc::vec::Vec;
 
+use crate::UserVa;
 use crate::elf::Image;
 use crate::memory::{PAGE, STACK_BASE, STACK_SIZE};
 
@@ -45,7 +46,7 @@ impl Stack {
         // No interpreter, VDSO, entropy source or dynamic runtime is installed.
         words.extend_from_slice(&[
             3,
-            image.phdr,
+            image.phdr.bits(),
             4,
             32,
             5,
@@ -57,7 +58,7 @@ impl Stack {
             8,
             0,
             9,
-            image.entry(),
+            image.entry().bits(),
             11,
             1000,
             12,
@@ -95,11 +96,11 @@ impl Stack {
             return Err(StackError::InteriorNul);
         }
         self.bytes[self.cursor..self.cursor + data.len()].copy_from_slice(data);
-        Ok(self.pointer())
+        Ok(self.pointer().bits())
     }
 
-    pub(crate) fn pointer(&self) -> u32 {
-        STACK_BASE + self.cursor as u32
+    pub(crate) fn pointer(&self) -> UserVa {
+        UserVa::new(STACK_BASE + self.cursor as u32)
     }
 
     pub(crate) fn bytes(&self) -> &[u8] {

@@ -3,7 +3,7 @@
 // 8-bit arithmetic operations: ADD, SUB, etc.
 // Mirrors Bochs cpp/cpu/arith8.cc
 
-use crate::cpu::decoder::{BxSegregs, Instruction};
+use crate::cpu::decoder::Instruction;
 
 // Helper methods are defined in logical8.rs and data_xfer_ext.rs
 // Free functions below use cpu.resolve_addr(), cpu.read_8bit_regx(), etc.
@@ -17,7 +17,7 @@ pub fn ADD_EbGbM<'c, T: crate::cpu::instrumentation::Instrumentation>(
     instr: &Instruction,
 ) -> Result<(), crate::cpu::CpuError> {
     let eaddr = cpu.resolve_addr(instr);
-    let seg = BxSegregs::from(instr.seg());
+    let seg = instr.segment_reg();
     let op1 = cpu.v_read_rmw_byte(seg, eaddr)?;
     let op2 = cpu.read_8bit_regx(instr.dst() as usize, instr.extend8bit_l()); // reg field = source for store-direction
     let sum = op1.wrapping_add(op2);
@@ -53,7 +53,7 @@ pub fn ADD_GbEbM<'c, T: crate::cpu::instrumentation::Instrumentation>(
     instr: &Instruction,
 ) -> Result<(), crate::cpu::CpuError> {
     let eaddr = cpu.resolve_addr(instr);
-    let seg = BxSegregs::from(instr.seg());
+    let seg = instr.segment_reg();
     let op1 = cpu.read_8bit_regx(instr.dst() as usize, instr.extend8bit_l());
     let op2 = cpu.v_read_byte(seg, eaddr)?;
     let sum = op1.wrapping_add(op2);
@@ -110,7 +110,7 @@ pub fn SUB_EbGbM<'c, T: crate::cpu::instrumentation::Instrumentation>(
     instr: &Instruction,
 ) -> Result<(), crate::cpu::CpuError> {
     let eaddr = cpu.resolve_addr(instr);
-    let seg = BxSegregs::from(instr.seg());
+    let seg = instr.segment_reg();
     let op1 = cpu.v_read_rmw_byte(seg, eaddr)?;
     let op2 = cpu.read_8bit_regx(instr.dst() as usize, instr.extend8bit_l()); // reg field = source for store-direction
     let diff = op1.wrapping_sub(op2);
@@ -146,7 +146,7 @@ pub fn SUB_GbEbM<'c, T: crate::cpu::instrumentation::Instrumentation>(
     instr: &Instruction,
 ) -> Result<(), crate::cpu::CpuError> {
     let eaddr = cpu.resolve_addr(instr);
-    let seg = BxSegregs::from(instr.seg());
+    let seg = instr.segment_reg();
     let op1 = cpu.read_8bit_regx(instr.dst() as usize, instr.extend8bit_l());
     let op2 = cpu.v_read_byte(seg, eaddr)?;
     let diff = op1.wrapping_sub(op2);
@@ -203,7 +203,7 @@ pub fn AND_EbGbM<'c, T: crate::cpu::instrumentation::Instrumentation>(
     instr: &Instruction,
 ) -> Result<(), crate::cpu::CpuError> {
     let eaddr = cpu.resolve_addr(instr);
-    let seg = BxSegregs::from(instr.seg());
+    let seg = instr.segment_reg();
     let op1 = cpu.v_read_rmw_byte(seg, eaddr)?;
     let op2 = cpu.read_8bit_regx(instr.dst() as usize, instr.extend8bit_l()); // reg field = source
     let result = op1 & op2;
@@ -262,7 +262,7 @@ pub fn ADC_EbGbM<'c, T: crate::cpu::instrumentation::Instrumentation>(
     instr: &Instruction,
 ) -> Result<(), crate::cpu::CpuError> {
     let eaddr = cpu.resolve_addr(instr);
-    let seg = BxSegregs::from(instr.seg());
+    let seg = instr.segment_reg();
     let op1 = cpu.v_read_rmw_byte(seg, eaddr)?;
     let op2 = cpu.read_8bit_regx(instr.dst() as usize, instr.extend8bit_l()); // reg field = source
     let cf = cpu.get_cf() as u8;
@@ -324,7 +324,7 @@ pub fn ADC_GbEbM<'c, T: crate::cpu::instrumentation::Instrumentation>(
     instr: &Instruction,
 ) -> Result<(), crate::cpu::CpuError> {
     let eaddr = cpu.resolve_addr(instr);
-    let seg = BxSegregs::from(instr.seg());
+    let seg = instr.segment_reg();
     let op1 = cpu.read_8bit_regx(instr.dst() as usize, instr.extend8bit_l());
     let op2 = cpu.v_read_byte(seg, eaddr)?;
     let cf = cpu.get_cf() as u8;
@@ -372,7 +372,7 @@ pub fn ADD_EbIbM<'c, T: crate::cpu::instrumentation::Instrumentation>(
     instr: &Instruction,
 ) -> Result<(), crate::cpu::CpuError> {
     let eaddr = cpu.resolve_addr(instr);
-    let seg = BxSegregs::from(instr.seg());
+    let seg = instr.segment_reg();
     let op1 = cpu.v_read_rmw_byte(seg, eaddr)?;
     let op2 = instr.ib();
     let sum = op1.wrapping_add(op2);
@@ -430,7 +430,7 @@ pub fn SUB_EbIbM<'c, T: crate::cpu::instrumentation::Instrumentation>(
     instr: &Instruction,
 ) -> Result<(), crate::cpu::CpuError> {
     let eaddr = cpu.resolve_addr(instr);
-    let seg = BxSegregs::from(instr.seg());
+    let seg = instr.segment_reg();
     let op1 = cpu.v_read_rmw_byte(seg, eaddr)?;
     let op2 = instr.ib();
     let diff = op1.wrapping_sub(op2);
@@ -471,7 +471,7 @@ pub fn ADC_EbIbM<'c, T: crate::cpu::instrumentation::Instrumentation>(
     instr: &Instruction,
 ) -> Result<(), crate::cpu::CpuError> {
     let eaddr = cpu.resolve_addr(instr);
-    let seg = BxSegregs::from(instr.seg());
+    let seg = instr.segment_reg();
     let op1 = cpu.v_read_rmw_byte(seg, eaddr)?;
     let op2 = instr.ib();
     let cf = cpu.get_cf() as u8;
@@ -513,7 +513,7 @@ pub fn SBB_EbIbM<'c, T: crate::cpu::instrumentation::Instrumentation>(
     instr: &Instruction,
 ) -> Result<(), crate::cpu::CpuError> {
     let eaddr = cpu.resolve_addr(instr);
-    let seg = BxSegregs::from(instr.seg());
+    let seg = instr.segment_reg();
     let op1 = cpu.v_read_rmw_byte(seg, eaddr)?;
     let op2 = instr.ib();
     let cf = cpu.get_cf() as u8;
@@ -575,7 +575,7 @@ pub fn SBB_EbGbM<'c, T: crate::cpu::instrumentation::Instrumentation>(
     instr: &Instruction,
 ) -> Result<(), crate::cpu::CpuError> {
     let eaddr = cpu.resolve_addr(instr);
-    let seg = BxSegregs::from(instr.seg());
+    let seg = instr.segment_reg();
     let op1 = cpu.v_read_rmw_byte(seg, eaddr)?;
     let op2 = cpu.read_8bit_regx(instr.dst() as usize, instr.extend8bit_l());
     let cf = cpu.get_cf() as u8;
@@ -623,7 +623,7 @@ pub fn SBB_GbEbM<'c, T: crate::cpu::instrumentation::Instrumentation>(
     instr: &Instruction,
 ) -> Result<(), crate::cpu::CpuError> {
     let eaddr = cpu.resolve_addr(instr);
-    let seg = BxSegregs::from(instr.seg());
+    let seg = instr.segment_reg();
     let op1 = cpu.read_8bit_regx(instr.dst() as usize, instr.extend8bit_l());
     let op2 = cpu.v_read_byte(seg, eaddr)?;
     let cf = cpu.get_cf() as u8;
@@ -685,7 +685,7 @@ pub fn INC_EbM<'c, T: crate::cpu::instrumentation::Instrumentation>(
     instr: &Instruction,
 ) -> Result<(), crate::cpu::CpuError> {
     let eaddr = cpu.resolve_addr(instr);
-    let seg = BxSegregs::from(instr.seg());
+    let seg = instr.segment_reg();
     let op1 = cpu.v_read_rmw_byte(seg, eaddr)?;
     let result = op1.wrapping_add(1);
     cpu.write_rmw_linear_byte(result);
@@ -700,7 +700,7 @@ pub fn DEC_EbM<'c, T: crate::cpu::instrumentation::Instrumentation>(
     instr: &Instruction,
 ) -> Result<(), crate::cpu::CpuError> {
     let eaddr = cpu.resolve_addr(instr);
-    let seg = BxSegregs::from(instr.seg());
+    let seg = instr.segment_reg();
     let op1 = cpu.v_read_rmw_byte(seg, eaddr)?;
     let result = op1.wrapping_sub(1);
     cpu.write_rmw_linear_byte(result);
@@ -786,7 +786,7 @@ pub fn CMPXCHG_EbGb_M<'c, T: crate::cpu::instrumentation::Instrumentation>(
     instr: &Instruction,
 ) -> Result<(), crate::cpu::CpuError> {
     let eaddr = cpu.resolve_addr(instr);
-    let seg = BxSegregs::from(instr.seg());
+    let seg = instr.segment_reg();
     let op1_8 = cpu.v_read_rmw_byte(seg, eaddr)? as u32;
     let al = cpu.al() as u32;
     let diff_8 = al.wrapping_sub(op1_8);
@@ -831,7 +831,7 @@ pub fn XADD_EbGb_M<'c, T: crate::cpu::instrumentation::Instrumentation>(
     instr: &Instruction,
 ) -> Result<(), crate::cpu::CpuError> {
     let eaddr = cpu.resolve_addr(instr);
-    let seg = BxSegregs::from(instr.seg());
+    let seg = instr.segment_reg();
     let op1 = cpu.v_read_rmw_byte(seg, eaddr)? as u32;
     let op2 = cpu.read_8bit_regx(instr.src() as usize, instr.extend8bit_l()) as u32;
     let sum = op1.wrapping_add(op2);
@@ -896,7 +896,7 @@ pub fn NEG_Eb<'c, T: crate::cpu::instrumentation::Instrumentation>(
         Ok(())
     } else {
         let eaddr = cpu.resolve_addr(instr);
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let op1 = cpu.v_read_rmw_byte(seg, eaddr)?;
         let result = 0u8.wrapping_sub(op1);
         cpu.write_rmw_linear_byte(result);

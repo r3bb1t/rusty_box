@@ -19,16 +19,22 @@ impl<T: crate::cpu::instrumentation::Instrumentation> BxCpuC<T> {
     /// CPU section owns its version and per-record `{ cpu_id, state_len }`
     /// framing, so this method deliberately has neither.
     pub(crate) fn snapshot_v3_body_len(&self) -> SnapResult<u64> {
-        let vmm_count = u64::try_from(self.vmm.len())
-            .map_err(|_| snapshot_invalid("vector register count does not fit u64"))?;
-        let generic_msr_count = u64::try_from(self.msrs.len())
-            .map_err(|_| snapshot_invalid("generic MSR count does not fit u64"))?;
+        let vmm_count = u64::try_from(self.vmm.len()).map_err(|_| {
+            SnapError::Rejected(crate::snapshot::PcSnapshotFault::Cpu(
+                crate::snapshot::CpuSnapshotFault::VectorRegisterCountDoesNotFitU64,
+            ))
+        })?;
+        let generic_msr_count = u64::try_from(self.msrs.len()).map_err(|_| {
+            SnapError::Rejected(crate::snapshot::PcSnapshotFault::Cpu(
+                crate::snapshot::CpuSnapshotFault::GenericMSRCountDoesNotFitU64,
+            ))
+        })?;
         checked_snapshot_len_mul(vmm_count, 64)?;
         checked_snapshot_len_mul(generic_msr_count, 40)?;
 
         let mut counter = SnapshotLenWriter::default();
         self.save_snapshot_v3_body(&mut counter)?;
-        checked_snapshot_len_add(0, counter.len)
+        Ok(checked_snapshot_len_add(0, counter.len)?)
     }
 
     /// Returns the restored A20 gate mask for the machine-wide cross-check
@@ -47,9 +53,9 @@ impl<T: crate::cpu::instrumentation::Instrumentation> BxCpuC<T> {
         lapic_mode: u64,
     ) -> SnapResult<()> {
         if self.msr.apicbase & !0xFFF != lapic_base || (self.msr.apicbase >> 10) & 3 != lapic_mode {
-            return Err(snapshot_invalid(
-                "CPU APIC-base MSR disagrees with restored LAPIC",
-            ));
+            return Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Cpu(
+                crate::snapshot::CpuSnapshotFault::APICBaseMSRDisagreesRestoredLAPIC,
+            )));
         }
         Ok(())
     }
@@ -57,11 +63,16 @@ impl<T: crate::cpu::instrumentation::Instrumentation> BxCpuC<T> {
     /// Streams one architectural CPU record. Host mappings, TLBs, decode
     /// caches, instruction handlers, instrumentation, and diagnostics stay
     /// live and are rebuilt by the machine-level post-restore phase.
-    pub(crate) fn save_snapshot_v3_body<W: SnapWrite>(&self, writer: &mut W) -> SnapResult<()> {
+    pub(crate) fn save_snapshot_v3_body<W: SnapWrite>(
+        &self,
+        writer: &mut W,
+    ) -> SnapResult<(), W::Error> {
         if self.vmm.len() > bounds::MAX_SNAPSHOT_COUNT
             || self.msrs.len() > bounds::MAX_SNAPSHOT_COUNT
         {
-            return Err(snapshot_invalid("CPU fixed state exceeds snapshot bound"));
+            return Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Cpu(
+                crate::snapshot::CpuSnapshotFault::FixedStateExceedsBound,
+            )));
         }
         for extension in &self.ia_extensions_bitmask {
             writer.write_u32(*extension)?;
@@ -231,26 +242,26 @@ impl<T: crate::cpu::instrumentation::Instrumentation> BxCpuC<T> {
         &mut self,
         reader: &mut R,
         expected_cpu_id: u32,
-    ) -> SnapResult<()> {
+    ) -> SnapResult<(), R::Error> {
         if self.bx_cpuid != expected_cpu_id {
-            return Err(snapshot_invalid(
-                "CPU record does not match configured CPU ID",
-            ));
+            return Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Cpu(
+                crate::snapshot::CpuSnapshotFault::RecordDoesNotMatchConfiguredCPUID,
+            )));
         }
         if self.vmm.len() > bounds::MAX_SNAPSHOT_COUNT
             || self.msrs.len() != BX_MSR_MAX_INDEX
             || self.msrs.len() > bounds::MAX_SNAPSHOT_COUNT
         {
-            return Err(snapshot_invalid(
-                "configured CPU fixed state is incompatible",
-            ));
+            return Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Cpu(
+                crate::snapshot::CpuSnapshotFault::ConfiguredCPUFixedStateIncompatible,
+            )));
         }
 
         for extension in &self.ia_extensions_bitmask {
             if reader.read_u32()? != *extension {
-                return Err(snapshot_invalid(
-                    "CPU ISA capability set differs from snapshot",
-                ));
+                return Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Cpu(
+                    crate::snapshot::CpuSnapshotFault::ISACapabilitySetDiffersFrom,
+                )));
             }
         }
         let saved_vmx_extensions = if reader.read_bool()? {
@@ -259,7 +270,9 @@ impl<T: crate::cpu::instrumentation::Instrumentation> BxCpuC<T> {
             None
         };
         if saved_vmx_extensions != self.vmx_extensions_bitmask.as_ref().map(|bits| bits.bits()) {
-            return Err(snapshot_invalid("VMX capability set differs from snapshot"));
+            return Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Cpu(
+                crate::snapshot::CpuSnapshotFault::VMXCapabilitySetDiffersFrom,
+            )));
         }
         let saved_svm_extensions = if reader.read_bool()? {
             Some(reader.read_u32()?)
@@ -267,22 +280,29 @@ impl<T: crate::cpu::instrumentation::Instrumentation> BxCpuC<T> {
             None
         };
         if saved_svm_extensions != self.svm_extensions_bitmask.as_ref().map(|bits| bits.bits()) {
-            return Err(snapshot_invalid("SVM capability set differs from snapshot"));
+            return Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Cpu(
+                crate::snapshot::CpuSnapshotFault::SVMCapabilitySetDiffersFrom,
+            )));
         }
         let smp_trace_quantum = reader.read_u8()?;
         if smp_trace_quantum > 32 || smp_trace_quantum != self.smp_trace_quantum {
-            return Err(snapshot_invalid(
-                "SMP trace quantum differs from configured CPU",
-            ));
+            return Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Cpu(
+                crate::snapshot::CpuSnapshotFault::SMPTraceQuantumDiffersFromConfiguredCPU,
+            )));
         }
         for reg in &mut self.gen_reg {
             reg.set_rrx(reader.read_u64()?);
         }
 
-        let eflags = EFlags::from_bits(reader.read_u32()?)
-            .ok_or_else(|| snapshot_invalid("EFLAGS contains reserved bits"))?;
+        let eflags = EFlags::from_bits(reader.read_u32()?).ok_or_else(|| {
+            SnapError::Rejected(crate::snapshot::PcSnapshotFault::Cpu(
+                crate::snapshot::CpuSnapshotFault::EFLAGSContainsReservedBits,
+            ))
+        })?;
         if !eflags.contains(EFlags::R1) {
-            return Err(snapshot_invalid("EFLAGS required bit is clear"));
+            return Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Cpu(
+                crate::snapshot::CpuSnapshotFault::EFLAGSRequiredBitClear,
+            )));
         }
         self.eflags = eflags;
         self.icount = reader.read_u64()?;
@@ -305,25 +325,34 @@ impl<T: crate::cpu::instrumentation::Instrumentation> BxCpuC<T> {
         read_v3_seg_reg(reader, &mut self.ldtr)?;
         read_v3_seg_reg(reader, &mut self.tr)?;
 
-        let cr0 = BxCr0::from_bits(reader.read_u32()?)
-            .ok_or_else(|| snapshot_invalid("CR0 contains reserved bits"))?;
+        let cr0 = BxCr0::from_bits(reader.read_u32()?).ok_or_else(|| {
+            SnapError::Rejected(crate::snapshot::PcSnapshotFault::Cpu(
+                crate::snapshot::CpuSnapshotFault::CR0ContainsReservedBits,
+            ))
+        })?;
         self.cr2 = reader.read_u64()?;
         self.cr3 = reader.read_u64()?;
-        let cr4 = BxCr4::from_bits(reader.read_u64()?)
-            .ok_or_else(|| snapshot_invalid("CR4 contains reserved bits"))?;
+        let cr4 = BxCr4::from_bits(reader.read_u64()?).ok_or_else(|| {
+            SnapError::Rejected(crate::snapshot::PcSnapshotFault::Cpu(
+                crate::snapshot::CpuSnapshotFault::CR4ContainsReservedBits,
+            ))
+        })?;
         let cr4_suppmask = reader.read_u64()?;
         if cr4_suppmask != self.cr4_suppmask || (cr4.bits() & !cr4_suppmask) != 0 {
-            return Err(snapshot_invalid(
-                "CR4 state is incompatible with CPU capabilities",
-            ));
+            return Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Cpu(
+                crate::snapshot::CpuSnapshotFault::CR4StateIncompatibleCPUCapabilities,
+            )));
         }
-        let efer = BxEfer::from_bits(reader.read_u32()?)
-            .ok_or_else(|| snapshot_invalid("EFER contains reserved bits"))?;
+        let efer = BxEfer::from_bits(reader.read_u32()?).ok_or_else(|| {
+            SnapError::Rejected(crate::snapshot::PcSnapshotFault::Cpu(
+                crate::snapshot::CpuSnapshotFault::EFERContainsReservedBits,
+            ))
+        })?;
         let efer_suppmask = reader.read_u32()?;
         if efer_suppmask != self.efer_suppmask || (efer.bits() & !efer_suppmask) != 0 {
-            return Err(snapshot_invalid(
-                "EFER state is incompatible with CPU capabilities",
-            ));
+            return Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Cpu(
+                crate::snapshot::CpuSnapshotFault::EFERStateIncompatibleCPUCapabilities,
+            )));
         }
         for entry in &mut self.pdptrcache.entry {
             *entry = reader.read_u64()?;
@@ -346,9 +375,9 @@ impl<T: crate::cpu::instrumentation::Instrumentation> BxCpuC<T> {
             || xcr0 & !xcr0_suppmask != 0
             || xcr0 & 1 == 0
         {
-            return Err(snapshot_invalid(
-                "XSAVE state is incompatible with CPU capabilities",
-            ));
+            return Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Cpu(
+                crate::snapshot::CpuSnapshotFault::XSAVEStateIncompatibleCPUCapabilities,
+            )));
         }
         self.xcr0 = Xcr0 { value: xcr0 };
         self.pkru = reader.read_u32()?;
@@ -356,7 +385,9 @@ impl<T: crate::cpu::instrumentation::Instrumentation> BxCpuC<T> {
         let linaddr_width = reader.read_u8()?;
         let expected_linaddr_width = if cr4.la57() { 57 } else { 48 };
         if linaddr_width != expected_linaddr_width {
-            return Err(snapshot_invalid("linear-address width disagrees with CR4"));
+            return Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Cpu(
+                crate::snapshot::CpuSnapshotFault::LinearAddressWidthDisagreesCR4,
+            )));
         }
         self.linaddr_width = linaddr_width;
         self.tsc_adjust = reader.read_i64()?;
@@ -381,9 +412,9 @@ impl<T: crate::cpu::instrumentation::Instrumentation> BxCpuC<T> {
         let mxcsr = reader.read_u32()?;
         let mxcsr_mask = reader.read_u32()?;
         if mxcsr_mask != self.mxcsr_mask || mxcsr & !mxcsr_mask != 0 {
-            return Err(snapshot_invalid(
-                "MXCSR state disagrees with configured CPU",
-            ));
+            return Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Cpu(
+                crate::snapshot::CpuSnapshotFault::MXCSRStateDisagreesConfiguredCPU,
+            )));
         }
         self.mxcsr.mxcsr = mxcsr;
         for mask in &mut self.opmask {
@@ -393,7 +424,9 @@ impl<T: crate::cpu::instrumentation::Instrumentation> BxCpuC<T> {
         let monitor_addr = reader.read_u64()?;
         let monitor_armed_by = reader.read_u32()?;
         if monitor_addr & 63 != 0 || monitor_armed_by > super::cpu::BX_MONITOR_ARMED_BY_UMONITOR {
-            return Err(snapshot_invalid("monitor state is invalid"));
+            return Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Cpu(
+                crate::snapshot::CpuSnapshotFault::MonitorStateInvalid,
+            )));
         }
         self.monitor.monitor_addr = BxPhyAddress::new(monitor_addr);
         self.monitor.armed_by = monitor_armed_by;
@@ -416,16 +449,21 @@ impl<T: crate::cpu::instrumentation::Instrumentation> BxCpuC<T> {
                 || reserved != msr.reserved
                 || ignored != msr.ignored
             {
-                return Err(snapshot_invalid("generic MSR configuration mismatch"));
+                return Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Cpu(
+                    crate::snapshot::CpuSnapshotFault::GenericMSRConfigurationMismatch,
+                )));
             }
             msr.val64 = value;
         }
 
         restore_v3_amx(reader, &mut self.amx)?;
 
-        let mode = cpu_mode_from_wire(reader.read_u32()?)?;
-        let activity_state = activity_state_from_wire(reader.read_u32()?)?;
-        validate_mode_state(mode, self.cr0, self.efer, self.eflags, &self.sregs)?;
+        let mode = cpu_mode_from_wire(reader.read_u32()?)
+            .map_err(crate::snapshot::SnapError::with_transport)?;
+        let activity_state = activity_state_from_wire(reader.read_u32()?)
+            .map_err(crate::snapshot::SnapError::with_transport)?;
+        validate_mode_state(mode, self.cr0, self.efer, self.eflags, &self.sregs)
+            .map_err(crate::snapshot::SnapError::with_transport)?;
         self.cpu_mode = mode;
         self.activity_state = activity_state;
         let pending_event = reader.read_u32()?;
@@ -437,7 +475,9 @@ impl<T: crate::cpu::instrumentation::Instrumentation> BxCpuC<T> {
             || event_mask & !EVENT_BITS != 0
             || async_event & !ASYNC_BITS != 0
         {
-            return Err(snapshot_invalid("CPU event state contains unknown bits"));
+            return Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Cpu(
+                crate::snapshot::CpuSnapshotFault::EventStateContainsUnknownBits,
+            )));
         }
         self.pending_event = pending_event;
         self.event_mask = event_mask;
@@ -448,12 +488,15 @@ impl<T: crate::cpu::instrumentation::Instrumentation> BxCpuC<T> {
         self.ext = reader.read_bool()?;
         self.nmi_unblocking_iret = reader.read_bool()?;
         self.last_exception_type = read_i32(reader)?;
-        validate_last_exception_type(self.last_exception_type)?;
+        validate_last_exception_type(self.last_exception_type)
+            .map_err(crate::snapshot::SnapError::with_transport)?;
         self.smbase = reader.read_u32()?;
         self.alignment_check_mask = reader.read_u32()?;
         let a20_mask = reader.read_u64()?;
         if a20_mask != u64::MAX && a20_mask != 0xFFFF_FFFF_FFEF_FFFF {
-            return Err(snapshot_invalid("CPU A20 mask is invalid"));
+            return Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Cpu(
+                crate::snapshot::CpuSnapshotFault::A20MaskInvalid,
+            )));
         }
         self.a20_mask = A20Mask::from_bits(a20_mask);
         self.fred_event_info = reader.read_u32()?;
@@ -477,7 +520,8 @@ impl<T: crate::cpu::instrumentation::Instrumentation> BxCpuC<T> {
             self.in_vmx_guest,
             self.in_smm_vmx,
             self.in_smm_vmx_guest,
-        )?;
+        )
+        .map_err(crate::snapshot::SnapError::with_transport)?;
         self.vmcsptr = BxPhyAddress::new(vmcsptr);
         self.vmcs_memtype = vmcs_memtype;
         self.vmxonptr = BxPhyAddress::new(vmxonptr);
@@ -489,17 +533,23 @@ impl<T: crate::cpu::instrumentation::Instrumentation> BxCpuC<T> {
         let vmcb_memtype = reader.read_u32()?;
         let has_vmcb = reader.read_bool()?;
         if vmcb_memtype > 8 || self.in_svm_guest && !has_vmcb {
-            return Err(snapshot_invalid("SVM state is invalid"));
+            return Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Cpu(
+                crate::snapshot::CpuSnapshotFault::SVMStateInvalid,
+            )));
         }
         // A second line behind the whole-ISA capability check above, which
         // normally rejects a cross-model image first. It is kept because it
         // guards this field specifically: it is what makes reading the VMCB
         // block conditional on the same answer that wrote it.
         if has_vmcb != self.svm_supported() {
-            return Err(snapshot_invalid("SVM capability does not match snapshot"));
+            return Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Cpu(
+                crate::snapshot::CpuSnapshotFault::SVMCapabilityDoesNotMatch,
+            )));
         }
         if vmcbptr != 0 && vmcbptr & 0xFFF != 0 {
-            return Err(snapshot_invalid("VMCB pointer is not page aligned"));
+            return Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Cpu(
+                crate::snapshot::CpuSnapshotFault::VMCBPointerNotPageAligned,
+            )));
         }
         self.vmcbptr = BxPhyAddress::new(vmcbptr);
         self.vmcb_memtype = vmcb_memtype;
@@ -534,23 +584,21 @@ struct SnapshotLenWriter {
 }
 
 impl SnapWrite for SnapshotLenWriter {
-    fn write_bytes(&mut self, bytes: &[u8]) -> SnapResult {
+    type Error = core::convert::Infallible;
+
+    fn write_bytes(&mut self, bytes: &[u8]) -> rusty_box_core::snap::StreamResult<Self::Error> {
         let bytes_len = u64::try_from(bytes.len())
-            .map_err(|_| snapshot_invalid("encoded CPU length does not fit u64"))?;
+            .map_err(|_| rusty_box_core::snap::LengthFault::BufferLengthDoesNotFitWire)?;
         self.len = checked_snapshot_len_add(self.len, bytes_len)?;
         Ok(())
     }
 }
 
-fn snapshot_invalid(message: &'static str) -> SnapError {
-    SnapError::Invalid(message)
+fn write_i32<W: SnapWrite>(writer: &mut W, value: i32) -> SnapResult<(), W::Error> {
+    Ok(writer.write_u32(u32::from_le_bytes(value.to_le_bytes()))?)
 }
 
-fn write_i32<W: SnapWrite>(writer: &mut W, value: i32) -> SnapResult<()> {
-    writer.write_u32(u32::from_le_bytes(value.to_le_bytes()))
-}
-
-fn read_i32<R: SnapRead>(reader: &mut R) -> SnapResult<i32> {
+fn read_i32<R: SnapRead>(reader: &mut R) -> SnapResult<i32, R::Error> {
     Ok(i32::from_le_bytes(reader.read_u32()?.to_le_bytes()))
 }
 
@@ -571,7 +619,9 @@ fn cpu_mode_from_wire(value: u32) -> SnapResult<CpuMode> {
         2 => Ok(CpuMode::Ia32Protected),
         3 => Ok(CpuMode::LongCompat),
         4 => Ok(CpuMode::Long64),
-        _ => Err(snapshot_invalid("CPU mode is invalid")),
+        _ => Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Cpu(
+            crate::snapshot::CpuSnapshotFault::ModeInvalid,
+        ))),
     }
 }
 
@@ -594,7 +644,9 @@ fn activity_state_from_wire(value: u32) -> SnapResult<CpuActivityState> {
         3 => Ok(CpuActivityState::WaitForSipi),
         4 => Ok(CpuActivityState::Mwait),
         5 => Ok(CpuActivityState::MwaitIf),
-        _ => Err(snapshot_invalid("CPU activity state is invalid")),
+        _ => Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Cpu(
+            crate::snapshot::CpuSnapshotFault::ActivityStateInvalid,
+        ))),
     }
 }
 
@@ -602,7 +654,9 @@ fn validate_last_exception_type(value: i32) -> SnapResult<()> {
     if matches!(value, -1 | 0 | 1 | 2 | 10) {
         Ok(())
     } else {
-        Err(snapshot_invalid("last exception type is invalid"))
+        Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Cpu(
+            crate::snapshot::CpuSnapshotFault::LastExceptionTypeInvalid,
+        )))
     }
 }
 
@@ -618,7 +672,11 @@ fn validate_mode_state(
     let vm = eflags.contains(EFlags::VM);
     let cs_long = sregs
         .get(1)
-        .ok_or_else(|| snapshot_invalid("CPU segment register topology is invalid"))?
+        .ok_or_else(|| {
+            SnapError::Rejected(crate::snapshot::PcSnapshotFault::Cpu(
+                crate::snapshot::CpuSnapshotFault::SegmentRegisterTopologyInvalid,
+            ))
+        })?
         .cache
         .u
         .segment_l();
@@ -632,9 +690,9 @@ fn validate_mode_state(
     if valid {
         Ok(())
     } else {
-        Err(snapshot_invalid(
-            "CPU mode conflicts with control and segment state",
-        ))
+        Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Cpu(
+            crate::snapshot::CpuSnapshotFault::ModeConflictsControlAndSegmentState,
+        )))
     }
 }
 
@@ -653,7 +711,7 @@ fn is_canonical_to_width(address: u64, width: u32) -> bool {
 
 use super::descriptor::{BxGlobalSegmentReg, BxSegmentReg};
 
-fn write_v3_seg_reg<W: SnapWrite>(writer: &mut W, seg: &BxSegmentReg) -> SnapResult<()> {
+fn write_v3_seg_reg<W: SnapWrite>(writer: &mut W, seg: &BxSegmentReg) -> SnapResult<(), W::Error> {
     writer.write_u16(seg.selector.value)?;
     writer.write_u16(seg.selector.index)?;
     writer.write_u16(seg.selector.ti)?;
@@ -668,23 +726,31 @@ fn write_v3_seg_reg<W: SnapWrite>(writer: &mut W, seg: &BxSegmentReg) -> SnapRes
     writer.write_bool(seg.cache.u.segment_g())?;
     writer.write_bool(seg.cache.u.segment_d_b())?;
     writer.write_bool(seg.cache.u.segment_l())?;
-    writer.write_bool(seg.cache.u.segment_avl())
+    Ok(writer.write_bool(seg.cache.u.segment_avl())?)
 }
 
-fn read_v3_seg_reg<R: SnapRead>(reader: &mut R, seg: &mut BxSegmentReg) -> SnapResult<()> {
+fn read_v3_seg_reg<R: SnapRead>(
+    reader: &mut R,
+    seg: &mut BxSegmentReg,
+) -> SnapResult<(), R::Error> {
     let selector_value = reader.read_u16()?;
     let selector_index = reader.read_u16()?;
     let selector_ti = reader.read_u16()?;
     let selector_rpl = reader.read_u8()?;
     let expected_index = selector_value >> 3;
     let expected_ti = (selector_value >> 2) & 1;
-    let expected_rpl = u8::try_from(selector_value & 3)
-        .map_err(|_| snapshot_invalid("selector RPL does not fit u8"))?;
+    let expected_rpl = u8::try_from(selector_value & 3).map_err(|_| {
+        SnapError::Rejected(crate::snapshot::PcSnapshotFault::Cpu(
+            crate::snapshot::CpuSnapshotFault::SelectorRPLDoesNotFitU8,
+        ))
+    })?;
     if selector_index != expected_index
         || selector_ti != expected_ti
         || selector_rpl != expected_rpl
     {
-        return Err(snapshot_invalid("segment selector cache is inconsistent"));
+        return Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Cpu(
+            crate::snapshot::CpuSnapshotFault::SegmentSelectorCacheInconsistent,
+        )));
     }
 
     let valid = reader.read_u32()?;
@@ -706,7 +772,9 @@ fn read_v3_seg_reg<R: SnapRead>(reader: &mut R, seg: &mut BxSegmentReg) -> SnapR
         || granularity && limit_scaled & 0x0FFF != 0x0FFF
         || long_mode && (!segment || default_size)
     {
-        return Err(snapshot_invalid("segment cache is invalid"));
+        return Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Cpu(
+            crate::snapshot::CpuSnapshotFault::SegmentCacheInvalid,
+        )));
     }
 
     seg.selector.value = selector_value;
@@ -727,18 +795,27 @@ fn read_v3_seg_reg<R: SnapRead>(reader: &mut R, seg: &mut BxSegmentReg) -> SnapR
     Ok(())
 }
 
-fn write_v3_global_seg<W: SnapWrite>(writer: &mut W, seg: &BxGlobalSegmentReg) -> SnapResult<()> {
+fn write_v3_global_seg<W: SnapWrite>(
+    writer: &mut W,
+    seg: &BxGlobalSegmentReg,
+) -> SnapResult<(), W::Error> {
     writer.write_u64(seg.base.get())?;
-    writer.write_u16(seg.limit)
+    Ok(writer.write_u16(seg.limit)?)
 }
 
-fn read_v3_global_seg<R: SnapRead>(reader: &mut R, seg: &mut BxGlobalSegmentReg) -> SnapResult<()> {
+fn read_v3_global_seg<R: SnapRead>(
+    reader: &mut R,
+    seg: &mut BxGlobalSegmentReg,
+) -> SnapResult<(), R::Error> {
     seg.base = BxLinAddress::new(reader.read_u64()?);
     seg.limit = reader.read_u16()?;
     Ok(())
 }
 
-fn save_v3_fixed_msrs<W: SnapWrite>(writer: &mut W, msr: &super::cpu::BxRegsMsr) -> SnapResult<()> {
+fn save_v3_fixed_msrs<W: SnapWrite>(
+    writer: &mut W,
+    msr: &super::cpu::BxRegsMsr,
+) -> SnapResult<(), W::Error> {
     writer.write_u64(msr.apicbase)?;
     writer.write_u64(msr.star)?;
     writer.write_u64(msr.lstar)?;
@@ -782,14 +859,14 @@ fn save_v3_fixed_msrs<W: SnapWrite>(writer: &mut W, msr: &super::cpu::BxRegsMsr)
     writer.write_u64(msr.ia32_fred_cfg)?;
     writer.write_u32(msr.ia32_umwait_ctrl)?;
     writer.write_u32(msr.ia32_spec_ctrl)?;
-    writer.write_u64(msr.ia32_user_msr_ctrl)
+    Ok(writer.write_u64(msr.ia32_user_msr_ctrl)?)
 }
 
 fn restore_v3_fixed_msrs<R: SnapRead>(
     reader: &mut R,
     msr: &mut super::cpu::BxRegsMsr,
     ia32_xss_suppmask: u32,
-) -> SnapResult<()> {
+) -> SnapResult<(), R::Error> {
     msr.apicbase = reader.read_u64()?;
     msr.star = reader.read_u64()?;
     msr.lstar = reader.read_u64()?;
@@ -817,7 +894,9 @@ fn restore_v3_fixed_msrs<R: SnapRead>(
     msr.svm_hsave_pa = reader.read_u64()?;
     let ia32_xss = reader.read_u64()?;
     if ia32_xss & !u64::from(ia32_xss_suppmask) != 0 {
-        return Err(snapshot_invalid("IA32_XSS contains unsupported state bits"));
+        return Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Cpu(
+            crate::snapshot::CpuSnapshotFault::IA32XSSContainsUnsupportedStateBits,
+        )));
     }
     msr.ia32_xss = ia32_xss;
     for value in &mut msr.ia32_cet_control {
@@ -846,7 +925,7 @@ fn restore_v3_uintr<R: SnapRead>(
     uintr: &mut super::cpu::Uintr,
     supports_uintr: bool,
     linaddr_width: u8,
-) -> SnapResult<()> {
+) -> SnapResult<(), R::Error> {
     let ui_handler = reader.read_u64()?;
     let stack_adjust = reader.read_u64()?;
     let uinv = reader.read_u32()?;
@@ -872,7 +951,9 @@ fn restore_v3_uintr<R: SnapRead>(
                 || uirr != 0
                 || uif)
     {
-        return Err(snapshot_invalid("UINTR state is invalid"));
+        return Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Cpu(
+            crate::snapshot::CpuSnapshotFault::UINTRStateInvalid,
+        )));
     }
     uintr.ui_handler = ui_handler;
     uintr.stack_adjust = stack_adjust;
@@ -885,7 +966,10 @@ fn restore_v3_uintr<R: SnapRead>(
     Ok(())
 }
 
-fn write_v3_amx<W: SnapWrite>(writer: &mut W, amx: Option<&super::avx::AMX>) -> SnapResult<()> {
+fn write_v3_amx<W: SnapWrite>(
+    writer: &mut W,
+    amx: Option<&super::avx::AMX>,
+) -> SnapResult<(), W::Error> {
     match amx {
         Some(amx) => {
             writer.write_bool(true)?;
@@ -898,19 +982,21 @@ fn write_v3_amx<W: SnapWrite>(writer: &mut W, amx: Option<&super::avx::AMX>) -> 
             for tile in &amx.tile {
                 writer.write_bytes(tile)?;
             }
-            writer.write_u8(amx.tile_use_tracker)
+            Ok(writer.write_u8(amx.tile_use_tracker)?)
         }
-        None => writer.write_bool(false),
+        None => Ok(writer.write_bool(false)?),
     }
 }
 
 fn restore_v3_amx<R: SnapRead>(
     reader: &mut R,
     amx: &mut Option<alloc::boxed::Box<super::avx::AMX>>,
-) -> SnapResult<()> {
+) -> SnapResult<(), R::Error> {
     let has_amx = reader.read_bool()?;
     if has_amx != amx.is_some() {
-        return Err(snapshot_invalid("AMX capability does not match snapshot"));
+        return Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Cpu(
+            crate::snapshot::CpuSnapshotFault::AMXCapabilityDoesNotMatch,
+        )));
     }
     let Some(amx) = amx.as_deref_mut() else {
         return Ok(());
@@ -918,7 +1004,9 @@ fn restore_v3_amx<R: SnapRead>(
     let palette_id = reader.read_u32()?;
     let start_row = reader.read_u32()?;
     if palette_id > 1 || start_row > 16 {
-        return Err(snapshot_invalid("AMX palette or start row is invalid"));
+        return Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Cpu(
+            crate::snapshot::CpuSnapshotFault::AMXPaletteOrStartRowInvalid,
+        )));
     }
     amx.palette_id = palette_id;
     amx.start_row = start_row;
@@ -926,7 +1014,9 @@ fn restore_v3_amx<R: SnapRead>(
         let rows = reader.read_u32()?;
         let bytes_per_row = reader.read_u32()?;
         if rows > 16 || bytes_per_row > 64 {
-            return Err(snapshot_invalid("AMX tile configuration is invalid"));
+            return Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Cpu(
+                crate::snapshot::CpuSnapshotFault::AMXTileConfigurationInvalid,
+            )));
         }
         tilecfg.rows = rows;
         tilecfg.bytes_per_row = bytes_per_row;
@@ -954,7 +1044,10 @@ macro_rules! read_v3_fields {
     };
 }
 
-fn save_v3_vmcs_cache<W: SnapWrite>(writer: &mut W, vm: &super::vmx::VmcsCache) -> SnapResult<()> {
+fn save_v3_vmcs_cache<W: SnapWrite>(
+    writer: &mut W,
+    vm: &super::vmx::VmcsCache,
+) -> SnapResult<(), W::Error> {
     write_v3_fields!(writer;
         write_u64(vm.host_cr0), write_u64(vm.host_cr3), write_u64(vm.host_cr4),
         write_u64(vm.host_rsp), write_u64(vm.host_rip),
@@ -1069,7 +1162,7 @@ fn save_v3_vmcs_cache<W: SnapWrite>(writer: &mut W, vm: &super::vmx::VmcsCache) 
 fn restore_v3_vmcs_cache<R: SnapRead>(
     reader: &mut R,
     vm: &mut super::vmx::VmcsCache,
-) -> SnapResult<()> {
+) -> SnapResult<(), R::Error> {
     read_v3_fields!(reader, vm;
         read_u64 => host_cr0, read_u64 => host_cr3, read_u64 => host_cr4,
         read_u64 => host_rsp, read_u64 => host_rip,
@@ -1149,9 +1242,9 @@ fn restore_v3_vmcs_cache<R: SnapRead>(
         read_u32 => vm_pf_match, read_u32 => vm_cr3_target_cnt
     );
     if vm.guest_activity_state > 3 || vm.vm_cr3_target_cnt > 4 {
-        return Err(snapshot_invalid(
-            "VMCS activity or control field is invalid",
-        ));
+        return Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Cpu(
+            crate::snapshot::CpuSnapshotFault::VMCSActivityOrControlFieldInvalid,
+        )));
     }
     for value in &mut vm.vm_cr3_target_value {
         *value = reader.read_u64()?;
@@ -1181,7 +1274,9 @@ fn restore_v3_vmcs_cache<R: SnapRead>(
         *value = reader.read_u32()?;
     }
     if vm.tpr_threshold > 15 {
-        return Err(snapshot_invalid("VMCS TPR threshold is invalid"));
+        return Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Cpu(
+            crate::snapshot::CpuSnapshotFault::VMCSTPRThresholdInvalid,
+        )));
     }
     Ok(())
 }
@@ -1204,7 +1299,9 @@ fn validate_vmx_state(
         || in_smm_vmx_guest && !in_smm_vmx
         || (in_vmx || in_vmx_guest || in_smm_vmx || in_smm_vmx_guest) && !supports_vmx
     {
-        return Err(snapshot_invalid("VMX state is invalid"));
+        return Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Cpu(
+            crate::snapshot::CpuSnapshotFault::VMXStateInvalid,
+        )));
     }
     Ok(())
 }
@@ -1212,7 +1309,7 @@ fn validate_vmx_state(
 fn save_v3_vmcb_cache<W: SnapWrite>(
     writer: &mut W,
     vmcb: &super::svm::VmcbCache,
-) -> SnapResult<()> {
+) -> SnapResult<(), W::Error> {
     for seg in &vmcb.host_state.sregs {
         write_v3_seg_reg(writer, seg)?;
     }
@@ -1247,22 +1344,34 @@ fn save_v3_vmcb_cache<W: SnapWrite>(
 fn restore_v3_vmcb_cache<R: SnapRead>(
     reader: &mut R,
     vmcb: &mut super::svm::VmcbCache,
-) -> SnapResult<()> {
+) -> SnapResult<(), R::Error> {
     for seg in &mut vmcb.host_state.sregs {
         read_v3_seg_reg(reader, seg)?;
     }
     read_v3_global_seg(reader, &mut vmcb.host_state.gdtr)?;
     read_v3_global_seg(reader, &mut vmcb.host_state.idtr)?;
-    vmcb.host_state.efer = BxEfer::from_bits(reader.read_u32()?)
-        .ok_or_else(|| snapshot_invalid("VMCB host EFER contains reserved bits"))?;
-    vmcb.host_state.cr0 = BxCr0::from_bits(reader.read_u32()?)
-        .ok_or_else(|| snapshot_invalid("VMCB host CR0 contains reserved bits"))?;
-    vmcb.host_state.cr4 = BxCr4::from_bits(reader.read_u64()?)
-        .ok_or_else(|| snapshot_invalid("VMCB host CR4 contains reserved bits"))?;
+    vmcb.host_state.efer = BxEfer::from_bits(reader.read_u32()?).ok_or_else(|| {
+        SnapError::Rejected(crate::snapshot::PcSnapshotFault::Cpu(
+            crate::snapshot::CpuSnapshotFault::VMCBHostEFERContainsReservedBits,
+        ))
+    })?;
+    vmcb.host_state.cr0 = BxCr0::from_bits(reader.read_u32()?).ok_or_else(|| {
+        SnapError::Rejected(crate::snapshot::PcSnapshotFault::Cpu(
+            crate::snapshot::CpuSnapshotFault::VMCBHostCR0ContainsReservedBits,
+        ))
+    })?;
+    vmcb.host_state.cr4 = BxCr4::from_bits(reader.read_u64()?).ok_or_else(|| {
+        SnapError::Rejected(crate::snapshot::PcSnapshotFault::Cpu(
+            crate::snapshot::CpuSnapshotFault::VMCBHostCR4ContainsReservedBits,
+        ))
+    })?;
     vmcb.host_state.cr3 = reader.read_u64()?;
     let host_eflags = reader.read_u32()?;
-    EFlags::from_bits(host_eflags)
-        .ok_or_else(|| snapshot_invalid("VMCB host EFLAGS contains reserved bits"))?;
+    EFlags::from_bits(host_eflags).ok_or_else(|| {
+        SnapError::Rejected(crate::snapshot::PcSnapshotFault::Cpu(
+            crate::snapshot::CpuSnapshotFault::VMCBHostEFLAGSContainsReservedBits,
+        ))
+    })?;
     vmcb.host_state.eflags = host_eflags;
     vmcb.host_state.rip = reader.read_u64()?;
     vmcb.host_state.rsp = reader.read_u64()?;
@@ -1288,9 +1397,9 @@ fn restore_v3_vmcb_cache<R: SnapRead>(
     let v_intr_vector = reader.read_u8()?;
     let nested_paging = reader.read_bool()?;
     if v_tpr > 15 || v_intr_prio > 15 {
-        return Err(snapshot_invalid(
-            "VMCB virtual interrupt priority is invalid",
-        ));
+        return Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Cpu(
+            crate::snapshot::CpuSnapshotFault::VMCBVirtualInterruptPriorityInvalid,
+        )));
     }
     vmcb.ctrls.v_tpr = v_tpr;
     vmcb.ctrls.v_intr_prio = v_intr_prio;

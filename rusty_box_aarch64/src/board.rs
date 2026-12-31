@@ -37,7 +37,6 @@ use crate::devices::gicv3_virt::VirtualInterfaceShape;
 use crate::devices::pl011::{BaudRate, Pl011, Received, UartClocks};
 use crate::devices::pl031::Pl031;
 use crate::devices::pl061::Pl061;
-#[cfg(feature = "alloc")]
 use crate::devices::virtio::block::Block;
 #[cfg(feature = "alloc")]
 use crate::devices::virtio::gpu::Gpu;
@@ -45,7 +44,6 @@ use crate::devices::virtio::input::{Input, InputKind};
 use crate::devices::virtio::queue::GuestRam;
 use crate::devices::virtio::{Device, MAX_DEVICES, Transport, Vdev};
 use crate::devices::virtio_mmio::{self, Layout};
-#[cfg(feature = "alloc")]
 use crate::disk::Disk;
 use crate::identity::{BoardIdentity, VirtioVendorId};
 use crate::interrupt_map::Wiring;
@@ -342,14 +340,12 @@ pub struct VirtioDevices {
 /// a disk, which a virtio-blk given after them serves.
 pub(crate) struct Plugs {
     pub(crate) devices: VirtioDevices,
-    #[cfg(feature = "alloc")]
     pub(crate) disk: Option<Disk>,
 }
 
 impl Plugs {
     pub(crate) const NONE: Self = Self {
         devices: VirtioDevices::NONE,
-        #[cfg(feature = "alloc")]
         disk: None,
     };
 }
@@ -501,7 +497,6 @@ impl<S: GuestStorage> VirtBoard<S> {
             let tablet = Input::for_board(InputKind::Tablet, identity);
             plug(Device::Input(tablet), &mut virtio);
         }
-        #[cfg(feature = "alloc")]
         if let Some(disk) = plugs.disk {
             plug(Device::Block(Block::new(disk)), &mut virtio);
         }
@@ -596,8 +591,9 @@ impl<S: GuestStorage> VirtBoard<S> {
         let mut ram = GuestRam::new(self.storage.ram_mut());
         let delivered = transport.with_device(&mut ram, |device, vdev| match device {
             Device::Input(input) => send(input, vdev),
+            Device::Block(_) => false,
             #[cfg(feature = "alloc")]
-            Device::Gpu(_) | Device::Block(_) => false,
+            Device::Gpu(_) => false,
         });
         self.dma.merge(&ram.written());
         self.sync_device_lines();
@@ -617,22 +613,24 @@ impl<S: GuestStorage> VirtBoard<S> {
     }
 
     /// The virtio-blk, if one is plugged in.
-    #[cfg(feature = "alloc")]
     pub(crate) fn block(&self) -> Option<&Block> {
         self.virtio.iter().flatten().find_map(|t| match &t.device {
             Device::Block(block) => Some(block),
-            Device::Input(_) | Device::Gpu(_) => None,
+            Device::Input(_) => None,
+            #[cfg(feature = "alloc")]
+            Device::Gpu(_) => None,
         })
     }
 
-    #[cfg(feature = "alloc")]
     pub(crate) fn block_mut(&mut self) -> Option<&mut Block> {
         self.virtio
             .iter_mut()
             .flatten()
             .find_map(|t| match &mut t.device {
                 Device::Block(block) => Some(block),
-                Device::Input(_) | Device::Gpu(_) => None,
+                Device::Input(_) => None,
+                #[cfg(feature = "alloc")]
+                Device::Gpu(_) => None,
             })
     }
 

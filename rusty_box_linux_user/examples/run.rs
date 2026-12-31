@@ -3,7 +3,9 @@ use std::io::{self, Write};
 use std::path::PathBuf;
 
 use rusty_box::events::{App, Emit, ExecutionRequest};
-use rusty_box_linux_user::{BufferedIo, Image, Launch, ProgramExited, ProgramStarted, Stop};
+use rusty_box_linux_user::{
+    BufferedIo, DispatchBudget, Image, Launch, ProgramExited, ProgramStarted, Stop,
+};
 
 #[derive(Default)]
 struct State {
@@ -46,11 +48,11 @@ fn main() -> Result<(), Box<dyn Error>> {
         if app.emit(&process.started(), &mut ())? == ExecutionRequest::Stop {
             return Err("application requested a stop before execution".into());
         }
-        let run = process.run(10_000_000)?;
+        let run = process.run(DispatchBudget::new(10_000_000))?;
         let Stop::Exited(exit) = run.stop else {
             return Err(format!("process stopped at {:?}", run.stop).into());
         };
-        if exit.status != 0 {
+        if exit.status.code() != 0 {
             return Err(format!("{} exited with {}", path.display(), exit.status).into());
         }
         if app.emit(&exit, &mut ())? == ExecutionRequest::Stop {
@@ -60,7 +62,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             "{} exited with {} after {} ABI calls",
             path.display(),
             exit.status,
-            run.syscalls
+            run.syscalls.count()
         );
         let streams = process.into_io();
         io::stdout().write_all(streams.stdout())?;

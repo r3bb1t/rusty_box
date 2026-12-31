@@ -4,7 +4,8 @@
 /// enough concurrent reservations to intermittently exhaust the process
 /// and fail unrelated tests with STATUS_STACK_OVERFLOW.
 const TEST_STACK_SIZE: usize = 64 * 1024 * 1024;
-use rusty_box_devices::pci::PciDevice;
+use rusty_box_devices::api::IoLen;
+use rusty_box_devices::pci::{ConfigAccess, ConfigOffset, ConfigValue, PciDevice};
 
 use super::*;
 use crate::config::{BxLinAddress, BxPhyAddress};
@@ -81,8 +82,8 @@ fn guest_hpet_remap_cannot_lower_a_mounted_devices_irq() {
 /// the engine's calls a fault came out of.
 const MAP_REFUSAL: rusty_box_core::EngineFault = rusty_box_core::EngineFault::with_code(
     rusty_box_core::EngineFaultKind::Memory,
-    "the test engine cannot install a map",
-    0x0BAD_0A11u32 as i32,
+    rusty_box_core::EngineOperation::MapMemory,
+    rusty_box_core::BackendCode::from_status(0x0BAD_0A11u32 as i32),
 );
 
 /// An engine that runs the guest exactly as the interpreter does, and
@@ -149,8 +150,8 @@ impl<T: Instrumentation> SliceEngine<T> for MapWatchingEngine {
 /// failed at would fail the test.
 const REFUSAL: rusty_box_core::EngineFault = rusty_box_core::EngineFault::with_code(
     rusty_box_core::EngineFaultKind::Vcpu,
-    "the test engine's backend refuses",
-    0x0BAD_F00Du32 as i32,
+    rusty_box_core::EngineOperation::RunProcessor,
+    rusty_box_core::BackendCode::from_status(0x0BAD_F00Du32 as i32),
 );
 
 /// What a [`RefusingEngine`]'s backend does with what the machine offers.
@@ -449,11 +450,11 @@ fn a_refused_pic_edge_is_offered_again_at_the_next_boundary() {
                 "the fault crossed the boundary whole, kind included"
             );
             assert_eq!(
-                fault.code(),
-                REFUSAL.code(),
+                fault.backend_code(),
+                REFUSAL.backend_code(),
                 "and carrying its backend code"
             );
-            assert_eq!(fault.at(), REFUSAL.at());
+            assert_eq!(fault.operation(), REFUSAL.operation());
         }
         other => panic!("the refusal reached the caller as {other}"),
     }
@@ -544,8 +545,8 @@ fn a_guest_power_off_outranks_a_refusal_from_the_same_boundary() {
         .expect_err("the boundary still hands back what the engine refused");
     match refusal {
         crate::cpu::CpuError::EngineFault(fault) => assert_eq!(
-            fault.code(),
-            REFUSAL.code(),
+            fault.backend_code(),
+            REFUSAL.backend_code(),
             "the refusal is not the fact that vanishes — it is the answer"
         ),
         other => panic!("the refusal reached the caller as {other}"),
@@ -593,7 +594,11 @@ fn a_refusal_raised_during_a_reset_leaves_by_the_resetting_boundary() {
         .expect_err("the reset's falling edge was refused, and this boundary says so");
     match refusal {
         crate::cpu::CpuError::EngineFault(fault) => {
-            assert_eq!(fault.code(), REFUSAL.code(), "the fault crossed whole");
+            assert_eq!(
+                fault.backend_code(),
+                REFUSAL.backend_code(),
+                "the fault crossed whole"
+            );
         }
         other => panic!("the refusal reached the caller as {other}"),
     }
@@ -638,8 +643,12 @@ fn a_reset_the_engine_refuses_is_reported_by_the_reset() {
         .expect_err("the engine would not take the pin's fall");
     match refusal {
         crate::Error::Cpu(crate::cpu::CpuError::EngineFault(fault)) => {
-            assert_eq!(fault.code(), REFUSAL.code(), "the fault crossed whole");
-            assert_eq!(fault.at(), REFUSAL.at());
+            assert_eq!(
+                fault.backend_code(),
+                REFUSAL.backend_code(),
+                "the fault crossed whole"
+            );
+            assert_eq!(fault.operation(), REFUSAL.operation());
         }
         other => panic!("the refusal reached the caller as {other}"),
     }
@@ -778,7 +787,11 @@ fn the_per_slice_tick_commit_propagates_a_boundary_failure() {
         .expect_err("the commit does not swallow what the boundary reported");
     match error {
         crate::cpu::CpuError::EngineFault(fault) => {
-            assert_eq!(fault.code(), REFUSAL.code(), "the fault crossed whole");
+            assert_eq!(
+                fault.backend_code(),
+                REFUSAL.backend_code(),
+                "the fault crossed whole"
+            );
         }
         other => panic!("the boundary failure reached the caller as {other}"),
     }
@@ -793,6 +806,7 @@ impl<T: Instrumentation> Emulator<T> {
             progress
                 .instructions()
                 .expect("a uniprocessor batch reports instructions")
+                .get()
         })
     }
 
@@ -802,8 +816,9 @@ impl<T: Instrumentation> Emulator<T> {
     fn run_cpu_batch_elapsed(&mut self, batch_size: u64) -> crate::cpu::Result<u64> {
         self.run_cpu_batch(batch_size).map(|progress| {
             progress
-                .ticks()
+                .duration()
                 .expect("an SMP batch reports elapsed ticks")
+                .ticks()
         })
     }
 }
@@ -1129,10 +1144,12 @@ fn a_machine_reports_progress_in_the_unit_it_can_actually_measure() {
             let progress = uniprocessor.run_cpu_batch(8).unwrap();
             assert_eq!(
                 progress.instructions(),
-                Some(uniprocessor.cpu_ref(BSP_INDEX).icount - before),
+                Some(rusty_box_core::InstructionCount::new(
+                    uniprocessor.cpu_ref(BSP_INDEX).icount - before
+                )),
                 "one processor's retired count is the machine's own"
             );
-            assert_eq!(progress.ticks(), None, "and it is not a span of time");
+            assert_eq!(progress.duration(), None, "and it is not a span of time");
 
             let mut config = EmulatorConfig::default();
             config.cpu_params = BxParams::default()
@@ -1152,7 +1169,7 @@ fn a_machine_reports_progress_in_the_unit_it_can_actually_measure() {
                 "a round shared between processors is not an instruction count"
             );
             assert!(
-                progress.ticks().is_some(),
+                progress.duration().is_some(),
                 "a multiprocessor machine measures itself in time"
             );
         })
@@ -1266,7 +1283,8 @@ fn strict_budget_stops_a_linked_branch_chain_exactly() {
                 .run_cpu_batch_with_strict_limit(501, true)
                 .unwrap()
                 .instructions()
-                .expect("a uniprocessor batch reports instructions");
+                .expect("a uniprocessor batch reports instructions")
+                .get();
 
             assert_eq!(executed, 501, "strict budget must be exact");
             // 501 instructions = 251 decs + 250 taken jnz.
@@ -1333,7 +1351,9 @@ fn smi_apm_handshake_runs_the_guest_smm_handler() {
             emu.register_timer_owners().unwrap();
 
             // BIOS smm_init: enable SMI generation on APMC writes.
-            emu.device_manager.acpi.pci_write(0x58, 1 << 25, 4);
+            emu.device_manager
+                .acpi
+                .pci_write(ConfigOffset::new(0x58), ConfigValue::Dword(1 << 25));
 
             // Guest code at 0x1000: apms := 1, then the SMI command.
             //   mov al, 1 ; out 0xb3, al ; mov al, 0 ; out 0xb2, al ; nops
@@ -1640,8 +1660,12 @@ fn a_map_the_engine_refuses_stops_the_machine() {
                 .expect_err("the engine could not install the map, and said so");
             match refusal {
                 crate::cpu::CpuError::EngineFault(fault) => {
-                    assert_eq!(fault.code(), MAP_REFUSAL.code(), "the fault crossed whole");
-                    assert_eq!(fault.at(), MAP_REFUSAL.at());
+                    assert_eq!(
+                        fault.backend_code(),
+                        MAP_REFUSAL.backend_code(),
+                        "the fault crossed whole"
+                    );
+                    assert_eq!(fault.operation(), MAP_REFUSAL.operation());
                 }
                 other => panic!("the refusal reached the caller as {other}"),
             }
@@ -2131,7 +2155,8 @@ fn strict_cpu_batch_limit_does_not_execute_trace_tail() {
                 .run_cpu_batch_with_strict_limit(4, true)
                 .unwrap()
                 .instructions()
-                .expect("a uniprocessor batch reports instructions");
+                .expect("a uniprocessor batch reports instructions")
+                .get();
 
             assert_eq!(executed, 4);
             assert_eq!(emu.cpu_ref(BSP_INDEX).icount - before, 4);
@@ -2866,9 +2891,13 @@ fn slowdown_config_mismatch_rejects_restore() {
                 let error = target
                     .restore_snapshot(&mut Cursor::new(&saved))
                     .unwrap_err();
-                assert_eq!(
-                    error.kind(),
-                    std::io::ErrorKind::InvalidData,
+                assert!(
+                    matches!(
+                        error,
+                        crate::snapshot::SnapError::Rejected(
+                            crate::snapshot::PcSnapshotFault::SlowdownOwnerMismatch
+                        )
+                    ),
                     "slowdown cross-config restore (save={save_slowdown}, \
                          restore={restore_slowdown}) must be rejected: {error}"
                 );
@@ -3006,9 +3035,10 @@ fn pam_boundary_flushes_all_cpu_mappings() {
             }
             assert!(emu.cpu_ref(0).dtlb.entries[0].valid());
 
-            emu.device_manager.pci_conf_addr = 0x8000_0058;
+            emu.device_manager.pci_conf_addr =
+                crate::iodev::devices::PciConfigAddress::from_bus(0x8000_0058);
             emu.device_manager
-                .pci_write(crate::iodev::IoPort::new(0x0CFD), 0x30, 1);
+                .pci_write(crate::iodev::IoPort::new(0x0CFD), 0x30, IoLen::Byte);
             assert!(
                 emu.device_manager
                     .pending
@@ -3371,7 +3401,10 @@ fn initialize_enables_configured_pci_vga() {
                 let expected = pci_enabled && pci_vga;
                 assert_eq!(emu.device_manager.vga.pci_enabled(), expected);
                 assert_eq!(
-                    emu.device_manager.vga.pci_read(0x04, 1),
+                    emu.device_manager
+                        .vga
+                        .pci_read(ConfigAccess::new(ConfigOffset::new(0x04), IoLen::Byte))
+                        .bus_bits(),
                     if expected { 0x03 } else { 0xFFFF_FFFF }
                 );
             }
@@ -5567,7 +5600,11 @@ fn a_guest_power_off_request_reaches_a_step_caller() {
             // defect under test.
             let mut stop = None;
             for _ in 0..8 {
-                let outcome = emu.step(RunBudget::Instructions(1_000)).expect("step");
+                let outcome = emu
+                    .step(RunBudget::Instructions(
+                        rusty_box_core::InstructionCount::new(1_000),
+                    ))
+                    .expect("step");
                 if outcome.is_terminal() {
                     stop = Some(outcome.stop);
                     break;
@@ -5670,7 +5707,11 @@ fn a_stop_requested_inside_the_cpu_loop_stops_the_machine() {
             emu.reg_write(X86Reg::Rip, CODE_ADDR);
 
             emu.cpu_mut().instrumentation.stop_request = true;
-            let outcome = emu.step(RunBudget::Instructions(50_000_000)).expect("step");
+            let outcome = emu
+                .step(RunBudget::Instructions(
+                    rusty_box_core::InstructionCount::new(50_000_000),
+                ))
+                .expect("step");
 
             assert_eq!(
                 outcome.stop,
@@ -7245,7 +7286,8 @@ fn a_snapshot_taken_after_a_pci_config_address_write_restores() {
                 .restore_snapshot(&mut Cursor::new(&saved))
                 .expect("a snapshot taken after a 0xCF8 write restores");
             assert_eq!(
-                restored.device_manager.pci_conf_addr, CONFIG_ADDRESS,
+                restored.device_manager.pci_conf_addr.bus_bits(),
+                CONFIG_ADDRESS,
                 "the guest's configuration address comes back"
             );
         })
@@ -7577,7 +7619,7 @@ fn run_guest_for(machine: &mut Emulator, instructions: u64) {
     while retired < instructions {
         let outcome = machine
             .step(crate::emulator::RunBudget::Instructions(
-                instructions - retired,
+                rusty_box_core::InstructionCount::new(instructions - retired),
             ))
             .expect("step");
         assert!(
@@ -7594,7 +7636,9 @@ fn run_guest_for(machine: &mut Emulator, instructions: u64) {
 fn run_guest_until_it_halts(machine: &mut Emulator) {
     for _ in 0..1_000 {
         let outcome = machine
-            .step(crate::emulator::RunBudget::Instructions(10_000))
+            .step(crate::emulator::RunBudget::Instructions(
+                rusty_box_core::InstructionCount::new(10_000),
+            ))
             .expect("step");
         if outcome.stop == crate::emulator::StopReason::Halted {
             return;
@@ -8134,7 +8178,9 @@ fn a_triple_fault_can_shut_the_processor_down_instead() {
             let mut stop = None;
             for _ in 0..100 {
                 let outcome = machine
-                    .step(crate::emulator::RunBudget::Instructions(10_000))
+                    .step(crate::emulator::RunBudget::Instructions(
+                        rusty_box_core::InstructionCount::new(10_000),
+                    ))
                     .expect("step");
                 if outcome.is_terminal() {
                     stop = Some(outcome.stop);
@@ -8227,7 +8273,9 @@ fn a_hardware_reset_leaves_the_vga_and_the_uarts_as_the_guest_left_them() {
             );
             for _ in 0..10 {
                 let outcome = machine
-                    .step(crate::emulator::RunBudget::Instructions(10_000))
+                    .step(crate::emulator::RunBudget::Instructions(
+                        rusty_box_core::InstructionCount::new(10_000),
+                    ))
                     .expect("step");
                 assert!(
                     !outcome.is_terminal(),

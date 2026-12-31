@@ -769,7 +769,9 @@ fn run_with_screen<S: GuestStorage, L: Levels>(
                     && !args.script.is_empty(),
             };
         }
-        let outcome = machine.step(RunBudget::Ticks(remaining.min(args.slice_ticks)));
+        let outcome = machine.step(RunBudget::Ticks(rusty_box_core::VmDuration::from_ticks(
+            remaining.min(args.slice_ticks),
+        )));
         if let Some(mut display) = machine.display() {
             // Whether a frame came is the screen's business: it counts them.
             match display.refresh(screen) {

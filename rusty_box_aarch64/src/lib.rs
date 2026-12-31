@@ -59,13 +59,13 @@ pub mod boot;
 pub mod bus;
 pub mod cpu;
 pub mod devices;
-#[cfg(feature = "alloc")]
 pub mod disk;
 pub mod identity;
 pub mod instrumentation;
 pub mod interrupt_map;
 pub mod layout;
 pub mod machine;
+pub mod snapshot;
 mod softfloat;
 pub mod storage;
 
@@ -82,7 +82,6 @@ pub use cpu::{
     UnknownCpuModel, UnknownSpectreReport, VReg, WithEl2,
 };
 pub use devices::gicv2::{GicShape, MsiFrame, MsiFrameOutsideGic, PriorityBits, SpiCount};
-#[cfg(feature = "alloc")]
 pub use disk::{Access, Disk};
 pub use identity::{
     BoardIdentity, CompatibleList, CompatibleStrings, EdidDate, EdidProductCode, EdidWeek,
@@ -113,8 +112,8 @@ pub use rusty_box_core::input::{Key, KeyAction, KeyboardInput, Typed};
 /// The verbs every rusty_box machine shares, whatever it emulates.
 pub use rusty_box_core::machine::{Machine, RunOutcome, SerialPort};
 pub use rusty_box_core::{
-    ClockHz, Progress, RtcEpoch, RtcEpochError, RunBudget, VmClock, VmDuration, VmInstant, events,
-    replay,
+    ClockHz, InstructionCount, Progress, RtcEpoch, RtcEpochError, RunBudget, VmClock, VmDuration,
+    VmInstant, events, replay,
 };
 pub use rusty_box_devices::display::Resolution;
 /// What the display shows through: the size of a picture and the sink a

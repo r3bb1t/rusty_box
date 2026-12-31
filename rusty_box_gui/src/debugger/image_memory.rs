@@ -10,7 +10,7 @@ use std::sync::Arc;
 use rusty_box::cpu::{LinearRange, MappingWalk, PageMapping, WalkStep};
 use rusty_box_symbols::module_file::ModuleFile;
 use rusty_box_symbols::pe::ImageRead;
-use rusty_box_symbols::units::Rva;
+use rusty_box_symbols::units::VirtualAddress;
 
 use super::guest::{GuestMemory, GuestRead, Root};
 use super::inspect::SymModule;
@@ -107,7 +107,11 @@ impl<'a, G: GuestMemory> ImageBacked<'a, G> {
         };
         match backing_of(module, self.symbols) {
             Backing::File(file) => {
-                match file.read_loaded(module.base, Rva(linear.wrapping_sub(module.base)), buf) {
+                let base = VirtualAddress::from_bytes(module.base);
+                let Some(rva) = VirtualAddress::from_bytes(linear).rva_from(base) else {
+                    return GuestRead::Unreadable;
+                };
+                match file.read_loaded(base, rva, buf) {
                     ImageRead::Read => GuestRead::Read,
                     ImageRead::Unreadable => GuestRead::Unreadable,
                 }

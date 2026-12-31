@@ -41,7 +41,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     pub fn mul_al_eb_m(&mut self, instr: &Instruction) -> Result<()> {
         let op1 = self.get_gpr8(0); // AL
         let eaddr = self.resolve_addr(instr);
-        let seg = super::decoder::BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let op2 = self.v_read_byte(seg, eaddr)?;
 
         let product_16 = (op1 as u16) * (op2 as u16);
@@ -92,7 +92,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     pub fn imul_al_eb_m(&mut self, instr: &Instruction) -> Result<()> {
         let op1 = self.get_gpr8(0) as i8; // AL
         let eaddr = self.resolve_addr(instr);
-        let seg = super::decoder::BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let op2 = self.v_read_byte(seg, eaddr)? as i8;
 
         let product_16 = (op1 as i16) * (op2 as i16);
@@ -144,7 +144,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     /// Matching C++ mult8.cc DIV_ALEbM
     pub fn div_al_eb_m(&mut self, instr: &Instruction) -> Result<()> {
         let eaddr = self.resolve_addr(instr);
-        let seg = super::decoder::BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let op2 = self.v_read_byte(seg, eaddr)?;
 
         if op2 == 0 {
@@ -211,7 +211,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         }
 
         let eaddr = self.resolve_addr(instr);
-        let seg = super::decoder::BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let op2 = self.v_read_byte(seg, eaddr)? as i8;
 
         if op2 == 0 {

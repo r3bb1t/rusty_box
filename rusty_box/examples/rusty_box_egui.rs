@@ -229,7 +229,12 @@ fn run_emulator(
                 .disk_file(
                     AtaSlot::PRIMARY_MASTER,
                     &disk_path_str,
-                    DiskGeometry::new(DLX_CYLINDERS.into(), DLX_HEADS, DLX_SPT),
+                    DiskGeometry::decode(rusty_box::emulator::EncodedChs {
+                        cylinders: DLX_CYLINDERS.into(),
+                        heads: DLX_HEADS,
+                        sectors_per_track: DLX_SPT,
+                    })
+                    .unwrap(),
                 );
             println!("DLX disk attached: {}", disk_path.display());
         }

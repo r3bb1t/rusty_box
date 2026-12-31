@@ -333,7 +333,7 @@ impl ProjectIndex {
 mod tests {
     use rusty_box_symbols_fixtures::pdb::{PdbFixture, build_pdb};
     use rusty_box_symbols_fixtures::pe::{
-        PAGE_ALIGNED, Pe64Spec, SECTION_CODE, SpecSection, pe64_file,
+        FixtureRva, FixtureVa, PAGE_ALIGNED, Pe64Spec, SECTION_CODE, SpecSection, pe64_file,
     };
 
     use super::*;
@@ -414,11 +414,11 @@ mod tests {
         pe64_file(&Pe64Spec {
             time_date_stamp,
             size_of_image: 0x2000,
-            image_base: 0x1_4000_0000,
+            image_base: FixtureVa::new(0x1_4000_0000),
             section_alignment: PAGE_ALIGNED,
             sections: vec![SpecSection {
                 name: b".text",
-                rva: 0x1000,
+                rva: FixtureRva::new(0x1000),
                 bytes: vec![0xC3; 0x10],
                 characteristics: SECTION_CODE,
             }],
@@ -435,11 +435,11 @@ mod tests {
         let large = pe64_file(&Pe64Spec {
             time_date_stamp: 9,
             size_of_image: 0x5_1000,
-            image_base: 0x1_4000_0000,
+            image_base: FixtureVa::new(0x1_4000_0000),
             section_alignment: PAGE_ALIGNED,
             sections: vec![SpecSection {
                 name: b".text",
-                rva: 0x1000,
+                rva: FixtureRva::new(0x1000),
                 bytes: vec![0xC3; 0x5_0000],
                 characteristics: SECTION_CODE,
             }],

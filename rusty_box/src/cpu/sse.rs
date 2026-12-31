@@ -15,7 +15,7 @@
 //! - Min/Max/Average (PMINUB, PMAXUB, PMINSW, PMAXSW, PAVGB, PAVGW)
 //! - Misc (PMOVMSKB, PSADBW, MASKMOVDQU)
 
-use super::decoder::{BxSegregs, Instruction};
+use super::decoder::Instruction;
 use super::simd_int;
 use super::xmm::BxPackedXmmRegister;
 use crate::config::BxEffAddress;
@@ -273,7 +273,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             return Ok(self.read_xmm_reg(instr.src1()));
         }
         let eaddr = self.resolve_addr(instr);
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         if instr.is_vex() || self.mxcsr.misaligned_sse() {
             self.v_read_xmmword(seg, eaddr)
         } else {
@@ -303,7 +303,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             return Ok(self.read_xmm_reg(instr.src1()));
         }
         let eaddr = self.resolve_addr(instr);
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         self.v_read_xmmword(seg, eaddr)
     }
 
@@ -1399,7 +1399,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         let op2 = if instr.mod_c0() {
             self.get_gpr16(instr.src1().into())
         } else {
-            let seg = BxSegregs::from(instr.seg());
+            let seg = instr.segment_reg();
             let eaddr = self.resolve_addr(instr);
             self.v_read_word(seg, eaddr)?
         };
@@ -1442,7 +1442,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     pub(super) fn pextrb_mb_vdq_ib_m(&mut self, instr: &Instruction) -> super::Result<()> {
         let op = self.read_xmm_reg(instr.src1());
         let result = op.xmmubyte((instr.ib() & 0xF) as usize);
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let eaddr = self.resolve_addr(instr);
         self.v_write_byte(seg, eaddr, result)?;
         Ok(())
@@ -1463,7 +1463,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     pub(super) fn pextrw_mw_vdq_ib_m(&mut self, instr: &Instruction) -> super::Result<()> {
         let op = self.read_xmm_reg(instr.src1());
         let result = op.xmm16u((instr.ib() & 0x7) as usize);
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let eaddr = self.resolve_addr(instr);
         self.v_write_word(seg, eaddr, result)?;
         Ok(())
@@ -1478,7 +1478,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         if instr.mod_c0() {
             self.set_gpr32(instr.dst().into(), result);
         } else {
-            let seg = BxSegregs::from(instr.seg());
+            let seg = instr.segment_reg();
             let eaddr = self.resolve_addr(instr);
             self.v_write_dword(seg, eaddr, result)?;
         }
@@ -1493,7 +1493,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         if instr.mod_c0() {
             self.set_gpr64(instr.dst().into(), result);
         } else {
-            let seg = BxSegregs::from(instr.seg());
+            let seg = instr.segment_reg();
             let eaddr = self.resolve_addr(instr);
             self.v_write_qword(seg, eaddr, result)?;
         }
@@ -1507,7 +1507,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             // BX_READ_8BIT_REGL — always low byte, never AH/CH/DH/BH
             self.gen_reg[instr.src1() as usize].rl()
         } else {
-            let seg = BxSegregs::from(instr.seg());
+            let seg = instr.segment_reg();
             let eaddr = self.resolve_addr(instr);
             self.v_read_byte(seg, eaddr)?
         };
@@ -1522,7 +1522,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         let op2 = if instr.mod_c0() {
             self.get_gpr32(instr.src1().into())
         } else {
-            let seg = BxSegregs::from(instr.seg());
+            let seg = instr.segment_reg();
             let eaddr = self.resolve_addr(instr);
             self.v_read_dword(seg, eaddr)?
         };
@@ -1537,7 +1537,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         let op2 = if instr.mod_c0() {
             self.get_gpr64(instr.src1().into())
         } else {
-            let seg = BxSegregs::from(instr.seg());
+            let seg = instr.segment_reg();
             let eaddr = self.resolve_addr(instr);
             self.v_read_qword(seg, eaddr)?
         };
@@ -1711,7 +1711,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         let rdi = BxEffAddress::new(self.rdi() & ASIZE_MASK[asize]);
 
         // Bochs: i->seg() — allow segment override prefixes
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
 
         // Bochs reads the full 16 bytes BEFORE checking the mask to ensure
         // page fault even if mask is all zeros (sse_move.cc)
@@ -1955,7 +1955,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
                 .xmm32u(((control >> 6) & 3) as usize)
         } else {
             let eaddr = self.resolve_addr(instr);
-            let seg = BxSegregs::from(instr.seg());
+            let seg = instr.segment_reg();
             self.v_read_dword(seg, eaddr)?
         };
         let mut op1 = self.read_xmm_reg(instr.dst());

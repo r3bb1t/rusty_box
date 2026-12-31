@@ -15,8 +15,9 @@
 //! `Unpredictable_SMEZEROUPPER` taken as TRUE), as is ZA when `PSTATE.ZA`
 //! is cleared (`ResetSMEState('0')` leaves it ARBITRARY).
 
-use rusty_box_core::SnapError;
-use rusty_box_core::snap::{SnapRead, SnapResult, SnapWrite};
+use rusty_box_core::snap::{SnapError, SnapRead, SnapWrite};
+
+use crate::snapshot::{ArmSnapshotFault, SmeSnapshotFault, SnapResult};
 
 #[cfg(test)]
 #[path = "../../tests/unit/sme.rs"]
@@ -533,7 +534,7 @@ impl<L: Levels> Cpu<L> {
     /// The SME state a snapshot carries, for a processor implementing
     /// FEAT_SME: `SVCR`, then Z (above V), P, FFR and ZA at
     /// `MaxImplementedSVL`, then ZT0 with FEAT_SME2.
-    pub(crate) fn save_sme<W: SnapWrite>(&self, w: &mut W) -> SnapResult {
+    pub(crate) fn save_sme<W: SnapWrite>(&self, w: &mut W) -> SnapResult<(), W::Error> {
         if !self.implements(Feature::Sme) {
             return Ok(());
         }
@@ -563,15 +564,15 @@ impl<L: Levels> Cpu<L> {
     /// The inverse of [`Cpu::save_sme`], read in place: a snapshot that
     /// fails part-way leaves the machine switched off, which is what makes
     /// a partly read register file harmless.
-    pub(crate) fn restore_sme<R: SnapRead>(&mut self, r: &mut R) -> SnapResult {
+    pub(crate) fn restore_sme<R: SnapRead>(&mut self, r: &mut R) -> SnapResult<(), R::Error> {
         if !self.implements(Feature::Sme) {
             return Ok(());
         }
         let svcr = r.read_u8()?;
         if svcr > 0b11 {
-            return Err(SnapError::Invalid(
-                "SVCR in the snapshot sets a reserved bit",
-            ));
+            return Err(SnapError::Rejected(ArmSnapshotFault::Sme(
+                SmeSnapshotFault::SVCRSetsReservedBit,
+            )));
         }
         self.svcr = Svcr {
             sm: svcr & 1 != 0,

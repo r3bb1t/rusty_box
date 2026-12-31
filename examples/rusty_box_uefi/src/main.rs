@@ -269,7 +269,12 @@ fn run() -> Status {
         .disk_static(
             AtaSlot::PRIMARY_MASTER,
             DLX_DISK,
-            DiskGeometry::new(DLX_CYLINDERS.into(), DLX_HEADS, DLX_SPT),
+            DiskGeometry::decode(rusty_box::emulator::EncodedChs {
+                cylinders: DLX_CYLINDERS.into(),
+                heads: DLX_HEADS,
+                sectors_per_track: DLX_SPT,
+            })
+            .unwrap(),
         )
         .build_at(emu_storage, cpus, mem_stub)
     {
@@ -290,7 +295,9 @@ fn run() -> Status {
     let mut login_sent = false;
 
     while total < max {
-        let outcome = match emu.step(RunBudget::Instructions(batch)) {
+        let outcome = match emu.step(RunBudget::Instructions(
+            rusty_box::emulator::InstructionCount::new(batch),
+        )) {
             Ok(result) => result,
             Err(e) => {
                 error!("CPU error at {}M: {:?}", total / 1_000_000, e);

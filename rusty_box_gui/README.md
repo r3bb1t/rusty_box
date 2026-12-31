@@ -118,7 +118,7 @@ The board has one processor. Choose Cortex-A57 or Armv9.2 with SME2.
   | Memory | Guest memory, from 1 MB up to what the board maps below its high PCIe window |
   | Processors | The model (`Cortex-A57 (Armv8.0)` or `Armv9.2 with SME2`) and the IPS target guest time counts instructions at |
   | Boot | `UEFI firmware` (firmware and variable-store paths; an empty firmware path is the built-in EDK2, which boots the Hard Disk / ISO) or `Linux kernel` (an arm64 `Image`, an initrd, a device tree and the command line) |
-  | Hard Disk | As a PC's, with the new-disk sheet: the raw image behind a virtio-blk, which Linux sees as `/dev/vda` and EDK2 boots from. `Advanced` holds `Read-only` (the guest reads the disk and cannot write it, as QEMU's `readonly=on`), which the disk's card then shows as `· read-only`. A disk the sheet makes is one the guest writes; a file chosen with `Change` keeps the setting |
+  | Hard Disk | As a PC's, with the new-disk sheet: the raw or QCOW2 image behind a virtio-blk, which Linux sees as `/dev/vda` and EDK2 boots from. `Advanced` holds `Read-only` (the guest reads the disk and cannot write it, as QEMU's `readonly=on`), which the disk's card then shows as `· read-only`. A disk the sheet makes is one the guest writes; a file chosen with `Change` keeps the setting |
   | Display | `virtio-gpu`, and the size it asks the guest for: a preset from 800 × 600 to 1920 × 1080, or any width and height; the `Refresh rate`, how many times a second the window shows the picture (1–240 Hz, 60 by default); the log level |
   | Input | A virtio `Keyboard` and a virtio `Tablet (absolute pointer)` |
 
@@ -337,7 +337,7 @@ overwrite = false
 
 What provisioning does depends on `overwrite`:
 
-- **Without `overwrite`** (the default), provisioning is idempotent. If no file is at the path, a raw flat disk with 512-byte sectors is created there, 20G if no size is given. An existing file that is non-empty and a multiple of 512 bytes is reused untouched. Anything else fails startup.
+- **Without `overwrite`** (the default), provisioning reuses an existing image with a nonzero, sector-aligned capacity. If the file is absent, `.qcow2` selects QCOW2 v3 and other extensions select raw. Set `disk.format` or `--disk-format` to select the format explicitly. The default capacity is 20G.
 - **With `overwrite`** (`--overwrite-created-disk` or `disk.create.overwrite = true`), the file is recreated empty, whatever it holds.
 
 When provisioning happens depends on the display. A `terminal` or `headless` run provisions at every launch. In the egui shell, a plain creation (no `overwrite`) is provisioned at every power-on, which recreates a file removed since the last one and reuses a valid one untouched. An `overwrite` creation erases its file once per session, at the first power-on of a VM that uses the path, and not again at later power-ons or restarts in that session; a power-on whose disk creation fails leaves the path for the next power-on to try. An `overwrite` creation whose file already exists asks before the power-on that would erase it — `Overwrite <path>?`, `This VM's startup disk is set to be recreated, which erases the existing file.` — with the button `Overwrite and power on`; each file is asked about once per session, and a file that does not exist yet is created without asking and is not asked about again at the session's later power-ons. An answer counts once the power-on it lets through is sent, so a power-on that is not sent asks again at the next one. A file another running VM uses is refused before anything is asked (see [Several VMs at once](#several-vms-at-once)).
@@ -484,7 +484,9 @@ Use `[boot]` with `order = ["disk", "cdrom"]` to try the disk first. An empty di
 | `rom.bios` | System BIOS ROM (required) | none | `--bios` |
 | `rom.vga_bios` | VGA BIOS ROM | none | `--vga-bios` |
 | `boot.order` | One or both of `"disk"`, `"cdrom"`, in order, with no repeats | inferred, see below | `--boot` |
-| `disk.path` | Existing raw disk image | none | `--disk` |
+| `disk.path` | Existing raw or QCOW2 disk image | none | `--disk` |
+| `disk.format` | Explicit `"raw"` or `"qcow2"` disk format | detected | `--disk-format` |
+| `disk.snapshot` | Named QCOW2 disk view. Use `"volatile"` mode to allow temporary guest writes | active disk | `--disk-snapshot` |
 | `disk.chs` | `{ cylinders = …, heads = …, sectors_per_track = … }` | auto-detected | `--disk-chs` |
 | `disk.mode` | `"flat"` or `"volatile"`: where the guest's writes go, into the image or into a journal removed at power-off | `"flat"` | `--disk-mode` |
 | `disk.journal` | The volatile journal's name, a random suffix added | beside the image | `--disk-journal` |
@@ -548,12 +550,14 @@ height = 768
 | `virt.command_line` | Its command line | `console=ttyAMA0 earlycon` | none |
 | `virt.device_tree` | A device tree to boot it with instead of the board's own | the board's | none |
 | `virt.keyboard`, `virt.tablet` | Plug in a virtio keyboard, a virtio tablet | `false` | none |
-| `virt.disk` | Plug in a virtio-blk over this raw disk image, read and written in place: Linux's `/dev/vda`, as QEMU's `-drive file=…,format=raw,if=none` with a `virtio-blk-device` | no disk | `--disk` |
+| `virt.disk` | Attach a raw or QCOW2 image as a virtio-blk device, typically `/dev/vda` in Linux | no disk | `--disk` |
+| `virt.disk_format` | Explicit `"raw"` or `"qcow2"` disk format | detected | `--disk-format` |
+| `virt.disk_snapshot` | Named QCOW2 disk view, attached read-only | active disk | `--disk-snapshot` |
 | `virt.disk_read_only` | The guest only reads the disk, as QEMU's `readonly=on`, and the file is opened for reading alone | `false` | none |
 | `virt.display.width`, `virt.display.height` | Plug in a virtio-gpu that asks the guest for this size; both are needed and neither may be zero | no display | none |
 | `virt.display.refresh_hz` | How many times a second the window shows the picture, 1–240 | `60` | none |
 
-`virt.initrd`, `virt.command_line` and `virt.device_tree` need `virt.kernel`, and `virt.firmware_vars` needs `virt.firmware` or `virt.builtin_firmware`, as QEMU's `-initrd`, `-append` and `-dtb` need `-kernel`; `virt.disk_read_only` needs `virt.disk`. A file with neither a firmware nor a kernel boots nothing yet: the shell keeps it and refuses to power it on. A PC switched to an Arm board in the shell boots the built-in firmware, so a disk or ISO is all it needs. On the command line, an Arm VM takes `--config`, `--no-config`, `--display`, `--log-level`, `--memory-mib`, `--ips` and `--disk`; any other flag is refused with `<flag> is not a setting of an Arm virt board`. With `--display headless` the guest's serial console goes to standard output; with `--display terminal` this terminal also sends it keys, and Ctrl-A then X ends the run, as in QEMU's `-nographic` console (Ctrl-A twice sends one Ctrl-A).
+`virt.initrd`, `virt.command_line` and `virt.device_tree` need `virt.kernel`, and `virt.firmware_vars` needs `virt.firmware` or `virt.builtin_firmware`, as QEMU's `-initrd`, `-append` and `-dtb` need `-kernel`; `virt.disk_read_only` needs `virt.disk`. A file with neither a firmware nor a kernel boots nothing yet: the shell keeps it and refuses to power it on. A PC switched to an Arm board in the shell boots the built-in firmware, so a disk or ISO is all it needs. On the command line, an Arm VM takes `--config`, `--no-config`, `--display`, `--log-level`, `--memory-mib`, `--ips`, `--disk`, `--disk-format` and `--disk-snapshot`; any other flag is refused with `<flag> is not a setting of an Arm virt board`. With `--display headless` the guest's serial console goes to standard output; with `--display terminal` this terminal also sends it keys, and Ctrl-A then X ends the run, as in QEMU's `-nographic` console (Ctrl-A twice sends one Ctrl-A).
 
 A kernel can mount its root filesystem from the disk rather than an initrd, given a kernel with the virtio-mmio, virtio-blk and filesystem drivers built in:
 

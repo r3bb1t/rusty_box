@@ -21,6 +21,7 @@ use super::mmu::{El2RegimeContext, El10Context, TlbContext};
 use super::{Cpu, CpuConfig, El, NoEl2, Step, Tlb, id};
 use crate::bus::{AccessWidth, BusFault, PhysAddr, PhysBus};
 use crate::instrumentation::NoInstrumentation;
+use crate::snapshot::{ArmSnapshotFault, CpuSnapshotFault};
 
 const LDR: u32 = 0xF940_0022; // ldr x2, [x1]
 const LDTR: u32 = 0xF840_0822; // ldtr x2, [x1]
@@ -748,9 +749,9 @@ fn a_snapshot_of_another_processor_is_refused_with_nothing_changed() {
     );
     assert_eq!(
         m.cpu.restore(&mut other.as_slice()),
-        Err(SnapError::Invalid(
-            "snapshot of a processor implementing other features"
-        ))
+        Err(SnapError::Rejected(ArmSnapshotFault::Cpu(
+            CpuSnapshotFault::ProcessorImplementingOtherFeatures
+        )))
     );
     assert_eq!(m.run(LDR), None);
     assert_eq!(
@@ -760,10 +761,12 @@ fn a_snapshot_of_another_processor_is_refused_with_nothing_changed() {
 
     let mut own = Vec::new();
     assert_eq!(m.cpu.save(&mut own), Ok(()));
-    assert_eq!(
+    assert!(matches!(
         m.cpu.restore(&mut &own[..IMPLEMENTATION_BYTES]),
-        Err(SnapError::Truncated)
-    );
+        Err(SnapError::Stream(
+            rusty_box_core::snap::StreamError::Truncated { .. }
+        ))
+    ));
     assert_eq!(m.run(LDR), None);
     assert_eq!(
         m.cpu.x[2], 0x7777,

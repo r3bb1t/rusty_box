@@ -15,6 +15,10 @@ use std::os::windows::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
+use rusty_box_bximage::disk::{Attachment, DiskAccess, GuestOffset, ReadDisk};
+use rusty_box_bximage::files::{self, FileImage, FileImageError, ImageSelection};
+use rusty_box_bximage::qcow2::{SnapshotKey, ViewSize};
+
 /// The bytes of one sector of a hard disk image.
 pub(crate) const SECTOR: usize = 512;
 const SECTOR_BYTES: u64 = SECTOR as u64;
@@ -103,6 +107,7 @@ pub(crate) enum DiskImage {
 
 impl DiskImage {
     /// The image at `path`, opened for reading and writing.
+    #[cfg(test)]
     pub(crate) fn open_flat(path: &Path) -> io::Result<DiskImage> {
         Ok(DiskImage::Flat(
             File::options().read(true).write(true).open(path)?,
@@ -136,6 +141,13 @@ impl DiskImage {
         match self {
             DiskImage::Flat(file) => write_at(file, sector_offset(lba)?, sector),
             DiskImage::Volatile(volatile) => volatile.write(lba, sector),
+        }
+    }
+
+    pub(crate) fn sync(&self) -> io::Result<()> {
+        match self {
+            DiskImage::Flat(file) => file.sync_data(),
+            DiskImage::Volatile(image) => image.journal.file.sync_data(),
         }
     }
 
@@ -266,6 +278,7 @@ fn write_at(file: &File, offset: u64, buf: &[u8]) -> io::Result<()> {
 #[derive(Debug)]
 pub(crate) struct VolatileImage {
     base: File,
+    qcow: Option<Attachment>,
     size: u64,
     /// The image's modification time when it was opened.
     modified: ImageModified,
@@ -283,27 +296,111 @@ const fn assert_send_sync<T: Send + Sync>() {}
 const _: () = assert_send_sync::<VolatileImage>();
 const _: () = assert_send_sync::<VolatileDisk>();
 
+enum VolatileBase<'a> {
+    Active(ImageSelection),
+    Saved(SnapshotKey<'a>),
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum VolatileDiskFault {
+    #[error("could not open volatile disk {}: {source}", path.display())]
+    Open { path: PathBuf, source: io::Error },
+    #[error("could not read metadata of volatile disk {}: {source}", path.display())]
+    Metadata { path: PathBuf, source: io::Error },
+    #[error("could not duplicate the file handle for volatile disk {}: {source}", path.display())]
+    Duplicate { path: PathBuf, source: io::Error },
+    #[error("could not read volatile disk {}: {source}", path.display())]
+    Image {
+        path: PathBuf,
+        source: FileImageError,
+    },
+    #[error("could not create volatile journal at {}: {source}", template.display())]
+    Journal {
+        template: PathBuf,
+        source: io::Error,
+    },
+}
+
+impl From<VolatileDiskFault> for io::Error {
+    fn from(error: VolatileDiskFault) -> Self {
+        let kind = match &error {
+            VolatileDiskFault::Open { source, .. }
+            | VolatileDiskFault::Metadata { source, .. }
+            | VolatileDiskFault::Duplicate { source, .. }
+            | VolatileDiskFault::Journal { source, .. } => source.kind(),
+            VolatileDiskFault::Image { .. } => io::ErrorKind::Other,
+        };
+        io::Error::new(kind, error)
+    }
+}
+
 impl VolatileImage {
     /// Bochs hdimage.cc `volatile_image_t::open`: the image read-only, and a
     /// journal made new beside `journal`'s template. A failure names the file
     /// it is about, as Bochs's `BX_PANIC("Can't create volatile redolog '%s'")`
     /// does.
-    fn open(path: &Path, journal: &Journal) -> io::Result<VolatileImage> {
-        let base = File::open(path).map_err(|error| naming("image", path, error))?;
+    fn open_as(
+        path: &Path,
+        journal: &Journal,
+        selection: VolatileBase<'_>,
+    ) -> Result<VolatileImage, VolatileDiskFault> {
+        let base = File::open(path).map_err(|source| VolatileDiskFault::Open {
+            path: path.to_owned(),
+            source,
+        })?;
         let metadata = base
             .metadata()
-            .map_err(|error| naming("image", path, error))?;
+            .map_err(|source| VolatileDiskFault::Metadata {
+                path: path.to_owned(),
+                source,
+            })?;
+        let file = base
+            .try_clone()
+            .map_err(|source| VolatileDiskFault::Duplicate {
+                path: path.to_owned(),
+                source,
+            })?;
+        let image_fault = |source| VolatileDiskFault::Image {
+            path: path.to_owned(),
+            source,
+        };
+        let qcow = match selection {
+            VolatileBase::Active(format) => {
+                match files::from_file_as(path, file, DiskAccess::ReadOnly, format)
+                    .map_err(image_fault)?
+                {
+                    FileImage::Raw(_) => None,
+                    FileImage::Qcow2(disk) => Some(disk),
+                }
+            }
+            VolatileBase::Saved(key) => {
+                let snapshot = files::snapshot_from_file(path, file, key, ViewSize::Saved)
+                    .map_err(image_fault)?;
+                Some(Attachment::own_read_only(snapshot))
+            }
+        };
+        let size = qcow
+            .as_ref()
+            .map_or_else(|| metadata.len(), |disk| disk.capacity().bytes());
         let template = journal.template(path).to_path_buf();
         let journal =
-            JournalFile::make(&template).map_err(|error| naming("journal", &template, error))?;
+            JournalFile::make(&template).map_err(|source| VolatileDiskFault::Journal {
+                template: template.clone(),
+                source,
+            })?;
         Ok(VolatileImage {
             base,
-            size: metadata.len(),
+            qcow,
+            size,
             modified: ImageModified::of(&metadata),
             template,
             journal,
             slots: BTreeMap::new(),
         })
+    }
+
+    pub(crate) fn is_qcow2(&self) -> bool {
+        self.qcow.is_some()
     }
 
     /// The name the journal was made under.
@@ -322,7 +419,12 @@ impl VolatileImage {
         let offset = checked_offset(self.size, lba)?;
         match self.slots.get(&lba) {
             Some(slot) => read_at(&self.journal.file, sector_offset(*slot)?, sector),
-            None => read_at(&self.base, offset, sector),
+            None => match self.qcow.as_mut() {
+                Some(image) => image
+                    .read(GuestOffset::from_bytes(offset), sector)
+                    .map_err(io::Error::other),
+                None => read_at(&self.base, offset, sector),
+            },
         }
     }
 
@@ -430,8 +532,34 @@ pub struct VolatileDisk {
 impl VolatileDisk {
     /// The image at `path`, opened read-only, and a journal made new as
     /// `journal` says (Bochs hdimage.cc `volatile_image_t::open`).
-    pub fn open(path: &str, journal: &Journal) -> io::Result<VolatileDisk> {
-        let image = VolatileImage::open(Path::new(path), journal)?;
+    pub fn open(path: &str, journal: &Journal) -> Result<Self, VolatileDiskFault> {
+        Self::open_as(path, journal, ImageSelection::Detect)
+    }
+
+    /// Open a volatile disk with an explicit format or automatic detection.
+    pub fn open_as(
+        path: &str,
+        journal: &Journal,
+        selection: ImageSelection,
+    ) -> Result<Self, VolatileDiskFault> {
+        Self::open_base(path, journal, VolatileBase::Active(selection))
+    }
+
+    /// Keep writes in a temporary journal over a saved disk generation.
+    pub fn open_snapshot(
+        path: &str,
+        journal: &Journal,
+        key: SnapshotKey<'_>,
+    ) -> Result<Self, VolatileDiskFault> {
+        Self::open_base(path, journal, VolatileBase::Saved(key))
+    }
+
+    fn open_base(
+        path: &str,
+        journal: &Journal,
+        selection: VolatileBase<'_>,
+    ) -> Result<Self, VolatileDiskFault> {
+        let image = VolatileImage::open_as(Path::new(path), journal, selection)?;
         // Bochs hdimage.cc volatile_image_t::open's line.
         tracing::info!(
             "'volatile' disk opened: ro-file is '{}', redolog is '{}'",
@@ -901,8 +1029,8 @@ mod tests {
         )
         .expect_err("no folder");
         assert!(
-            error.to_string().contains(&template.display().to_string()),
-            "{error}"
+            matches!(error, VolatileDiskFault::Journal { template: failed, source }
+            if failed == template && source.kind() == io::ErrorKind::NotFound)
         );
     }
 
@@ -946,4 +1074,48 @@ mod tests {
             }
         });
     }
+}
+
+#[cfg(all(test, feature = "qemu-interop"))]
+#[test]
+fn qemu_disk_snapshot_overlay_preserves_every_source_byte() {
+    use std::process::Command;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("base.qcow2");
+    let qemu_img = std::env::var_os("QEMU_IMG").unwrap_or_else(|| "qemu-img".into());
+    let qemu_io = std::env::var_os("QEMU_IO").unwrap_or_else(|| "qemu-io".into());
+    let invoke = |program: &std::ffi::OsStr, args: &[&str]| {
+        let out = Command::new(program)
+            .current_dir(dir.path())
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+    };
+    invoke(&qemu_img, &["create", "-f", "qcow2", "base.qcow2", "8M"]);
+    invoke(
+        &qemu_io,
+        &["-f", "qcow2", "-c", "write -P 90 512 512", "base.qcow2"],
+    );
+    invoke(&qemu_img, &["snapshot", "-c", "before", "base.qcow2"]);
+    invoke(
+        &qemu_io,
+        &["-f", "qcow2", "-c", "write -P 112 512 512", "base.qcow2"],
+    );
+
+    let source = std::fs::read(&path).unwrap();
+    let key = SnapshotKey::Name(rusty_box_bximage::qcow2::SnapshotName::new(b"before").unwrap());
+    let mut disk =
+        VolatileDisk::open_snapshot(path.to_str().unwrap(), &Journal::BesideImage, key).unwrap();
+    let mut sector = [0; 512];
+    disk.image.read(1, &mut sector).unwrap();
+    assert_eq!(sector, [90; 512]);
+    disk.image.write(1, &[33; 512]).unwrap();
+    disk.image.read(1, &mut sector).unwrap();
+    assert_eq!(sector, [33; 512]);
+    drop(disk);
+
+    assert_eq!(std::fs::read(&path).unwrap(), source);
+    invoke(&qemu_img, &["check", "base.qcow2"]);
 }

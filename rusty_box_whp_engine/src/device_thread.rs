@@ -53,7 +53,7 @@ use rusty_box::cpu::Result as CpuResult;
 use rusty_box::cpu::instrumentation::Instrumentation;
 use rusty_box::emulator::{DeviceTime, Emulator, SliceEngine};
 use rusty_box_core::time::{HostClock, VmInstant};
-use rusty_box_core::{EngineFault, EngineFaultKind};
+use rusty_box_core::{EngineFault, EngineFaultKind, EngineOperation};
 use rusty_box_whp::{DeadlineTimer, DeadlineWake};
 
 use crate::vm_clock::VmClockSource;
@@ -295,10 +295,7 @@ pub(crate) fn spawn<T: Instrumentation + Send + 'static>(
         .spawn(move || run_loop(&machine, &clock, &vcpus, &mine))
         .map_err(|error| {
             tracing::error!("a device thread could not be started: {error}");
-            EngineFault::new(
-                EngineFaultKind::Host,
-                "the host would not start a device thread",
-            )
+            EngineFault::new(EngineFaultKind::Host, EngineOperation::StartDeviceWorker)
         })?;
     Ok((thread, control))
 }
@@ -349,7 +346,7 @@ fn run_loop<T: Instrumentation + Send>(
                     vcpus,
                     crate::vcpu_thread::Parked::Fault(rusty_box_core::EngineFault::new(
                         rusty_box_core::EngineFaultKind::Host,
-                        "device time",
+                        EngineOperation::AdvanceDeviceTime,
                     )),
                 );
                 control.pause();

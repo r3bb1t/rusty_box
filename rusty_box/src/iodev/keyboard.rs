@@ -2168,59 +2168,78 @@ pub struct KeyboardSnapshotRestore {
 
 #[cfg(feature = "std")]
 impl crate::snapshot::SnapshotSection for BxKeyboardC {
+    type Fault = crate::snapshot::PcSnapshotFault;
     type Restored = KeyboardSnapshotRestore;
 
-    const TAG: u32 = crate::snapshot::SEC_KEYBOARD;
+    const TAG: rusty_box_core::snap::SectionTag =
+        rusty_box_core::snap::SectionTag::new(crate::snapshot::SEC_KEYBOARD);
 
-    fn snapshot_len(&self) -> SnapResult<u64> {
-        validate_keyboard_ring(
-            self.kbd_internal_buffer.head,
-            self.kbd_internal_buffer.num_elements,
-            BX_KBD_ELEMENTS,
-        )?;
-        validate_keyboard_ring(
-            self.mouse_internal_buffer.head,
-            self.mouse_internal_buffer.num_elements,
-            BX_MOUSE_BUFF_SIZE,
-        )?;
-        if self.controller_q_size > controller_queue_capacity()? {
-            return Err(keyboard_snapshot_invalid(
-                "keyboard controller queue exceeds capacity",
-            ));
-        }
-        if self.controller_q_source > 1 {
-            return Err(keyboard_snapshot_invalid(
-                "keyboard controller queue source is invalid",
-            ));
-        }
-        validate_keyboard_controller(&self.kbd_controller)?;
-        validate_keyboard_timer_state(&self.kbd_controller, self.timer_handle)?;
-        validate_keyboard_buffer_state(&self.kbd_internal_buffer)?;
-        validate_mouse_state(&self.mouse)?;
+    fn snapshot_len(&self) -> SnapResult<rusty_box_core::snap::SectionLength> {
+        let len = (|| -> SnapResult<u64> {
+            validate_keyboard_ring(
+                self.kbd_internal_buffer.head,
+                self.kbd_internal_buffer.num_elements,
+                BX_KBD_ELEMENTS,
+            )?;
+            validate_keyboard_ring(
+                self.mouse_internal_buffer.head,
+                self.mouse_internal_buffer.num_elements,
+                BX_MOUSE_BUFF_SIZE,
+            )?;
+            if self.controller_q_size > controller_queue_capacity()? {
+                return Err(SnapError::Rejected(
+                    crate::snapshot::PcSnapshotFault::Keyboard(
+                        crate::snapshot::KeyboardSnapshotFault::ControllerQueueExceedsCapacity,
+                    ),
+                ));
+            }
+            if self.controller_q_source > 1 {
+                return Err(SnapError::Rejected(
+                    crate::snapshot::PcSnapshotFault::Keyboard(
+                        crate::snapshot::KeyboardSnapshotFault::ControllerQueueSourceInvalid,
+                    ),
+                ));
+            }
+            validate_keyboard_controller(&self.kbd_controller)?;
+            validate_keyboard_timer_state(&self.kbd_controller, self.timer_handle)?;
+            validate_keyboard_buffer_state(&self.kbd_internal_buffer)?;
+            validate_mouse_state(&self.mouse)?;
 
-        let mut length = 82u64;
-        if self.timer_handle.is_some() {
-            length = checked_snapshot_len_add(length, 8)?;
-        }
-        length = checked_snapshot_len_add(
-            length,
-            u64::try_from(self.kbd_internal_buffer.num_elements)
-                .map_err(|_| keyboard_snapshot_invalid("keyboard ring count is too large"))?,
-        )?;
-        length = checked_snapshot_len_add(
-            length,
-            u64::try_from(self.mouse_internal_buffer.num_elements)
-                .map_err(|_| keyboard_snapshot_invalid("mouse ring count is too large"))?,
-        )?;
-        checked_snapshot_len_add(
-            length,
-            u64::try_from(self.controller_q_size)
-                .map_err(|_| keyboard_snapshot_invalid("controller queue count is too large"))?,
-        )
+            let mut length = 82u64;
+            if self.timer_handle.is_some() {
+                length = checked_snapshot_len_add(length, 8)?;
+            }
+            length = checked_snapshot_len_add(
+                length,
+                u64::try_from(self.kbd_internal_buffer.num_elements).map_err(|_| {
+                    SnapError::Rejected(crate::snapshot::PcSnapshotFault::Keyboard(
+                        crate::snapshot::KeyboardSnapshotFault::RingCountTooLarge,
+                    ))
+                })?,
+            )?;
+            length = checked_snapshot_len_add(
+                length,
+                u64::try_from(self.mouse_internal_buffer.num_elements).map_err(|_| {
+                    SnapError::Rejected(crate::snapshot::PcSnapshotFault::Keyboard(
+                        crate::snapshot::KeyboardSnapshotFault::MouseRingCountTooLarge,
+                    ))
+                })?,
+            )?;
+            Ok(checked_snapshot_len_add(
+                length,
+                u64::try_from(self.controller_q_size).map_err(|_| {
+                    SnapError::Rejected(crate::snapshot::PcSnapshotFault::Keyboard(
+                        crate::snapshot::KeyboardSnapshotFault::ControllerQueueCountTooLarge,
+                    ))
+                })?,
+            )?)
+        })()?;
+        Ok(rusty_box_core::snap::SectionLength::new(len))
     }
 
-    fn save<W: SnapWrite>(&self, writer: &mut W) -> SnapResult<()> {
-        self.snapshot_len()?;
+    fn save<W: SnapWrite>(&self, writer: &mut W) -> SnapResult<(), W::Error> {
+        self.snapshot_len()
+            .map_err(crate::snapshot::SnapError::with_transport)?;
         writer.write_u32(SNAPSHOT_SECTION_VERSION)?;
         save_keyboard_controller(writer, &self.kbd_controller)?;
         save_keyboard_ring(
@@ -2244,15 +2263,20 @@ impl crate::snapshot::SnapshotSection for BxKeyboardC {
         )?;
         save_mouse_state(writer, &self.mouse)?;
 
-        writer.write_u32(
-            u32::try_from(self.controller_q_size)
-                .map_err(|_| keyboard_snapshot_invalid("controller queue count is too large"))?,
-        )?;
+        writer.write_u32(u32::try_from(self.controller_q_size).map_err(|_| {
+            SnapError::Rejected(crate::snapshot::PcSnapshotFault::Keyboard(
+                crate::snapshot::KeyboardSnapshotFault::ControllerQueueCountTooLarge,
+            ))
+        })?)?;
         writer.write_u8(self.controller_q_source)?;
         let queue = self
             .controller_q
             .get(..self.controller_q_size)
-            .ok_or_else(|| keyboard_snapshot_invalid("controller queue exceeds capacity"))?;
+            .ok_or_else(|| {
+                SnapError::Rejected(crate::snapshot::PcSnapshotFault::Keyboard(
+                    crate::snapshot::KeyboardSnapshotFault::ControllerQueueExceedsCapacityEncoding,
+                ))
+            })?;
         for value in queue {
             writer.write_u8(*value)?;
         }
@@ -2260,10 +2284,11 @@ impl crate::snapshot::SnapshotSection for BxKeyboardC {
         match self.timer_handle {
             Some(handle) => {
                 writer.write_bool(true)?;
-                writer.write_u64(
-                    u64::try_from(handle)
-                        .map_err(|_| keyboard_snapshot_invalid("timer handle is too large"))?,
-                )?;
+                writer.write_u64(u64::try_from(handle).map_err(|_| {
+                    SnapError::Rejected(crate::snapshot::PcSnapshotFault::Keyboard(
+                        crate::snapshot::KeyboardSnapshotFault::TimerHandleTooLarge,
+                    ))
+                })?)?;
             }
             None => writer.write_bool(false)?,
         }
@@ -2274,10 +2299,15 @@ impl crate::snapshot::SnapshotSection for BxKeyboardC {
         save_reset_request(writer, self.reset_requested)
     }
 
-    fn restore<R: SnapRead>(&mut self, reader: &mut R) -> SnapResult<KeyboardSnapshotRestore> {
+    fn restore<R: SnapRead>(
+        &mut self,
+        reader: &mut R,
+    ) -> SnapResult<KeyboardSnapshotRestore, R::Error> {
         if reader.read_u32()? != SNAPSHOT_SECTION_VERSION {
-            return Err(keyboard_snapshot_invalid(
-                "unsupported keyboard snapshot section version",
+            return Err(SnapError::Rejected(
+                crate::snapshot::PcSnapshotFault::Keyboard(
+                    crate::snapshot::KeyboardSnapshotFault::UnsupportedKeyboardSectionVersion,
+                ),
             ));
         }
 
@@ -2300,11 +2330,17 @@ impl crate::snapshot::SnapshotSection for BxKeyboardC {
         restored.mouse_internal_buffer.num_elements = mouse_count;
         restored.mouse = restore_mouse_state(reader)?;
 
-        restored.controller_q_size = reader.read_count(controller_queue_capacity()?)?;
+        restored.controller_q_size = reader
+            .read_count(rusty_box_core::snap::ItemLimit::new(
+                controller_queue_capacity().map_err(crate::snapshot::SnapError::with_transport)?,
+            ))?
+            .items();
         restored.controller_q_source = reader.read_u8()?;
         if restored.controller_q_source > 1 {
-            return Err(keyboard_snapshot_invalid(
-                "keyboard controller queue source is invalid",
+            return Err(SnapError::Rejected(
+                crate::snapshot::PcSnapshotFault::Keyboard(
+                    crate::snapshot::KeyboardSnapshotFault::ControllerQueueSourceInvalid,
+                ),
             ));
         }
         restored.controller_q.fill(0);
@@ -2317,10 +2353,11 @@ impl crate::snapshot::SnapshotSection for BxKeyboardC {
         }
 
         restored.timer_handle = if reader.read_bool()? {
-            Some(
-                usize::try_from(reader.read_u64()?)
-                    .map_err(|_| keyboard_snapshot_invalid("timer handle does not fit usize"))?,
-            )
+            Some(usize::try_from(reader.read_u64()?).map_err(|_| {
+                SnapError::Rejected(crate::snapshot::PcSnapshotFault::Keyboard(
+                    crate::snapshot::KeyboardSnapshotFault::TimerHandleDoesNotFitUsize,
+                ))
+            })?)
         } else {
             None
         };
@@ -2330,18 +2367,26 @@ impl crate::snapshot::SnapshotSection for BxKeyboardC {
         restored.scancode_escaped = reader.read_bool()?;
         restored.reset_requested = restore_reset_request(reader)?;
 
-        validate_keyboard_controller(&restored.kbd_controller)?;
-        validate_keyboard_buffer_state(&restored.kbd_internal_buffer)?;
-        validate_mouse_state(&restored.mouse)?;
-        validate_keyboard_timer_state(&restored.kbd_controller, restored.timer_handle)?;
+        validate_keyboard_controller(&restored.kbd_controller)
+            .map_err(crate::snapshot::SnapError::with_transport)?;
+        validate_keyboard_buffer_state(&restored.kbd_internal_buffer)
+            .map_err(crate::snapshot::SnapError::with_transport)?;
+        validate_mouse_state(&restored.mouse)
+            .map_err(crate::snapshot::SnapError::with_transport)?;
+        validate_keyboard_timer_state(&restored.kbd_controller, restored.timer_handle)
+            .map_err(crate::snapshot::SnapError::with_transport)?;
         if restored.kbd_controller.kbd_type != self.kbd_controller.kbd_type {
-            return Err(keyboard_snapshot_invalid(
-                "keyboard type does not match live topology",
+            return Err(SnapError::Rejected(
+                crate::snapshot::PcSnapshotFault::Keyboard(
+                    crate::snapshot::KeyboardSnapshotFault::TypeDoesNotMatchLiveTopology,
+                ),
             ));
         }
         if restored.mouse.mouse_type != self.mouse.mouse_type {
-            return Err(keyboard_snapshot_invalid(
-                "mouse type does not match live topology",
+            return Err(SnapError::Rejected(
+                crate::snapshot::PcSnapshotFault::Keyboard(
+                    crate::snapshot::KeyboardSnapshotFault::MouseTypeDoesNotMatchLiveTopology,
+                ),
             ));
         }
 
@@ -2384,15 +2429,12 @@ impl crate::snapshot::SnapshotSection for BxKeyboardC {
 }
 
 #[cfg(feature = "std")]
-fn keyboard_snapshot_invalid(message: &'static str) -> SnapError {
-    SnapError::Invalid(message)
-}
-
-#[cfg(feature = "std")]
 fn keyboard_ring_capacity(capacity: usize) -> SnapResult<usize> {
     if capacity == 0 || capacity > bounds::MAX_SNAPSHOT_QUEUE_LEN {
-        return Err(keyboard_snapshot_invalid(
-            "keyboard ring capacity exceeds snapshot bounds",
+        return Err(SnapError::Rejected(
+            crate::snapshot::PcSnapshotFault::Keyboard(
+                crate::snapshot::KeyboardSnapshotFault::RingCapacityExceedsBounds,
+            ),
         ));
     }
     Ok(capacity)
@@ -2407,8 +2449,10 @@ fn controller_queue_capacity() -> SnapResult<usize> {
 fn validate_keyboard_ring(head: usize, count: usize, capacity: usize) -> SnapResult<()> {
     let capacity = keyboard_ring_capacity(capacity)?;
     if head >= capacity || count > capacity {
-        return Err(keyboard_snapshot_invalid(
-            "keyboard ring head or count exceeds capacity",
+        return Err(SnapError::Rejected(
+            crate::snapshot::PcSnapshotFault::Keyboard(
+                crate::snapshot::KeyboardSnapshotFault::RingHeadOrCountExceedsCapacity,
+            ),
         ));
     }
     Ok(())
@@ -2419,7 +2463,11 @@ fn keyboard_ring_index(head: usize, offset: usize, capacity: usize) -> SnapResul
     validate_keyboard_ring(head, offset, capacity)?;
     head.checked_add(offset)
         .map(|index| index % capacity)
-        .ok_or_else(|| keyboard_snapshot_invalid("keyboard ring index overflows"))
+        .ok_or_else(|| {
+            SnapError::Rejected(crate::snapshot::PcSnapshotFault::Keyboard(
+                crate::snapshot::KeyboardSnapshotFault::RingIndexOverflows,
+            ))
+        })
 }
 
 #[cfg(feature = "std")]
@@ -2428,21 +2476,27 @@ fn save_keyboard_ring<W: SnapWrite>(
     buffer: &[u8],
     head: usize,
     count: usize,
-) -> SnapResult<()> {
-    validate_keyboard_ring(head, count, buffer.len())?;
-    writer.write_u32(
-        u32::try_from(head)
-            .map_err(|_| keyboard_snapshot_invalid("keyboard ring head is too large"))?,
-    )?;
-    writer.write_u32(
-        u32::try_from(count)
-            .map_err(|_| keyboard_snapshot_invalid("keyboard ring count is too large"))?,
-    )?;
+) -> SnapResult<(), W::Error> {
+    validate_keyboard_ring(head, count, buffer.len())
+        .map_err(crate::snapshot::SnapError::with_transport)?;
+    writer.write_u32(u32::try_from(head).map_err(|_| {
+        SnapError::Rejected(crate::snapshot::PcSnapshotFault::Keyboard(
+            crate::snapshot::KeyboardSnapshotFault::RingHeadTooLarge,
+        ))
+    })?)?;
+    writer.write_u32(u32::try_from(count).map_err(|_| {
+        SnapError::Rejected(crate::snapshot::PcSnapshotFault::Keyboard(
+            crate::snapshot::KeyboardSnapshotFault::RingCountTooLarge,
+        ))
+    })?)?;
     for offset in 0..count {
-        let index = keyboard_ring_index(head, offset, buffer.len())?;
-        let value = buffer
-            .get(index)
-            .ok_or_else(|| keyboard_snapshot_invalid("keyboard ring index is invalid"))?;
+        let index = keyboard_ring_index(head, offset, buffer.len())
+            .map_err(crate::snapshot::SnapError::with_transport)?;
+        let value = buffer.get(index).ok_or_else(|| {
+            SnapError::Rejected(crate::snapshot::PcSnapshotFault::Keyboard(
+                crate::snapshot::KeyboardSnapshotFault::RingIndexInvalid,
+            ))
+        })?;
         writer.write_u8(*value)?;
     }
     Ok(())
@@ -2452,17 +2506,26 @@ fn save_keyboard_ring<W: SnapWrite>(
 fn restore_keyboard_ring<R: SnapRead>(
     reader: &mut R,
     buffer: &mut [u8],
-) -> SnapResult<(usize, usize)> {
-    let capacity = keyboard_ring_capacity(buffer.len())?;
-    let head = reader.read_count(capacity)?;
-    let count = reader.read_count(capacity)?;
-    validate_keyboard_ring(head, count, capacity)?;
+) -> SnapResult<(usize, usize), R::Error> {
+    let capacity =
+        keyboard_ring_capacity(buffer.len()).map_err(crate::snapshot::SnapError::with_transport)?;
+    let head = reader
+        .read_count(rusty_box_core::snap::ItemLimit::new(capacity))?
+        .items();
+    let count = reader
+        .read_count(rusty_box_core::snap::ItemLimit::new(capacity))?
+        .items();
+    validate_keyboard_ring(head, count, capacity)
+        .map_err(crate::snapshot::SnapError::with_transport)?;
     buffer.fill(0);
     for offset in 0..count {
-        let index = keyboard_ring_index(head, offset, capacity)?;
-        let slot = buffer
-            .get_mut(index)
-            .ok_or_else(|| keyboard_snapshot_invalid("keyboard ring index is invalid"))?;
+        let index = keyboard_ring_index(head, offset, capacity)
+            .map_err(crate::snapshot::SnapError::with_transport)?;
+        let slot = buffer.get_mut(index).ok_or_else(|| {
+            SnapError::Rejected(crate::snapshot::PcSnapshotFault::Keyboard(
+                crate::snapshot::KeyboardSnapshotFault::RingIndexInvalid,
+            ))
+        })?;
         *slot = reader.read_u8()?;
     }
     Ok((head, count))
@@ -2471,26 +2534,38 @@ fn restore_keyboard_ring<R: SnapRead>(
 #[cfg(feature = "std")]
 fn validate_keyboard_controller(controller: &KbdController) -> SnapResult<()> {
     if controller.expecting_port60h > 1 || controller.expecting_mouse_parameter > 1 {
-        return Err(keyboard_snapshot_invalid(
-            "keyboard command parameter state is invalid",
+        return Err(SnapError::Rejected(
+            crate::snapshot::PcSnapshotFault::Keyboard(
+                crate::snapshot::KeyboardSnapshotFault::CommandParameterStateInvalid,
+            ),
         ));
     }
     if controller.current_scancodes_set > 2 {
-        return Err(keyboard_snapshot_invalid(
-            "keyboard scancode set is invalid",
+        return Err(SnapError::Rejected(
+            crate::snapshot::PcSnapshotFault::Keyboard(
+                crate::snapshot::KeyboardSnapshotFault::ScancodeSetInvalid,
+            ),
         ));
     }
     if !matches!(controller.kbd_type, BX_KBD_XT_TYPE | BX_KBD_MF_TYPE) {
-        return Err(keyboard_snapshot_invalid("keyboard type is invalid"));
+        return Err(SnapError::Rejected(
+            crate::snapshot::PcSnapshotFault::Keyboard(
+                crate::snapshot::KeyboardSnapshotFault::TypeInvalid,
+            ),
+        ));
     }
     if controller.timer_pending > 1 {
-        return Err(keyboard_snapshot_invalid(
-            "keyboard timer pending state is invalid",
+        return Err(SnapError::Rejected(
+            crate::snapshot::PcSnapshotFault::Keyboard(
+                crate::snapshot::KeyboardSnapshotFault::TimerPendingStateInvalid,
+            ),
         ));
     }
     if controller.auxb && !controller.outb {
-        return Err(keyboard_snapshot_invalid(
-            "keyboard auxiliary buffer flag requires output data",
+        return Err(SnapError::Rejected(
+            crate::snapshot::PcSnapshotFault::Keyboard(
+                crate::snapshot::KeyboardSnapshotFault::AuxiliaryBufferFlagRequiresOutputData,
+            ),
         ));
     }
     if controller.expecting_mouse_parameter != 0
@@ -2499,8 +2574,10 @@ fn validate_keyboard_controller(controller: &KbdController) -> SnapResult<()> {
             MOUSE_CMD_SET_SAMPLE_RATE | MOUSE_CMD_SET_RESOLUTION
         )
     {
-        return Err(keyboard_snapshot_invalid(
-            "keyboard mouse parameter command is invalid",
+        return Err(SnapError::Rejected(
+            crate::snapshot::PcSnapshotFault::Keyboard(
+                crate::snapshot::KeyboardSnapshotFault::MouseParameterCommandInvalid,
+            ),
         ));
     }
     Ok(())
@@ -2512,8 +2589,10 @@ fn validate_keyboard_timer_state(
     timer_handle: Option<usize>,
 ) -> SnapResult<()> {
     if controller.timer_pending == 1 && timer_handle.is_none() {
-        return Err(keyboard_snapshot_invalid(
-            "keyboard armed timer has no registered handle",
+        return Err(SnapError::Rejected(
+            crate::snapshot::PcSnapshotFault::Keyboard(
+                crate::snapshot::KeyboardSnapshotFault::ArmedTimerNoRegisteredHandle,
+            ),
         ));
     }
     Ok(())
@@ -2523,12 +2602,18 @@ fn validate_keyboard_timer_state(
 fn validate_keyboard_buffer_state(buffer: &KbdInternalBuffer) -> SnapResult<()> {
     validate_keyboard_ring(buffer.head, buffer.num_elements, BX_KBD_ELEMENTS)?;
     if buffer.delay > TYPEMATIC_DELAY_MASK || buffer.repeat_rate > TYPEMATIC_RATE_MASK {
-        return Err(keyboard_snapshot_invalid(
-            "keyboard typematic state is invalid",
+        return Err(SnapError::Rejected(
+            crate::snapshot::PcSnapshotFault::Keyboard(
+                crate::snapshot::KeyboardSnapshotFault::TypematicStateInvalid,
+            ),
         ));
     }
     if buffer.led_status & !0x07 != 0 {
-        return Err(keyboard_snapshot_invalid("keyboard LED state is invalid"));
+        return Err(SnapError::Rejected(
+            crate::snapshot::PcSnapshotFault::Keyboard(
+                crate::snapshot::KeyboardSnapshotFault::LEDStateInvalid,
+            ),
+        ));
     }
     Ok(())
 }
@@ -2544,7 +2629,11 @@ fn valid_mouse_mode(mode: u8) -> bool {
 #[cfg(feature = "std")]
 fn validate_mouse_state(mouse: &MouseState) -> SnapResult<()> {
     if !matches!(mouse.mouse_type, BX_MOUSE_TYPE_PS2 | BX_MOUSE_TYPE_IMPS2) {
-        return Err(keyboard_snapshot_invalid("mouse type is invalid"));
+        return Err(SnapError::Rejected(
+            crate::snapshot::PcSnapshotFault::Keyboard(
+                crate::snapshot::KeyboardSnapshotFault::MouseTypeInvalid,
+            ),
+        ));
     }
     if !matches!(mouse.resolution_cpmm, 1 | 2 | 4 | 8)
         || !matches!(mouse.scaling, 1 | 2)
@@ -2554,7 +2643,11 @@ fn validate_mouse_state(mouse: &MouseState) -> SnapResult<()> {
         || mouse.im_request > 2
         || (mouse.im_mode && mouse.mouse_type != BX_MOUSE_TYPE_IMPS2)
     {
-        return Err(keyboard_snapshot_invalid("mouse state is invalid"));
+        return Err(SnapError::Rejected(
+            crate::snapshot::PcSnapshotFault::Keyboard(
+                crate::snapshot::KeyboardSnapshotFault::MouseStateInvalid,
+            ),
+        ));
     }
     Ok(())
 }
@@ -2563,8 +2656,8 @@ fn validate_mouse_state(mouse: &MouseState) -> SnapResult<()> {
 fn save_keyboard_controller<W: SnapWrite>(
     writer: &mut W,
     controller: &KbdController,
-) -> SnapResult<()> {
-    validate_keyboard_controller(controller)?;
+) -> SnapResult<(), W::Error> {
+    validate_keyboard_controller(controller).map_err(crate::snapshot::SnapError::with_transport)?;
     writer.write_bool(controller.pare)?;
     writer.write_bool(controller.tim)?;
     writer.write_bool(controller.auxb)?;
@@ -2590,11 +2683,11 @@ fn save_keyboard_controller<W: SnapWrite>(
     writer.write_bool(controller.expecting_scancodes_set)?;
     writer.write_u8(controller.current_scancodes_set)?;
     writer.write_bool(controller.bat_in_progress)?;
-    writer.write_u8(controller.kbd_type)
+    Ok(writer.write_u8(controller.kbd_type)?)
 }
 
 #[cfg(feature = "std")]
-fn restore_keyboard_controller<R: SnapRead>(reader: &mut R) -> SnapResult<KbdController> {
+fn restore_keyboard_controller<R: SnapRead>(reader: &mut R) -> SnapResult<KbdController, R::Error> {
     let controller = KbdController {
         pare: reader.read_bool()?,
         tim: reader.read_bool()?,
@@ -2623,13 +2716,14 @@ fn restore_keyboard_controller<R: SnapRead>(reader: &mut R) -> SnapResult<KbdCon
         bat_in_progress: reader.read_bool()?,
         kbd_type: reader.read_u8()?,
     };
-    validate_keyboard_controller(&controller)?;
+    validate_keyboard_controller(&controller)
+        .map_err(crate::snapshot::SnapError::with_transport)?;
     Ok(controller)
 }
 
 #[cfg(feature = "std")]
-fn save_mouse_state<W: SnapWrite>(writer: &mut W, mouse: &MouseState) -> SnapResult<()> {
-    validate_mouse_state(mouse)?;
+fn save_mouse_state<W: SnapWrite>(writer: &mut W, mouse: &MouseState) -> SnapResult<(), W::Error> {
+    validate_mouse_state(mouse).map_err(crate::snapshot::SnapError::with_transport)?;
     writer.write_u8(mouse.mouse_type)?;
     writer.write_u8(mouse.sample_rate)?;
     writer.write_u8(mouse.resolution_cpmm)?;
@@ -2642,11 +2736,11 @@ fn save_mouse_state<W: SnapWrite>(writer: &mut W, mouse: &MouseState) -> SnapRes
     writer.write_u16(u16::from_le_bytes(mouse.delayed_dy.to_le_bytes()))?;
     writer.write_u16(u16::from_le_bytes(mouse.delayed_dz.to_le_bytes()))?;
     writer.write_u8(mouse.im_request)?;
-    writer.write_bool(mouse.im_mode)
+    Ok(writer.write_bool(mouse.im_mode)?)
 }
 
 #[cfg(feature = "std")]
-fn restore_mouse_state<R: SnapRead>(reader: &mut R) -> SnapResult<MouseState> {
+fn restore_mouse_state<R: SnapRead>(reader: &mut R) -> SnapResult<MouseState, R::Error> {
     let mouse = MouseState {
         mouse_type: reader.read_u8()?,
         sample_rate: reader.read_u8()?,
@@ -2662,7 +2756,7 @@ fn restore_mouse_state<R: SnapRead>(reader: &mut R) -> SnapResult<MouseState> {
         im_request: reader.read_u8()?,
         im_mode: reader.read_bool()?,
     };
-    validate_mouse_state(&mouse)?;
+    validate_mouse_state(&mouse).map_err(crate::snapshot::SnapError::with_transport)?;
     Ok(mouse)
 }
 
@@ -2670,31 +2764,37 @@ fn restore_mouse_state<R: SnapRead>(reader: &mut R) -> SnapResult<MouseState> {
 fn save_reset_request<W: SnapWrite>(
     writer: &mut W,
     reset: Option<crate::cpu::ResetReason>,
-) -> SnapResult<()> {
+) -> SnapResult<(), W::Error> {
     let tag = match reset {
         None => 0,
         Some(crate::cpu::ResetReason::Software) => 10,
         Some(crate::cpu::ResetReason::Hardware) => {
-            return Err(keyboard_snapshot_invalid(
-                "keyboard hardware reset request is invalid",
+            return Err(SnapError::Rejected(
+                crate::snapshot::PcSnapshotFault::Keyboard(
+                    crate::snapshot::KeyboardSnapshotFault::HardwareResetRequestInvalid,
+                ),
             ));
         }
     };
-    writer.write_u8(tag)
+    Ok(writer.write_u8(tag)?)
 }
 
 #[cfg(feature = "std")]
 fn restore_reset_request<R: SnapRead>(
     reader: &mut R,
-) -> SnapResult<Option<crate::cpu::ResetReason>> {
+) -> SnapResult<Option<crate::cpu::ResetReason>, R::Error> {
     match reader.read_u8()? {
         0 => Ok(None),
         10 => Ok(Some(crate::cpu::ResetReason::Software)),
-        11 => Err(keyboard_snapshot_invalid(
-            "keyboard hardware reset request is invalid",
+        11 => Err(SnapError::Rejected(
+            crate::snapshot::PcSnapshotFault::Keyboard(
+                crate::snapshot::KeyboardSnapshotFault::HardwareResetRequestInvalid,
+            ),
         )),
-        _ => Err(keyboard_snapshot_invalid(
-            "keyboard reset reason is invalid",
+        _ => Err(SnapError::Rejected(
+            crate::snapshot::PcSnapshotFault::Keyboard(
+                crate::snapshot::KeyboardSnapshotFault::ResetReasonInvalid,
+            ),
         )),
     }
 }
@@ -2770,7 +2870,7 @@ impl rusty_box_devices::api::TimedDevice for BxKeyboardC {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "std"))]
 mod tests {
     use super::*;
 

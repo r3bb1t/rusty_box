@@ -176,28 +176,42 @@ pub(crate) fn documents_base() -> Option<PathBuf> {
     base
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum DiskCreationFault {
+    #[error("cannot create {}: {source}", folder.display())]
+    CreateFolder {
+        folder: PathBuf,
+        source: std::io::Error,
+    },
+    #[error(transparent)]
+    Create(#[from] crate::error::RunError),
+}
+
 /// Creates a sparse hard disk image of `size` at `path`, making its folder
 /// first. `existing` says what happens to a file already there.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn create_disk(
     path: &Path,
     size: DiskSize,
+    format: crate::config::DiskFormatName,
     existing: rusty_box_bximage::ExistingFilePolicy,
-) -> Result<rusty_box_bximage::CreatedImage, String> {
+) -> Result<rusty_box_bximage::CreatedImage, DiskCreationFault> {
     if let Some(folder) = path
         .parent()
         .filter(|folder| !folder.as_os_str().is_empty())
     {
-        std::fs::create_dir_all(folder)
-            .map_err(|error| format!("cannot create {}: {error}", folder.display()))?;
+        std::fs::create_dir_all(folder).map_err(|source| DiskCreationFault::CreateFolder {
+            folder: folder.to_owned(),
+            source,
+        })?;
     }
-    rusty_box_bximage::create_flat_hard_disk(
+    Ok(crate::disk_images::create_hard_disk(
         path,
         size.image_size(),
-        rusty_box_bximage::SectorSize::Bytes512,
+        format,
         existing,
-    )
-    .map_err(|error| error.to_string())
+    )?)
 }
 
 /// What the Hard disk page shows for a VM.
@@ -301,6 +315,7 @@ mod tests {
         let created = create_disk(
             &path,
             DiskSize::custom(1),
+            crate::config::DiskFormatName::Raw,
             rusty_box_bximage::ExistingFilePolicy::CreateNew,
         )
         .expect("create");
@@ -326,10 +341,18 @@ mod tests {
         let refused = create_disk(
             &path,
             DiskSize::custom(1),
+            crate::config::DiskFormatName::Raw,
             rusty_box_bximage::ExistingFilePolicy::CreateNew,
         );
         assert!(
-            matches!(&refused, Err(message) if message.contains("already exists")),
+            matches!(
+                &refused,
+                Err(DiskCreationFault::Create(
+                    crate::error::RunError::DiskCreate {
+                        source: rusty_box_bximage::BxImageError::AlreadyExists { .. },
+                    }
+                ))
+            ),
             "{refused:?}"
         );
         assert_eq!(std::fs::read(&path).expect("read"), b"already here");
@@ -337,6 +360,7 @@ mod tests {
         create_disk(
             &path,
             DiskSize::custom(1),
+            crate::config::DiskFormatName::Raw,
             rusty_box_bximage::ExistingFilePolicy::Truncate,
         )
         .expect("replace");

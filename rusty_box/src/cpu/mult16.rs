@@ -41,7 +41,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     pub fn mul_ax_ew_m(&mut self, instr: &Instruction) -> Result<()> {
         let op1 = self.get_gpr16(0); // AX
         let eaddr = self.resolve_addr(instr);
-        let seg = super::decoder::BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let op2 = self.v_read_word(seg, eaddr)?;
 
         let product_32 = (op1 as u32) * (op2 as u32);
@@ -94,7 +94,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     pub fn imul_ax_ew_m(&mut self, instr: &Instruction) -> Result<()> {
         let op1 = self.get_gpr16(0) as i16; // AX
         let eaddr = self.resolve_addr(instr);
-        let seg = super::decoder::BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let op2 = self.v_read_word(seg, eaddr)? as i16;
 
         let product_32 = (op1 as i32) * (op2 as i32);
@@ -150,7 +150,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     /// Matching C++ mult16.cc:DIV_AXEwM
     pub fn div_ax_ew_m(&mut self, instr: &Instruction) -> Result<()> {
         let eaddr = self.resolve_addr(instr);
-        let seg = super::decoder::BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let op2 = self.v_read_word(seg, eaddr)?;
 
         if op2 == 0 {
@@ -227,7 +227,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         }
 
         let eaddr = self.resolve_addr(instr);
-        let seg = super::decoder::BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let op2 = self.v_read_word(seg, eaddr)? as i16;
 
         if op2 == 0 {
@@ -280,7 +280,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
 
         let op1 = self.get_gpr16(dst_reg) as i16;
         let eaddr = self.resolve_addr(instr);
-        let seg = super::decoder::BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let op2 = self.v_read_word(seg, eaddr)? as i16;
 
         let product_32 = (op1 as i32) * (op2 as i32);
@@ -325,7 +325,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         let dst_reg = instr.dst() as usize;
 
         let eaddr = self.resolve_addr(instr);
-        let seg = super::decoder::BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let op1 = self.v_read_word(seg, eaddr)? as i16;
         let op2 = instr.iw() as i16;
 
@@ -370,7 +370,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         let dst_reg = instr.dst() as usize;
 
         let eaddr = self.resolve_addr(instr);
-        let seg = super::decoder::BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let op1 = self.v_read_word(seg, eaddr)? as i16;
         let op2 = instr.ib() as i8 as i16;
 

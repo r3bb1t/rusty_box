@@ -14,8 +14,12 @@
 //! based on PIRQ routing registers. Each PIRQ can be mapped to any
 //! ISA IRQ or disabled (bit 7 = 1).
 
-use rusty_box_devices::api::ChipsetEffect;
+use rusty_box_devices::api::{ChipsetEffect, IrqLine};
+use rusty_box_devices::pci::{
+    ConfigAccess, ConfigOffset, ConfigRead, ConfigValue, DevFn, PciDeviceNumber, PciFunctionNumber,
+};
 
+use super::pci::PciIntPin;
 #[cfg(feature = "std")]
 use crate::snapshot::{
     SnapError, SnapRead, SnapResult, SnapWrite, bounds, checked_snapshot_len_add,
@@ -26,20 +30,13 @@ use crate::snapshot::{
 const PIIX3_SNAPSHOT_IDENTITY_BYTES: [usize; 9] = [0, 1, 2, 3, 8, 9, 10, 11, 0x0E];
 
 #[cfg(feature = "std")]
-fn invalid_piix3_snapshot(message: &'static str) -> SnapError {
-    SnapError::Invalid(message)
-}
-
-#[cfg(feature = "std")]
 fn validate_piix3_snapshot_identity(
     saved: &[u8; PCI_CONF_SIZE],
     live: &[u8; PCI_CONF_SIZE],
 ) -> SnapResult<()> {
     for index in PIIX3_SNAPSHOT_IDENTITY_BYTES {
         if saved[index] != live[index] {
-            return Err(invalid_piix3_snapshot(
-                "snapshot PIIX3 PCI identity does not match live configuration",
-            ));
+            return Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::PciIsa(crate::snapshot::PciIsaSnapshotFault::PIIX3PCIIdentityDoesNotMatchLiveConfiguration)));
         }
     }
     Ok(())
@@ -59,6 +56,18 @@ pub const ELCR1_PORT: IoPort = IoPort::new(0x04D0);
 pub const ELCR2_PORT: IoPort = IoPort::new(0x04D1);
 /// CPU reset register (Bochs pci2isa.cc)
 pub const PCI_RESET_PORT: IoPort = IoPort::new(0x0CF9);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PciInterruptLevel {
+    Asserted,
+    Lowered,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RoutedPciInterrupt {
+    pub irq: IrqLine,
+    pub level: PciInterruptLevel,
+}
 
 /// Valid IRQ mask for PCI routing (Bochs pci2isa.cc)
 /// Bits set for IRQs that can be used: 3,4,5,6,7,9,10,11,12,14,15
@@ -94,7 +103,7 @@ pub struct Piix3WriteEffects {
 #[derive(Debug)]
 pub struct BxPiix3 {
     /// PCI device/function number (PIIX3: bus 0, dev 1, func 0 = 0x08)
-    pub devfunc: u8,
+    pub devfunc: DevFn,
 
     /// PCI configuration space (256 bytes)
     pub pci_conf: [u8; PCI_CONF_SIZE],
@@ -146,7 +155,7 @@ impl BxPiix3 {
     /// Bochs: bx_piix3_c::init() (pci2isa.cc)
     pub fn new() -> Self {
         let mut bridge = Self {
-            devfunc: rusty_box_devices::pci::pci_device(1, 0), // 0x08
+            devfunc: DevFn::new(PciDeviceNumber::ONE, PciFunctionNumber::ZERO), // 0x08
             pci_conf: [0; PCI_CONF_SIZE],
             elcr1: 0,
             elcr2: 0,
@@ -308,25 +317,21 @@ impl BxPiix3 {
 impl rusty_box_devices::pci::PciDevice for BxPiix3 {
     type WriteEffects = Piix3WriteEffects;
 
-    const DEVFUNC: u8 = rusty_box_devices::pci::pci_device(1, 0);
+    const DEVFUNC: DevFn = DevFn::new(PciDeviceNumber::ONE, PciFunctionNumber::ZERO);
 
     /// Read from PCI configuration space.
-    fn pci_read(&self, address: u8, io_len: u8) -> u32 {
-        let mut value: u32 = 0;
-        for i in 0..io_len as usize {
-            let addr = address as usize + i;
-            if addr < PCI_CONF_SIZE {
-                value |= (self.pci_conf[addr] as u32) << (i * 8);
-            }
-        }
-        value
+    fn pci_read(&self, access: ConfigAccess) -> ConfigRead {
+        ConfigRead::Value(access.read(&self.pci_conf))
     }
 
     /// Write to PCI configuration space.
     /// Bochs: bx_piix3_c::pci_write_handler() (pci2isa.cc)
     /// Returns which deferred memory-subsystem updates the caller must apply
     /// (the XBCS register changed a bit affecting BIOS-ROM write-enable).
-    fn pci_write(&mut self, address: u8, value: u32, io_len: u8) -> Piix3WriteEffects {
+    fn pci_write(&mut self, offset: ConfigOffset, value: ConfigValue) -> Piix3WriteEffects {
+        let address = offset.get();
+        let io_len = value.width().bytes();
+        let value = value.bits();
         let mut effects = Piix3WriteEffects::default();
         // BARs are read-only
         if (0x10..0x34).contains(&address) {
@@ -457,9 +462,18 @@ impl BxPiix3 {
     /// Route a PCI interrupt to an ISA IRQ.
     /// Bochs: bx_piix3_c::pci_set_irq() (pci2isa.cc)
     ///
-    /// Returns Some(irq, level) if the PIC IRQ line should change, None otherwise.
-    pub fn pci_set_irq(&mut self, devfunc: u8, line: u8, level: bool) -> Option<(u8, bool)> {
-        let device = devfunc >> 3;
+    /// Return the interrupt change for the ISA PIC when routing succeeds.
+    pub fn pci_set_irq(
+        &mut self,
+        devfunc: DevFn,
+        pin: PciIntPin,
+        level: PciInterruptLevel,
+    ) -> Option<RoutedPciInterrupt> {
+        let device = devfunc.device().get();
+        if device == 0 {
+            return None;
+        }
+        let line = pin as u8;
 
         // Compute PIRQ index from device slot and interrupt line
         // Bochs pci2isa.cc (i440FX path)
@@ -475,7 +489,7 @@ impl BxPiix3 {
 
         // Check if IRQ is valid and routable
         if irq < 16 && ((1u16 << irq) & VALID_PCI_IRQ_MASK) != 0 {
-            if level {
+            if level == PciInterruptLevel::Asserted {
                 // Check if no other device was asserting this IRQ through any PIRQ
                 let was_asserted = self.irq_level[0][irq as usize] != 0
                     || self.irq_level[1][irq as usize] != 0
@@ -491,7 +505,10 @@ impl BxPiix3 {
                         (pirq + 65) as char,
                         irq
                     );
-                    return Some((irq, true));
+                    return Some(RoutedPciInterrupt {
+                        irq: IrqLine(irq),
+                        level,
+                    });
                 }
             } else {
                 self.irq_level[pirq as usize][irq as usize] &= !(1 << device);
@@ -509,7 +526,10 @@ impl BxPiix3 {
                         (pirq + 65) as char,
                         irq
                     );
-                    return Some((irq, false));
+                    return Some(RoutedPciInterrupt {
+                        irq: IrqLine(irq),
+                        level,
+                    });
                 }
             }
         }
@@ -521,8 +541,11 @@ impl BxPiix3 {
     /// PCI payload. The enclosing PCI codec owns the section-version prefix.
     #[cfg(feature = "std")]
     pub(crate) fn snapshot_v3_body_len(&self) -> SnapResult<u64> {
-        let config_len = u64::try_from(PCI_CONF_SIZE)
-            .map_err(|_| invalid_piix3_snapshot("PIIX3 config size does not fit u64"))?;
+        let config_len = u64::try_from(PCI_CONF_SIZE).map_err(|_| {
+            SnapError::Rejected(crate::snapshot::PcSnapshotFault::PciIsa(
+                crate::snapshot::PciIsaSnapshotFault::PIIX3ConfigSizeDoesNotFitU64,
+            ))
+        })?;
         let irq_cells = checked_snapshot_len_mul(4, 16)?;
         let irq_bytes = checked_snapshot_len_mul(irq_cells, 4)?;
         let mut len = checked_snapshot_len_add(1, config_len)?;
@@ -530,8 +553,10 @@ impl BxPiix3 {
         len = checked_snapshot_len_add(len, irq_bytes)?;
         len = checked_snapshot_len_add(len, 4)?;
         if len > bounds::MAX_SNAPSHOT_SECTION_LEN {
-            return Err(invalid_piix3_snapshot(
-                "PIIX3 snapshot body exceeds section bound",
+            return Err(SnapError::Rejected(
+                crate::snapshot::PcSnapshotFault::PciIsa(
+                    crate::snapshot::PciIsaSnapshotFault::PIIX3BodyExceedsSectionBound,
+                ),
             ));
         }
         Ok(len)
@@ -539,8 +564,11 @@ impl BxPiix3 {
 
     /// Stream the mutable PIIX3 configuration, PIC-routing, and reset state.
     #[cfg(feature = "std")]
-    pub(crate) fn save_snapshot_v3_body<W: SnapWrite>(&self, writer: &mut W) -> SnapResult<()> {
-        writer.write_u8(self.devfunc)?;
+    pub(crate) fn save_snapshot_v3_body<W: SnapWrite>(
+        &self,
+        writer: &mut W,
+    ) -> SnapResult<(), W::Error> {
+        writer.write_u8(self.devfunc.encoded())?;
         writer.write_bytes(&self.pci_conf)?;
         writer.write_u8(self.elcr1)?;
         writer.write_u8(self.elcr2)?;
@@ -554,11 +582,11 @@ impl BxPiix3 {
         writer.write_u8(self.pci_reset)?;
         writer.write_bool(self.elcr1_changed)?;
         writer.write_bool(self.elcr2_changed)?;
-        writer.write_u8(match self.reset_request {
+        Ok(writer.write_u8(match self.reset_request {
             None => 0,
             Some(ResetReason::Software) => 1,
             Some(ResetReason::Hardware) => 2,
-        })
+        })?)
     }
 
     /// Restore PIIX3 state without applying ELCR modes, reset requests, or
@@ -568,8 +596,8 @@ impl BxPiix3 {
     pub(crate) fn restore_snapshot_v3_body<R: SnapRead>(
         &mut self,
         reader: &mut R,
-    ) -> SnapResult<()> {
-        let devfunc = reader.read_u8()?;
+    ) -> SnapResult<(), R::Error> {
+        let devfunc = DevFn::from_register(reader.read_u8()?);
         let mut pci_conf = [0u8; PCI_CONF_SIZE];
         reader.read_bytes(&mut pci_conf)?;
         let elcr1 = reader.read_u8()?;
@@ -590,42 +618,51 @@ impl BxPiix3 {
             1 => Some(ResetReason::Software),
             2 => Some(ResetReason::Hardware),
             _ => {
-                return Err(invalid_piix3_snapshot(
-                    "snapshot PIIX3 reset reason is invalid",
+                return Err(SnapError::Rejected(
+                    crate::snapshot::PcSnapshotFault::PciIsa(
+                        crate::snapshot::PciIsaSnapshotFault::PIIX3ResetReasonInvalid,
+                    ),
                 ));
             }
         };
 
-        let expected_devfunc = rusty_box_devices::pci::pci_device(1, 0);
+        let expected_devfunc = DevFn::new(PciDeviceNumber::ONE, PciFunctionNumber::ZERO);
         if self.devfunc != expected_devfunc || devfunc != self.devfunc {
-            return Err(invalid_piix3_snapshot(
-                "snapshot PIIX3 device/function does not match live topology",
-            ));
+            return Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::PciIsa(crate::snapshot::PciIsaSnapshotFault::PIIX3DeviceFunctionDoesNotMatchLiveTopology)));
         }
-        validate_piix3_snapshot_identity(&pci_conf, &self.pci_conf)?;
+        validate_piix3_snapshot_identity(&pci_conf, &self.pci_conf)
+            .map_err(crate::snapshot::SnapError::with_transport)?;
         for &pirq_route in &pci_conf[0x60..0x64] {
             if (pirq_route & 0x70) != 0 {
-                return Err(invalid_piix3_snapshot(
-                    "snapshot PIIX3 PIRQ route uses reserved bits",
+                return Err(SnapError::Rejected(
+                    crate::snapshot::PcSnapshotFault::PciIsa(
+                        crate::snapshot::PciIsaSnapshotFault::PIIX3PIRQRouteUsesReservedBits,
+                    ),
                 ));
             }
             if (pirq_route & 0x80) == 0 {
                 let irq = pirq_route & 0x0F;
                 if (VALID_PCI_IRQ_MASK & (1u16 << u32::from(irq))) == 0 {
-                    return Err(invalid_piix3_snapshot(
-                        "snapshot PIIX3 PIRQ route selects an invalid IRQ",
+                    return Err(SnapError::Rejected(
+                        crate::snapshot::PcSnapshotFault::PciIsa(
+                            crate::snapshot::PciIsaSnapshotFault::PIIX3PIRQRouteSelectsInvalidIRQ,
+                        ),
                     ));
                 }
             }
         }
         if (elcr1 & 0x07) != 0 || (elcr2 & !0xDE) != 0 {
-            return Err(invalid_piix3_snapshot(
-                "snapshot PIIX3 ELCR contains fixed edge-triggered bits",
+            return Err(SnapError::Rejected(
+                crate::snapshot::PcSnapshotFault::PciIsa(
+                    crate::snapshot::PciIsaSnapshotFault::PIIX3ELCRContainsFixedEdgeTriggeredBits,
+                ),
             ));
         }
         if (pci_reset & !0x02) != 0 {
-            return Err(invalid_piix3_snapshot(
-                "snapshot PIIX3 reset register contains reserved bits",
+            return Err(SnapError::Rejected(
+                crate::snapshot::PcSnapshotFault::PciIsa(
+                    crate::snapshot::PciIsaSnapshotFault::PIIX3ResetRegisterContainsReservedBits,
+                ),
             ));
         }
 
@@ -655,7 +692,7 @@ mod tests {
     #[test]
     fn test_piix3_new() {
         let bridge = BxPiix3::new();
-        assert_eq!(bridge.devfunc, 0x08);
+        assert_eq!(bridge.devfunc.encoded(), 0x08);
         // Vendor: Intel
         assert_eq!(bridge.pci_conf[0x00], 0x86);
         assert_eq!(bridge.pci_conf[0x01], 0x80);
@@ -714,14 +751,21 @@ mod tests {
         // Device 2 (slot 1), line INTA:
         // pirq = ((device-1) + line-1) & 3 = ((2-1)+1-1) & 3 = 1 -> PIRQB (0x61)
         // Set PIRQB to route to IRQ 10
-        bridge.pci_write(0x61, 0x0A, 1);
+        bridge.pci_write(ConfigOffset::new(0x61), ConfigValue::Byte(0x0A));
         assert_eq!(bridge.pci_conf[0x61], 0x0A);
 
-        let result = bridge.pci_set_irq(0x10, 1, true); // devfunc=0x10 -> device=2
-        assert!(result.is_some());
-        let (irq, level) = result.unwrap();
-        assert_eq!(irq, 10);
-        assert!(level);
+        let result = bridge.pci_set_irq(
+            DevFn::from_register(0x10),
+            PciIntPin::IntA,
+            PciInterruptLevel::Asserted,
+        );
+        assert_eq!(
+            result,
+            Some(RoutedPciInterrupt {
+                irq: IrqLine(10),
+                level: PciInterruptLevel::Asserted
+            }),
+        );
     }
 
     #[test]
@@ -750,20 +794,20 @@ mod tests {
         // pci_conf[0x4e] == 0x03 after reset (bit2=0, bits6-7=0).
 
         // Writing the same "no relevant bits changed" pattern must not signal.
-        let effects = bridge.pci_write(0x4E, 0x03, 1);
+        let effects = bridge.pci_write(ConfigOffset::new(0x4E), ConfigValue::Byte(0x03));
         assert!(!effects.bios_write_changed);
 
         // Setting bit2 (BIOS write enable) must signal.
-        let effects = bridge.pci_write(0x4E, 0x07, 1); // 0x03 | 0x04
+        let effects = bridge.pci_write(ConfigOffset::new(0x4E), ConfigValue::Byte(0x07)); // 0x03 | 0x04
         assert!(effects.bios_write_changed);
         assert_eq!(bridge.pci_conf[0x4E], 0x07, "byte is always stored");
 
         // Re-writing the identical value must not signal again.
-        let effects = bridge.pci_write(0x4E, 0x07, 1);
+        let effects = bridge.pci_write(ConfigOffset::new(0x4E), ConfigValue::Byte(0x07));
         assert!(!effects.bios_write_changed);
 
         // Changing only the rom-access bits (6-7) must also signal.
-        let effects = bridge.pci_write(0x4E, 0xC7, 1); // 0x07 | 0xC0
+        let effects = bridge.pci_write(ConfigOffset::new(0x4E), ConfigValue::Byte(0xC7)); // 0x07 | 0xC0
         assert!(effects.bios_write_changed);
     }
 
@@ -774,7 +818,7 @@ mod tests {
 
         // Bit2 set -> BIOS write enabled; bits 6-7 clear -> both rom-access
         // region bits disabled.
-        bridge.pci_write(0x4E, 0x04, 1);
+        bridge.pci_write(ConfigOffset::new(0x4E), ConfigValue::Byte(0x04));
         assert_eq!(
             bridge.bios_rom_effect(),
             ChipsetEffect::BiosRom {
@@ -786,7 +830,7 @@ mod tests {
 
         // Bit2 clear, bits 6+7 set -> BIOS write disabled; both rom-access
         // region bits enabled.
-        bridge.pci_write(0x4E, 0xC0, 1);
+        bridge.pci_write(ConfigOffset::new(0x4E), ConfigValue::Byte(0xC0));
         assert_eq!(
             bridge.bios_rom_effect(),
             ChipsetEffect::BiosRom {
@@ -805,7 +849,7 @@ mod tests {
         // is deliberately left untouched by a guest reset in upstream Bochs;
         // rusty_box's reset() must not synthesize a deferred update either.
         let mut bridge = BxPiix3::new();
-        bridge.pci_write(0x4E, 0x07, 1); // enable BIOS write
+        bridge.pci_write(ConfigOffset::new(0x4E), ConfigValue::Byte(0x07)); // enable BIOS write
         bridge.reset();
         assert_eq!(bridge.pci_conf[0x4E], 0x03, "register value resets");
     }
@@ -826,20 +870,20 @@ mod tests {
         bridge.reset(); // pci_conf[0x4f] = 0
 
         // Writing 0x4F stores only bit 0 and always signals an IOAPIC re-sync.
-        let effects = bridge.pci_write(0x4F, 0x01, 1);
+        let effects = bridge.pci_write(ConfigOffset::new(0x4F), ConfigValue::Byte(0x01));
         assert!(effects.ioapic_enable_changed);
         assert_eq!(bridge.pci_conf[0x4F], 0x01);
         assert_eq!(effects.bios_1meg_access, None);
 
         // Writing bit 1 high signals the 1-meg BIOS access change (only bit 0
         // is stored, so `oldval & 0x02` is always 0 -> fires on any bit-1 write).
-        let effects = bridge.pci_write(0x4F, 0x03, 1);
+        let effects = bridge.pci_write(ConfigOffset::new(0x4F), ConfigValue::Byte(0x03));
         assert!(effects.ioapic_enable_changed);
         assert_eq!(bridge.pci_conf[0x4F], 0x01, "only bit 0 is stored");
         assert_eq!(effects.bios_1meg_access, Some(true));
 
         // Clearing bit 0 still signals a re-sync (to disable the IOAPIC).
-        let effects = bridge.pci_write(0x4F, 0x00, 1);
+        let effects = bridge.pci_write(ConfigOffset::new(0x4F), ConfigValue::Byte(0x00));
         assert!(effects.ioapic_enable_changed);
         assert_eq!(bridge.pci_conf[0x4F], 0x00);
     }
@@ -848,11 +892,12 @@ mod tests {
     fn test_pci80_signals_ioapic_relocate_and_masks_to_7f() {
         let mut bridge = BxPiix3::new();
         bridge.reset();
-        let effects = bridge.pci_write(0x80, 0xFF, 1);
+        let effects = bridge.pci_write(ConfigOffset::new(0x80), ConfigValue::Byte(0xFF));
         assert!(effects.ioapic_enable_changed);
         assert_eq!(bridge.pci_conf[0x80], 0x7F, "value8 & 0x7f");
     }
 
+    #[cfg(feature = "alloc")]
     #[test]
     fn test_apply_ioapic_enable_drives_ioapic_from_pci_conf() {
         use crate::iodev::ioapic::BxIoApic;

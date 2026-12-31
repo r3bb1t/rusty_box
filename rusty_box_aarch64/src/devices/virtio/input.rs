@@ -78,11 +78,12 @@
 
 use rusty_box_core::input::pointer::{PointerButton, PointerPos, WheelSteps};
 use rusty_box_core::input::{Key, KeyAction};
-use rusty_box_core::snap::{SnapRead, SnapResult, SnapWrite};
+use rusty_box_core::snap::{SnapRead, SnapWrite};
 
 use super::queue::{self, Chain};
 use super::{Core, Vdev};
 use crate::identity::{BoardIdentity, INPUT_NAME_CAPACITY, InputDeviceId, InputVendorId, Text};
+use crate::snapshot::SnapResult;
 
 /// Which input device.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -616,12 +617,13 @@ impl Input {
         }
     }
 
-    pub fn save<W: SnapWrite>(&self, w: &mut W) -> SnapResult {
+    pub fn save<W: SnapWrite>(&self, w: &mut W) -> SnapResult<(), W::Error> {
         w.write_u8(self.select)?;
         w.write_u8(self.subsel)
+            .map_err(rusty_box_core::snap::SnapError::from)
     }
 
-    pub fn restore<R: SnapRead>(&mut self, r: &mut R) -> SnapResult {
+    pub fn restore<R: SnapRead>(&mut self, r: &mut R) -> SnapResult<(), R::Error> {
         self.select = r.read_u8()?;
         self.subsel = r.read_u8()?;
         Ok(())

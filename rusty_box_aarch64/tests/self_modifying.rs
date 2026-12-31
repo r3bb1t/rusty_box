@@ -57,7 +57,9 @@ fn an_instruction_rewritten_just_ahead_runs_as_rewritten() {
     let mut ram = vec![0u8; RAM_LEN];
     let mut m = bare(&mut ram);
     load(&mut m, RAM_BASE, &REWRITE_AHEAD);
-    let out = m.step(RunBudget::Instructions(50));
+    let out = m.step(RunBudget::Instructions(
+        rusty_box_core::InstructionCount::new(50),
+    ));
     assert_eq!(out.stop, StopReason::BudgetExhausted);
     assert_eq!(m.reg_read(Reg::X0), 2, "the rewritten mov ran");
     assert_eq!(m.reg_read(Reg::Pc), RAM_BASE + 0x10);
@@ -85,7 +87,9 @@ fn a_function_rewritten_after_it_ran_runs_its_new_body() {
     let mut m = bare(&mut ram);
     load(&mut m, RAM_BASE, &REWRITE_FUNCTION);
     m.reg_write(Reg::X3, RAM_BASE + FUNC_OFFSET);
-    let out = m.step(RunBudget::Instructions(50));
+    let out = m.step(RunBudget::Instructions(
+        rusty_box_core::InstructionCount::new(50),
+    ));
     assert_eq!(out.stop, StopReason::BudgetExhausted);
     assert_eq!(m.reg_read(Reg::X19), 1, "the first call ran the old body");
     assert_eq!(m.reg_read(Reg::X0), 7, "the second call ran the new one");
@@ -126,7 +130,9 @@ fn a_store_through_a_second_mapping_of_the_code_is_seen() {
     map_code_twice(&mut m);
     // `func` is written at its alias; the code runs at the identity map.
     m.reg_write(Reg::X3, 0x8000_0000 + FUNC_OFFSET);
-    let out = m.step(RunBudget::Instructions(50));
+    let out = m.step(RunBudget::Instructions(
+        rusty_box_core::InstructionCount::new(50),
+    ));
     assert_eq!(out.stop, StopReason::BudgetExhausted);
     assert_eq!(m.reg_read(Reg::X19), 1);
     assert_eq!(
@@ -173,7 +179,9 @@ fn code_whose_mapping_changed_runs_from_the_new_page_once_its_tlb_entry_is_gone(
     m.reg_write(Reg::X2, (RAM_BASE + 0x2000) | AF | INNER_SHAREABLE | 0b11);
     m.reg_write(Reg::X3, 0x8040_1000);
     m.reg_write(Reg::Pc, 0x8000_1000);
-    let out = m.step(RunBudget::Instructions(10));
+    let out = m.step(RunBudget::Instructions(
+        rusty_box_core::InstructionCount::new(10),
+    ));
     assert_eq!(out.stop, StopReason::BudgetExhausted);
     assert_eq!(
         m.reg_read(Reg::X0),
@@ -247,7 +255,9 @@ fn code_made_visible_by_cache_maintenance_runs() {
         }
         m.reg_write(Reg::X3, store_at);
         m.reg_write(Reg::X1, ivau_at);
-        let out = m.step(RunBudget::Instructions(60));
+        let out = m.step(RunBudget::Instructions(
+            rusty_box_core::InstructionCount::new(60),
+        ));
         assert_eq!(
             out.stop,
             StopReason::BudgetExhausted,
@@ -383,7 +393,9 @@ fn code_a_disk_read_puts_over_code_that_ran_runs_as_read() {
     m.reg_write(Reg::X1, TABLE);
     m.reg_write(Reg::X3, TRANSPORT);
 
-    let out = m.step(RunBudget::Instructions(500));
+    let out = m.step(RunBudget::Instructions(
+        rusty_box_core::InstructionCount::new(500),
+    ));
     assert_eq!(out.stop, StopReason::BudgetExhausted);
     let mut status = [0u8];
     m.mem_read(STATUS_BYTE, &mut status).expect("RAM");
@@ -456,7 +468,9 @@ fn code_in_flash_erased_by_a_command_elsewhere_in_its_block_is_fetched_erased() 
     load(&mut m, vectors + 0x200, &RECORD);
     m.sysreg_write(SysReg::VBAR_EL1, vectors).expect("VBAR");
 
-    let out = m.step(RunBudget::Instructions(40));
+    let out = m.step(RunBudget::Instructions(
+        rusty_box_core::InstructionCount::new(40),
+    ));
     assert_eq!(out.stop, StopReason::BudgetExhausted);
     assert_eq!(
         m.reg_read(Reg::X19),
@@ -537,7 +551,9 @@ fn code_in_flash_that_left_read_array_mode_is_fetched_as_flash_answers() {
     load(&mut m, vectors + 0x200, &RESTORE_ARRAY);
     m.sysreg_write(SysReg::VBAR_EL1, vectors).expect("VBAR");
 
-    let out = m.step(RunBudget::Instructions(40));
+    let out = m.step(RunBudget::Instructions(
+        rusty_box_core::InstructionCount::new(40),
+    ));
     assert_eq!(out.stop, StopReason::BudgetExhausted);
     assert_eq!(m.reg_read(Reg::X19), 1, "func ran from the flash's array");
     // In Read Status mode a fetch reads the status register — 0x80, ready,

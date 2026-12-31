@@ -152,10 +152,11 @@
 
 use core::num::NonZeroU32;
 
-use rusty_box_core::snap::{SnapRead, SnapResult, SnapWrite};
+use rusty_box_core::snap::{SnapRead, SnapWrite};
 use rusty_box_core::{ClockHz, Cycles, RingBuffer, SnapError, VmClock, VmInstant};
 
 use crate::bus::{AccessWidth, RegOffset, read_by_words, write_by_words};
+use crate::snapshot::{ArmSnapshotFault, SnapResult, UartSnapshotFault};
 
 /// The registers' offsets in the region (DDI 0183F Table 3-1).
 const UARTDR: RegOffset = RegOffset::new(0x000);
@@ -970,7 +971,7 @@ impl Pl011 {
 
     /// The registers and both FIFOs, for a snapshot. Bytes already
     /// transmitted belong to the host and are not part of it.
-    pub(crate) fn save<W: SnapWrite>(&self, w: &mut W) -> SnapResult {
+    pub(crate) fn save<W: SnapWrite>(&self, w: &mut W) -> SnapResult<(), W::Error> {
         for reg in [
             self.flags,
             self.rsr,
@@ -998,8 +999,9 @@ impl Pl011 {
             Some(at) => {
                 w.write_bool(true)?;
                 w.write_u64(at.ticks())
+                    .map_err(rusty_box_core::snap::SnapError::from)
             }
-            None => w.write_bool(false),
+            None => w.write_bool(false).map_err(SnapError::from),
         }
     }
 
@@ -1015,7 +1017,7 @@ impl Pl011 {
     /// transmit bits are those of the transmit FIFO restored, and its modem
     /// status bits those the restored `UARTCR` drives
     /// ([`Pl011::modem_inputs`]).
-    pub(crate) fn restore<R: SnapRead>(&mut self, r: &mut R) -> SnapResult {
+    pub(crate) fn restore<R: SnapRead>(&mut self, r: &mut R) -> SnapResult<(), R::Error> {
         let mut regs = [0u32; 11];
         for reg in regs.iter_mut() {
             *reg = r.read_u32()?;
@@ -1049,9 +1051,9 @@ impl Pl011 {
             None
         };
         if usize::from(read_pos) >= RX_FIFO_DEPTH {
-            return Err(SnapError::Invalid(
-                "PL011 read position outside the receive FIFO",
-            ));
+            return Err(SnapError::Rejected(ArmSnapshotFault::Uart(
+                UartSnapshotFault::PL011ReadPositionOutsideReceiveFIFO,
+            )));
         }
         let depth = if lcr & LCR_FEN != 0 {
             RX_FIFO_DEPTH as u32
@@ -1059,37 +1061,37 @@ impl Pl011 {
             1
         };
         if depth == 1 && read_pos != 0 {
-            return Err(SnapError::Invalid(
-                "PL011 read position past the one-entry receive holding register",
-            ));
+            return Err(SnapError::Rejected(ArmSnapshotFault::Uart(
+                UartSnapshotFault::PL011ReadPositionPastOneEntryReceiveHoldingRegister,
+            )));
         }
         if read_count > depth {
-            return Err(SnapError::Invalid(
-                "PL011 receive count beyond the receive FIFO's depth",
-            ));
+            return Err(SnapError::Rejected(ArmSnapshotFault::Uart(
+                UartSnapshotFault::PL011ReceiveCountBeyondReceiveFIFOSDepth,
+            )));
         }
         if u32::from(tx_count) > depth {
-            return Err(SnapError::Invalid(
-                "PL011 transmit count beyond the transmit FIFO's depth",
-            ));
+            return Err(SnapError::Rejected(ArmSnapshotFault::Uart(
+                UartSnapshotFault::PL011TransmitCountBeyondTransmitFIFOSDepth,
+            )));
         }
         let cr = cr & CR_MASK;
         if tx_count > 0 && cr & (CR_UARTEN | CR_TXE) == CR_UARTEN | CR_TXE {
-            return Err(SnapError::Invalid(
-                "PL011 characters waiting to be transmitted while transmission is enabled",
-            ));
+            return Err(SnapError::Rejected(ArmSnapshotFault::Uart(
+                UartSnapshotFault::PL011CharactersWaitingBeTransmittedWhileTransmissionEnabled,
+            )));
         }
         if divisor > BaudDivisor::MAX {
-            return Err(SnapError::Invalid(
-                "PL011 baud rate divisor wider than UARTIBRD and UARTFBRD",
-            ));
+            return Err(SnapError::Rejected(ArmSnapshotFault::Uart(
+                UartSnapshotFault::PL011BaudRateDivisorWiderUARTIBRDAndUARTFBRD,
+            )));
         }
         let divisor = BaudDivisor(divisor);
         let int_enabled = int_enabled & IMSC_MASK;
         if rx_timeout.is_some() && (read_count == 0 || int_enabled & INT_RT == 0) {
-            return Err(SnapError::Invalid(
-                "PL011 receive timeout running with nothing to time",
-            ));
+            return Err(SnapError::Rejected(ArmSnapshotFault::Uart(
+                UartSnapshotFault::PL011ReceiveTimeoutRunningNothingTime,
+            )));
         }
         let mut restored = Self {
             tx: RingBuffer::new(),

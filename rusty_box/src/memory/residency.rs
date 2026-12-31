@@ -43,21 +43,11 @@ const SNAPSHOT_IO_CHUNK: usize = 64 * 1024;
 
 #[cfg(feature = "std")]
 #[inline]
-pub(super) fn snapshot_invalid(message: &'static str) -> SnapError {
-    SnapError::Invalid(message)
-}
 
-/// The overflow file — this machine's own swap store, not the caller's
-/// snapshot stream — would not complete an operation.
-///
-/// [`SnapError`] carries no `io::Error`, because it must be nameable without a
-/// host at all, so the host's phrasing does not survive. What does survive is
-/// the class: nothing is wrong with the snapshot, this host could not act on
-/// it. That is what separates it from [`SnapError::Invalid`], and it is what a
-/// caller decides on.
+/// A failure in the machine's swap store rather than the snapshot stream.
 #[cfg(feature = "std")]
-fn overflow_file_failed(_error: std::io::Error) -> SnapError {
-    SnapError::Host
+fn overflow_file_failed<E>(source: std::io::Error) -> SnapError<E> {
+    SnapError::Rejected(crate::snapshot::PcSnapshotFault::OverflowFile(source))
 }
 
 #[inline]
@@ -537,15 +527,19 @@ impl Residency {
     /// rather than read back from the field, so a restore validates the field
     /// instead of trusting it.
     fn expected_num_blocks(&self) -> SnapResult<usize> {
-        let last_byte = self
-            .geometry
-            .block_size
-            .checked_sub(1)
-            .ok_or_else(|| snapshot_invalid("snapshot block size is zero"))?;
+        let last_byte = self.geometry.block_size.checked_sub(1).ok_or_else(|| {
+            SnapError::Rejected(crate::snapshot::PcSnapshotFault::Memory(
+                crate::snapshot::MemorySnapshotFault::BlockSizeZero,
+            ))
+        })?;
         self.geometry
             .guest_len
             .checked_add(last_byte)
-            .ok_or_else(|| snapshot_invalid("snapshot block count overflow"))
+            .ok_or_else(|| {
+                SnapError::Rejected(crate::snapshot::PcSnapshotFault::Memory(
+                    crate::snapshot::MemorySnapshotFault::BlockCountOverflow,
+                ))
+            })
             .map(|bytes| bytes / self.geometry.block_size)
     }
 
@@ -565,14 +559,24 @@ impl Residency {
     /// instead of answering zero — a snapshot descriptor naming one is corrupt.
     pub(super) fn snapshot_logical_block_len(&self, guest_block: usize) -> SnapResult<usize> {
         if guest_block >= self.geometry.num_blocks {
-            return Err(snapshot_invalid("snapshot guest block is out of range"));
+            return Err(SnapError::Rejected(
+                crate::snapshot::PcSnapshotFault::Memory(
+                    crate::snapshot::MemorySnapshotFault::GuestBlockOutRange,
+                ),
+            ));
         }
         let start = guest_block
             .checked_mul(self.geometry.block_size)
-            .ok_or_else(|| snapshot_invalid("snapshot guest block offset overflow"))?;
+            .ok_or_else(|| {
+                SnapError::Rejected(crate::snapshot::PcSnapshotFault::Memory(
+                    crate::snapshot::MemorySnapshotFault::GuestBlockOffsetOverflow,
+                ))
+            })?;
         if start >= self.geometry.guest_len {
-            return Err(snapshot_invalid(
-                "snapshot guest block starts beyond guest RAM",
+            return Err(SnapError::Rejected(
+                crate::snapshot::PcSnapshotFault::Memory(
+                    crate::snapshot::MemorySnapshotFault::GuestBlockStartsBeyondGuestRAM,
+                ),
             ));
         }
         Ok((self.geometry.guest_len - start).min(self.geometry.block_size))
@@ -588,20 +592,34 @@ impl Residency {
         logical_len: usize,
     ) -> SnapResult<usize> {
         if slot >= self.resident_capacity() {
-            return Err(snapshot_invalid("snapshot resident slot is out of range"));
+            return Err(SnapError::Rejected(
+                crate::snapshot::PcSnapshotFault::Memory(
+                    crate::snapshot::MemorySnapshotFault::ResidentSlotOutRange,
+                ),
+            ));
         }
         if logical_len > self.geometry.block_size {
-            return Err(snapshot_invalid("snapshot logical block exceeds slot"));
+            return Err(SnapError::Rejected(
+                crate::snapshot::PcSnapshotFault::Memory(
+                    crate::snapshot::MemorySnapshotFault::LogicalBlockExceedsSlot,
+                ),
+            ));
         }
-        let offset = slot
-            .checked_mul(self.geometry.block_size)
-            .ok_or_else(|| snapshot_invalid("snapshot resident slot offset overflow"))?;
-        let end = offset
-            .checked_add(logical_len)
-            .ok_or_else(|| snapshot_invalid("snapshot resident slot length overflow"))?;
+        let offset = slot.checked_mul(self.geometry.block_size).ok_or_else(|| {
+            SnapError::Rejected(crate::snapshot::PcSnapshotFault::Memory(
+                crate::snapshot::MemorySnapshotFault::ResidentSlotOffsetOverflow,
+            ))
+        })?;
+        let end = offset.checked_add(logical_len).ok_or_else(|| {
+            SnapError::Rejected(crate::snapshot::PcSnapshotFault::Memory(
+                crate::snapshot::MemorySnapshotFault::ResidentSlotLengthOverflow,
+            ))
+        })?;
         if end > self.geometry.resident_len {
-            return Err(snapshot_invalid(
-                "snapshot resident slot exceeds host backing",
+            return Err(SnapError::Rejected(
+                crate::snapshot::PcSnapshotFault::Memory(
+                    crate::snapshot::MemorySnapshotFault::ResidentSlotExceedsHostBacking,
+                ),
             ));
         }
         Ok(offset)
@@ -630,15 +648,19 @@ impl Residency {
             Block::SwappedOut => Ok(MemorySnapshotResidency::Swapped),
             Block::Block { offset } => {
                 if offset % self.geometry.block_size != 0 {
-                    return Err(snapshot_invalid(
-                        "snapshot resident block offset is unaligned",
+                    return Err(SnapError::Rejected(
+                        crate::snapshot::PcSnapshotFault::Memory(
+                            crate::snapshot::MemorySnapshotFault::ResidentBlockOffsetUnaligned,
+                        ),
                     ));
                 }
                 let slot = offset / self.geometry.block_size;
                 self.snapshot_slot_offset(slot, logical_len)?;
                 Ok(MemorySnapshotResidency::Resident {
                     slot: u32::try_from(slot).map_err(|_| {
-                        snapshot_invalid("snapshot resident slot conversion failed")
+                        SnapError::Rejected(crate::snapshot::PcSnapshotFault::Memory(
+                            crate::snapshot::MemorySnapshotFault::ResidentSlotConversionFailed,
+                        ))
                     })?,
                 })
             }
@@ -657,21 +679,31 @@ impl Residency {
         guest_block: usize,
         logical_len: usize,
         out: &mut W,
-    ) -> SnapResult<()> {
+    ) -> SnapResult<(), W::Error> {
         let offset = guest_block
             .checked_mul(self.geometry.block_size)
-            .ok_or_else(|| snapshot_invalid("snapshot overflow offset overflow"))?;
+            .ok_or_else(|| {
+                SnapError::Rejected(crate::snapshot::PcSnapshotFault::Memory(
+                    crate::snapshot::MemorySnapshotFault::OverflowOffsetOverflow,
+                ))
+            })?;
         let mut scratch = [0u8; SNAPSHOT_IO_CHUNK];
         let mut remaining = logical_len;
         while remaining != 0 {
             let chunk_len = remaining.min(scratch.len());
-            let chunk_offset = offset
-                .checked_add(logical_len - remaining)
-                .ok_or_else(|| snapshot_invalid("snapshot overflow offset overflow"))?;
+            let chunk_offset = offset.checked_add(logical_len - remaining).ok_or_else(|| {
+                SnapError::Rejected(crate::snapshot::PcSnapshotFault::Memory(
+                    crate::snapshot::MemorySnapshotFault::OverflowOffsetOverflow,
+                ))
+            })?;
             {
                 let file = &mut self.overflow_file;
                 file.seek(SeekFrom::Start(u64::try_from(chunk_offset).map_err(
-                    |_| snapshot_invalid("snapshot overflow offset conversion failed"),
+                    |_| {
+                        SnapError::Rejected(crate::snapshot::PcSnapshotFault::Memory(
+                            crate::snapshot::MemorySnapshotFault::OverflowOffsetConversionFailed,
+                        ))
+                    },
                 )?))
                 .map_err(overflow_file_failed)?;
                 let mut read = 0;
@@ -703,22 +735,32 @@ impl Residency {
         guest_block: usize,
         logical_len: usize,
         input: &mut R,
-    ) -> SnapResult<()> {
+    ) -> SnapResult<(), R::Error> {
         let offset = guest_block
             .checked_mul(self.geometry.block_size)
-            .ok_or_else(|| snapshot_invalid("snapshot overflow offset overflow"))?;
+            .ok_or_else(|| {
+                SnapError::Rejected(crate::snapshot::PcSnapshotFault::Memory(
+                    crate::snapshot::MemorySnapshotFault::OverflowOffsetOverflow,
+                ))
+            })?;
         let mut scratch = [0u8; SNAPSHOT_IO_CHUNK];
         let mut remaining = logical_len;
         while remaining != 0 {
             let chunk_len = remaining.min(scratch.len());
             input.read_bytes(&mut scratch[..chunk_len])?;
-            let chunk_offset = offset
-                .checked_add(logical_len - remaining)
-                .ok_or_else(|| snapshot_invalid("snapshot overflow offset overflow"))?;
+            let chunk_offset = offset.checked_add(logical_len - remaining).ok_or_else(|| {
+                SnapError::Rejected(crate::snapshot::PcSnapshotFault::Memory(
+                    crate::snapshot::MemorySnapshotFault::OverflowOffsetOverflow,
+                ))
+            })?;
             {
                 let file = &mut self.overflow_file;
                 file.seek(SeekFrom::Start(u64::try_from(chunk_offset).map_err(
-                    |_| snapshot_invalid("snapshot overflow offset conversion failed"),
+                    |_| {
+                        SnapError::Rejected(crate::snapshot::PcSnapshotFault::Memory(
+                            crate::snapshot::MemorySnapshotFault::OverflowOffsetConversionFailed,
+                        ))
+                    },
                 )?))
                 .map_err(overflow_file_failed)?;
                 file.write_all(&scratch[..chunk_len])
@@ -745,34 +787,52 @@ impl Residency {
         if geometry.guest_len != self.geometry.guest_len as u64
             || geometry.host_ram_len != self.geometry.host_len as u64
             || geometry.block_size != self.geometry.block_size as u64
-            || usize::try_from(geometry.num_blocks)
-                .map_err(|_| snapshot_invalid("snapshot block count conversion failed"))?
-                != expected_num_blocks
+            || usize::try_from(geometry.num_blocks).map_err(|_| {
+                SnapError::Rejected(crate::snapshot::PcSnapshotFault::Memory(
+                    crate::snapshot::MemorySnapshotFault::BlockCountConversionFailed,
+                ))
+            })? != expected_num_blocks
             || self.geometry.num_blocks != expected_num_blocks
-            || usize::try_from(geometry.resident_capacity)
-                .map_err(|_| snapshot_invalid("snapshot resident capacity conversion failed"))?
-                != resident_capacity
+            || usize::try_from(geometry.resident_capacity).map_err(|_| {
+                SnapError::Rejected(crate::snapshot::PcSnapshotFault::Memory(
+                    crate::snapshot::MemorySnapshotFault::ResidentCapacityConversionFailed,
+                ))
+            })? != resident_capacity
             || saved_map.len() != expected_num_blocks
         {
-            return Err(snapshot_invalid(
-                "snapshot memory geometry does not match machine",
+            return Err(SnapError::Rejected(
+                crate::snapshot::PcSnapshotFault::Memory(
+                    crate::snapshot::MemorySnapshotFault::MemoryGeometryDoesNotMatchMachine,
+                ),
             ));
         }
 
-        let used_blocks = usize::try_from(geometry.used_blocks)
-            .map_err(|_| snapshot_invalid("snapshot used block count conversion failed"))?;
+        let used_blocks = usize::try_from(geometry.used_blocks).map_err(|_| {
+            SnapError::Rejected(crate::snapshot::PcSnapshotFault::Memory(
+                crate::snapshot::MemorySnapshotFault::UsedBlockCountConversionFailed,
+            ))
+        })?;
         if used_blocks > resident_capacity || used_blocks > expected_num_blocks {
-            return Err(snapshot_invalid(
-                "snapshot used block count is out of range",
+            return Err(SnapError::Rejected(
+                crate::snapshot::PcSnapshotFault::Memory(
+                    crate::snapshot::MemorySnapshotFault::UsedBlockCountOutRange,
+                ),
             ));
         }
 
-        let next_swapout = usize::try_from(geometry.next_swapout_guest_block)
-            .map_err(|_| snapshot_invalid("snapshot swap cursor conversion failed"))?;
+        let next_swapout = usize::try_from(geometry.next_swapout_guest_block).map_err(|_| {
+            SnapError::Rejected(crate::snapshot::PcSnapshotFault::Memory(
+                crate::snapshot::MemorySnapshotFault::SwapCursorConversionFailed,
+            ))
+        })?;
         if (expected_num_blocks == 0 && next_swapout != 0)
             || (expected_num_blocks != 0 && next_swapout >= expected_num_blocks)
         {
-            return Err(snapshot_invalid("snapshot swap cursor is out of range"));
+            return Err(SnapError::Rejected(
+                crate::snapshot::PcSnapshotFault::Memory(
+                    crate::snapshot::MemorySnapshotFault::SwapCursorOutRange,
+                ),
+            ));
         }
 
         // Descriptor storage is O(number of blocks), never O(guest RAM).
@@ -781,29 +841,46 @@ impl Residency {
         seen_slots
             .try_reserve_exact(resident_capacity)
             // The stream is fine; this host would not give up the memory to
-            // check it. `SnapError::Host`, never `Invalid`.
-            .map_err(|_| SnapError::Host)?;
+            // check it.
+            .map_err(|source| {
+                SnapError::Rejected(crate::snapshot::PcSnapshotFault::Reservation {
+                    resource: crate::snapshot::SnapshotReservation::SlotValidation,
+                    count: rusty_box_core::snap::ItemCount::new(resident_capacity),
+                    source,
+                })
+            })?;
         seen_slots.resize(resident_capacity, false);
 
         let mut resident_count = 0usize;
         for (guest_block, &saved) in saved_map.iter().enumerate() {
             if let MemorySnapshotResidency::Resident { slot } = saved {
-                let slot = usize::try_from(slot)
-                    .map_err(|_| snapshot_invalid("snapshot resident slot conversion failed"))?;
+                let slot = usize::try_from(slot).map_err(|_| {
+                    SnapError::Rejected(crate::snapshot::PcSnapshotFault::Memory(
+                        crate::snapshot::MemorySnapshotFault::ResidentSlotConversionFailed,
+                    ))
+                })?;
                 self.snapshot_slot_offset(slot, self.snapshot_logical_block_len(guest_block)?)?;
-                let seen = seen_slots
-                    .get_mut(slot)
-                    .ok_or_else(|| snapshot_invalid("snapshot resident slot is out of range"))?;
+                let seen = seen_slots.get_mut(slot).ok_or_else(|| {
+                    SnapError::Rejected(crate::snapshot::PcSnapshotFault::Memory(
+                        crate::snapshot::MemorySnapshotFault::ResidentSlotOutRange,
+                    ))
+                })?;
                 if *seen {
-                    return Err(snapshot_invalid("snapshot resident slots are not unique"));
+                    return Err(SnapError::Rejected(
+                        crate::snapshot::PcSnapshotFault::Memory(
+                            crate::snapshot::MemorySnapshotFault::ResidentSlotsAreNotUnique,
+                        ),
+                    ));
                 }
                 *seen = true;
                 resident_count += 1;
             }
         }
         if resident_count != used_blocks || seen_slots[..used_blocks].iter().any(|seen| !seen) {
-            return Err(snapshot_invalid(
-                "snapshot resident slots do not form a dense used prefix",
+            return Err(SnapError::Rejected(
+                crate::snapshot::PcSnapshotFault::Memory(
+                    crate::snapshot::MemorySnapshotFault::ResidentSlotsDoNotFormDenseUsedPrefix,
+                ),
             ));
         }
 
@@ -816,12 +893,17 @@ impl Residency {
         if let Some(MemorySnapshotResidency::Resident { slot }) = saved_map.last().copied() {
             let final_len = self.snapshot_logical_block_len(expected_num_blocks - 1)?;
             if final_len < self.geometry.block_size {
-                let slot = usize::try_from(slot)
-                    .map_err(|_| snapshot_invalid("snapshot resident slot conversion failed"))?;
+                let slot = usize::try_from(slot).map_err(|_| {
+                    SnapError::Rejected(crate::snapshot::PcSnapshotFault::Memory(
+                        crate::snapshot::MemorySnapshotFault::ResidentSlotConversionFailed,
+                    ))
+                })?;
                 let slot_offset = self.snapshot_slot_offset(slot, final_len)?;
-                let tail_start = slot_offset
-                    .checked_add(final_len)
-                    .ok_or_else(|| snapshot_invalid("snapshot final slot tail overflow"))?;
+                let tail_start = slot_offset.checked_add(final_len).ok_or_else(|| {
+                    SnapError::Rejected(crate::snapshot::PcSnapshotFault::Memory(
+                        crate::snapshot::MemorySnapshotFault::FinalSlotTailOverflow,
+                    ))
+                })?;
                 let tail_len = self
                     .geometry
                     .resident_len
@@ -841,7 +923,9 @@ impl Residency {
                 MemorySnapshotResidency::Swapped => Block::SwappedOut,
                 MemorySnapshotResidency::Resident { slot } => Block::Block {
                     offset: usize::try_from(slot).map_err(|_| {
-                        snapshot_invalid("snapshot resident slot conversion failed")
+                        SnapError::Rejected(crate::snapshot::PcSnapshotFault::Memory(
+                            crate::snapshot::MemorySnapshotFault::ResidentSlotConversionFailed,
+                        ))
                     })? * self.geometry.block_size,
                 },
             };

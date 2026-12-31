@@ -64,8 +64,7 @@
 //! that hits it walks and updates it; a hit that permits its access never
 //! needs an update, and so costs nothing more.
 
-use rusty_box_core::SnapError;
-use rusty_box_core::snap::{SnapRead, SnapResult, SnapWrite};
+use rusty_box_core::snap::{SnapError, SnapRead, SnapWrite};
 
 use super::debug::{WatchedAccess, WatchedRange};
 use super::dp::ones;
@@ -86,6 +85,7 @@ use super::stage2::{S2AttrRule, S2Start, S2Walked, s2_granule, s2_start};
 use super::tlbi::{Asid, Holds, Invalidation, TlbRecord, TranslationScope, Vmid};
 use super::{Cpu, El, Levels, SysRegs, id, sctlr};
 use crate::bus::{AccessWidth, BusFault, DescriptorSwap, PhysAddr, PhysBus, PhysSpan, Writes};
+use crate::snapshot::{ArmSnapshotFault, SnapResult, TlbSnapshotFault};
 
 /// What an access does, for permission checks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2114,7 +2114,7 @@ impl El10Context {
 }
 
 impl TaggedContext for El10Context {
-    fn save<W: SnapWrite>(&self, w: &mut W) -> SnapResult {
+    fn save<W: SnapWrite>(&self, w: &mut W) -> SnapResult<(), W::Error> {
         for value in [
             self.sctlr_el1,
             self.tcr_el1,
@@ -2130,7 +2130,7 @@ impl TaggedContext for El10Context {
         Ok(())
     }
 
-    fn restore<R: SnapRead>(r: &mut R) -> Result<Self, SnapError> {
+    fn restore<R: SnapRead>(r: &mut R) -> SnapResult<Self, R::Error> {
         Ok(Self {
             sctlr_el1: r.read_u64()?,
             tcr_el1: r.read_u64()?,
@@ -2314,13 +2314,14 @@ struct Stage2MadeUnder {
 }
 
 impl TaggedContext for Stage2Context {
-    fn save<W: SnapWrite>(&self, w: &mut W) -> SnapResult {
+    fn save<W: SnapWrite>(&self, w: &mut W) -> SnapResult<(), W::Error> {
         w.write_u64(self.vttbr_el2)?;
         w.write_u64(self.vtcr_el2)?;
         w.write_u64(self.hcr_el2)
+            .map_err(rusty_box_core::snap::SnapError::from)
     }
 
-    fn restore<R: SnapRead>(r: &mut R) -> Result<Self, SnapError> {
+    fn restore<R: SnapRead>(r: &mut R) -> SnapResult<Self, R::Error> {
         Ok(Self {
             vttbr_el2: r.read_u64()?,
             vtcr_el2: r.read_u64()?,
@@ -2332,8 +2333,8 @@ impl TaggedContext for Stage2Context {
 /// A context a TLB's entries are tagged with ([`Contexts`]): the values of
 /// the registers its translations depend on, which a snapshot saves.
 pub(crate) trait TaggedContext: Copy + PartialEq {
-    fn save<W: SnapWrite>(&self, w: &mut W) -> SnapResult;
-    fn restore<R: SnapRead>(r: &mut R) -> Result<Self, SnapError>;
+    fn save<W: SnapWrite>(&self, w: &mut W) -> SnapResult<(), W::Error>;
+    fn restore<R: SnapRead>(r: &mut R) -> SnapResult<Self, R::Error>;
 }
 
 /// What decides which walks made a TLB's entries, as a snapshot restores
@@ -2517,8 +2518,10 @@ const INVALID_KEY: u64 = u64::MAX;
 const FILL_LOG: usize = 256;
 /// A snapshot's refusal of an entry or kept stage 2 translation no walk of
 /// its context makes, and of one whose context the TLB holds none of.
-const NOT_WALKED: SnapError = SnapError::Invalid("TLB entry is not one a walk can produce");
-const NO_CONTEXT: SnapError = SnapError::Invalid("TLB entry's context is not one the TLB holds");
+const NOT_WALKED: ArmSnapshotFault =
+    ArmSnapshotFault::Tlb(TlbSnapshotFault::TLBEntryNotOneWalkCanProduce);
+const NO_CONTEXT: ArmSnapshotFault =
+    ArmSnapshotFault::Tlb(TlbSnapshotFault::TLBEntrySContextNotOneTLBHolds);
 /// A virtual page number's bits: `va >> 12` of a 64-bit address.
 const PAGE_BITS: u32 = 52;
 /// The bits of a key that hold its page number.
@@ -2999,7 +3002,7 @@ impl<C: TaggedContext> Contexts<C> {
     /// holds a context and then its registers; each place's generation;
     /// the places from the one found most recently to the least; and the
     /// current context's place plus one (0 for none).
-    fn save<W: SnapWrite>(&self, w: &mut W) -> SnapResult {
+    fn save<W: SnapWrite>(&self, w: &mut W) -> SnapResult<(), W::Error> {
         for context in &self.table {
             w.write_bool(context.is_some())?;
             if let Some(context) = context {
@@ -3010,6 +3013,7 @@ impl<C: TaggedContext> Contexts<C> {
         w.write_bytes(&self.recency)?;
         let current = tag_place(self.current).map_or(0, |place| place.index + 1);
         w.write_u8(current as u8)
+            .map_err(rusty_box_core::snap::SnapError::from)
     }
 
     /// The inverse of [`Contexts::save`], for a processor whose registers
@@ -3023,9 +3027,9 @@ impl<C: TaggedContext> Contexts<C> {
         el2: bool,
         now: Option<C>,
         made: F,
-    ) -> Result<Self, SnapError> {
-        const UNMADE: SnapError =
-            SnapError::Invalid("TLB holds a context no processor of its features makes");
+    ) -> SnapResult<Self, R::Error> {
+        const UNMADE: ArmSnapshotFault =
+            ArmSnapshotFault::Tlb(TlbSnapshotFault::TLBHoldsContextNoProcessorFeaturesMakes);
         let mut contexts = Self::NONE;
         for index in 0..CONTEXTS {
             if !r.read_bool()? {
@@ -3033,7 +3037,7 @@ impl<C: TaggedContext> Contexts<C> {
             }
             let held = C::restore(r)?;
             if !el2 || !made(&held) || contexts.table.contains(&Some(held)) {
-                return Err(UNMADE);
+                return Err(SnapError::Rejected(UNMADE));
             }
             contexts.table[index] = Some(held);
         }
@@ -3044,7 +3048,7 @@ impl<C: TaggedContext> Contexts<C> {
             .any(|&generation| generation >= GENERATIONS)
             || (!el2 && contexts.generations != Self::NONE.generations)
         {
-            return Err(UNMADE);
+            return Err(SnapError::Rejected(UNMADE));
         }
         r.read_bytes(&mut contexts.recency)?;
         let current = usize::from(r.read_u8()?);
@@ -3053,20 +3057,22 @@ impl<C: TaggedContext> Contexts<C> {
             match seen.get_mut(usize::from(place)) {
                 Some(seen) if !*seen => *seen = true,
                 Some(_) | None => {
-                    return Err(SnapError::Invalid(
-                        "TLB's order of contexts names a place other than once",
-                    ));
+                    return Err(SnapError::Rejected(ArmSnapshotFault::Tlb(
+                        TlbSnapshotFault::TLBSOrderContextsNamesPlaceOtherOnce,
+                    )));
                 }
             }
         }
         if current > CONTEXTS || (!el2 && contexts.recency != Self::NONE.recency) {
-            return Err(SnapError::Invalid("TLB names a context past its table"));
+            return Err(SnapError::Rejected(ArmSnapshotFault::Tlb(
+                TlbSnapshotFault::TLBNamesContextPastTable,
+            )));
         }
         if current != 0 {
             if now.is_none() || contexts.table[current - 1] != now {
-                return Err(SnapError::Invalid(
-                    "TLB's current context is not the registers'",
-                ));
+                return Err(SnapError::Rejected(ArmSnapshotFault::Tlb(
+                    TlbSnapshotFault::TLBSCurrentContextNotRegisters,
+                )));
             }
             contexts.current = contexts.tag(current - 1);
         }
@@ -3427,7 +3433,7 @@ impl<L: Levels> Tlb<L> {
     /// page, then its permissions, memory and level. An entry of an
     /// older generation than its place's, which nothing matches, is left
     /// out, as an empty entry would be.
-    pub(crate) fn save<W: SnapWrite>(&self, w: &mut W) -> SnapResult {
+    pub(crate) fn save<W: SnapWrite>(&self, w: &mut W) -> SnapResult<(), W::Error> {
         let contexts = self
             .contexts
             .get()
@@ -3476,7 +3482,11 @@ impl<L: Levels> Tlb<L> {
     /// under stage 2, leaves the address to stage 2), with a stage 2 leaf
     /// exactly where stage 2 translates the regime. A snapshot refused
     /// leaves the TLB as out of reset.
-    pub(crate) fn restore<R: SnapRead>(&mut self, r: &mut R, context: &TlbContext) -> SnapResult {
+    pub(crate) fn restore<R: SnapRead>(
+        &mut self,
+        r: &mut R,
+        context: &TlbContext,
+    ) -> SnapResult<(), R::Error> {
         let restored = self.restore_parts(r, context);
         if restored.is_err() {
             self.reset();
@@ -3486,7 +3496,11 @@ impl<L: Levels> Tlb<L> {
 
     /// [`Tlb::restore`], leaving what it read so far where it refuses the
     /// snapshot.
-    fn restore_parts<R: SnapRead>(&mut self, r: &mut R, context: &TlbContext) -> SnapResult {
+    fn restore_parts<R: SnapRead>(
+        &mut self,
+        r: &mut R,
+        context: &TlbContext,
+    ) -> SnapResult<(), R::Error> {
         let features = context.features;
         let el2 = L::EL2;
         debug_assert_eq!(el2, features.has(Feature::El2), "the level set's features");
@@ -3523,16 +3537,18 @@ impl<L: Levels> Tlb<L> {
         // The context an EL1&0 entry was made in: with EL2 the one its tag
         // names, in its place's generation now (a snapshot holds no entry
         // of an older one), without it the registers'.
-        let context_of = |key: u64| -> Result<El10Context, SnapError> {
+        let context_of = |key: u64| -> SnapResult<El10Context, R::Error> {
             match (el2, tag_place(key)) {
                 (true, Some(place)) if contexts.el10.current_entry(key) => {
-                    contexts.el10.table[place.index].ok_or(NO_CONTEXT)
+                    contexts.el10.table[place.index].ok_or(SnapError::Rejected(NO_CONTEXT))
                 }
                 (false, None) => Ok(context.el10),
-                (true, Some(_) | None) | (false, Some(_)) => Err(NO_CONTEXT),
+                (true, Some(_) | None) | (false, Some(_)) => Err(SnapError::Rejected(NO_CONTEXT)),
             }
         };
-        let valid = r.read_count(TLB_ENTRIES)?;
+        let valid = r
+            .read_count(rusty_box_core::snap::ItemLimit::new(TLB_ENTRIES))?
+            .items();
         for _ in 0..valid {
             let page = r.read_u64()?;
             let pa_page = r.read_u64()?;
@@ -3551,20 +3567,20 @@ impl<L: Levels> Tlb<L> {
             ] = rest;
             let (Some(level), Some(s2_level)) = (LeafLevel::of(level), LeafLevel::of(s2_level))
             else {
-                return Err(NOT_WALKED);
+                return Err(SnapError::Rejected(NOT_WALKED));
             };
             let (Some(s1_memory), Some(s2_memory), Some(memory)) = (
                 S1Memory::from_code(s1_memory),
                 S2Memory::from_code(s2_memory),
                 Memory::from_code(memory),
             ) else {
-                return Err(NOT_WALKED);
+                return Err(SnapError::Rejected(NOT_WALKED));
             };
             if page & !(TAG_MASK | ((1 << PAGE_BITS) - 1)) != 0
                 || pa_page & 0xFFF != 0
                 || pa_page >> id::pa_bits(features) != 0
             {
-                return Err(NOT_WALKED);
+                return Err(SnapError::Rejected(NOT_WALKED));
             }
             let s2 = Stage2Leaf {
                 perms: s2_perms,
@@ -3577,19 +3593,25 @@ impl<L: Levels> Tlb<L> {
             let regime = match byte_regime(regime) {
                 Some(Regime::El10) => Regime::El10,
                 Some(Regime::El2 | Regime::El20) if !el2 => {
-                    return Err(SnapError::Invalid(
-                        "TLB entry is of a regime this processor lacks",
-                    ));
+                    return Err(SnapError::Rejected(ArmSnapshotFault::Tlb(
+                        TlbSnapshotFault::TLBEntryRegimeProcessorLacks,
+                    )));
                 }
-                Some(Regime::El2 | Regime::El20) if page & TAG_MASK != 0 => return Err(NO_CONTEXT),
+                Some(Regime::El2 | Regime::El20) if page & TAG_MASK != 0 => {
+                    return Err(SnapError::Rejected(NO_CONTEXT));
+                }
                 Some(regime @ (Regime::El2 | Regime::El20)) if regime != context.el2.regime() => {
-                    return Err(NO_CONTEXT);
+                    return Err(SnapError::Rejected(NO_CONTEXT));
                 }
                 Some(regime @ (Regime::El2 | Regime::El20)) => regime,
-                None => return Err(SnapError::Invalid("TLB entry names no translation regime")),
+                None => {
+                    return Err(SnapError::Rejected(ArmSnapshotFault::Tlb(
+                        TlbSnapshotFault::TLBEntryNamesNoTranslationRegime,
+                    )));
+                }
             };
             let Some(stage1) = Stage1::from_code(stage1) else {
-                return Err(NOT_WALKED);
+                return Err(SnapError::Rejected(NOT_WALKED));
             };
             let made_in = match regime {
                 Regime::El10 => Some(context_of(page)?),
@@ -3678,7 +3700,7 @@ impl<L: Levels> Tlb<L> {
             };
             let cd = made_in.is_some_and(|made_in| made_in.hcr_el2 & HCR_CD != 0);
             if !stage1_valid || !stage2_valid || memory != entry_memory(s1_memory, s2_memory, cd) {
-                return Err(NOT_WALKED);
+                return Err(SnapError::Rejected(NOT_WALKED));
             }
             let e0pd_refused = match (made_in, regime) {
                 (Some(made_in), _) => e0pd_set(features, made_in.tcr_el1, va),
@@ -3686,9 +3708,9 @@ impl<L: Levels> Tlb<L> {
                 (None, Regime::El10 | Regime::El2) => false,
             };
             if stage1.walked() && perms & PERMS_EL0 != 0 && e0pd_refused {
-                return Err(SnapError::Invalid(
-                    "TLB entry gives EL0 a page FEAT_E0PD refuses it",
-                ));
+                return Err(SnapError::Rejected(ArmSnapshotFault::Tlb(
+                    TlbSnapshotFault::TLBEntryGivesEL0PageFEATE0PDRefusesIt,
+                )));
             }
             let key = page | regime_bits(regime);
             let entry = TlbEntry {
@@ -3713,20 +3735,24 @@ impl<L: Levels> Tlb<L> {
             };
             let bits = granules.entry_bits(regime, va, &entry.s1, &entry.s2);
             if (pa_page ^ va) & ((1 << bits) - 1) != 0 {
-                return Err(NOT_WALKED);
+                return Err(SnapError::Rejected(NOT_WALKED));
             }
             if bits > PAGE_SHIFT {
                 self.spans |= 1 << bits;
             }
             let slot = &mut self.entries[Self::slot(key)];
             if slot.key != INVALID_KEY {
-                return Err(SnapError::Invalid("two TLB entries claim one slot"));
+                return Err(SnapError::Rejected(ArmSnapshotFault::Tlb(
+                    TlbSnapshotFault::TwoTLBEntriesClaimOneSlot,
+                )));
             }
             *slot = entry;
         }
         // Stage 2 translations of IPAs, which only stage 2 keeps: an IPA its
         // context's walks translate, in a stage 2 context the table holds.
-        let kept = r.read_count(IPA_ENTRIES)?;
+        let kept = r
+            .read_count(rusty_box_core::snap::ItemLimit::new(IPA_ENTRIES))?
+            .items();
         for _ in 0..kept {
             let key = r.read_u64()?;
             let pa_page = r.read_u64()?;
@@ -3735,9 +3761,9 @@ impl<L: Levels> Tlb<L> {
             let [perms, memory, level] = rest;
             let made_in = match tag_place(key) {
                 Some(place) if contexts.stage2.current_entry(key) => {
-                    contexts.stage2.table[place.index].ok_or(NO_CONTEXT)?
+                    contexts.stage2.table[place.index].ok_or(SnapError::Rejected(NO_CONTEXT))?
                 }
-                Some(_) | None => return Err(NO_CONTEXT),
+                Some(_) | None => return Err(SnapError::Rejected(NO_CONTEXT)),
             };
             // A context whose configuration refuses every walk keeps none.
             let (Some(start), Some(level), Some(memory)) = (
@@ -3745,7 +3771,7 @@ impl<L: Levels> Tlb<L> {
                 LeafLevel::of(level),
                 S2Memory::from_code(memory),
             ) else {
-                return Err(NOT_WALKED);
+                return Err(SnapError::Rejected(NOT_WALKED));
             };
             // The key below its tag is an IPA page number alone, which the
             // context's walks translate; the leaf maps the bits of its size
@@ -3760,14 +3786,16 @@ impl<L: Levels> Tlb<L> {
                 || !Stage2Leaf::walked(perms, memory, level, start, made_in.rule(), features)
                 || (pa_page ^ (ipa_page << PAGE_SHIFT)) & ((1 << bits) - 1) != 0
             {
-                return Err(NOT_WALKED);
+                return Err(SnapError::Rejected(NOT_WALKED));
             }
             if bits > PAGE_SHIFT {
                 self.ipa_spans |= 1 << bits;
             }
             let slot = &mut self.ipa[Self::ipa_slot(key)];
             if slot.key != INVALID_KEY {
-                return Err(SnapError::Invalid("two TLB entries claim one slot"));
+                return Err(SnapError::Rejected(ArmSnapshotFault::Tlb(
+                    TlbSnapshotFault::TwoTLBEntriesClaimOneSlot,
+                )));
             }
             *slot = IpaEntry {
                 key,
@@ -6485,8 +6513,8 @@ pub(crate) mod saved_layout {
     pub(crate) const KEPT_BYTES: usize = 8 + 8 + 3;
     pub(crate) const KEPT_LEVEL: usize = 8 + 8 + 2;
     /// A restore's refusals of an entry ([`Tlb::restore`]).
-    pub(crate) const NOT_WALKED: rusty_box_core::SnapError = super::NOT_WALKED;
-    pub(crate) const NO_CONTEXT: rusty_box_core::SnapError = super::NO_CONTEXT;
+    pub(crate) const NOT_WALKED: crate::snapshot::ArmSnapshotFault = super::NOT_WALKED;
+    pub(crate) const NO_CONTEXT: crate::snapshot::ArmSnapshotFault = super::NO_CONTEXT;
 }
 
 #[cfg(test)]

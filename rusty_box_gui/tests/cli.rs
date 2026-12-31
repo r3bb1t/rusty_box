@@ -267,3 +267,25 @@ fn a_run_flag_without_a_machine_is_refused_before_the_shell_opens() {
     );
     assert!(stderr.contains("--config FILE"), "stderr: {stderr}");
 }
+
+#[test]
+fn selects_qcow2_snapshot_at_the_cli() {
+    use rusty_box_bximage::qcow2::SnapshotKey;
+    use rusty_box_gui::config::DiskFormatName;
+
+    let args = Args::try_parse_from([
+        "rusty_box_gui",
+        "--disk",
+        "disk.qcow2",
+        "--disk-format",
+        "qcow2",
+        "--disk-snapshot",
+        "checkpoint",
+    ])
+    .unwrap();
+    assert_eq!(args.disk_format, Some(DiskFormatName::Qcow2));
+    assert!(matches!(
+        args.disk_snapshot.unwrap().key().unwrap(),
+        SnapshotKey::Name(name) if name.bytes() == b"checkpoint"
+    ));
+}

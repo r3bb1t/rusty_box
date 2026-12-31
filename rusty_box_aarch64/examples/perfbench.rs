@@ -459,10 +459,15 @@ fn run_loop<I: Instrumentation>(
 ) -> Result<Measured, String> {
     let mut machine = loop_machine(work, observer, scale)?;
     let started = Instant::now();
-    let outcome = machine.step(RunBudget::Instructions(u64::MAX));
+    let outcome = machine.step(RunBudget::Instructions(
+        rusty_box_core::InstructionCount::new(u64::MAX),
+    ));
     let seconds = started.elapsed().as_secs_f64();
     Ok(Measured {
-        instructions: outcome.progress.instructions().unwrap_or(0),
+        instructions: outcome
+            .progress
+            .instructions()
+            .map_or(0, rusty_box_core::InstructionCount::get),
         seconds,
         stop: outcome.stop,
         state: state_hash(&machine),
@@ -558,7 +563,9 @@ fn run_boot<I: Instrumentation>(boot: &Boot, observer: I) -> Result<Measured, St
     let mut window: Vec<u8> = Vec::new();
     let started = Instant::now();
     let stop = loop {
-        let outcome = machine.step(RunBudget::Ticks(BOOT_SLICE_TICKS));
+        let outcome = machine.step(RunBudget::Ticks(rusty_box_core::VmDuration::from_ticks(
+            BOOT_SLICE_TICKS,
+        )));
         if let Some(mut uart) = machine.serial(0) {
             window.extend(uart.take_output());
         }
@@ -593,7 +600,9 @@ fn hash_boot(boot: &Boot, counts: &[u64]) -> Result<(), String> {
     let mut machine = boot.machine(NoInstrumentation)?;
     for &count in counts {
         while machine.instructions() < count {
-            let outcome = machine.step(RunBudget::Instructions(count - machine.instructions()));
+            let outcome = machine.step(RunBudget::Instructions(
+                rusty_box_core::InstructionCount::new(count - machine.instructions()),
+            ));
             if let Some(mut uart) = machine.serial(0) {
                 uart.take_output().for_each(drop);
             }

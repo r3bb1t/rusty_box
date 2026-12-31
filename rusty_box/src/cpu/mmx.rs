@@ -12,7 +12,7 @@
 //! - SSE-era MMX extensions (PSHUFW, PINSRW, PEXTRW, PMOVMSKB, etc.)
 //! - SSSE3 MMX extensions (PSHUFB, PHADD, PHSUB, PSIGN, PABS, PALIGNR)
 
-use super::decoder::{BxSegregs, Instruction};
+use super::decoder::Instruction;
 use super::i387::BxPackedRegister;
 use crate::config::BxEffAddress;
 
@@ -98,7 +98,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         if instr.mod_c0() {
             Ok(self.read_mmx_reg(instr.src1()))
         } else {
-            let seg = BxSegregs::from(instr.seg());
+            let seg = instr.segment_reg();
             let eaddr = self.resolve_addr(instr);
             let val = self.v_read_qword(seg, eaddr)?;
             Ok(BxPackedRegister {
@@ -113,7 +113,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         if instr.mod_c0() {
             Ok(self.read_mmx_reg(instr.src1()))
         } else {
-            let seg = BxSegregs::from(instr.seg());
+            let seg = instr.segment_reg();
             let eaddr = self.resolve_addr(instr);
             let val = self.v_read_dword(seg, eaddr)? as u64;
             Ok(BxPackedRegister {
@@ -711,7 +711,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     /// Bochs mmx.cc
     pub(super) fn movd_pq_ed_m(&mut self, instr: &Instruction) -> super::Result<()> {
         self.fpu_check_pending_exceptions()?;
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let eaddr = self.resolve_addr(instr);
         let val = self.v_read_dword(seg, eaddr)? as u64;
         self.prepare_fpu2mmx();
@@ -743,7 +743,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     /// Bochs mmx.cc
     pub(super) fn movq_pq_eq_m(&mut self, instr: &Instruction) -> super::Result<()> {
         self.fpu_check_pending_exceptions()?;
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let eaddr = self.resolve_addr(instr);
         let val = self.v_read_qword(seg, eaddr)?;
         self.prepare_fpu2mmx();
@@ -770,7 +770,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     /// Bochs mmx.cc
     pub(super) fn movq_pq_qq_m(&mut self, instr: &Instruction) -> super::Result<()> {
         self.fpu_check_pending_exceptions()?;
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let eaddr = self.resolve_addr(instr);
         let val = self.v_read_qword(seg, eaddr)?;
         self.prepare_fpu2mmx();
@@ -888,7 +888,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         self.fpu_check_pending_exceptions()?;
         let op = self.read_mmx_reg(instr.src1());
         let val = op.U32(0);
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let eaddr = self.resolve_addr(instr);
         self.v_write_dword(seg, eaddr, val)?;
         self.prepare_fpu2mmx();
@@ -910,7 +910,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     pub(super) fn movq_eq_pq_m(&mut self, instr: &Instruction) -> super::Result<()> {
         self.fpu_check_pending_exceptions()?;
         let val = self.read_mmx_reg(instr.src1()).U64();
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let eaddr = self.resolve_addr(instr);
         self.v_write_qword(seg, eaddr, val)?;
         self.prepare_fpu2mmx();
@@ -922,7 +922,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     pub(super) fn movq_qq_pq_m(&mut self, instr: &Instruction) -> super::Result<()> {
         self.fpu_check_pending_exceptions()?;
         let val = self.read_mmx_reg(instr.src1()).U64();
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let eaddr = self.resolve_addr(instr);
         self.v_write_qword(seg, eaddr, val)?;
         self.prepare_fpu2mmx();
@@ -941,7 +941,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         let op2 = if instr.mod_c0() {
             self.get_gpr16(instr.src1() as usize)
         } else {
-            let seg = BxSegregs::from(instr.seg());
+            let seg = instr.segment_reg();
             let eaddr = self.resolve_addr(instr);
             self.v_read_word(seg, eaddr)?
         };
@@ -1573,7 +1573,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             0xFFFF_FFFF
         };
         let rdi = BxEffAddress::new(self.rdi() & asize_mask);
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
 
         // Read-modify-write 8 bytes at [seg:rdi]
         let mut tmp = BxPackedRegister {
@@ -1856,7 +1856,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         self.fpu_check_pending_exceptions()?;
         let op = self.read_mmx_reg(instr.src1());
         let eaddr = self.resolve_addr(instr);
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         self.v_write_qword(seg, eaddr, op.U64())?;
         // prepare_fpu2mmx after write succeeds — if the write faults,
         // FPU state must not be corrupted (matches Bochs mmx.cc)

@@ -4,7 +4,7 @@
 
 use crate::config::BxEffAddress;
 use crate::cpu::Result;
-use crate::cpu::decoder::{BxSegregs, Instruction};
+use crate::cpu::decoder::Instruction;
 
 impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::ExecCtx<'_, T> {
     // =========================================================================
@@ -24,7 +24,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     /// Matching C++ data_xfer64.cc MOV64_GdEdM
     pub fn mov64_gd_ed_m(&mut self, instr: &Instruction) -> Result<()> {
         let eaddr = self.resolve_addr64(instr);
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let val32 = self.read_virtual_dword_64(seg, eaddr)?;
         let dst_reg = instr.dst() as usize;
 
@@ -50,7 +50,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     /// Matching C++ data_xfer64.cc MOV64_EdGdM
     pub fn mov64_ed_gd_m(&mut self, instr: &Instruction) -> Result<()> {
         let eaddr = self.resolve_addr64(instr);
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let src_reg = instr.src() as usize;
         let val32 = self.get_gpr32(src_reg);
 
@@ -62,7 +62,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     /// Matching C++ data_xfer64.cc MOV_EqGqM
     pub fn mov_eq_gq_m(&mut self, instr: &Instruction) -> Result<()> {
         let eaddr = self.resolve_addr64(instr);
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let src_reg = instr.src() as usize;
         let val64 = self.get_gpr64(src_reg);
 
@@ -74,7 +74,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     /// Matching C++ data_xfer64.cc MOV_GqEqM
     pub fn mov_gq_eq_m(&mut self, instr: &Instruction) -> Result<()> {
         let eaddr = self.resolve_addr64(instr);
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let val64 = self.read_virtual_qword_64(seg, eaddr)?;
         let dst_reg = instr.dst() as usize;
         self.set_gpr64(dst_reg, val64);
@@ -107,7 +107,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     /// MOV AL, moffs64
     /// Matching C++ data_xfer64.cc MOV_ALOq
     pub fn mov_aloq(&mut self, instr: &Instruction) -> Result<()> {
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let val8 = self.read_virtual_byte_64(seg, BxEffAddress::new(instr.iq()))?;
 
         self.set_gpr8(0, val8); // AL
@@ -117,7 +117,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     /// MOV moffs64, AL
     /// Matching C++ data_xfer64.cc MOV_OqAL
     pub fn mov_oq_al(&mut self, instr: &Instruction) -> Result<()> {
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let val8 = self.get_gpr8(0); // AL
 
         self.write_virtual_byte_64(seg, BxEffAddress::new(instr.iq()), val8)?;
@@ -127,7 +127,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     /// MOV AX, moffs64
     /// Matching C++ data_xfer64.cc MOV_AXOq
     pub fn mov_ax_oq(&mut self, instr: &Instruction) -> Result<()> {
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let val16 = self.read_virtual_word_64(seg, BxEffAddress::new(instr.iq()))?;
 
         self.set_gpr16(0, val16); // AX
@@ -137,7 +137,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     /// MOV moffs64, AX
     /// Matching C++ data_xfer64.cc MOV_OqAX
     pub fn mov_oq_ax(&mut self, instr: &Instruction) -> Result<()> {
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let val16 = self.get_gpr16(0); // AX
 
         self.write_virtual_word_64(seg, BxEffAddress::new(instr.iq()), val16)?;
@@ -147,7 +147,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     /// MOV EAX, moffs64
     /// Matching C++ data_xfer64.cc MOV_EAXOq
     pub fn mov_eax_oq(&mut self, instr: &Instruction) -> Result<()> {
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let val32 = self.read_virtual_dword_64(seg, BxEffAddress::new(instr.iq()))?;
 
         self.set_gpr32(0, val32); // EAX
@@ -157,7 +157,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     /// MOV moffs64, EAX
     /// Matching C++ data_xfer64.cc MOV_OqEAX
     pub fn mov_oq_eax(&mut self, instr: &Instruction) -> Result<()> {
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let val32 = self.get_gpr32(0); // EAX
 
         self.write_virtual_dword_64(seg, BxEffAddress::new(instr.iq()), val32)?;
@@ -167,7 +167,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     /// MOV RAX, moffs64
     /// Matching C++ data_xfer64.cc MOV_RAXOq
     pub fn mov_rax_oq(&mut self, instr: &Instruction) -> Result<()> {
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let val64 = self.read_virtual_qword_64(seg, BxEffAddress::new(instr.iq()))?;
 
         self.set_gpr64(0, val64); // RAX
@@ -177,7 +177,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     /// MOV moffs64, RAX
     /// Matching C++ data_xfer64.cc MOV_OqRAX
     pub fn mov_oq_rax(&mut self, instr: &Instruction) -> Result<()> {
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let val64 = self.get_gpr64(0); // RAX
 
         self.write_virtual_qword_64(seg, BxEffAddress::new(instr.iq()), val64)?;
@@ -189,7 +189,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     pub fn mov_eq_id_m(&mut self, instr: &Instruction) -> Result<()> {
         let op_64 = instr.id() as i32 as u64; // sign extend imm32 to 64-bit
         let eaddr = self.resolve_addr64(instr);
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
 
         self.write_virtual_qword_64(seg, eaddr, op_64)?;
         Ok(())
@@ -213,7 +213,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     /// Zero extend byte op2 into qword op1
     pub fn movzx_gq_eb_m(&mut self, instr: &Instruction) -> Result<()> {
         let eaddr = self.resolve_addr64(instr);
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let op2_8 = self.read_virtual_byte_64(seg, eaddr)?;
         let dst_reg = instr.dst() as usize;
 
@@ -238,7 +238,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     /// Zero extend word op2 into qword op1
     pub fn movzx_gq_ew_m(&mut self, instr: &Instruction) -> Result<()> {
         let eaddr = self.resolve_addr64(instr);
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let op2_16 = self.read_virtual_word_64(seg, eaddr)?;
         let dst_reg = instr.dst() as usize;
 
@@ -266,7 +266,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     /// Sign extend byte op2 into qword op1
     pub fn movsx_gq_eb_m(&mut self, instr: &Instruction) -> Result<()> {
         let eaddr = self.resolve_addr64(instr);
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let op2_8 = self.read_virtual_byte_64(seg, eaddr)?;
         let dst_reg = instr.dst() as usize;
         let val64 = (op2_8 as i8 as i64) as u64; // sign extend byte to qword
@@ -293,7 +293,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     /// Sign extend word op2 into qword op1
     pub fn movsx_gq_ew_m(&mut self, instr: &Instruction) -> Result<()> {
         let eaddr = self.resolve_addr64(instr);
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let op2_16 = self.read_virtual_word_64(seg, eaddr)?;
         let dst_reg = instr.dst() as usize;
         let val64 = (op2_16 as i16 as i64) as u64; // sign extend word to qword
@@ -319,7 +319,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     /// Sign extend dword op2 into qword op1
     pub fn movsx_gq_ed_m(&mut self, instr: &Instruction) -> Result<()> {
         let eaddr = self.resolve_addr64(instr);
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let op2_32 = self.read_virtual_dword_64(seg, eaddr)?;
         let dst_reg = instr.dst() as usize;
         let val64 = (op2_32 as i32 as i64) as u64; // sign extend dword to qword
@@ -350,7 +350,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     /// XCHG 0x87 is NOT in decoder swap list, so [0]=nnn=register, [1]=rm
     pub fn xchg_eq_gq_m(&mut self, instr: &Instruction) -> Result<()> {
         let eaddr = self.resolve_addr64(instr);
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let op1_64 = self.read_rmw_virtual_qword_64(seg, eaddr)?;
         let src_reg = instr.dst() as usize; // dst()=[0]=nnn=register operand
         let op2_64 = self.get_gpr64(src_reg);
@@ -488,7 +488,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             Ok(self.get_gpr64(instr.src() as usize))
         } else {
             let eaddr = self.resolve_addr64(instr);
-            let seg = BxSegregs::from(instr.seg());
+            let seg = instr.segment_reg();
             self.read_virtual_qword_64(seg, eaddr)
         }
     }

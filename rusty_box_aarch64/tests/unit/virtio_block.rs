@@ -994,3 +994,78 @@ fn a_failed_host_read_zeroes_from_the_buffer_it_failed_in() {
     assert_eq!(d.mem(first, 512), &[0; 512][..], "the buffer it failed in");
     assert_eq!(d.mem(second, 1024), &[0; 1024][..], "and the one after");
 }
+
+#[cfg(feature = "qemu-interop")]
+#[test]
+fn qemu_disk_passes_fragmented_virtio_requests() {
+    use std::process::Command;
+
+    use rusty_box_bximage::disk::DiskAccess;
+    use rusty_box_bximage::files::{self, FileImage};
+
+    let image = TempFile::new("qemu_disk", &[]);
+    let qemu_img = std::env::var_os("QEMU_IMG").unwrap_or_else(|| "qemu-img".into());
+    let qemu_io = std::env::var_os("QEMU_IO").unwrap_or_else(|| "qemu-io".into());
+    let create = Command::new(&qemu_img)
+        .args(["create", "-f", "qcow2"])
+        .arg(&image.0)
+        .arg("8M")
+        .output()
+        .unwrap();
+    assert!(create.status.success(), "{:?}", create);
+    let write = Command::new(&qemu_io)
+        .args(["-f", "qcow2", "-c", "write -P 90 8388096 512"])
+        .arg(&image.0)
+        .output()
+        .unwrap();
+    assert!(write.status.success(), "{:?}", write);
+
+    let FileImage::Qcow2(attachment) = files::open(&image.0, DiskAccess::ReadWrite).unwrap() else {
+        panic!("expected QCOW2 format");
+    };
+    let disk = Disk::from_attachment(attachment);
+    assert_eq!(disk.sectors(), 16_384);
+    let mut driver = blk_over(disk, LINUX_FEATURES);
+    let first = fresh(&mut driver, 1);
+    let second = fresh(&mut driver, 255);
+    let third = fresh(&mut driver, 256);
+    let buffers = [
+        Buf::writable(first, 1),
+        Buf::writable(second, 255),
+        Buf::writable(third, 256),
+    ];
+    let done = submit(&mut driver, T_IN, 16_383, &buffers);
+    assert_eq!(done.status, S_OK);
+    assert_eq!(driver.mem(first, 1), [0x5A]);
+    assert_eq!(driver.mem(second, 255), [0x5A; 255]);
+    assert_eq!(driver.mem(third, 256), [0x5A; 256]);
+    assert_eq!(submit(&mut driver, T_IN, 16_384, &buffers).status, S_IOERR);
+
+    let write = driver.alloc_with(&[0x47; 512]);
+    let done = submit(
+        &mut driver,
+        T_OUT,
+        16_383,
+        &[
+            Buf::readable(write, 1),
+            Buf::readable(write + 1, 255),
+            Buf::readable(write + 256, 256),
+        ],
+    );
+    assert_eq!(done.status, S_OK);
+    assert_eq!(submit(&mut driver, T_FLUSH, 0, &[]).status, S_OK);
+    drop(driver);
+
+    let read = Command::new(qemu_io)
+        .args(["-f", "qcow2", "-c", "read -P 71 8388096 512"])
+        .arg(&image.0)
+        .output()
+        .unwrap();
+    assert!(read.status.success(), "{:?}", read);
+    let check = Command::new(qemu_img)
+        .arg("check")
+        .arg(&image.0)
+        .output()
+        .unwrap();
+    assert!(check.status.success(), "{:?}", check);
+}

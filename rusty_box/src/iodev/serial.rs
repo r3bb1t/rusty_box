@@ -360,26 +360,28 @@ const SERIAL_SNAPSHOT_HEADER_LEN: u64 = 8;
 const SERIAL_SNAPSHOT_PORT_FIXED_LEN: u64 = 74;
 
 #[cfg(feature = "std")]
-fn invalid_serial_snapshot(message: &'static str) -> SnapError {
-    SnapError::Invalid(message)
-}
-
-#[cfg(feature = "std")]
 fn checked_serial_count(count: usize) -> SnapResult<u32> {
     if count > bounds::MAX_SNAPSHOT_QUEUE_LEN {
-        return Err(invalid_serial_snapshot(
-            "serial snapshot count exceeds implementation bound",
+        return Err(SnapError::Rejected(
+            crate::snapshot::PcSnapshotFault::Serial(
+                crate::snapshot::SerialSnapshotFault::CountExceedsImplementationBound,
+            ),
         ));
     }
-    u32::try_from(count)
-        .map_err(|_| invalid_serial_snapshot("serial snapshot count does not fit u32"))
+    u32::try_from(count).map_err(|_| {
+        SnapError::Rejected(crate::snapshot::PcSnapshotFault::Serial(
+            crate::snapshot::SerialSnapshotFault::CountDoesNotFitU32,
+        ))
+    })
 }
 
 #[cfg(feature = "std")]
 fn validate_serial_ring_len<const N: usize>(ring: &RingBuffer<u8, N>) -> SnapResult<()> {
     if ring.len() > N.min(bounds::MAX_SNAPSHOT_QUEUE_LEN) {
-        return Err(invalid_serial_snapshot(
-            "serial snapshot ring length exceeds live capacity",
+        return Err(SnapError::Rejected(
+            crate::snapshot::PcSnapshotFault::Serial(
+                crate::snapshot::SerialSnapshotFault::RingLengthExceedsLiveCapacity,
+            ),
         ));
     }
     Ok(())
@@ -389,9 +391,11 @@ fn validate_serial_ring_len<const N: usize>(ring: &RingBuffer<u8, N>) -> SnapRes
 fn write_serial_ring<W: SnapWrite, const N: usize>(
     writer: &mut W,
     ring: &RingBuffer<u8, N>,
-) -> SnapResult<()> {
-    validate_serial_ring_len(ring)?;
-    writer.write_u32(checked_serial_count(ring.len())?)?;
+) -> SnapResult<(), W::Error> {
+    validate_serial_ring_len(ring).map_err(crate::snapshot::SnapError::with_transport)?;
+    writer.write_u32(
+        checked_serial_count(ring.len()).map_err(crate::snapshot::SnapError::with_transport)?,
+    )?;
     for byte in ring.iter() {
         writer.write_u8(byte)?;
     }
@@ -399,8 +403,14 @@ fn write_serial_ring<W: SnapWrite, const N: usize>(
 }
 
 #[cfg(feature = "std")]
-fn read_serial_ring<R: SnapRead, const N: usize>(reader: &mut R) -> SnapResult<RingBuffer<u8, N>> {
-    let count = reader.read_count(N.min(bounds::MAX_SNAPSHOT_QUEUE_LEN))?;
+fn read_serial_ring<R: SnapRead, const N: usize>(
+    reader: &mut R,
+) -> SnapResult<RingBuffer<u8, N>, R::Error> {
+    let count = reader
+        .read_count(rusty_box_core::snap::ItemLimit::new(
+            N.min(bounds::MAX_SNAPSHOT_QUEUE_LEN),
+        ))?
+        .items();
     let mut ring = RingBuffer::new();
     for _ in 0..count {
         ring.push_back(reader.read_u8()?);
@@ -409,42 +419,51 @@ fn read_serial_ring<R: SnapRead, const N: usize>(reader: &mut R) -> SnapResult<R
 }
 
 #[cfg(feature = "std")]
-fn write_optional_handle<W: SnapWrite>(writer: &mut W, handle: Option<usize>) -> SnapResult<()> {
+fn write_optional_handle<W: SnapWrite>(
+    writer: &mut W,
+    handle: Option<usize>,
+) -> SnapResult<(), W::Error> {
     match handle {
         Some(handle) => {
             writer.write_bool(true)?;
-            writer.write_u64(
-                u64::try_from(handle)
-                    .map_err(|_| invalid_serial_snapshot("serial timer handle does not fit u64"))?,
-            )
+            Ok(writer.write_u64(u64::try_from(handle).map_err(|_| {
+                SnapError::Rejected(crate::snapshot::PcSnapshotFault::Serial(
+                    crate::snapshot::SerialSnapshotFault::TimerHandleDoesNotFitU64,
+                ))
+            })?)?)
         }
-        None => writer.write_bool(false),
+        None => Ok(writer.write_bool(false)?),
     }
 }
 
 #[cfg(feature = "std")]
-fn read_optional_handle<R: SnapRead>(reader: &mut R) -> SnapResult<Option<usize>> {
+fn read_optional_handle<R: SnapRead>(reader: &mut R) -> SnapResult<Option<usize>, R::Error> {
     if !reader.read_bool()? {
         return Ok(None);
     }
-    usize::try_from(reader.read_u64()?)
-        .map(Some)
-        .map_err(|_| invalid_serial_snapshot("serial timer handle does not fit usize"))
+    usize::try_from(reader.read_u64()?).map(Some).map_err(|_| {
+        SnapError::Rejected(crate::snapshot::PcSnapshotFault::Serial(
+            crate::snapshot::SerialSnapshotFault::TimerHandleDoesNotFitUsize,
+        ))
+    })
 }
 
 #[cfg(feature = "std")]
-fn write_optional_u64<W: SnapWrite>(writer: &mut W, value: Option<u64>) -> SnapResult<()> {
+fn write_optional_u64<W: SnapWrite>(
+    writer: &mut W,
+    value: Option<u64>,
+) -> SnapResult<(), W::Error> {
     match value {
         Some(value) => {
             writer.write_bool(true)?;
-            writer.write_u64(value)
+            Ok(writer.write_u64(value)?)
         }
-        None => writer.write_bool(false),
+        None => Ok(writer.write_bool(false)?),
     }
 }
 
 #[cfg(feature = "std")]
-fn read_optional_u64<R: SnapRead>(reader: &mut R) -> SnapResult<Option<u64>> {
+fn read_optional_u64<R: SnapRead>(reader: &mut R) -> SnapResult<Option<u64>, R::Error> {
     if reader.read_bool()? {
         Ok(Some(reader.read_u64()?))
     } else {
@@ -467,22 +486,32 @@ fn validate_fifo_timeout_state(
         return Ok(());
     };
     if delay == 0 {
-        return Err(invalid_serial_snapshot(
-            "serial FIFO timeout delay must be nonzero",
+        return Err(SnapError::Rejected(
+            crate::snapshot::PcSnapshotFault::Serial(
+                crate::snapshot::SerialSnapshotFault::FIFOTimeoutDelayMustBeNonzero,
+            ),
         ));
     }
     if !fifo_cntl.enable || rx_fifo.is_empty() {
-        return Err(invalid_serial_snapshot(
-            "serial FIFO timeout is armed without receive data",
+        return Err(SnapError::Rejected(
+            crate::snapshot::PcSnapshotFault::Serial(
+                crate::snapshot::SerialSnapshotFault::FIFOTimeoutArmedWithoutReceiveData,
+            ),
         ));
     }
     let trigger = RX_FIFO_TRIGGERS
         .get(usize::from(fifo_cntl.rxtrigger))
         .copied()
-        .ok_or_else(|| invalid_serial_snapshot("serial FIFO trigger is invalid"))?;
+        .ok_or_else(|| {
+            SnapError::Rejected(crate::snapshot::PcSnapshotFault::Serial(
+                crate::snapshot::SerialSnapshotFault::FIFOTriggerInvalid,
+            ))
+        })?;
     if rx_fifo.len() >= usize::from(trigger) {
-        return Err(invalid_serial_snapshot(
-            "serial FIFO timeout is armed at receive trigger",
+        return Err(SnapError::Rejected(
+            crate::snapshot::PcSnapshotFault::Serial(
+                crate::snapshot::SerialSnapshotFault::FIFOTimeoutArmedAtReceiveTrigger,
+            ),
         ));
     }
     Ok(())
@@ -494,17 +523,25 @@ fn validate_serial_port_for_snapshot(port: &SerialPort) -> SnapResult<()> {
     validate_serial_ring_len(&port.tx_fifo)?;
     validate_serial_ring_len(&port.tx_output)?;
     if !port.fifo_cntl.enable && (!port.rx_fifo.is_empty() || !port.tx_fifo.is_empty()) {
-        return Err(invalid_serial_snapshot(
-            "serial FIFOs contain data while FIFO mode is disabled",
+        return Err(SnapError::Rejected(
+            crate::snapshot::PcSnapshotFault::Serial(
+                crate::snapshot::SerialSnapshotFault::FIFOsContainDataWhileFIFOModeDisabled,
+            ),
         ));
     }
     if !valid_interrupt_id(port.int_ident.int_id) {
-        return Err(invalid_serial_snapshot(
-            "serial interrupt identifier is invalid",
+        return Err(SnapError::Rejected(
+            crate::snapshot::PcSnapshotFault::Serial(
+                crate::snapshot::SerialSnapshotFault::InterruptIdentifierInvalid,
+            ),
         ));
     }
     if port.fifo_cntl.rxtrigger > 0x03 {
-        return Err(invalid_serial_snapshot("serial FIFO trigger is invalid"));
+        return Err(SnapError::Rejected(
+            crate::snapshot::PcSnapshotFault::Serial(
+                crate::snapshot::SerialSnapshotFault::FIFOTriggerInvalid,
+            ),
+        ));
     }
     if serial_timing_from_registers(
         port.divisor_lsb,
@@ -513,8 +550,10 @@ fn validate_serial_port_for_snapshot(port: &SerialPort) -> SnapResult<()> {
     )
     .is_none()
     {
-        return Err(invalid_serial_snapshot(
-            "serial divisor or line format is invalid",
+        return Err(SnapError::Rejected(
+            crate::snapshot::PcSnapshotFault::Serial(
+                crate::snapshot::SerialSnapshotFault::DivisorOrLineFormatInvalid,
+            ),
         ));
     }
     validate_fifo_timeout_state(port.fifo_cntl, &port.rx_fifo, port.fifo_timeout_delay_usec)
@@ -524,18 +563,27 @@ fn validate_serial_port_for_snapshot(port: &SerialPort) -> SnapResult<()> {
 fn serial_port_snapshot_v3_len(port: &SerialPort) -> SnapResult<u64> {
     validate_serial_port_for_snapshot(port)?;
     let rx_len = checked_snapshot_len_mul(
-        u64::try_from(port.rx_fifo.len())
-            .map_err(|_| invalid_serial_snapshot("serial RX FIFO length does not fit u64"))?,
+        u64::try_from(port.rx_fifo.len()).map_err(|_| {
+            SnapError::Rejected(crate::snapshot::PcSnapshotFault::Serial(
+                crate::snapshot::SerialSnapshotFault::RXFIFOLengthDoesNotFitU64,
+            ))
+        })?,
         1,
     )?;
     let tx_len = checked_snapshot_len_mul(
-        u64::try_from(port.tx_fifo.len())
-            .map_err(|_| invalid_serial_snapshot("serial TX FIFO length does not fit u64"))?,
+        u64::try_from(port.tx_fifo.len()).map_err(|_| {
+            SnapError::Rejected(crate::snapshot::PcSnapshotFault::Serial(
+                crate::snapshot::SerialSnapshotFault::TXFIFOLengthDoesNotFitU64,
+            ))
+        })?,
         1,
     )?;
     let output_len = checked_snapshot_len_mul(
-        u64::try_from(port.tx_output.len())
-            .map_err(|_| invalid_serial_snapshot("serial TX output length does not fit u64"))?,
+        u64::try_from(port.tx_output.len()).map_err(|_| {
+            SnapError::Rejected(crate::snapshot::PcSnapshotFault::Serial(
+                crate::snapshot::SerialSnapshotFault::TXOutputLengthDoesNotFitU64,
+            ))
+        })?,
         1,
     )?;
 
@@ -563,8 +611,8 @@ fn save_serial_port_snapshot_v3<W: SnapWrite>(
     pending_irq_raise: bool,
     pending_irq_lower: bool,
     writer: &mut W,
-) -> SnapResult<()> {
-    validate_serial_port_for_snapshot(port)?;
+) -> SnapResult<(), W::Error> {
+    validate_serial_port_for_snapshot(port).map_err(crate::snapshot::SnapError::with_transport)?;
 
     writer.write_u16(port.base.get())?;
     writer.write_u8(port.irq)?;
@@ -640,7 +688,7 @@ fn save_serial_port_snapshot_v3<W: SnapWrite>(
     writer.write_bool(port.tx_timer_request_pending)?;
     write_serial_ring(writer, &port.tx_output)?;
     writer.write_bool(pending_irq_raise)?;
-    writer.write_bool(pending_irq_lower)
+    Ok(writer.write_bool(pending_irq_lower)?)
 }
 
 #[cfg(feature = "std")]
@@ -686,12 +734,14 @@ impl SerialPortSnapshot {
         reader: &mut R,
         expected_base: IoPort,
         expected_irq: u8,
-    ) -> SnapResult<Self> {
+    ) -> SnapResult<Self, R::Error> {
         let base = IoPort::new(reader.read_u16()?);
         let irq = reader.read_u8()?;
         if base != expected_base || irq != expected_irq {
-            return Err(invalid_serial_snapshot(
-                "serial port topology does not match live configuration",
+            return Err(SnapError::Rejected(
+                crate::snapshot::PcSnapshotFault::Serial(
+                    crate::snapshot::SerialSnapshotFault::PortTopologyDoesNotMatchLiveConfiguration,
+                ),
             ));
         }
 
@@ -720,8 +770,10 @@ impl SerialPortSnapshot {
         let int_ident_ipending = reader.read_bool()?;
         let int_ident_id = reader.read_u8()?;
         if !valid_interrupt_id(int_ident_id) {
-            return Err(invalid_serial_snapshot(
-                "serial interrupt identifier is invalid",
+            return Err(SnapError::Rejected(
+                crate::snapshot::PcSnapshotFault::Serial(
+                    crate::snapshot::SerialSnapshotFault::InterruptIdentifierInvalid,
+                ),
             ));
         }
         let int_ident = IntIdent {
@@ -732,22 +784,30 @@ impl SerialPortSnapshot {
         let fifo_enable = reader.read_bool()?;
         let fifo_rxtrigger = reader.read_u8()?;
         if fifo_rxtrigger > 0x03 {
-            return Err(invalid_serial_snapshot("serial FIFO trigger is invalid"));
+            return Err(SnapError::Rejected(
+                crate::snapshot::PcSnapshotFault::Serial(
+                    crate::snapshot::SerialSnapshotFault::FIFOTriggerInvalid,
+                ),
+            ));
         }
         let fifo_cntl = FifoControl {
             enable: fifo_enable,
             rxtrigger: fifo_rxtrigger,
         };
         if !fifo_enable && (!rx_fifo.is_empty() || !tx_fifo.is_empty()) {
-            return Err(invalid_serial_snapshot(
-                "serial FIFOs contain data while FIFO mode is disabled",
+            return Err(SnapError::Rejected(
+                crate::snapshot::PcSnapshotFault::Serial(
+                    crate::snapshot::SerialSnapshotFault::FIFOsContainDataWhileFIFOModeDisabled,
+                ),
             ));
         }
 
         let line_wordlen_sel = reader.read_u8()?;
         if line_wordlen_sel > 0x03 {
-            return Err(invalid_serial_snapshot(
-                "serial line word length selector is invalid",
+            return Err(SnapError::Rejected(
+                crate::snapshot::PcSnapshotFault::Serial(
+                    crate::snapshot::SerialSnapshotFault::LineWordLengthSelectorInvalid,
+                ),
             ));
         }
         let line_cntl = LineControl {
@@ -792,14 +852,17 @@ impl SerialPortSnapshot {
         let divisor_lsb = reader.read_u8()?;
         let divisor_msb = reader.read_u8()?;
         if serial_timing_from_registers(divisor_lsb, divisor_msb, line_wordlen_sel).is_none() {
-            return Err(invalid_serial_snapshot(
-                "serial divisor or line format is invalid",
+            return Err(SnapError::Rejected(
+                crate::snapshot::PcSnapshotFault::Serial(
+                    crate::snapshot::SerialSnapshotFault::DivisorOrLineFormatInvalid,
+                ),
             ));
         }
 
         let fifo_timer_handle = read_optional_handle(reader)?;
         let fifo_timeout_delay_usec = read_optional_u64(reader)?;
-        validate_fifo_timeout_state(fifo_cntl, &rx_fifo, fifo_timeout_delay_usec)?;
+        validate_fifo_timeout_state(fifo_cntl, &rx_fifo, fifo_timeout_delay_usec)
+            .map_err(crate::snapshot::SnapError::with_transport)?;
         let fifo_timer_request_pending = reader.read_bool()?;
         let tx_timer_handle = read_optional_handle(reader)?;
         let tx_timer_delay_usec = read_optional_u64(reader)?;
@@ -1934,32 +1997,39 @@ impl BxSerialC {
 
 #[cfg(feature = "std")]
 impl crate::snapshot::SnapshotSection for BxSerialC {
+    type Fault = crate::snapshot::PcSnapshotFault;
     type Restored = ();
 
-    const TAG: u32 = crate::snapshot::SEC_SERIAL;
+    const TAG: rusty_box_core::snap::SectionTag =
+        rusty_box_core::snap::SectionTag::new(crate::snapshot::SEC_SERIAL);
 
     /// Encoded byte length of the complete SERIAL v3 section payload.
-    fn snapshot_len(&self) -> SnapResult<u64> {
-        if self.num_ports > self.ports.len() {
-            return Err(invalid_serial_snapshot(
-                "serial live port count exceeds controller capacity",
-            ));
-        }
-        checked_serial_count(self.num_ports)?;
+    fn snapshot_len(&self) -> SnapResult<rusty_box_core::snap::SectionLength> {
+        let len = (|| -> SnapResult<u64> {
+            if self.num_ports > self.ports.len() {
+                return Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Serial(crate::snapshot::SerialSnapshotFault::LivePortCountExceedsControllerCapacity)));
+            }
+            checked_serial_count(self.num_ports)?;
 
-        let mut len = SERIAL_SNAPSHOT_HEADER_LEN;
-        for port in self.ports.iter().take(self.num_ports) {
-            len = checked_snapshot_len_add(len, serial_port_snapshot_v3_len(port)?)?;
-        }
-        Ok(len)
+            let mut len = SERIAL_SNAPSHOT_HEADER_LEN;
+            for port in self.ports.iter().take(self.num_ports) {
+                len = checked_snapshot_len_add(len, serial_port_snapshot_v3_len(port)?)?;
+            }
+            Ok(len)
+        })()?;
+        Ok(rusty_box_core::snap::SectionLength::new(len))
     }
 
     /// Streams the complete SERIAL v3 section payload without staging a
     /// payload buffer or changing host output/callback wiring.
-    fn save<W: SnapWrite>(&self, writer: &mut W) -> SnapResult<()> {
-        self.snapshot_len()?;
+    fn save<W: SnapWrite>(&self, writer: &mut W) -> SnapResult<(), W::Error> {
+        self.snapshot_len()
+            .map_err(crate::snapshot::SnapError::with_transport)?;
         writer.write_u32(SNAPSHOT_SECTION_VERSION)?;
-        writer.write_u32(checked_serial_count(self.num_ports)?)?;
+        writer.write_u32(
+            checked_serial_count(self.num_ports)
+                .map_err(crate::snapshot::SnapError::with_transport)?,
+        )?;
 
         for ((port, pending_irq_raise), pending_irq_lower) in self
             .ports
@@ -1975,18 +2045,21 @@ impl crate::snapshot::SnapshotSection for BxSerialC {
 
     /// Decodes the complete SERIAL v3 section payload. Timer owner validation
     /// and derived timing are deliberately deferred to the restore hooks.
-    fn restore<R: SnapRead>(&mut self, reader: &mut R) -> SnapResult<()> {
+    fn restore<R: SnapRead>(&mut self, reader: &mut R) -> SnapResult<(), R::Error> {
         if reader.read_u32()? != SNAPSHOT_SECTION_VERSION {
-            return Err(invalid_serial_snapshot(
-                "serial snapshot section version is unsupported",
+            return Err(SnapError::Rejected(
+                crate::snapshot::PcSnapshotFault::Serial(
+                    crate::snapshot::SerialSnapshotFault::SectionVersionUnsupported,
+                ),
             ));
         }
-        let saved_num_ports = usize::try_from(reader.read_u32()?)
-            .map_err(|_| invalid_serial_snapshot("serial port count does not fit usize"))?;
+        let saved_num_ports = usize::try_from(reader.read_u32()?).map_err(|_| {
+            SnapError::Rejected(crate::snapshot::PcSnapshotFault::Serial(
+                crate::snapshot::SerialSnapshotFault::PortCountDoesNotFitUsize,
+            ))
+        })?;
         if saved_num_ports != self.num_ports || saved_num_ports > self.ports.len() {
-            return Err(invalid_serial_snapshot(
-                "serial configured port count does not match live configuration",
-            ));
+            return Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Serial(crate::snapshot::SerialSnapshotFault::ConfiguredPortCountDoesNotMatchLiveConfiguration)));
         }
 
         let mut slots = self
@@ -1997,7 +2070,9 @@ impl crate::snapshot::SnapshotSection for BxSerialC {
             .zip(self.pending_irq_lower.iter_mut());
         for _ in 0..saved_num_ports {
             let ((port, pending_irq_raise), pending_irq_lower) = slots.next().ok_or_else(|| {
-                invalid_serial_snapshot("serial live port topology is incomplete")
+                SnapError::Rejected(crate::snapshot::PcSnapshotFault::Serial(
+                    crate::snapshot::SerialSnapshotFault::LivePortTopologyIncomplete,
+                ))
             })?;
             let snapshot = SerialPortSnapshot::read(reader, port.base, port.irq)?;
             let restored_pending_irq_raise = snapshot.pending_irq_raise;
@@ -2026,8 +2101,10 @@ impl BxSerialC {
         G: FnMut(usize, usize) -> SnapResult<()>,
     {
         if self.num_ports > self.ports.len() {
-            return Err(invalid_serial_snapshot(
-                "serial live port count exceeds controller capacity",
+            return Err(SnapError::Rejected(
+                crate::snapshot::PcSnapshotFault::Serial(
+                    crate::snapshot::SerialSnapshotFault::LivePortCountExceedsControllerCapacity,
+                ),
             ));
         }
         for (port_index, port) in self.ports.iter().take(self.num_ports).enumerate() {
@@ -2045,8 +2122,10 @@ impl BxSerialC {
     /// has restored. It does not schedule timers or emit IRQ edges.
     pub(crate) fn after_restore_snapshot_v3(&mut self) -> SnapResult<()> {
         if self.num_ports > self.ports.len() {
-            return Err(invalid_serial_snapshot(
-                "serial live port count exceeds controller capacity",
+            return Err(SnapError::Rejected(
+                crate::snapshot::PcSnapshotFault::Serial(
+                    crate::snapshot::SerialSnapshotFault::LivePortCountExceedsControllerCapacity,
+                ),
             ));
         }
         for port in self.ports.iter_mut().take(self.num_ports) {
@@ -2055,7 +2134,11 @@ impl BxSerialC {
                 port.divisor_msb,
                 port.line_cntl.wordlen_sel,
             )
-            .ok_or_else(|| invalid_serial_snapshot("serial divisor or line format is invalid"))?;
+            .ok_or_else(|| {
+                SnapError::Rejected(crate::snapshot::PcSnapshotFault::Serial(
+                    crate::snapshot::SerialSnapshotFault::DivisorOrLineFormatInvalid,
+                ))
+            })?;
             port.baudrate = baudrate;
             port.databyte_usec = databyte_usec;
         }
@@ -2173,7 +2256,7 @@ impl TimedDevice for BxSerialC {
 
 // ============================================================================
 // I/O port handler functions for the device infrastructure
-#[cfg(test)]
+#[cfg(all(test, feature = "std"))]
 mod tests {
     use super::*;
 
@@ -2188,8 +2271,7 @@ mod tests {
         reg(COM_BASES[0], offset)
     }
     #[cfg(feature = "std")]
-    use crate::snapshot::SnapshotSection;
-    use crate::snapshot::{SnapError, SnapshotReader};
+    use crate::snapshot::{SnapError, SnapshotReader, SnapshotSection, StreamError};
 
     #[cfg(feature = "std")]
     #[test]
@@ -2210,14 +2292,12 @@ mod tests {
         let mut target = BxSerialC::new(1);
         let mut reader = SnapshotReader::new(saved.as_slice(), saved.len() as u64).unwrap();
         let error = target.restore(&mut reader).unwrap_err();
-        assert!(
-            matches!(error, SnapError::Invalid(_)),
-            "a rejected device state names what was wrong: {error:?}"
-        );
-        assert!(
-            error.to_string().contains("count exceeds bound"),
-            "unexpected rejection: {error}"
-        );
+        assert!(matches!(
+            error,
+            SnapError::Stream(StreamError::Length(
+                rusty_box_core::snap::LengthFault::CountExceedsLimit { found: 17, limit }
+            )) if limit.items() == 16
+        ));
     }
 
     #[test]
@@ -2653,7 +2733,7 @@ mod tests {
 
         let mut saved = Vec::new();
         serial.save(&mut saved).unwrap();
-        assert_eq!(saved.len() as u64, serial.snapshot_len().unwrap());
+        assert_eq!(saved.len() as u64, serial.snapshot_len().unwrap().bytes());
 
         // Move the live port away from the saved one in every field the
         // restore is checked on.

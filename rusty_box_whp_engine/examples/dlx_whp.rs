@@ -139,7 +139,12 @@ fn boot() -> i32 {
         .disk_file(
             AtaSlot::PRIMARY_MASTER,
             &disk_path,
-            DiskGeometry::new(DLX_CYLINDERS.into(), DLX_HEADS, DLX_SPT),
+            DiskGeometry::decode(rusty_box::emulator::EncodedChs {
+                cylinders: DLX_CYLINDERS.into(),
+                heads: DLX_HEADS,
+                sectors_per_track: DLX_SPT,
+            })
+            .unwrap(),
         );
     if let Some(vga) = vga_bios.as_deref() {
         builder = builder.vga_bios(vga);
@@ -197,7 +202,9 @@ fn boot() -> i32 {
     // The guest's screen as last reported, so only what changed is printed.
     let mut shown = String::new();
     loop {
-        let outcome = match machine.step(RunBudget::Ticks(SLICE_TICKS)) {
+        let outcome = match machine.step(RunBudget::Ticks(rusty_box_core::VmDuration::from_ticks(
+            SLICE_TICKS,
+        ))) {
             Ok(outcome) => outcome,
             // A processor that did not come back is the one failure a step
             // cannot describe in the guest's terms, so it is named on its own

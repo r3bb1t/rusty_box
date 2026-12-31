@@ -4,7 +4,7 @@
 //! Ported from Bochs cpu/fpu/fpu.cc (FWAIT from cpu/fpu_emu.cc)
 
 use super::super::cpu::CpuMode;
-use super::super::decoder::{BxSegregs, Instruction};
+use super::super::decoder::Instruction;
 use super::super::i387::*;
 use super::super::softfloat3e::softfloat_types::ExtFloat80;
 use crate::config::BxEffAddress;
@@ -58,7 +58,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         self.fpu_check_pending_exceptions()?;
 
         let eaddr = self.resolve_addr(instr);
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let cwd = self.v_read_word(seg, eaddr)?;
         self.the_i387.cwd = (cwd & !FPU_CW_RESERVED_BITS) | 0x0040;
 
@@ -78,7 +78,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
 
         if !instr.mod_c0() {
             let eaddr = self.resolve_addr(instr);
-            let seg = BxSegregs::from(instr.seg());
+            let seg = instr.segment_reg();
             self.v_write_word(seg, eaddr, cwd)?;
         }
 
@@ -91,7 +91,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
 
         if !instr.mod_c0() {
             let eaddr = self.resolve_addr(instr);
-            let seg = BxSegregs::from(instr.seg());
+            let seg = instr.segment_reg();
             self.v_write_word(seg, eaddr, swd)?;
         }
 
@@ -136,7 +136,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     /// FNSAVE — Save full FPU state (94/108 bytes)
     pub fn fnsave(&mut self, instr: &Instruction) -> super::super::Result<()> {
         let offset = self.fpu_save_environment(instr)?;
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let asize_mask: u64 = if instr.as64_l() != 0 {
             0xFFFF_FFFF_FFFF_FFFF
         } else if instr.as32_l() != 0 {
@@ -172,7 +172,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         self.fpu_check_pending_exceptions()?;
 
         let offset = self.fpu_load_environment(instr)?;
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let asize_mask: u64 = if instr.as64_l() != 0 {
             0xFFFF_FFFF_FFFF_FFFF
         } else if instr.as32_l() != 0 {
@@ -248,7 +248,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         }
 
         let eaddr = self.resolve_addr(instr);
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let asize_mask: u64 = if instr.as64_l() != 0 {
             0xFFFF_FFFF_FFFF_FFFF
         } else if instr.as32_l() != 0 {
@@ -347,7 +347,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
 
     fn fpu_load_environment(&mut self, instr: &Instruction) -> super::super::Result<BxEffAddress> {
         let eaddr = self.resolve_addr(instr);
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let asize_mask: u64 = if instr.as64_l() != 0 {
             0xFFFF_FFFF_FFFF_FFFF
         } else if instr.as32_l() != 0 {

@@ -27,7 +27,7 @@ use rusty_box_core::input::pointer::{PointerButton, PointerInput, PointerPos, Wh
 use rusty_box_core::input::terminal::TerminalKeyboard;
 use rusty_box_core::input::{Key, KeyAction, KeyStroke, KeyboardInput, Typed};
 use rusty_box_core::machine::{Machine, RunOutcome, SerialPort};
-use rusty_box_core::snap::{SnapRead, SnapResult, SnapWrite};
+use rusty_box_core::snap::{SnapRead, SnapWrite};
 use rusty_box_core::{ClockHz, Progress, RunBudget, SnapError, VmClock, VmInstant};
 #[cfg(feature = "alloc")]
 use rusty_box_devices::display::Resolution;
@@ -53,12 +53,12 @@ use crate::cpu::{
 use crate::devices::gicv2::{GicExtensions, GicShape, PriorityBits};
 use crate::devices::pl011::TX_CAPACITY;
 use crate::devices::virtio::input::InputKind;
-#[cfg(feature = "alloc")]
 use crate::disk::Disk;
 use crate::identity::BoardIdentity;
 use crate::instrumentation::{Instrumentation, NoInstrumentation};
 use crate::interrupt_map::{InterruptMap, InterruptMapError, InterruptSource, Spi, Wiring};
 use crate::layout::{DeviceLayout, DeviceWindows, TransportRegister};
+use crate::snapshot::{ArmSnapshotFault, MachineSnapshotFault, SnapResult};
 #[cfg(feature = "alloc")]
 use crate::storage::OwnedStorage;
 use crate::storage::{GuestStorage, LentStorage};
@@ -594,7 +594,6 @@ impl<'i, B, L: Levels, I> MachineBuilder<'i, B, L, I> {
     /// which Linux sees as `/dev/vda`. The machine keeps the disk:
     /// [`VirtMachine::disk`] reaches it again. A disk is host memory or a
     /// host file, hence `alloc`.
-    #[cfg(feature = "alloc")]
     pub fn virtio_disk(mut self, disk: Disk) -> Self {
         self.plugs.disk = Some(disk);
         self
@@ -1960,8 +1959,8 @@ impl StopHandle {
 macro_rules! run_ends {
     ($cpu:expr, $budget:expr) => {
         match $budget {
-            RunBudget::Ticks(n) => ($cpu.icount.saturating_add(n), u64::MAX),
-            RunBudget::Instructions(n) => (u64::MAX, $cpu.retired.saturating_add(n)),
+            RunBudget::Ticks(n) => ($cpu.icount.saturating_add(n.ticks()), u64::MAX),
+            RunBudget::Instructions(n) => (u64::MAX, $cpu.retired.saturating_add(n.get())),
         }
     };
 }
@@ -2214,7 +2213,9 @@ impl<S: GuestStorage, L: Levels, I: Instrumentation> VirtMachine<S, L, I> {
             self.exits.addrs[self.exits.len] = addr;
             self.exits.len += 1;
         }
-        let outcome = self.run::<true>(RunBudget::Instructions(count.unwrap_or(u64::MAX)));
+        let outcome = self.run::<true>(RunBudget::Instructions(
+            rusty_box_core::InstructionCount::new(count.unwrap_or(u64::MAX)),
+        ));
         self.exits = configured;
         outcome
     }
@@ -2246,7 +2247,9 @@ impl<S: GuestStorage, L: Levels, I: Instrumentation> VirtMachine<S, L, I> {
             None => self.run_until::<WATCH, ThroughGicV2>(budget),
         };
         BatchOutcome {
-            progress: Progress::Instructions(self.cpu.retired - started),
+            progress: Progress::Instructions(rusty_box_core::InstructionCount::new(
+                self.cpu.retired - started,
+            )),
             stop,
         }
     }
@@ -2833,20 +2836,17 @@ impl<S: GuestStorage, L: Levels, I: Instrumentation> VirtMachine<S, L, I> {
 
     /// The disk behind the virtio-blk, if the machine was built with one
     /// ([`MachineBuilder::virtio_disk`]).
-    #[cfg(feature = "alloc")]
     pub fn disk(&self) -> Option<&Disk> {
         self.board.block().map(|block| block.disk())
     }
 
     /// The disk, for a host that flushes it or takes its I/O errors.
-    #[cfg(feature = "alloc")]
     pub fn disk_mut(&mut self) -> Option<&mut Disk> {
         self.board.block_mut().map(|block| block.disk_mut())
     }
 
     /// How many sectors the disk has, if there is one.
     fn disk_sectors(&self) -> Option<u64> {
-        #[cfg(feature = "alloc")]
         if let Some(disk) = self.disk() {
             return Some(disk.sectors());
         }
@@ -2906,7 +2906,8 @@ impl<S: GuestStorage, L: Levels, I: Instrumentation> VirtMachine<S, L, I> {
     /// # Errors
     ///
     /// Whatever `w` reports.
-    pub fn save_snapshot<W: SnapWrite>(&self, w: &mut W) -> SnapResult {
+    pub fn save_snapshot<W: SnapWrite>(&self, w: &mut W) -> SnapResult<(), W::Error> {
+        self.check_snapshot_disk()?;
         w.write_bytes(&SNAPSHOT_MAGIC)?;
         w.write_u32(SNAPSHOT_VERSION)?;
         self.shape().save(w)?;
@@ -2939,6 +2940,7 @@ impl<S: GuestStorage, L: Levels, I: Instrumentation> VirtMachine<S, L, I> {
         }
         w.write_bytes(self.board.storage.ram())?;
         w.write_bytes(self.board.storage.vars())
+            .map_err(rusty_box_core::snap::SnapError::from)
     }
 
     /// Replace the whole machine with one [`VirtMachine::save_snapshot`]
@@ -2956,23 +2958,25 @@ impl<S: GuestStorage, L: Levels, I: Instrumentation> VirtMachine<S, L, I> {
     /// one that is truncated or corrupt past its header, which leaves the
     /// machine switched off ([`PowerState::PoweredOff`]) until
     /// [`Power::reset`] starts it again.
-    pub fn restore_snapshot<R: SnapRead>(&mut self, r: &mut R) -> SnapResult {
+    pub fn restore_snapshot<R: SnapRead>(&mut self, r: &mut R) -> SnapResult<(), R::Error> {
+        self.check_snapshot_disk()?;
         let mut magic = [0u8; 8];
         r.read_bytes(&mut magic)?;
         if magic != SNAPSHOT_MAGIC {
-            return Err(SnapError::Invalid(
-                "not a rusty_box AArch64 machine snapshot",
-            ));
+            return Err(SnapError::Rejected(ArmSnapshotFault::Machine(
+                MachineSnapshotFault::BadMagic { found: magic },
+            )));
         }
-        if r.read_u32()? != SNAPSHOT_VERSION {
-            return Err(SnapError::Invalid(
-                "snapshot written by another version of this machine",
-            ));
+        let version = rusty_box_core::snap::EncodedSnapshotVersion::new(r.read_u32()?);
+        if version.wire() != SNAPSHOT_VERSION {
+            return Err(SnapError::Rejected(ArmSnapshotFault::Machine(
+                MachineSnapshotFault::UnsupportedVersion { found: version },
+            )));
         }
         if Shape::restore(r)? != self.shape() {
-            return Err(SnapError::Invalid(
-                "snapshot is of a machine built differently",
-            ));
+            return Err(SnapError::Rejected(ArmSnapshotFault::Machine(
+                MachineSnapshotFault::MachineBuiltDifferently,
+            )));
         }
         match self.restore_body(r) {
             Ok(()) => Ok(()),
@@ -2983,18 +2987,29 @@ impl<S: GuestStorage, L: Levels, I: Instrumentation> VirtMachine<S, L, I> {
         }
     }
 
-    fn restore_body<R: SnapRead>(&mut self, r: &mut R) -> SnapResult {
+    fn check_snapshot_disk<E>(&self) -> SnapResult<(), E> {
+        if self.disk().is_some_and(Disk::uses_image_attachment) {
+            return Err(SnapError::Rejected(ArmSnapshotFault::Machine(
+                MachineSnapshotFault::UnboundDisk,
+            )));
+        }
+        Ok(())
+    }
+
+    fn restore_body<R: SnapRead>(&mut self, r: &mut R) -> SnapResult<(), R::Error> {
         let power = match r.read_u8()? {
             0 => PowerState::Running,
             1 => PowerState::PoweredOff,
             2 => PowerState::ProcessorOff,
-            _ => {
-                return Err(SnapError::Invalid(
-                    "snapshot power state is not one a machine has",
-                ));
+            found => {
+                return Err(SnapError::Rejected(ArmSnapshotFault::Machine(
+                    MachineSnapshotFault::UnknownPowerState {
+                        found: crate::snapshot::EncodedPowerState::from_wire(found),
+                    },
+                )));
             }
         };
-        let tree_len = r.read_len(DEVICE_TREE_CAPACITY)?;
+        let tree_len = r.read_len(rusty_box_core::snap::LengthLimit::new(DEVICE_TREE_CAPACITY))?;
         r.read_bytes(&mut self.device_tree.bytes[..tree_len])?;
         self.device_tree.len = tree_len;
         self.cpu.restore(r)?;
@@ -3154,7 +3169,7 @@ struct Shape {
 }
 
 impl Shape {
-    fn save<W: SnapWrite>(&self, w: &mut W) -> SnapResult {
+    fn save<W: SnapWrite>(&self, w: &mut W) -> SnapResult<(), W::Error> {
         for v in [
             self.ram_len,
             self.vars_len,
@@ -3184,7 +3199,7 @@ impl Shape {
         self.wiring.save(w)
     }
 
-    fn restore<R: SnapRead>(r: &mut R) -> SnapResult<Self> {
+    fn restore<R: SnapRead>(r: &mut R) -> SnapResult<Self, R::Error> {
         let mut v = [0u64; 10];
         for value in v.iter_mut() {
             *value = r.read_u64()?;

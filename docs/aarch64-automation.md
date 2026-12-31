@@ -417,7 +417,7 @@ fn wait_for<S: GuestStorage, L: Levels>(
 ) -> bool {
     let mut seen = Vec::new();
     for _ in 0..rounds {
-        let outcome = machine.step(RunBudget::Ticks(5_000_000));
+        let outcome = machine.step(RunBudget::Ticks(rusty_box_aarch64::VmDuration::from_ticks(5_000_000)));
         if let Some(mut console) = machine.serial(0) {
             seen.extend(console.take_output());
         }
@@ -535,13 +535,13 @@ fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             vars: &mut [],
         })?;
     // Instructions, when counting work; ticks, when waiting for guest time.
-    let outcome = machine.step(RunBudget::Instructions(1_000));
+    let outcome = machine.step(RunBudget::Instructions(rusty_box_aarch64::InstructionCount::new(1_000)));
     println!("retired {:?}", outcome.progress.instructions());
     if outcome.is_terminal() {
         println!("stopped at {:?}", outcome.stop);
         return Ok(());
     }
-    let outcome = machine.step(RunBudget::Ticks(1_000));
+    let outcome = machine.step(RunBudget::Ticks(rusty_box_aarch64::VmDuration::from_ticks(1_000)));
 
     match outcome.stop {
         StopReason::BudgetExhausted => {} // keep going
@@ -584,7 +584,7 @@ use rusty_box_aarch64::{MachineBuilder, RunBudget, StopReason, VirtConfig};
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut machine = MachineBuilder::new(VirtConfig::default()).bare().build()?;
     if let Some(ticks) = machine.ticks_to_next_timer_deadline() {
-        let woken = machine.step(RunBudget::Ticks(ticks));
+        let woken = machine.step(RunBudget::Ticks(rusty_box_aarch64::VmDuration::from_ticks(ticks)));
         println!("after the deadline: {:?}", woken.stop);
     }
 
@@ -596,7 +596,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             handle.stop();
         }
     });
-    let outcome = machine.step(RunBudget::Instructions(100_000_000));
+    let outcome = machine.step(RunBudget::Instructions(rusty_box_aarch64::InstructionCount::new(100_000_000)));
     if outcome.stop == StopReason::StopRequested {
         println!(
             "stopped after {:?} instructions",
@@ -847,7 +847,7 @@ fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             ram: &mut ram,
             vars: &mut [],
         })?;
-    let outcome = machine.step(rusty_box_aarch64::RunBudget::Instructions(8));
+    let outcome = machine.step(rusty_box_aarch64::RunBudget::Instructions(rusty_box_aarch64::InstructionCount::new(8)));
     assert_eq!(outcome.progress.instructions(), Some(8));
     println!("{} instructions", machine.instrumentation().executed);
     Ok(())
@@ -1097,7 +1097,7 @@ fn type_after_prompt<M: Machine>(
 ) -> Result<bool, M::Error> {
     let mut seen = Vec::new();
     for _ in 0..1_000 {
-        let outcome = machine.step(RunBudget::Ticks(1_000_000))?;
+        let outcome = machine.step(RunBudget::Ticks(rusty_box_aarch64::VmDuration::from_ticks(1_000_000)))?;
         if let Some(mut console) = machine.serial(0) {
             seen.extend(console.take_output());
         }

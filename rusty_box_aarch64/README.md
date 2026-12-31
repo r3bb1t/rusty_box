@@ -64,7 +64,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let mut machine = Aarch64Machine::new(cpu, board);
         machine.reg_write(Reg::X0, 39);
         machine.reg_write(Reg::X1, RESULT as u64);
-        let run = machine.step(RunBudget::Instructions(code.len() as u64))?;
+        let run = machine.step(RunBudget::Instructions(rusty_box_aarch64::InstructionCount::new(code.len() as u64)))?;
         if run.stop != StopReason::BudgetExhausted {
             return Err(format!("Unexpected stop: {:?}", run.stop).into());
         }
@@ -82,8 +82,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ### Choose a budget
 
-- `RunBudget::Instructions(n)` limits retired instructions. A guest waiting for an interrupt can advance virtual time without retiring instructions.
-- `RunBudget::Ticks(n)` bounds virtual time. Use it for timers, sleeping guests or [linked machines](../docs/aarch64-composable-machines.md#delivery-order-and-replay).
+- `RunBudget::Instructions(InstructionCount::new(n))` limits retired instructions. A guest waiting for an interrupt can advance virtual time without retiring instructions.
+- `RunBudget::Ticks(VmDuration::from_ticks(n))` bounds virtual time. Use it for timers, sleeping guests or [linked machines](../docs/aarch64-composable-machines.md#delivery-order-and-replay).
 
 Read `run.stop` after each call to `step`. `BudgetExhausted` means the guest reached
 the limit. A further step continues from the current program counter.

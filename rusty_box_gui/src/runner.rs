@@ -15,7 +15,7 @@ use crate::debugger::{
     control::{AfterRun, Passing, RunControl, RunStart},
     serve::{Next, Stepping, apply_breakpoints, owners_stop, serve},
 };
-use crate::error::RunError;
+use crate::error::{MediaKind, RunError};
 
 /// What pauses, steps and ends a run from outside it: the shell's run
 /// control. A build without the shell has none, and there this type has no
@@ -40,12 +40,12 @@ fn stop_flag_of(link: &RunLink) -> Arc<AtomicBool> {
 // reaches the same narrowing through a method call and needs no name.
 #[cfg(feature = "gui-egui")]
 use std::collections::HashSet;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 #[cfg(feature = "gui-egui")]
 use std::sync::{Mutex, mpsc};
-use std::{fs, io};
 
 use rusty_box::cpu::Instrumentation;
 #[cfg(all(not(feature = "guest-trace"), feature = "hv-whp", windows))]
@@ -146,7 +146,7 @@ pub(crate) enum Console {
 pub(crate) fn create_configured_disk_images(config: &PcConfig) -> Result<(), RunError> {
     if let Some(disk) = &config.disk {
         if let Some(creation) = &disk.creation {
-            match crate::disk_images::provision_startup_disk(creation)? {
+            match crate::disk_images::provision_startup_disk(creation, disk.source.selection())? {
                 crate::disk_images::DiskProvisionOutcome::Created(created) => {
                     tracing::info!(
                         "startup disk: created {} ({} bytes)",
@@ -205,16 +205,16 @@ fn prepare_configured_media_files(
             .as_ref()
             .is_some_and(|disk| disk.creation.is_some());
     if let Some(cdrom) = &config.cdrom {
-        verify_media_file("CD-ROM", &cdrom.path)?;
+        verify_media_file(MediaKind::Cdrom, &cdrom.path)?;
     }
     if let (Some(disk), false) = (&config.disk, creates_disk) {
-        verify_media_file("disk", &disk.path)?;
+        verify_media_file(MediaKind::Disk, &disk.path)?;
     }
     if create_startup_disks {
         create_configured_disk_images(config)?;
     }
     if let (Some(disk), true) = (&config.disk, creates_disk) {
-        verify_media_file("disk", &disk.path)?;
+        verify_media_file(MediaKind::Disk, &disk.path)?;
     }
     Ok(())
 }
@@ -283,7 +283,7 @@ fn prepare_run(
     if config.bios.as_os_str().is_empty() {
         return Err(RunError::MissingBios);
     }
-    let bios_data = read_required_file("BIOS", &config.bios)?;
+    let bios_data = read_required_file(MediaKind::Bios, &config.bios)?;
     let vga_data = match &config.vga_bios {
         Some(path) => Some(read_vga_bios_file(path)?),
         None => None,
@@ -359,24 +359,50 @@ where
         .filter(|disk| matches!(disk.mode, DiskMode::Volatile { .. }))
         .and(slots.disk);
     if let (Some(disk), Some(slot)) = (&config.disk, slots.disk) {
-        let geometry = GuestDiskGeometry::new(
-            disk.geometry.cylinders,
-            disk.geometry.heads,
-            disk.geometry.sectors_per_track,
-        );
+        let geometry = GuestDiskGeometry::decode(rusty_box::emulator::EncodedChs {
+            cylinders: disk.geometry.cylinders,
+            heads: disk.geometry.heads,
+            sectors_per_track: disk.geometry.sectors_per_track,
+        })
+        .map_err(RunError::GuestDiskGeometry)?;
         let path = path_to_str(&disk.path)?;
+        use rusty_box_bximage::disk::DiskAccess as ImageAccess;
+        use rusty_box_bximage::files::{self, FileImage};
+        let image_error = |source| RunError::DiskImage {
+            path: disk.path.clone(),
+            source,
+        };
         builder = match &disk.mode {
-            DiskMode::Flat => builder.disk_file(slot, path, geometry),
+            DiskMode::Flat => match &disk.source.snapshot {
+                Some(snapshot) => {
+                    let key = snapshot.key().map_err(RunError::SnapshotSelector)?;
+                    let image = files::open_snapshot(&disk.path, key).map_err(image_error)?;
+                    builder.disk_image(slot, image, geometry)
+                }
+                None => match files::open_as(
+                    &disk.path,
+                    ImageAccess::ReadWrite,
+                    disk.source.selection(),
+                )
+                .map_err(image_error)?
+                {
+                    FileImage::Raw(file) => builder.raw_disk_file(slot, file, path, geometry),
+                    FileImage::Qcow2(image) => builder.disk_image(slot, image, geometry),
+                },
+            },
             DiskMode::Volatile { journal } => {
                 let volatile = match carried {
                     Some(volatile) => volatile,
-                    None => VolatileDisk::open(path, &journal_for(journal.as_deref())).map_err(
-                        |source| RunError::MediaAttach {
-                            kind: "disk",
-                            path: disk.path.clone(),
-                            source,
-                        },
-                    )?,
+                    None => {
+                        let journal = journal_for(journal.as_deref());
+                        match &disk.source.snapshot {
+                            Some(snapshot) => {
+                                let key = snapshot.key().map_err(RunError::SnapshotSelector)?;
+                                VolatileDisk::open_snapshot(path, &journal, key)
+                            }
+                            None => VolatileDisk::open_as(path, &journal, disk.source.selection()),
+                        }?
+                    }
                 };
                 builder.volatile_disk(slot, volatile, geometry)
             }
@@ -415,7 +441,7 @@ where
         let trace_log = crate::guest_trace::GuestTracer::default_log_path();
         let tracer = crate::guest_trace::GuestTracer::create(&trace_log).map_err(|source| {
             RunError::FileRead {
-                kind: "guest-trace log",
+                kind: MediaKind::TraceLog,
                 path: PathBuf::from(&trace_log),
                 source,
             }
@@ -477,6 +503,20 @@ fn presentation_clock()
     }
 }
 
+/// Report the latest ATA disk failure with the guest slot that raised it.
+fn report_pc_disk_error<T: Instrumentation, E: SliceEngine<T>>(emu: &mut Emulator<T, E>) {
+    for slot in [
+        AtaSlot::PRIMARY_MASTER,
+        AtaSlot::PRIMARY_SLAVE,
+        AtaSlot::SECONDARY_MASTER,
+        AtaSlot::SECONDARY_SLAVE,
+    ] {
+        if let Some(error) = emu.take_disk_error(slot) {
+            tracing::warn!(?slot, "guest ATA transfer failed: {error}");
+        }
+    }
+}
+
 /// Bring a built machine up and run it on the interpreter's own loop.
 ///
 /// Generic over the engine because `run_interactive` is: any engine that runs
@@ -496,8 +536,9 @@ where
     arrange_for_boot(emu.as_mut(), config, control.as_ref().map(stop_flag_of));
     // A run nobody can pause runs to its end in one call.
     let Some(control) = control else {
-        let instructions_executed =
-            emu.run_interactive_with_clock(config.max_instructions, presentation_clock())?;
+        let result = emu.run_interactive_with_clock(config.max_instructions, presentation_clock());
+        report_pc_disk_error(emu.as_mut());
+        let instructions_executed = result?;
         return Ok(RunEnd {
             summary: RunSummary {
                 instructions_executed: Some(instructions_executed),
@@ -559,6 +600,7 @@ where
             }
         }
     }
+    report_pc_disk_error(emu.as_mut());
     Ok(RunEnd {
         summary: RunSummary {
             instructions_executed: Some(retired),
@@ -638,9 +680,9 @@ fn drive_on_the_hypervisor(
         .as_ref()
         .map_or_else(|| Arc::new(AtomicBool::new(false)), stop_flag_of);
     arrange_for_boot(emu.as_mut(), config, Some(Arc::clone(&stop_flag)));
-    let step = RunBudget::Ticks(
+    let step = RunBudget::Ticks(rusty_box::emulator::VmDuration::from_ticks(
         (emu.config().ips.per_second_u64() * HYPERVISOR_STEP_MILLIS / 1_000).max(1),
-    );
+    ));
 
     // Adoption hands the processor to a thread of its own and the devices to a
     // thread that wakes at their deadlines; nothing runs until a step says so.
@@ -1551,7 +1593,7 @@ fn init_tracing(log_level: LogLevel) {
     }
 }
 
-pub(crate) fn read_required_file(kind: &'static str, path: &Path) -> Result<Vec<u8>, RunError> {
+pub(crate) fn read_required_file(kind: MediaKind, path: &Path) -> Result<Vec<u8>, RunError> {
     let data = fs::read(path).map_err(|source| RunError::FileRead {
         kind,
         path: path.to_owned(),
@@ -1568,7 +1610,7 @@ pub(crate) fn read_required_file(kind: &'static str, path: &Path) -> Result<Vec<
 
 fn read_vga_bios_file(path: &Path) -> Result<Vec<u8>, RunError> {
     let data = fs::read(path).map_err(|source| RunError::FileRead {
-        kind: "VGA BIOS",
+        kind: MediaKind::VgaBios,
         path: path.to_owned(),
         source,
     })?;
@@ -1590,7 +1632,7 @@ fn journal_for(named: Option<&Path>) -> Journal {
     }
 }
 
-fn verify_media_file(kind: &'static str, path: &Path) -> Result<(), RunError> {
+fn verify_media_file(kind: MediaKind, path: &Path) -> Result<(), RunError> {
     let metadata = fs::metadata(path).map_err(|source| RunError::FileRead {
         kind,
         path: path.to_owned(),
@@ -1661,13 +1703,9 @@ fn resolve_media_slots(config: &PcConfig) -> Result<MediaSlots, RunError> {
     };
     if let (Some(disk_slot), Some(cdrom_slot), Some(cdrom)) = (disk, cdrom, &config.cdrom) {
         if disk_slot == cdrom_slot {
-            return Err(RunError::MediaAttach {
-                kind: "CD-ROM",
+            return Err(RunError::AtaSlotOccupied {
+                slot: disk_slot,
                 path: cdrom.path.clone(),
-                source: io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "ATA slot already used by disk",
-                ),
             });
         }
     }
@@ -1772,7 +1810,7 @@ mod tests {
     fn remove_test_file(path: &Path) {
         match fs::remove_file(path) {
             Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => panic!("failed to remove {}: {error}", path.display()),
         }
     }
@@ -1812,6 +1850,7 @@ mod tests {
             vga_bios: None,
             boot_order: vec![BootDevice::Disk],
             disk: Some(ResolvedDisk {
+                source: crate::config::DiskSource::default(),
                 path: path.clone(),
                 geometry: DiskGeometry {
                     cylinders: 20,
@@ -1822,6 +1861,7 @@ mod tests {
                 drive: 0,
                 mode: DiskMode::Flat,
                 creation: Some(ResolvedDiskCreation {
+                    format: crate::config::DiskFormatName::Raw,
                     path,
                     size: ImageSize::mib(10),
                     overwrite,
@@ -2254,8 +2294,7 @@ mod tests {
 
         assert!(matches!(
             error,
-            RunError::MediaAttach { kind: "CD-ROM", path, source }
-                if path == cdrom && source.kind() == std::io::ErrorKind::InvalidInput
+            RunError::AtaSlotOccupied { path, slot } if path == cdrom && slot == AtaSlot::PRIMARY_MASTER
         ));
         assert!(!disk_exists);
     }
@@ -2404,7 +2443,7 @@ mod tests {
         let after = fs::read(&disk);
         remove_test_file(&disk);
         assert!(
-            matches!(&error, RunError::FileRead { kind: "CD-ROM", path, .. } if path == &missing_cdrom),
+            matches!(&error, RunError::FileRead { kind: MediaKind::Cdrom, path, .. } if path == &missing_cdrom),
             "{error:?}"
         );
         assert_eq!(after.unwrap(), vec![0xABu8; 1024]);
@@ -2941,6 +2980,7 @@ mod tests {
         let mut config = spinning_pc(&bios);
         config.max_instructions = 10_000;
         config.disk = Some(ResolvedDisk {
+            source: crate::config::DiskSource::default(),
             path: disk.clone(),
             geometry: DiskGeometry {
                 cylinders: 1,
@@ -3659,6 +3699,7 @@ mod tests {
 
     fn resolved_disk(channel: usize, drive: usize) -> ResolvedDisk {
         ResolvedDisk {
+            source: crate::config::DiskSource::default(),
             path: PathBuf::from("disk.img"),
             geometry: DiskGeometry {
                 cylinders: 306,
@@ -3741,9 +3782,8 @@ mod tests {
 
         assert!(matches!(
             error,
-            RunError::MediaAttach { kind: "CD-ROM", path, source }
-                if path == PathBuf::from("cdrom.iso")
-                    && source.kind() == std::io::ErrorKind::InvalidInput
+            RunError::AtaSlotOccupied { path, slot }
+                if path == PathBuf::from("cdrom.iso") && slot == AtaSlot::PRIMARY_MASTER
         ));
     }
 }

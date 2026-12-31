@@ -71,7 +71,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     /// Based on Bochs stack64.cc PUSH_EqM
     pub fn push_eq_m(&mut self, instr: &Instruction) -> super::Result<()> {
         let eaddr = self.resolve_addr64(instr);
-        let seg = crate::cpu::decoder::BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let val64 = self.read_virtual_qword_64(seg, eaddr)?;
         self.push_64(val64)?;
         Ok(())
@@ -86,7 +86,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         self.rsp_speculative();
         let val64 = self.pop_64()?;
         let eaddr = self.resolve_addr64(instr);
-        let seg = crate::cpu::decoder::BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         self.write_virtual_qword_64(seg, eaddr, val64)?;
         self.rsp_commit();
         Ok(())
@@ -233,8 +233,10 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
 
     /// PUSH segment selector (64-bit) — pushes 16-bit selector zero-extended to 64 bits
     pub fn push_op64_sw(&mut self, instr: &Instruction) -> super::Result<()> {
-        let seg_idx = instr.src() as usize;
-        let selector = self.sregs[seg_idx].selector.value as u64;
+        let Ok(seg) = instr.source_segment() else {
+            return self.bx_error(instr);
+        };
+        let selector = self.sregs[seg as usize].selector.value as u64;
         self.push_64(selector)?;
         Ok(())
     }
@@ -244,9 +246,12 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     /// move by 8. A selector the load refuses leaves the stack untouched, and
     /// no more than the word is read.
     pub fn pop_op64_sw(&mut self, instr: &Instruction) -> super::Result<()> {
+        let Ok(seg) = instr.destination_segment() else {
+            return self.bx_error(instr);
+        };
         let rsp = self.rsp();
         let selector = self.stack_read_word_64(rsp)?;
-        self.load_seg_reg(BxSegregs::from(instr.dst()), selector)?;
+        self.load_seg_reg(seg, selector)?;
         self.set_rsp(rsp.wrapping_add(8));
         Ok(())
     }

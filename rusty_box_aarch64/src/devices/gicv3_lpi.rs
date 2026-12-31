@@ -44,10 +44,10 @@
 //! interrupt drops the running priority without deactivating anything
 //! (4.1, 12.20 `ICC_EOIR1_EL1`).
 
-use rusty_box_core::SnapError;
-use rusty_box_core::snap::{SnapRead, SnapResult, SnapWrite};
+use rusty_box_core::snap::{SnapError, SnapRead, SnapWrite};
 
 use crate::devices::virtio::queue::GuestRam;
+use crate::snapshot::{ArmSnapshotFault, GicV3LpiSnapshotFault, SnapResult};
 
 /// The first LPI's INTID (2.2.1).
 pub(crate) const LPI_BASE: u32 = 8192;
@@ -353,7 +353,7 @@ impl Lpis {
 
     // ----- snapshots -----
 
-    pub(crate) fn save<W: SnapWrite>(&self, w: &mut W) -> SnapResult {
+    pub(crate) fn save<W: SnapWrite>(&self, w: &mut W) -> SnapResult<(), W::Error> {
         w.write_bool(self.support == LpiSupport::Enabled)?;
         w.write_u64(self.propbaser)?;
         w.write_u64(self.pendbaser)?;
@@ -367,7 +367,7 @@ impl Lpis {
     /// The state an image holds, refused where no Redistributor could be in
     /// it: a base register with a bit no field holds, or LPIs pending or
     /// configuration cached while LPIs are disabled.
-    pub(crate) fn restore<R: SnapRead>(r: &mut R) -> SnapResult<Self> {
+    pub(crate) fn restore<R: SnapRead>(r: &mut R) -> SnapResult<Self, R::Error> {
         let support = if r.read_bool()? {
             LpiSupport::Enabled
         } else {
@@ -381,18 +381,18 @@ impl Lpis {
             *word = r.read_u32()?;
         }
         if propbaser & !PROPBASER_FIELDS != 0 || pendbaser & !PENDBASER_FIELDS != 0 {
-            return Err(SnapError::Invalid(
-                "GICv3 LPI table base register with a bit no field holds",
-            ));
+            return Err(SnapError::Rejected(ArmSnapshotFault::GicV3Lpi(
+                GicV3LpiSnapshotFault::GICv3LPITableBaseRegisterBitNoFieldHolds,
+            )));
         }
         let holds_state =
             lpis.config.iter().any(|&c| c != 0) || lpis.pending.iter().any(|&w| w != 0);
         let empty = support == LpiSupport::Disabled
             || propbaser & PROPBASER_ID_BITS < PROPBASER_MIN_ID_BITS;
         if empty && holds_state {
-            return Err(SnapError::Invalid(
-                "GICv3 LPI state cached while no LPI is in range",
-            ));
+            return Err(SnapError::Rejected(ArmSnapshotFault::GicV3Lpi(
+                GicV3LpiSnapshotFault::GICv3LPIStateCachedWhileNoLPIRange,
+            )));
         }
         lpis.support = support;
         lpis.propbaser = propbaser;

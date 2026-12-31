@@ -31,6 +31,7 @@
 //! timeout and the GIC.
 
 use rusty_box_aarch64::board::{RAM_BASE, UART_CLOCK};
+use rusty_box_aarch64::snapshot::{ArmSnapshotFault, MachineSnapshotFault};
 use rusty_box_aarch64::{
     InterruptMap, MachineBuilder, MemoryLoan, RamSize, Reg, RunBudget, StopReason, VirtConfig,
 };
@@ -110,7 +111,9 @@ fn run_sliced(slice: u64) -> Outcome {
             .expect("the program is in RAM");
     }
     loop {
-        let outcome = machine.step(RunBudget::Ticks(slice));
+        let outcome = machine.step(RunBudget::Ticks(rusty_box_core::VmDuration::from_ticks(
+            slice,
+        )));
         match outcome.stop {
             StopReason::BudgetExhausted if machine.ticks() < GIVE_UP_AFTER => continue,
             reason => {
@@ -165,7 +168,9 @@ fn a_snapshot_restores_the_same_future() {
     // Five periods in: the guest has counted a few interrupts and waits.
     assert_eq!(
         machine
-            .step(RunBudget::Ticks(5 * TICKS_PER_PERIOD + 123))
+            .step(RunBudget::Ticks(rusty_box_core::VmDuration::from_ticks(
+                5 * TICKS_PER_PERIOD + 123
+            )))
             .stop,
         StopReason::BudgetExhausted
     );
@@ -178,7 +183,9 @@ fn a_snapshot_restores_the_same_future() {
         rusty_box_aarch64::LentStorage<'_>,
         rusty_box_aarch64::NoEl2,
     >| {
-        let out = m.step(RunBudget::Ticks(GIVE_UP_AFTER));
+        let out = m.step(RunBudget::Ticks(rusty_box_core::VmDuration::from_ticks(
+            GIVE_UP_AFTER,
+        )));
         (out.stop, m.ticks(), m.reg_read(Reg::X20))
     };
     let kept_going = finish(&mut machine);
@@ -229,8 +236,8 @@ fn a_snapshot_restores_the_same_future() {
     let before = armv9.cpu_snapshot();
     assert_eq!(
         armv9.restore_snapshot(&mut image.as_slice()),
-        Err(rusty_box_core::snap::SnapError::Invalid(
-            "snapshot is of a machine built differently"
+        Err(rusty_box_core::snap::SnapError::Rejected(
+            ArmSnapshotFault::Machine(MachineSnapshotFault::MachineBuiltDifferently)
         ))
     );
     assert_eq!(
@@ -290,8 +297,8 @@ fn a_snapshot_restores_the_same_future() {
             .expect("builds");
         assert_eq!(
             other.restore_snapshot(&mut image.as_slice()),
-            Err(rusty_box_core::snap::SnapError::Invalid(
-                "snapshot is of a machine built differently"
+            Err(rusty_box_core::snap::SnapError::Rejected(
+                ArmSnapshotFault::Machine(MachineSnapshotFault::MachineBuiltDifferently)
             )),
             "{config:?}"
         );
@@ -421,7 +428,11 @@ fn route(group1_sgis: u64, cpu_ctlr: u64) -> Routed {
     machine.reg_write(Reg::X8, cpu_ctlr);
     machine.reg_write(Reg::X9, SGI_1_TO_SELF);
     assert_eq!(
-        machine.step(RunBudget::Instructions(40)).stop,
+        machine
+            .step(RunBudget::Instructions(
+                rusty_box_core::InstructionCount::new(40)
+            ))
+            .stop,
         StopReason::BudgetExhausted
     );
     Routed {
@@ -619,7 +630,11 @@ fn type_at_a_waiting_guest(slice: u64) -> TypedInput {
             .expect("the program is in RAM");
     }
     assert_eq!(
-        machine.step(RunBudget::Instructions(100)).stop,
+        machine
+            .step(RunBudget::Instructions(
+                rusty_box_core::InstructionCount::new(100)
+            ))
+            .stop,
         StopReason::Halted,
         "the guest waits in WFI"
     );
@@ -634,7 +649,12 @@ fn type_at_a_waiting_guest(slice: u64) -> TypedInput {
     let mut run_to = |exit: u64| {
         machine.set_exits(&[exit]).expect("one exit");
         for _ in 0..GIVE_UP_AFTER {
-            match machine.step(RunBudget::Ticks(slice)).stop {
+            match machine
+                .step(RunBudget::Ticks(rusty_box_core::VmDuration::from_ticks(
+                    slice,
+                )))
+                .stop
+            {
                 StopReason::ExitReached => return machine.ticks() - arrived,
                 StopReason::BudgetExhausted | StopReason::Halted => {
                     assert!(

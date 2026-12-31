@@ -7,6 +7,7 @@ use rusty_box_core::SnapError;
 use super::super::features::{Feature, Implementation};
 use super::super::step::{CODE, Taken, UNDEFINED, exec, processor};
 use super::super::{Cpu, El, NoEl2, Pstate};
+use crate::snapshot::{ArmSnapshotFault, CpuSnapshotFault};
 
 /// The words are GNU as's (`-march=armv9.2-a+predres`, objdump -d).
 const MRS_MIDR: u32 = 0xD538_0000; // mrs x0, midr_el1
@@ -437,9 +438,9 @@ fn ras_has_no_error_records_and_a_deferred_error_register() {
             let mut v80 = processor(Implementation::CORTEX_A57);
             assert_eq!(
                 v80.restore(&mut image.as_slice()),
-                Err(SnapError::Invalid(
-                    "snapshot of a processor implementing other features"
-                ))
+                Err(SnapError::Rejected(ArmSnapshotFault::Cpu(
+                    CpuSnapshotFault::ProcessorImplementingOtherFeatures
+                )))
             );
         }
 
@@ -461,9 +462,9 @@ fn ras_has_no_error_records_and_a_deferred_error_register() {
     v80.save(&mut image).expect("save");
     assert_eq!(
         processor(Implementation::CORTEX_A57).restore(&mut image.as_slice()),
-        Err(SnapError::Invalid(
-            "snapshot's DISR_EL1 holds bits this processor cannot set"
-        ))
+        Err(SnapError::Rejected(ArmSnapshotFault::Cpu(
+            CpuSnapshotFault::SDISREL1HoldsBitsProcessorCannotSet
+        )))
     );
 }
 

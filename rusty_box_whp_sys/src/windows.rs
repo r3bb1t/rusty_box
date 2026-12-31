@@ -22,7 +22,7 @@
 
 use windows_sys::Win32::System::Hypervisor::*;
 
-use crate::error::{WhpError, WhpResult};
+use crate::error::{WhpError, WhpOperation, WhpResult};
 use crate::vcpu::{
     AccessType, ApicWriteType, CpuidAccess, Exit, ExitReason, InterruptRequest, IoPortAccess,
     MemoryAccess, MsrAccess, Reg, SegmentRegister, TableRegister, VpContext,
@@ -144,7 +144,7 @@ const WHV_E_UNSUPPORTED_HYPERVISOR_CONFIG: windows_sys::core::HRESULT = 0x8037_0
 
 /// Turn an `HRESULT` into this crate's error. WHP reports success as `S_OK`
 /// and every failure as a negative code.
-fn check(hresult: windows_sys::core::HRESULT, call: &'static str) -> WhpResult<()> {
+fn check(hresult: windows_sys::core::HRESULT, call: WhpOperation) -> WhpResult<()> {
     match hresult {
         0.. => Ok(()),
         WHV_E_UNSUPPORTED_HYPERVISOR_CONFIG => Err(WhpError::unsupported(call)),
@@ -278,16 +278,19 @@ const fn register_name(reg: Reg) -> WHV_REGISTER_NAME {
 
 const fn map_flags(perms: GpaPerms) -> WHV_MAP_GPA_RANGE_FLAGS {
     let mut flags = WHvMapGpaRangeFlagNone;
-    if perms.read {
+    if perms.allows_read() {
         flags |= WHvMapGpaRangeFlagRead;
     }
-    if perms.write {
+    if perms.allows_write() {
         flags |= WHvMapGpaRangeFlagWrite;
     }
-    if perms.execute {
+    if perms.allows_execute() {
         flags |= WHvMapGpaRangeFlagExecute;
     }
-    if perms.track_dirty {
+    if matches!(
+        perms.dirty_tracking(),
+        rusty_box_core::DirtyTracking::Enabled
+    ) {
         flags |= WHvMapGpaRangeFlagTrackDirtyPages;
     }
     flags
@@ -311,7 +314,7 @@ pub fn hypervisor_present() -> WhpResult<bool> {
 }
 
 pub fn capability(code: CapabilityCode) -> WhpResult<u64> {
-    const CALL: &str = "WHvGetCapability";
+    const CALL: WhpOperation = WhpOperation::GetCapability;
     if code.is_banked() {
         // A banked answer does not fit a word, and truncating it here would
         // report a count as a feature set. `capability_banks` is the verb.
@@ -348,7 +351,7 @@ pub fn capability(code: CapabilityCode) -> WhpResult<u64> {
 /// banks rather than a value: the count says how many banks the host actually
 /// wrote, and a caller reading past it would be reading bytes nobody set.
 pub fn capability_banks(code: CapabilityCode) -> WhpResult<FeatureBanks> {
-    const CALL: &str = "WHvGetCapability(FeaturesBanks)";
+    const CALL: WhpOperation = WhpOperation::GetCapabilityFeaturesBanks;
     if !code.is_banked() {
         return Err(WhpError::contract(CALL));
     }
@@ -391,7 +394,7 @@ pub fn capability_banks(code: CapabilityCode) -> WhpResult<FeatureBanks> {
 /// the platform makes read-only — `ReferenceTime` is set by the partition's own
 /// clock, never by a caller.
 pub fn get_property_word(partition: RawPartition, code: PropertyCode) -> WhpResult<u64> {
-    const CALL: &str = "WHvGetPartitionProperty";
+    const CALL: WhpOperation = WhpOperation::GetPartitionProperty;
     let (raw, len) = property_code(code);
     let mut buffer = 0u64;
     let mut written = 0u32;
@@ -434,7 +437,7 @@ pub fn set_property_bytes(
     code: PropertyCode,
     payload: &[u8],
 ) -> WhpResult<()> {
-    const CALL: &str = "WHvSetPartitionProperty(bytes)";
+    const CALL: WhpOperation = WhpOperation::SetPartitionPropertyBytes;
     let (raw, len) = property_code(code);
     if payload.len() != len as usize {
         return Err(WhpError::contract(CALL));
@@ -454,7 +457,7 @@ pub fn suspend_time(partition: RawPartition) -> WhpResult<()> {
     // SAFETY: no pointer crosses; the partition handle is live.
     check(
         unsafe { WHvSuspendPartitionTime(partition.get()) },
-        "WHvSuspendPartitionTime",
+        WhpOperation::SuspendPartitionTime,
     )
 }
 
@@ -463,7 +466,7 @@ pub fn resume_time(partition: RawPartition) -> WhpResult<()> {
     // SAFETY: no pointer crosses; the partition handle is live.
     check(
         unsafe { WHvResumePartitionTime(partition.get()) },
-        "WHvResumePartitionTime",
+        WhpOperation::ResumePartitionTime,
     )
 }
 
@@ -479,7 +482,7 @@ pub fn get_vp_state(
     state: VpStateType,
     out: &mut [u8],
 ) -> WhpResult<usize> {
-    const CALL: &str = "WHvGetVirtualProcessorState";
+    const CALL: WhpOperation = WhpOperation::GetVirtualProcessorState;
     let (raw, bytes) = vp_state_code(state);
     if out.len() != bytes {
         return Err(WhpError::contract(CALL));
@@ -516,7 +519,7 @@ pub fn set_vp_state(
     state: VpStateType,
     blob: &[u8],
 ) -> WhpResult<()> {
-    const CALL: &str = "WHvSetVirtualProcessorState";
+    const CALL: WhpOperation = WhpOperation::SetVirtualProcessorState;
     let (raw, bytes) = vp_state_code(state);
     if blob.len() != bytes {
         return Err(WhpError::contract(CALL));
@@ -536,7 +539,7 @@ pub fn set_vp_state(
 }
 
 pub fn create_partition() -> WhpResult<RawPartition> {
-    const CALL: &str = "WHvCreatePartition";
+    const CALL: WhpOperation = WhpOperation::CreatePartition;
     let mut handle: WHV_PARTITION_HANDLE = 0;
     // SAFETY: `handle` is a live, correctly typed out-parameter.
     check(unsafe { WHvCreatePartition(&mut handle) }, CALL)?;
@@ -573,7 +576,7 @@ pub unsafe fn delete_partition(partition: RawPartition) {
 /// from, and the caller wants a shaped verb — [`set_property_bytes`], as
 /// `SyntheticProcessorFeaturesBanks` does.
 pub fn set_property(partition: RawPartition, code: PropertyCode, value: u64) -> WhpResult<()> {
-    const CALL: &str = "WHvSetPartitionProperty";
+    const CALL: WhpOperation = WhpOperation::SetPartitionProperty;
     let (raw, len) = property_code(code);
     if len as usize > core::mem::size_of_val(&value) {
         return Err(WhpError::contract(CALL));
@@ -595,7 +598,7 @@ pub fn set_property(partition: RawPartition, code: PropertyCode, value: u64) -> 
 }
 
 pub fn set_cpuid_exit_list(partition: RawPartition, leaves: &[u32]) -> WhpResult<()> {
-    const CALL: &str = "WHvSetPartitionProperty(CpuidExitList)";
+    const CALL: WhpOperation = WhpOperation::SetPartitionPropertyCpuidExitList;
     let bytes = core::mem::size_of_val(leaves);
     let Ok(len) = u32::try_from(bytes) else {
         return Err(WhpError::contract(CALL));
@@ -618,7 +621,7 @@ pub fn setup(partition: RawPartition) -> WhpResult<()> {
     // SAFETY: a handle from `WHvCreatePartition` that has not been deleted.
     check(
         unsafe { WHvSetupPartition(partition.get()) },
-        "WHvSetupPartition",
+        WhpOperation::SetupPartition,
     )
 }
 
@@ -642,7 +645,7 @@ pub unsafe fn map_gpa(
     gpa: u64,
     perms: GpaPerms,
 ) -> WhpResult<()> {
-    const CALL: &str = "WHvMapGpaRange";
+    const CALL: WhpOperation = WhpOperation::MapGpaRange;
     check(
         WHvMapGpaRange(
             partition.get(),
@@ -659,12 +662,12 @@ pub fn unmap_gpa(partition: RawPartition, gpa: u64, len: u64) -> WhpResult<()> {
     // SAFETY: no pointer crosses; the partition handle is live.
     check(
         unsafe { WHvUnmapGpaRange(partition.get(), gpa, len) },
-        "WHvUnmapGpaRange",
+        WhpOperation::UnmapGpaRange,
     )
 }
 
 pub fn dirty_bitmap(partition: RawPartition, gpa: u64, len: u64, out: &mut [u64]) -> WhpResult<()> {
-    const CALL: &str = "WHvQueryGpaRangeDirtyBitmap";
+    const CALL: WhpOperation = WhpOperation::QueryGpaRangeDirtyBitmap;
     let bytes = core::mem::size_of_val(out);
     let Ok(bitmap_len) = u32::try_from(bytes) else {
         return Err(WhpError::contract(CALL));
@@ -683,7 +686,7 @@ pub fn create_vp(partition: RawPartition, index: u32) -> WhpResult<()> {
     // SAFETY: the handle is live and the flags word is the documented zero.
     check(
         unsafe { WHvCreateVirtualProcessor(partition.get(), index, 0) },
-        "WHvCreateVirtualProcessor",
+        WhpOperation::CreateVirtualProcessor,
     )
 }
 
@@ -707,7 +710,7 @@ pub unsafe fn delete_vp(partition: RawPartition, index: u32) {
 }
 
 pub fn run_vp(partition: RawPartition, index: u32) -> WhpResult<Exit> {
-    const CALL: &str = "WHvRunVirtualProcessor";
+    const CALL: WhpOperation = WhpOperation::RunVirtualProcessor;
     // SAFETY: every field of the exit context is plain data for which the
     // all-zero pattern is valid, and the platform overwrites what it uses.
     let mut context: WHV_RUN_VP_EXIT_CONTEXT = unsafe { core::mem::zeroed() };
@@ -733,7 +736,7 @@ pub fn cancel_vp(partition: RawPartition, index: u32) -> WhpResult<()> {
     // other than the one inside `WHvRunVirtualProcessor`.
     check(
         unsafe { WHvCancelRunVirtualProcessor(partition.get(), index, 0) },
-        "WHvCancelRunVirtualProcessor",
+        WhpOperation::CancelRunVirtualProcessor,
     )
 }
 
@@ -747,7 +750,7 @@ pub fn request_interrupt(partition: RawPartition, request: InterruptRequest) -> 
     // SAFETY: `control` is live for the call and `size` is its exact width.
     check(
         unsafe { WHvRequestInterrupt(partition.get(), &control, size) },
-        "WHvRequestInterrupt",
+        WhpOperation::RequestInterrupt,
     )
 }
 
@@ -772,7 +775,7 @@ pub fn get_counters(
     set: CounterSet,
     out: &mut [u64],
 ) -> WhpResult<usize> {
-    const CALL: &str = "WHvGetVirtualProcessorCounters";
+    const CALL: WhpOperation = WhpOperation::GetVirtualProcessorCounters;
     let Ok(len) = u32::try_from(core::mem::size_of_val(out)) else {
         return Err(WhpError::contract(CALL));
     };
@@ -805,7 +808,7 @@ pub fn get_counters(
 /// `WHV_REGISTER_NAME` stops at the XMM names and carries no YMM or ZMM
 /// register at all.
 pub fn get_xsave(partition: RawPartition, index: u32, out: &mut [u8]) -> WhpResult<usize> {
-    const CALL: &str = "WHvGetVirtualProcessorXsaveState";
+    const CALL: WhpOperation = WhpOperation::GetVirtualProcessorXsaveState;
     let Ok(len) = u32::try_from(out.len()) else {
         return Err(WhpError::contract(CALL));
     };
@@ -838,7 +841,7 @@ pub fn get_xsave(partition: RawPartition, index: u32, out: &mut [u8]) -> WhpResu
 /// Write the processor's whole extended-state area — the counterpart of
 /// [`get_xsave`], taking the same layout back.
 pub fn set_xsave(partition: RawPartition, index: u32, area: &[u8]) -> WhpResult<()> {
-    const CALL: &str = "WHvSetVirtualProcessorXsaveState";
+    const CALL: WhpOperation = WhpOperation::SetVirtualProcessorXsaveState;
     let Ok(len) = u32::try_from(area.len()) else {
         return Err(WhpError::contract(CALL));
     };
@@ -864,7 +867,7 @@ fn get_values(
     regs: &[Reg],
     wanted: usize,
 ) -> WhpResult<[RegVal; SET_MAX]> {
-    const CALL: &str = "WHvGetVirtualProcessorRegisters";
+    const CALL: WhpOperation = WhpOperation::GetVirtualProcessorRegisters;
     if regs.len() != wanted || regs.len() > SET_MAX {
         return Err(WhpError::contract(CALL));
     }
@@ -939,7 +942,9 @@ pub fn set_registers(
 ) -> WhpResult<()> {
     let mut raw = [RegVal::zeroed(); SET_MAX];
     if values.len() > SET_MAX {
-        return Err(WhpError::contract("WHvSetVirtualProcessorRegisters"));
+        return Err(WhpError::contract(
+            WhpOperation::SetVirtualProcessorRegisters,
+        ));
     }
     for (slot, value) in raw.iter_mut().zip(values) {
         *slot = match *value {
@@ -1038,7 +1043,7 @@ fn set_values(
     supplied: usize,
     values: &[RegVal; SET_MAX],
 ) -> WhpResult<()> {
-    const CALL: &str = "WHvSetVirtualProcessorRegisters";
+    const CALL: WhpOperation = WhpOperation::SetVirtualProcessorRegisters;
     if regs.len() != supplied || regs.len() > SET_MAX {
         return Err(WhpError::contract(CALL));
     }
@@ -1063,7 +1068,7 @@ fn set_values(
 }
 
 pub fn translate_gva(partition: RawPartition, index: u32, gva: u64) -> WhpResult<GvaTranslation> {
-    const CALL: &str = "WHvTranslateGva";
+    const CALL: WhpOperation = WhpOperation::TranslateGva;
     let mut result = WHV_TRANSLATE_GVA_RESULT {
         ResultCode: 0,
         Reserved: 0,
@@ -1291,7 +1296,7 @@ pub fn create_deadline() -> WhpResult<RawDeadline> {
     use windows_sys::Win32::System::Threading::{
         CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateEventW, CreateWaitableTimerExW,
     };
-    const CALL: &str = "CreateWaitableTimerExW";
+    const CALL: WhpOperation = WhpOperation::CreateWaitableTimerExW;
     const TIMER_ALL_ACCESS: u32 = 0x001F_0003;
     // SAFETY: both constructors take null attributes and a null name, which is
     // the documented "unnamed, default security" form, and each returns an
@@ -1315,7 +1320,7 @@ pub fn create_deadline() -> WhpResult<RawDeadline> {
         // SAFETY: `timer` is the handle this function just created and has not
         // handed out; nobody else can be holding it.
         unsafe { windows_sys::Win32::Foundation::CloseHandle(timer) };
-        return Err(WhpError::unsupported("CreateEventW"));
+        return Err(WhpError::unsupported(WhpOperation::CreateEventW));
     }
     Ok(RawDeadline {
         timer: timer as isize,
@@ -1332,7 +1337,7 @@ pub fn create_deadline() -> WhpResult<RawDeadline> {
 /// # Errors
 /// Whatever the platform said.
 pub fn arm_deadline(deadline: RawDeadline, after_nanos: u64) -> WhpResult<()> {
-    const CALL: &str = "SetWaitableTimer";
+    const CALL: WhpOperation = WhpOperation::SetWaitableTimer;
     // A negative due time is RELATIVE, in 100-nanosecond units — the platform's
     // own encoding. Saturating: a span longer than this is a span nobody waits.
     let due: i64 = -i64::try_from(after_nanos / 100).unwrap_or(i64::MAX);
@@ -1360,7 +1365,7 @@ pub fn arm_deadline(deadline: RawDeadline, after_nanos: u64) -> WhpResult<()> {
 /// # Errors
 /// Whatever the platform said.
 pub fn ring_deadline(deadline: RawDeadline) -> WhpResult<()> {
-    const CALL: &str = "SetEvent";
+    const CALL: WhpOperation = WhpOperation::SetEvent;
     // SAFETY: the handle is one `create_deadline` produced, and `SetEvent`
     // borrows it for the call.
     let ok = unsafe {
@@ -1380,7 +1385,7 @@ pub fn ring_deadline(deadline: RawDeadline) -> WhpResult<()> {
 pub fn wait_deadline(deadline: RawDeadline) -> WhpResult<DeadlineWake> {
     use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
     use windows_sys::Win32::System::Threading::{INFINITE, WaitForMultipleObjects};
-    const CALL: &str = "WaitForMultipleObjects";
+    const CALL: WhpOperation = WhpOperation::WaitForMultipleObjects;
     let handles = [
         deadline.timer as *mut core::ffi::c_void,
         deadline.event as *mut core::ffi::c_void,

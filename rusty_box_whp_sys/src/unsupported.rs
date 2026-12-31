@@ -10,7 +10,7 @@
 //! exception is [`hypervisor_present`], which answers `false` — the honest
 //! result, and the reason the other verbs are never reached here.
 
-use crate::error::{WhpError, WhpResult};
+use crate::error::{WhpError, WhpOperation, WhpResult};
 use crate::vcpu::{Exit, InterruptRequest, Reg, SegmentRegister, TableRegister};
 use crate::{
     CapabilityCode, CounterSet, DeadlineWake, FeatureBanks, GpaPerms, GvaTranslation, PropertyCode,
@@ -19,7 +19,7 @@ use crate::{
 
 /// The name every refusal below carries, since on this target the platform
 /// itself is what is missing rather than any particular call.
-const CALL: &str = "WinHvPlatform";
+const CALL: WhpOperation = WhpOperation::LoadPlatform;
 
 pub fn hypervisor_present() -> WhpResult<bool> {
     Ok(false)

@@ -3425,7 +3425,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "std"))]
 mod tests {
     use crate::config::{A20Mask, BxLinAddress, BxPhyAddress};
     use crate::cpu::crregs::BxCr0;

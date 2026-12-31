@@ -29,8 +29,7 @@
 //! registers and the rest RES0; on the Armv9.2 model all 64 bits,
 //! controlling nothing, as their EL1 counterparts do there.
 
-use rusty_box_core::SnapError;
-use rusty_box_core::snap::{SnapRead, SnapResult, SnapWrite};
+use rusty_box_core::snap::{SnapError, SnapRead, SnapWrite};
 
 use super::features::{Feature, Features, Implementation, LeveledImplementation};
 use super::fgt::FgtReg;
@@ -40,6 +39,7 @@ use super::regs::SysReg;
 use super::state::spsr_mask_of;
 use super::sysreg::{DISR_MASK, smcr_mask};
 use super::{Cpu, El, id, reset, sctlr};
+use crate::snapshot::{ArmSnapshotFault, El2SnapshotFault, SnapResult};
 
 // ----- The levels a processor implements -----
 
@@ -1475,7 +1475,7 @@ impl<L: Levels> Cpu<L> {
     /// The EL2 state of a processor implementing FEAT_EL2, for a snapshot:
     /// `SP_EL2`, then each register in [`El2Reg::ALL`] order. A processor
     /// without it writes nothing.
-    pub(crate) fn save_el2<W: SnapWrite>(&self, w: &mut W) -> SnapResult {
+    pub(crate) fn save_el2<W: SnapWrite>(&self, w: &mut W) -> SnapResult<(), W::Error> {
         let Some(state) = self.el2_state.get() else {
             return Ok(());
         };
@@ -1491,7 +1491,7 @@ impl<L: Levels> Cpu<L> {
     /// holding a value no `MSR` on this processor leaves is refused, each
     /// register `HCR_EL2.E2H` redefines in the layout of the `HCR_EL2` read
     /// before it ([`El2Reg::ALL`] holds `HCR_EL2` first).
-    pub(crate) fn read_el2<R: SnapRead>(&self, r: &mut R) -> Result<L::State, SnapError> {
+    pub(crate) fn read_el2<R: SnapRead>(&self, r: &mut R) -> SnapResult<L::State, R::Error> {
         let mut state = L::State::keep(El2State::reset(self.imp));
         let Some(read) = state.get_mut() else {
             return Ok(state);
@@ -1501,9 +1501,9 @@ impl<L: Levels> Cpu<L> {
         for reg in El2Reg::ALL {
             let value = r.read_u64()?;
             if reg.held(self.imp.get(), spsr_mask, read.regs.layout(), value) != value {
-                return Err(SnapError::Invalid(
-                    "snapshot's EL2 register holds bits this processor cannot set",
-                ));
+                return Err(SnapError::Rejected(ArmSnapshotFault::El2(
+                    El2SnapshotFault::SEL2RegisterHoldsBitsProcessorCannotSet,
+                )));
             }
             *read.regs.slot(reg) = value;
         }

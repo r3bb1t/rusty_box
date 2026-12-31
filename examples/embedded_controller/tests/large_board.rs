@@ -81,7 +81,12 @@ fn fifteen_peripherals_keep_independent_models_and_deliver_guest_events() {
         devices.get::<LastInput>().set_input(61);
     });
     assert_eq!(
-        machine.step(RunBudget::Ticks(32)).unwrap().stop,
+        machine
+            .step(RunBudget::Ticks(rusty_box_aarch64::VmDuration::from_ticks(
+                32
+            )))
+            .unwrap()
+            .stop,
         StopReason::Halted
     );
     assert_eq!(machine.reg_read(Reg::X7), 17);
@@ -89,7 +94,12 @@ fn fifteen_peripherals_keep_independent_models_and_deliver_guest_events() {
     let clock = machine.clock();
     machine.with_devices_mut(|mut devices| devices.get::<Sensor>().set(90, clock));
     assert_eq!(
-        machine.step(RunBudget::Ticks(32)).unwrap().stop,
+        machine
+            .step(RunBudget::Ticks(rusty_box_aarch64::VmDuration::from_ticks(
+                32
+            )))
+            .unwrap()
+            .stop,
         StopReason::Halted
     );
     assert_eq!(output_written.get(), Some(90));

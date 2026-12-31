@@ -1548,7 +1548,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             self.get_gpr16(instr.dst() as usize)
         } else {
             let eaddr = self.resolve_addr(instr);
-            let seg = super::decoder::BxSegregs::from(instr.seg());
+            let seg = instr.segment_reg();
             linear_addr = self.get_laddr(seg as usize, eaddr);
             self.v_read_word(seg, eaddr)?
         };

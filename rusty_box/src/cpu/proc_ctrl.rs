@@ -529,7 +529,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         if cpl != 0 {
             return self.exception(super::cpu::Exception::Gp, 0);
         }
-        let seg = super::decoder::BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let eaddr = self.resolve_addr(instr);
         // Bochs svm.cc SVM_INTERCEPT0_INVLPG — VMEXIT carries the linear
         // address in EXITINFO1 (computed here before we actually flush).
@@ -634,7 +634,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         }
 
         // Bochs mwait.cc: bx_address eaddr = RAX & i->asize_mask();
-        let seg = super::decoder::BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
 
         // Match Bochs asize_mask() lookup table: asize = metaInfo1 & 0x3
         // [0]=16-bit, [1]=32-bit, [2]=64-bit, [3]=64-bit
@@ -812,7 +812,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
 
         // Bochs mwait.cc: UMONITOR performs the same segmentation and
         // paging checks as a 1-byte read (tickle_read_virtual).
-        let seg = super::decoder::BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let laddr = if self.long64_mode() {
             BxLinAddress::new(eaddr)
         } else {
@@ -954,7 +954,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         // We don't actually flush a cache (no D-cache modeled), but we surface
         // the linear/physical addresses so users can track flushed lines.
         if self.instrumentation.active.has_tlb() {
-            let seg = super::decoder::BxSegregs::from(instr.seg());
+            let seg = instr.segment_reg();
             let eaddr = self.resolve_addr(instr);
             let laddr = self.get_laddr(seg as usize, eaddr);
             // Best-effort physical resolution — if translation faults, skip the hook.
@@ -994,7 +994,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         // Bochs writes a zmmword (64 bytes) via write_virtual_zmmword.
         // Emit 8 qwords instead — segmentation + paging checks cover the
         // same bytes the single 64-byte write would touch.
-        let seg = super::decoder::BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         for n in (0..CACHE_LINE_SIZE).step_by(8) {
             self.write_virtual_qword_64(seg, eaddr.wrapping_add(n), 0)?;
         }
@@ -2269,7 +2269,6 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     // ========================================================================
 
     pub(super) fn fxsave(&mut self, instr: &super::decoder::Instruction) -> super::Result<()> {
-        use super::decoder::BxSegregs;
         use super::decoder::features::X86Feature;
 
         if self.cr0.em() || self.cr0.ts() {
@@ -2280,7 +2279,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         let mut xmm = self.x87_image_head(os64);
 
         let eaddr = self.resolve_addr(instr);
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         self.v_write_xmmword_aligned(seg, eaddr, &xmm)?;
 
         let asize_mask = instr.asize_mask();
@@ -2326,7 +2325,6 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     // ========================================================================
 
     pub(super) fn fxrstor(&mut self, instr: &super::decoder::Instruction) -> super::Result<()> {
-        use super::decoder::BxSegregs;
         use super::decoder::features::X86Feature;
 
         if self.cr0.em() || self.cr0.ts() {
@@ -2335,7 +2333,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
 
         let os64 = instr.os64_l() != 0;
         let eaddr = self.resolve_addr(instr);
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let head = self.v_read_xmmword_aligned(seg, eaddr)?;
         let asize_mask = instr.asize_mask();
 
@@ -2377,7 +2375,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
 
     pub(super) fn ldmxcsr(&mut self, instr: &super::decoder::Instruction) -> super::Result<()> {
         let eaddr = self.resolve_addr(instr);
-        let seg = super::decoder::BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let new_mxcsr = self.v_read_dword(seg, eaddr)?;
 
         // Validate: reserved bits must be zero per mxcsr_mask
@@ -2396,7 +2394,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
 
     pub(super) fn stmxcsr(&mut self, instr: &super::decoder::Instruction) -> super::Result<()> {
         let eaddr = self.resolve_addr(instr);
-        let seg = super::decoder::BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         self.v_write_dword(seg, eaddr, self.mxcsr.mxcsr & self.mxcsr_mask)?;
         Ok(())
     }
@@ -2463,7 +2461,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         instr: &super::decoder::Instruction,
         offset: BxEffAddress,
     ) -> super::Result<()> {
-        let seg = super::decoder::BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let asize_mask = instr.asize_mask();
         for index in 0..8u64 {
             let fp = self.read_fpu_reg(index as i32);
@@ -2487,7 +2485,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         offset: BxEffAddress,
         restore: &mut StagedX87,
     ) -> super::Result<()> {
-        let seg = super::decoder::BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let asize_mask = instr.asize_mask();
         for index in 0..8u64 {
             let signif =
@@ -3274,8 +3272,6 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     // ========================================================================
 
     pub(super) fn xsave(&mut self, instr: &super::decoder::Instruction) -> super::Result<()> {
-        use super::decoder::BxSegregs;
-
         // Check CR4.OSXSAVE and CR0.TS
         if !self.cr4.osxsave() {
             return self.exception(super::cpu::Exception::Ud, 0);
@@ -3285,7 +3281,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         }
 
         let eaddr = self.resolve_addr(instr);
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
 
         // Must be 64-byte aligned
         let laddr = self.get_laddr(seg as usize, eaddr);
@@ -3373,7 +3369,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         instr: &super::decoder::Instruction,
         offset: BxEffAddress,
     ) -> super::Result<()> {
-        let seg = super::decoder::BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let os64 = instr.os64_l() != 0;
         let xmm = self.x87_image_head(os64);
         self.v_write_xmmword(seg, offset, &xmm)?;
@@ -3430,7 +3426,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         instr: &super::decoder::Instruction,
         offset: BxEffAddress,
     ) -> super::Result<()> {
-        let seg = super::decoder::BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let asize_mask = instr.asize_mask();
         let num_regs: u8 = if self.long64_mode() { 16 } else { 8 };
         for index in 0..num_regs {
@@ -3451,7 +3447,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         instr: &super::decoder::Instruction,
         offset: BxEffAddress,
     ) -> super::Result<()> {
-        let seg = super::decoder::BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let os64 = instr.os64_l() != 0;
         let head = self.v_read_xmmword(seg, offset)?;
         let mut restore = StagedX87::from_head(&head, os64);
@@ -3487,7 +3483,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         instr: &super::decoder::Instruction,
         offset: BxEffAddress,
     ) -> super::Result<()> {
-        let seg = super::decoder::BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let asize_mask = instr.asize_mask();
         let num_regs: u8 = if self.long64_mode() { 16 } else { 8 };
         for index in 0..num_regs {
@@ -3534,7 +3530,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
 
         // Read 128-bit descriptor from memory (Bochs: read_virtual_xmmword)
         let eaddr = self.resolve_addr(instr);
-        let seg = super::decoder::BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let desc = self.v_read_xmmword(seg, eaddr)?;
 
         // Descriptor bits [63:12] must be zero (reserved)
@@ -3606,7 +3602,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         };
 
         let eaddr = self.resolve_addr(instr);
-        let seg = super::decoder::BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let desc = self.v_read_xmmword(seg, eaddr)?;
         let desc_eptp = desc.xmm64u(0);
 
@@ -3657,7 +3653,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         };
 
         let eaddr = self.resolve_addr(instr);
-        let seg = super::decoder::BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let desc = self.v_read_xmmword(seg, eaddr)?;
         let desc_lo = desc.xmm64u(0);
         let desc_hi = desc.xmm64u(1);
@@ -4458,8 +4454,6 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     // ========================================================================
 
     pub(super) fn xsaveopt(&mut self, instr: &super::decoder::Instruction) -> super::Result<()> {
-        use super::decoder::BxSegregs;
-
         if !self.cr4.osxsave() {
             return self.exception(super::cpu::Exception::Ud, 0);
         }
@@ -4468,7 +4462,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         }
 
         let eaddr = self.resolve_addr(instr);
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
 
         let laddr = self.get_laddr(seg as usize, eaddr);
         if !laddr.is_aligned(64) {
@@ -4558,7 +4552,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         }
 
         let eaddr = self.resolve_addr(instr);
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
 
         let laddr = self.get_laddr(seg as usize, eaddr);
         if !laddr.is_aligned(64) {
@@ -4644,7 +4638,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         }
 
         let eaddr = self.resolve_addr(instr);
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
 
         let laddr = self.get_laddr(seg as usize, eaddr);
         if !laddr.is_aligned(64) {

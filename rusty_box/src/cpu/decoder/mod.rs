@@ -2,7 +2,8 @@
 // Flatten key types so callers can write `decoder::Instruction` etc.
 pub use rusty_box_decoder::features::X86Feature;
 pub use rusty_box_decoder::instruction::{
-    AddressSize, GprIndex, Instruction, InstructionFlags, OperandSize, Operands, RepPrefix,
+    AddressSize, CetBranchTracking, GprIndex, Instruction, InstructionFlags, OperandSize, Operands,
+    RepPrefix,
 };
 pub use rusty_box_decoder::opcode::Opcode;
 pub use rusty_box_decoder::*;

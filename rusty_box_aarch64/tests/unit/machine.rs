@@ -249,9 +249,13 @@ fn ran(code: &'static [u32], setup: fn(&mut Machine<'_>), double: Double, run: R
 }
 
 const HOST_RUNS: [Run; 3] = [
-    Run::Step(RunBudget::Instructions(1000)),
+    Run::Step(RunBudget::Instructions(
+        rusty_box_core::InstructionCount::new(1000),
+    )),
     Run::EmuStart { until: None },
-    Run::Step(RunBudget::Ticks(5000)),
+    Run::Step(RunBudget::Ticks(rusty_box_core::VmDuration::from_ticks(
+        5000,
+    ))),
 ];
 
 #[test]
@@ -259,14 +263,14 @@ fn a_deadline_reached_and_never_cleared_lets_a_waiting_processor_halt() {
     for run in HOST_RUNS {
         let healthy = ran(&WFI, nothing, Double::Absent, run);
         let expected_ticks = match run {
-            Run::Step(RunBudget::Ticks(n)) => n,
+            Run::Step(RunBudget::Ticks(n)) => n.ticks(),
             Run::Step(RunBudget::Instructions(_)) | Run::EmuStart { .. } => 1,
         };
         assert_eq!(
             healthy,
             Ran {
                 stop: StopReason::Halted,
-                progress: Progress::Instructions(1),
+                progress: Progress::Instructions(rusty_box_core::InstructionCount::new(1)),
                 ticks: expected_ticks,
             },
             "nothing will wake it"
@@ -290,14 +294,14 @@ fn a_waiting_processor_sleeps_to_a_deadline_and_halts_once_it_is_stuck() {
     // waiting; reached and not cleared, it wakes nothing.
     for run in HOST_RUNS {
         let expected_ticks = match run {
-            Run::Step(RunBudget::Ticks(n)) => n,
+            Run::Step(RunBudget::Ticks(n)) => n.ticks(),
             Run::Step(RunBudget::Instructions(_)) | Run::EmuStart { .. } => 50,
         };
         assert_eq!(
             ran(&WFI, nothing, Double::StuckAt(50), run),
             Ran {
                 stop: StopReason::Halted,
-                progress: Progress::Instructions(1),
+                progress: Progress::Instructions(rusty_box_core::InstructionCount::new(1)),
                 ticks: expected_ticks,
             }
         );
@@ -308,21 +312,25 @@ fn a_waiting_processor_sleeps_to_a_deadline_and_halts_once_it_is_stuck() {
 fn a_waiting_processor_sleeps_past_a_stuck_deadline_to_another_devices() {
     let release = VirtConfig::DEFAULT.ips.get() / 10;
     let runs = [
-        Run::Step(RunBudget::Instructions(1000)),
+        Run::Step(RunBudget::Instructions(
+            rusty_box_core::InstructionCount::new(1000),
+        )),
         Run::EmuStart { until: None },
-        Run::Step(RunBudget::Ticks(release + 5000)),
+        Run::Step(RunBudget::Ticks(rusty_box_core::VmDuration::from_ticks(
+            release + 5000,
+        ))),
     ];
     for run in runs {
         let healthy = ran(&WFI, button_pressed, Double::Absent, run);
         let expected_ticks = match run {
-            Run::Step(RunBudget::Ticks(n)) => n,
+            Run::Step(RunBudget::Ticks(n)) => n.ticks(),
             Run::Step(RunBudget::Instructions(_)) | Run::EmuStart { .. } => release,
         };
         assert_eq!(
             healthy,
             Ran {
                 stop: StopReason::Halted,
-                progress: Progress::Instructions(1),
+                progress: Progress::Instructions(rusty_box_core::InstructionCount::new(1)),
                 ticks: expected_ticks,
             },
             "it sleeps to the release, after which nothing will wake it"
@@ -337,8 +345,12 @@ fn a_waiting_processor_sleeps_past_a_stuck_deadline_to_the_timer() {
         Run::EmuStart {
             until: Some(AFTER_TIMER_WFI),
         },
-        Run::Step(RunBudget::Instructions(100)),
-        Run::Step(RunBudget::Ticks(TIMER_TICKS + 100)),
+        Run::Step(RunBudget::Instructions(
+            rusty_box_core::InstructionCount::new(100),
+        )),
+        Run::Step(RunBudget::Ticks(rusty_box_core::VmDuration::from_ticks(
+            TIMER_TICKS + 100,
+        ))),
     ];
     for run in runs {
         let healthy = ran(&TIMER_WFI, timer_set, Double::Absent, run);

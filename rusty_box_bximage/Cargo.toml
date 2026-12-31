@@ -6,12 +6,38 @@ license.workspace = true
 authors.workspace = true
 repository.workspace = true
 homepage.workspace = true
-description = "Bochs bximage-compatible disk image creation helpers for Rusty Box"
+description = "Raw and QCOW2 disk images for Rusty Box"
 readme = "README.md"
 
 [lib]
 name = "rusty_box_bximage"
 path = "src/lib.rs"
 
+[features]
+default = []
+alloc = ["dep:ruzstd", "miniz_oxide/with-alloc"]
+std = ["alloc", "dep:nix", "dep:tempfile"]
+zstd-encoder = ["std", "dep:zstd-safe"]
+luks = ["dep:aes", "dep:pbkdf2", "dep:sha2", "dep:subtle", "dep:xts-mode", "dep:zeroize"]
+qemu-interop = ["std", "zstd-encoder"]
+
 [dependencies]
 thiserror.workspace = true
+aes = { version = "0.8.4", default-features = false, features = ["zeroize"], optional = true }
+pbkdf2 = { version = "0.12.2", default-features = false, features = ["hmac"], optional = true }
+sha2 = { version = "0.10.8", default-features = false, optional = true }
+subtle = { version = "2.6.1", default-features = false, optional = true }
+xts-mode = { version = "0.5.1", default-features = false, optional = true }
+zeroize = { version = "1.8.1", default-features = false, optional = true }
+tempfile = { version = "3.20", optional = true }
+miniz_oxide = { version = "0.8.9", default-features = false }
+ruzstd = { version = "0.9.1", default-features = false, features = ["hash"], optional = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+nix = { version = "0.31", default-features = false, features = ["fs"], optional = true }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+zstd-safe = { version = "7.3.0", default-features = false, optional = true }
+
+[dev-dependencies]
+rusty_box_core = { workspace = true, features = ["qemu-state"] }

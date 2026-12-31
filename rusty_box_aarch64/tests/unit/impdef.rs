@@ -689,7 +689,7 @@ fn a_snapshot_keeps_the_registers() {
     let mut refused = processor::<NoEl2>(Implementation::CORTEX_A57, El::El1);
     assert!(matches!(
         refused.restore(&mut &image[..]),
-        Err(SnapError::Invalid(_))
+        Err(SnapError::Rejected(_))
     ));
     assert_eq!(run(&mut refused, CPUACTLR.mrs(), 0).1, 0);
 }

@@ -704,9 +704,9 @@ mod tests {
     #[test]
     fn a_module_without_an_identity_says_why() {
         let unreadable = module(GuestIdentity::HeadersUnreadable(HeaderError::Unreadable {
-            what: "DOS header",
+            field: rusty_box_symbols::pe::PeField::DosHeader,
             rva: Rva(0),
-            len: 0x40,
+            len: rusty_box_symbols::pe::PeReadLength::from_bytes(0x40),
         }));
         let text = state_text(&unreadable.identity, None);
         assert!(

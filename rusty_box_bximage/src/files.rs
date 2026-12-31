@@ -1,0 +1,498 @@
+//! Hosted image detection and attachment. The inspected file descriptor is
+//! retained when a QCOW2 image is attached.
+
+use std::fs::{File, OpenOptions};
+use std::io;
+use std::path::Path;
+
+use crate::disk::{
+    Attachment, AttachmentError, ByteCount, DiskAccess, GuestCapacity, GuestOffset, ReadDisk,
+    WriteDisk,
+};
+use crate::qcow2::write::{self, CreateOptions, WritableImage, WriteError};
+use crate::qcow2::{
+    Header, OwnedCompression, OwnedSnapshot, QcowError, SnapshotEntry, SnapshotKey, ViewSize,
+    VmStateOffset,
+};
+
+mod conversion;
+pub use conversion::{FileConversionSourceFault, FileConvertError, convert_file, convert_snapshot};
+mod graph;
+pub use graph::{ChainDepth, GraphEdge, GraphFault, GraphReadFault};
+
+use crate::storage::{FileOffset, FileStore, ReadStore};
+
+const QCOW_MAGIC: [u8; 4] = *b"QFI\xfb";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiskFormat {
+    Raw,
+    Qcow2,
+}
+
+/// How to identify the format of an existing disk.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ImageSelection {
+    #[default]
+    Detect,
+    Explicit(DiskFormat),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ImageMetadata {
+    format: DiskFormat,
+    capacity: ByteCount,
+}
+
+impl ImageMetadata {
+    pub const fn format(self) -> DiskFormat {
+        self.format
+    }
+
+    pub const fn capacity(self) -> ByteCount {
+        self.capacity
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum FileImageError {
+    #[error("could not open disk image")]
+    Open {
+        #[source]
+        source: io::Error,
+    },
+    #[error("could not read disk image length")]
+    Length {
+        #[source]
+        source: io::Error,
+    },
+    #[error("could not read disk image signature")]
+    Signature {
+        #[source]
+        source: io::Error,
+    },
+    #[error("a .qcow2 path must contain a QCOW2 image")]
+    MissingQcowSignature,
+    #[error("selecting a snapshot requires a QCOW2 image")]
+    SnapshotRequiresQcow,
+    #[error("could not select the QCOW2 snapshot")]
+    Snapshot {
+        #[source]
+        source: QcowError<io::Error, GraphReadFault>,
+    },
+    #[error("could not lock QCOW2 image for {access:?}")]
+    Lock {
+        access: DiskAccess,
+        #[source]
+        source: io::Error,
+    },
+    #[error("QCOW2 header could not be inspected")]
+    Inspect {
+        #[source]
+        source: QcowError<io::Error>,
+    },
+    #[error("QCOW2 image could not be opened for reading")]
+    Reader {
+        #[source]
+        source: QcowError<io::Error, GraphReadFault>,
+    },
+    #[error(transparent)]
+    Graph(#[from] GraphFault),
+    #[cfg(feature = "luks")]
+    #[error("could not unlock QCOW2 image")]
+    Unlock {
+        #[source]
+        source: QcowError<io::Error>,
+    },
+    #[error("QCOW2 image could not be opened for writing")]
+    Writer {
+        #[source]
+        source: WriteError<io::Error>,
+    },
+    #[error("QCOW2 disk capacity is invalid")]
+    Capacity(#[from] crate::disk::AddressFault),
+    #[error("could not create a temporary disk")]
+    Stage {
+        #[source]
+        source: io::Error,
+    },
+    #[error("could not publish the disk image")]
+    Publish {
+        #[source]
+        source: io::Error,
+    },
+    #[error("QCOW2 image could not be created")]
+    Create {
+        #[source]
+        source: WriteError<io::Error>,
+    },
+}
+
+/// The host's existing raw adapters and the shared QCOW2 driver each keep
+/// the exact handle used for format detection.
+pub enum FileImage {
+    Raw(File),
+    Qcow2(Attachment),
+}
+
+fn detect(path: &Path, store: &mut FileStore) -> Result<DiskFormat, FileImageError> {
+    if store
+        .length()
+        .map_err(|source| FileImageError::Length { source })?
+        .bytes()
+        >= 4
+    {
+        let mut signature = [0; 4];
+        store
+            .read_exact_at(FileOffset::ZERO, &mut signature)
+            .map_err(|source| FileImageError::Signature { source })?;
+        if signature == QCOW_MAGIC {
+            return Ok(DiskFormat::Qcow2);
+        }
+    }
+    if path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("qcow2"))
+    {
+        return Err(FileImageError::MissingQcowSignature);
+    }
+    Ok(DiskFormat::Raw)
+}
+
+fn selected(
+    path: &Path,
+    store: &mut FileStore,
+    selection: ImageSelection,
+) -> Result<DiskFormat, FileImageError> {
+    match selection {
+        ImageSelection::Detect => detect(path, store),
+        ImageSelection::Explicit(format) => Ok(format),
+    }
+}
+
+pub fn inspect(path: &Path) -> Result<ImageMetadata, FileImageError> {
+    inspect_as(path, ImageSelection::Detect)
+}
+
+pub fn inspect_as(path: &Path, selection: ImageSelection) -> Result<ImageMetadata, FileImageError> {
+    let file = File::open(path).map_err(|source| FileImageError::Open { source })?;
+    let mut store = FileStore::new(file);
+    let format = selected(path, &mut store, selection)?;
+    let capacity = match format {
+        DiskFormat::Qcow2 => {
+            lock(store.file(), DiskAccess::ReadOnly)?;
+            Header::read(&mut store)
+                .map_err(|source| FileImageError::Inspect { source })?
+                .capacity()
+                .bytes()
+        }
+        DiskFormat::Raw => store
+            .length()
+            .map_err(|source| FileImageError::Length { source })?
+            .bytes(),
+    };
+    Ok(ImageMetadata {
+        format,
+        capacity: ByteCount::from_bytes(capacity),
+    })
+}
+
+pub fn open(path: &Path, access: DiskAccess) -> Result<FileImage, FileImageError> {
+    open_as(path, access, ImageSelection::Detect)
+}
+
+pub fn open_as(
+    path: &Path,
+    access: DiskAccess,
+    selection: ImageSelection,
+) -> Result<FileImage, FileImageError> {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(access == DiskAccess::ReadWrite)
+        .open(path)
+        .map_err(|source| FileImageError::Open { source })?;
+    from_file_as(path, file, access, selection)
+}
+
+/// Open an image on an already acquired file handle.
+pub fn from_file(path: &Path, file: File, access: DiskAccess) -> Result<FileImage, FileImageError> {
+    from_file_as(path, file, access, ImageSelection::Detect)
+}
+
+pub fn from_file_as(
+    path: &Path,
+    file: File,
+    access: DiskAccess,
+    selection: ImageSelection,
+) -> Result<FileImage, FileImageError> {
+    let mut store = FileStore::new(file);
+    match selected(path, &mut store, selection)? {
+        DiskFormat::Raw => Ok(FileImage::Raw(store.into_file())),
+        DiskFormat::Qcow2 => {
+            lock(store.file(), access)?;
+            let disk = match access {
+                DiskAccess::ReadOnly => {
+                    Attachment::own_read_only(QcowReader(graph::resolve(path, store)?))
+                }
+                DiskAccess::ReadWrite => Attachment::own_writable(QcowWriter(
+                    WritableImage::open_with_compression(store, OwnedCompression::new())
+                        .map_err(|source| FileImageError::Writer { source })?,
+                )),
+            };
+            Ok(FileImage::Qcow2(disk))
+        }
+    }
+}
+
+/// Attach an internal snapshot using the capacity it recorded.
+pub fn open_snapshot(path: &Path, key: SnapshotKey<'_>) -> Result<Attachment, FileImageError> {
+    let snapshot = open_snapshot_reader(path, key, ViewSize::Saved)?;
+    Ok(Attachment::own_read_only(snapshot))
+}
+
+/// Bind a snapshot and all of its backing files without copying guest data.
+pub fn open_snapshot_reader(
+    path: &Path,
+    key: SnapshotKey<'_>,
+    size: ViewSize,
+) -> Result<QcowSnapshot, FileImageError> {
+    let file = File::open(path).map_err(|source| FileImageError::Open { source })?;
+    snapshot_from_file(path, file, key, size)
+}
+
+/// Resolve a snapshot on a handle already opened by the caller.
+pub fn snapshot_from_file(
+    path: &Path,
+    file: File,
+    key: SnapshotKey<'_>,
+    size: ViewSize,
+) -> Result<QcowSnapshot, FileImageError> {
+    let mut store = FileStore::new(file);
+    if detect(path, &mut store)? != DiskFormat::Qcow2 {
+        return Err(FileImageError::SnapshotRequiresQcow);
+    }
+    lock(store.file(), DiskAccess::ReadOnly)?;
+    let snapshot = graph::resolve(path, store)?
+        .into_snapshot(key, size)
+        .map_err(|source| FileImageError::Snapshot { source })?;
+    Ok(QcowSnapshot(snapshot))
+}
+
+/// A hosted read-only snapshot with access to its optional machine state.
+pub struct QcowSnapshot(OwnedSnapshot<FileStore, graph::HostedAux, OwnedCompression>);
+
+impl QcowSnapshot {
+    pub const fn metadata(&self) -> SnapshotEntry {
+        self.0.metadata()
+    }
+
+    pub fn read_vm_state(
+        &mut self,
+        at: VmStateOffset,
+        out: &mut [u8],
+    ) -> Result<(), AttachmentError> {
+        self.0
+            .read_vm_state(at, out)
+            .map_err(AttachmentError::QcowFileRead)
+    }
+}
+
+impl ReadDisk for QcowSnapshot {
+    type Error = AttachmentError;
+
+    fn capacity(&self) -> GuestCapacity {
+        self.0.capacity()
+    }
+
+    fn read(&mut self, at: GuestOffset, out: &mut [u8]) -> Result<(), Self::Error> {
+        self.0.read(at, out).map_err(AttachmentError::QcowFileRead)
+    }
+}
+
+/// Create a new sparse, standalone QCOW2 disk. An existing path is refused.
+pub fn create(path: &Path, options: CreateOptions) -> Result<(), FileImageError> {
+    create_with(path, options, crate::ExistingFilePolicy::CreateNew)
+}
+
+/// Stage creation before publishing so failure cannot truncate an existing image.
+pub fn create_with(
+    path: &Path,
+    options: CreateOptions,
+    policy: crate::ExistingFilePolicy,
+) -> Result<(), FileImageError> {
+    create_with_preallocation(path, options, write::Preallocation::Sparse, policy)
+}
+
+/// Create and stage an image with an explicit allocation layout.
+pub fn create_with_preallocation(
+    path: &Path,
+    options: CreateOptions,
+    preallocation: write::Preallocation,
+    policy: crate::ExistingFilePolicy,
+) -> Result<(), FileImageError> {
+    let previous = match policy {
+        crate::ExistingFilePolicy::CreateNew => None,
+        crate::ExistingFilePolicy::Truncate => {
+            match OpenOptions::new().read(true).write(true).open(path) {
+                Ok(file) => {
+                    lock(&file, DiskAccess::ReadWrite)?;
+                    Some(file)
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+                Err(source) => return Err(FileImageError::Open { source }),
+            }
+        }
+    };
+    let folder = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let temporary = tempfile::NamedTempFile::new_in(folder)
+        .map_err(|source| FileImageError::Stage { source })?;
+    let file = temporary
+        .as_file()
+        .try_clone()
+        .map_err(|source| FileImageError::Stage { source })?;
+    write::create_preallocated(FileStore::new(file), options, preallocation)
+        .map_err(|source| FileImageError::Create { source })?;
+
+    let result = match policy {
+        crate::ExistingFilePolicy::CreateNew => temporary.persist_noclobber(path),
+        crate::ExistingFilePolicy::Truncate => temporary.persist(path),
+    };
+    result.map_err(|error| FileImageError::Publish {
+        source: error.error,
+    })?;
+    drop(previous);
+    Ok(())
+}
+
+/// Open a LUKS-protected disk for read-only access. The caller supplies
+/// the passphrase directly, and the secret is never included in an error.
+#[cfg(feature = "luks")]
+pub fn open_luks(
+    path: &Path,
+    passphrase: crate::qcow2::luks::Passphrase<'_>,
+    limit: crate::qcow2::luks::KdfLimit,
+) -> Result<Attachment, FileImageError> {
+    let file = File::open(path).map_err(|source| FileImageError::Open { source })?;
+    lock(&file, DiskAccess::ReadOnly)?;
+    let disk = crate::qcow2::Image::open_luks(FileStore::new(file), passphrase, limit)
+        .map_err(|source| FileImageError::Unlock { source })?;
+    Ok(Attachment::own_read_only(LuksFile(disk)))
+}
+
+#[cfg(feature = "luks")]
+struct LuksFile(crate::qcow2::Image<FileStore>);
+
+#[cfg(feature = "luks")]
+impl ReadDisk for LuksFile {
+    type Error = AttachmentError;
+
+    fn capacity(&self) -> GuestCapacity {
+        self.0.capacity()
+    }
+
+    fn read(&mut self, at: GuestOffset, out: &mut [u8]) -> Result<(), Self::Error> {
+        self.0.read(at, out).map_err(AttachmentError::QcowLuks)
+    }
+}
+
+struct QcowReader(graph::HostedImage);
+
+impl ReadDisk for QcowReader {
+    type Error = AttachmentError;
+
+    fn capacity(&self) -> GuestCapacity {
+        self.0.capacity()
+    }
+
+    fn read(&mut self, at: GuestOffset, out: &mut [u8]) -> Result<(), Self::Error> {
+        self.0.read(at, out).map_err(AttachmentError::QcowFileRead)
+    }
+}
+
+struct QcowWriter(WritableImage<FileStore, OwnedCompression>);
+
+impl ReadDisk for QcowWriter {
+    type Error = AttachmentError;
+
+    fn capacity(&self) -> GuestCapacity {
+        self.0.capacity()
+    }
+
+    fn read(&mut self, at: GuestOffset, out: &mut [u8]) -> Result<(), Self::Error> {
+        self.0.read(at, out).map_err(AttachmentError::QcowFileWrite)
+    }
+}
+
+impl WriteDisk for QcowWriter {
+    fn write(&mut self, at: GuestOffset, data: &[u8]) -> Result<(), Self::Error> {
+        self.0
+            .write(at, data)
+            .map_err(AttachmentError::QcowFileWrite)
+    }
+
+    fn flush(&mut self) -> Result<(), Self::Error> {
+        self.0.flush().map_err(AttachmentError::QcowFileWrite)
+    }
+}
+
+fn lock(file: &File, access: DiskAccess) -> Result<(), FileImageError> {
+    lock_file(file, access).map_err(|source| FileImageError::Lock { access, source })
+}
+
+/// QEMU file-posix uses byte ranges rooted at 100 and 200 for permissions
+/// and unshared permissions. A Rusty Box writer excludes all QEMU users
+/// conservatively. A reader requests consistent read permission and
+/// refuses an existing user that denies sharing it.
+#[cfg(target_os = "linux")]
+fn lock_file(file: &File, access: DiskAccess) -> io::Result<()> {
+    use nix::fcntl::{FcntlArg, fcntl};
+    use nix::libc::{F_RDLCK, F_UNLCK, F_WRLCK, SEEK_SET, flock};
+
+    const CONSISTENT_READ: i64 = 100;
+    const SHARED_CONSISTENT_READ: i64 = 200;
+    const LOCK_END: i64 = 204;
+
+    let request = match access {
+        DiskAccess::ReadWrite => flock {
+            l_type: F_WRLCK as _,
+            l_whence: SEEK_SET as _,
+            l_start: CONSISTENT_READ as _,
+            l_len: (LOCK_END - CONSISTENT_READ) as _,
+            l_pid: 0,
+        },
+        DiskAccess::ReadOnly => flock {
+            l_type: F_RDLCK as _,
+            l_whence: SEEK_SET as _,
+            l_start: CONSISTENT_READ as _,
+            l_len: 1,
+            l_pid: 0,
+        },
+    };
+    fcntl(file, FcntlArg::F_OFD_SETLK(&request))
+        .map_err(|errno| io::Error::from_raw_os_error(errno as i32))?;
+    if access == DiskAccess::ReadOnly {
+        let mut conflict = flock {
+            l_start: SHARED_CONSISTENT_READ as _,
+            l_type: F_WRLCK as _,
+            ..request
+        };
+        fcntl(file, FcntlArg::F_OFD_GETLK(&mut conflict))
+            .map_err(|errno| io::Error::from_raw_os_error(errno as i32))?;
+        if conflict.l_type != F_UNLCK as _ {
+            return Err(io::Error::from(io::ErrorKind::WouldBlock));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn lock_file(file: &File, access: DiskAccess) -> io::Result<()> {
+    let result = match access {
+        DiskAccess::ReadOnly => file.try_lock_shared(),
+        DiskAccess::ReadWrite => file.try_lock(),
+    };
+    result.map_err(io::Error::from)
+}

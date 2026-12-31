@@ -633,7 +633,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             self.gen_reg[instr.dst() as usize].rrx() as u16
         } else {
             let eaddr = self.resolve_addr64(instr);
-            let seg = BxSegregs::from(instr.seg());
+            let seg = instr.segment_reg();
             let laddr = self.get_laddr64(seg as usize, eaddr);
             self.read_linear_word(seg, laddr)?
         };
@@ -650,7 +650,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "std"))]
 mod tests {
     use super::*;
     use crate::cpu::exec_ctx::TestMachine;

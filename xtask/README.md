@@ -88,14 +88,14 @@ Every step is `--release` except the debug-assertions check, which exists to com
 | 19 | symbols tests | `cargo test --release -p rusty_box_symbols` |
 | 20 | symbols clippy | `cargo clippy --release -p rusty_box_symbols --all-targets --features fakes --no-deps -- -D warnings` |
 | 21 | gui clippy | `cargo clippy --release -p rusty_box_gui --lib --no-deps -- -A clippy::all` |
-| 22 | lib tests (default features) | `cargo test --release -p rusty_box --lib` |
+| 22 | lib tests (std and egui) | `cargo test --release -p rusty_box --features std,gui-egui --lib` |
 | 23 | no_std + no_alloc check | `cargo check --release -p rusty_box --no-default-features` |
 | 24 | no_std + alloc check | `cargo check --release -p rusty_box --no-default-features --features alloc` |
 | 25 | bare-metal target check | `cargo check --release -p rusty_box --no-default-features --target x86_64-unknown-none` |
 | 26 | UEFI example build | `cargo build --release -p rusty_box_uefi --target x86_64-unknown-uefi` |
 | 27 | wasm target check (lib, alloc) | `cargo check --release -p rusty_box --no-default-features --features alloc --target wasm32-unknown-unknown` |
 | 28 | public API examples | `cargo test --release -p rusty_box -p rusty_box_portable_printer --features rusty_box/std --test api_examples --test hardware_topology --test output` |
-| 29 | doc examples | `cargo test --release -p rusty_box --doc` |
+| 29 | doc examples | `cargo test --release -p rusty_box --features std,gui-egui --doc` |
 | 30 | doctrine compile-fail fixtures | `cargo test --release -p rusty_box --features std --test compile_fail` |
 | 31 | GUI wasm target check | `cargo check --release -p rusty_box_gui --target wasm32-unknown-unknown` |
 | 32 | GUI host check, tests included | `cargo check --release -p rusty_box_gui --all-targets` |
@@ -120,7 +120,7 @@ These run after the matrix and before the boot gate:
 
 | Step | Command |
 | --- | --- |
-| full test suite (integration included) | `cargo test --release -p rusty_box` |
+| full test suite (integration included) | `cargo test --release -p rusty_box --features std,gui-egui` |
 | GUI release build | `cargo build -p rusty_box_gui --release` |
 
 ### Last step: the DLX Linux headless boot gate

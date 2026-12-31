@@ -4,11 +4,7 @@ use core::fmt;
 
 /// What went wrong, coarsely enough that a caller can branch on it without
 /// knowing a single `HRESULT`.
-///
-/// Non-exhaustive at birth: this enum crosses a crate boundary, so gaining a
-/// variant must stay a minor change (REPLAN v4 decision 13).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[non_exhaustive]
 pub enum WhpErrorKind {
     /// The platform is not there at all: a non-Windows build, or a Windows one
     /// where `winhvplatform.dll` reports no hypervisor. Distinguished from
@@ -25,52 +21,172 @@ pub enum WhpErrorKind {
     HostMemory,
 }
 
+/// The exact platform or wrapper operation that failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WhpOperation {
+    GetCapability,
+    GetCapabilityFeaturesBanks,
+    GetPartitionProperty,
+    SetPartitionPropertyBytes,
+    GetVirtualProcessorState,
+    SetVirtualProcessorState,
+    CreatePartition,
+    SetPartitionProperty,
+    SetPartitionPropertyCpuidExitList,
+    MapGpaRange,
+    QueryGpaRangeDirtyBitmap,
+    RunVirtualProcessor,
+    GetVirtualProcessorCounters,
+    GetVirtualProcessorXsaveState,
+    SetVirtualProcessorXsaveState,
+    GetVirtualProcessorRegisters,
+    SetVirtualProcessorRegisters,
+    TranslateGva,
+    CreateWaitableTimerExW,
+    SetWaitableTimer,
+    SetEvent,
+    WaitForMultipleObjects,
+    LoadPlatform,
+    AllocatePages,
+    MapOwnedPages,
+    MapBorrowedPages,
+    RemapPages,
+    UnmapPages,
+    GetCanceller,
+    TakeProcessor,
+    ReadProcessorCounters,
+    GetVirtualProcessorStateInterruptControllerState2,
+    GetVirtualProcessorRegisters128Bit,
+    SetVirtualProcessorRegisters128Bit,
+    GetVirtualProcessorCountersIntercepts,
+    GetVirtualProcessorCountersRuntime,
+    SuspendPartitionTime,
+    ResumePartitionTime,
+    SetupPartition,
+    UnmapGpaRange,
+    CreateVirtualProcessor,
+    CancelRunVirtualProcessor,
+    RequestInterrupt,
+    CreateEventW,
+}
+
+impl fmt::Display for WhpOperation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::GetCapability => "WHvGetCapability",
+            Self::GetCapabilityFeaturesBanks => "WHvGetCapability(FeaturesBanks)",
+            Self::GetPartitionProperty => "WHvGetPartitionProperty",
+            Self::SetPartitionPropertyBytes => "WHvSetPartitionProperty(bytes)",
+            Self::GetVirtualProcessorState => "WHvGetVirtualProcessorState",
+            Self::SetVirtualProcessorState => "WHvSetVirtualProcessorState",
+            Self::CreatePartition => "WHvCreatePartition",
+            Self::SetPartitionProperty => "WHvSetPartitionProperty",
+            Self::SetPartitionPropertyCpuidExitList => "WHvSetPartitionProperty(CpuidExitList)",
+            Self::MapGpaRange => "WHvMapGpaRange",
+            Self::QueryGpaRangeDirtyBitmap => "WHvQueryGpaRangeDirtyBitmap",
+            Self::RunVirtualProcessor => "WHvRunVirtualProcessor",
+            Self::GetVirtualProcessorCounters => "WHvGetVirtualProcessorCounters",
+            Self::GetVirtualProcessorXsaveState => "WHvGetVirtualProcessorXsaveState",
+            Self::SetVirtualProcessorXsaveState => "WHvSetVirtualProcessorXsaveState",
+            Self::GetVirtualProcessorRegisters => "WHvGetVirtualProcessorRegisters",
+            Self::SetVirtualProcessorRegisters => "WHvSetVirtualProcessorRegisters",
+            Self::TranslateGva => "WHvTranslateGva",
+            Self::CreateWaitableTimerExW => "CreateWaitableTimerExW",
+            Self::SetWaitableTimer => "SetWaitableTimer",
+            Self::SetEvent => "SetEvent",
+            Self::WaitForMultipleObjects => "WaitForMultipleObjects",
+            Self::LoadPlatform => "WinHvPlatform",
+            Self::AllocatePages => "HostPages::new",
+            Self::MapOwnedPages => "Partition::map",
+            Self::MapBorrowedPages => "Partition::map_borrowed",
+            Self::RemapPages => "Partition::remap",
+            Self::UnmapPages => "Partition::unmap",
+            Self::GetCanceller => "Partition::canceller",
+            Self::TakeProcessor => "Partition::take_vcpu",
+            Self::ReadProcessorCounters => "Partition::vp_counters",
+            Self::GetVirtualProcessorStateInterruptControllerState2 => {
+                "WHvGetVirtualProcessorState(InterruptControllerState2)"
+            }
+            Self::GetVirtualProcessorRegisters128Bit => "WHvGetVirtualProcessorRegisters(128-bit)",
+            Self::SetVirtualProcessorRegisters128Bit => "WHvSetVirtualProcessorRegisters(128-bit)",
+            Self::GetVirtualProcessorCountersIntercepts => {
+                "WHvGetVirtualProcessorCounters(Intercepts)"
+            }
+            Self::GetVirtualProcessorCountersRuntime => "WHvGetVirtualProcessorCounters(Runtime)",
+            Self::SuspendPartitionTime => "WHvSuspendPartitionTime",
+            Self::ResumePartitionTime => "WHvResumePartitionTime",
+            Self::SetupPartition => "WHvSetupPartition",
+            Self::UnmapGpaRange => "WHvUnmapGpaRange",
+            Self::CreateVirtualProcessor => "WHvCreateVirtualProcessor",
+            Self::CancelRunVirtualProcessor => "WHvCancelRunVirtualProcessor",
+            Self::RequestInterrupt => "WHvRequestInterrupt",
+            Self::CreateEventW => "CreateEventW",
+        })
+    }
+}
+
+/// A status received at the Windows ABI.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HResult(i32);
+
+impl HResult {
+    pub(crate) const fn from_abi(raw: i32) -> Self {
+        Self(raw)
+    }
+
+    pub const fn raw(self) -> i32 {
+        self.0
+    }
+
+    pub const fn backend_code(self) -> rusty_box_core::BackendCode {
+        rusty_box_core::BackendCode::from_status(self.raw())
+    }
+}
+
 /// A failed Windows Hypervisor Platform call.
 ///
 /// Keeps a private field so adding context later is not a breaking change.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct WhpError {
     kind: WhpErrorKind,
-    /// The `HRESULT` for [`WhpErrorKind::Platform`], zero otherwise.
-    hresult: i32,
-    /// The API this came out of, for a message a reader can act on.
-    call: &'static str,
+    hresult: Option<HResult>,
+    operation: WhpOperation,
 }
 
 impl WhpError {
     /// The refusal reported by a platform call.
-    pub(crate) const fn platform(call: &'static str, hresult: i32) -> Self {
+    pub(crate) const fn platform(operation: WhpOperation, hresult: i32) -> Self {
         Self {
             kind: WhpErrorKind::Platform,
-            hresult,
-            call,
+            hresult: Some(HResult::from_abi(hresult)),
+            operation,
         }
     }
 
     /// This build, or this machine, has no Windows Hypervisor Platform.
-    pub(crate) const fn unsupported(call: &'static str) -> Self {
+    pub(crate) const fn unsupported(operation: WhpOperation) -> Self {
         Self {
             kind: WhpErrorKind::Unsupported,
-            hresult: 0,
-            call,
+            hresult: None,
+            operation,
         }
     }
 
     /// The platform answered, but with something its own contract forbids.
-    pub const fn contract(call: &'static str) -> Self {
+    pub const fn contract(operation: WhpOperation) -> Self {
         Self {
             kind: WhpErrorKind::Contract,
-            hresult: 0,
-            call,
+            hresult: None,
+            operation,
         }
     }
 
     /// Host memory for a guest-physical range could not be obtained.
-    pub const fn host_memory(call: &'static str) -> Self {
+    pub const fn host_memory(operation: WhpOperation) -> Self {
         Self {
             kind: WhpErrorKind::HostMemory,
-            hresult: 0,
-            call,
+            hresult: None,
+            operation,
         }
     }
 
@@ -80,17 +196,16 @@ impl WhpError {
         self.kind
     }
 
-    /// The `HRESULT` behind a [`WhpErrorKind::Platform`] error; zero for every
-    /// other kind.
+    /// The platform status, when the failure came from an ABI call.
     #[must_use]
-    pub const fn hresult(&self) -> i32 {
+    pub const fn hresult(&self) -> Option<HResult> {
         self.hresult
     }
 
     /// The platform API that refused.
     #[must_use]
-    pub const fn call(&self) -> &'static str {
-        self.call
+    pub const fn operation(&self) -> WhpOperation {
+        self.operation
     }
 }
 
@@ -101,24 +216,24 @@ impl fmt::Display for WhpError {
                 write!(
                     f,
                     "{}: no Windows Hypervisor Platform on this build or host",
-                    self.call
+                    self.operation
                 )
             }
             WhpErrorKind::Platform => {
-                write!(
-                    f,
-                    "{} failed: HRESULT {:#010x}",
-                    self.call, self.hresult as u32
-                )
+                write!(f, "{} failed", self.operation)?;
+                if let Some(code) = self.hresult {
+                    write!(f, ": HRESULT {:#010x}", code.raw() as u32)?;
+                }
+                Ok(())
             }
             WhpErrorKind::Contract => {
-                write!(f, "{} answered outside its own contract", self.call)
+                write!(f, "{} answered outside its own contract", self.operation)
             }
             WhpErrorKind::HostMemory => {
                 write!(
                     f,
                     "{}: host memory for the guest-physical range could not be allocated",
-                    self.call
+                    self.operation
                 )
             }
         }

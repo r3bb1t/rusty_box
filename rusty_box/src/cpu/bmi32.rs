@@ -4,7 +4,7 @@
 //! All handlers support both register (mod=11) and memory (mod!=11) operands
 //! for the r/m field, matching Bochs _R and _M variants.
 
-use super::decoder::{BxSegregs, Instruction};
+use super::decoder::Instruction;
 use crate::config::BxEffAddress;
 
 impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::ExecCtx<'_, T> {
@@ -25,11 +25,11 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         if instr.mod_c0() {
             Ok(self.get_gpr32(reg_idx as usize))
         } else if self.long64_mode() {
-            let seg = BxSegregs::from(instr.seg());
+            let seg = instr.segment_reg();
             let offset = self.resolve_addr64(instr);
             self.read_virtual_dword_64(seg, offset)
         } else {
-            let seg = BxSegregs::from(instr.seg());
+            let seg = instr.segment_reg();
             let offset = BxEffAddress::from_u32(self.resolve_addr32(instr));
             self.read_virtual_dword(seg, offset)
         }

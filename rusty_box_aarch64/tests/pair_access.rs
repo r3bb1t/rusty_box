@@ -75,7 +75,9 @@ fn a_store_pair_whose_second_word_rewrites_the_next_instruction_runs_it_rewritte
     let mut ram = vec![0u8; RAM_LEN];
     let mut m = bare(&mut ram);
     load(&mut m, RAM_BASE, &PAIR_REWRITES_NEXT);
-    let out = m.step(RunBudget::Instructions(20));
+    let out = m.step(RunBudget::Instructions(
+        rusty_box_core::InstructionCount::new(20),
+    ));
     assert_eq!(out.stop, StopReason::BudgetExhausted);
     assert_eq!(m.reg_read(Reg::X0), 2, "the rewritten mov ran");
 }
@@ -101,7 +103,9 @@ fn a_store_pair_whose_second_doubleword_alone_rewrites_the_next_instruction_runs
     m.reg_write(Reg::X1, code - 8);
     m.reg_write(Reg::X2, 0x5555);
     m.reg_write(Reg::X3, (MOV_X0_2 << 32) | u64::from(PAIR_X_THEN_MOV[0]));
-    let out = m.step(RunBudget::Instructions(20));
+    let out = m.step(RunBudget::Instructions(
+        rusty_box_core::InstructionCount::new(20),
+    ));
     assert_eq!(out.stop, StopReason::BudgetExhausted);
     assert_eq!(m.reg_read(Reg::X0), 2, "the rewritten mov ran");
 }
@@ -123,7 +127,9 @@ fn a_q_register_store_whose_high_half_alone_overlaps_the_monitored_doubleword_cl
     m.reg_write(Reg::X1, data);
     m.reg_write(Reg::X2, data + 8);
     m.reg_write(Reg::X6, 0x5555);
-    let out = m.step(RunBudget::Instructions(3));
+    let out = m.step(RunBudget::Instructions(
+        rusty_box_core::InstructionCount::new(3),
+    ));
     assert_eq!(out.stop, StopReason::BudgetExhausted);
     assert_eq!(m.reg_read(Reg::Pc), RAM_BASE + 12, "no instruction faulted");
     assert_eq!(m.reg_read(Reg::X6), 1, "the store-exclusive failed");
@@ -141,7 +147,9 @@ fn a_load_pair_running_off_the_end_of_ram_faults_on_its_second_word() {
     m.reg_write(Reg::X1, end - 8);
     m.reg_write(Reg::X3, 0x5555);
     m.reg_write(Reg::X4, 0x5555);
-    let out = m.step(RunBudget::Instructions(1));
+    let out = m.step(RunBudget::Instructions(
+        rusty_box_core::InstructionCount::new(1),
+    ));
     assert_eq!(out.stop, StopReason::BudgetExhausted);
     assert_eq!(
         m.sysreg_read(SysReg::FAR_EL1).expect("FAR"),
@@ -176,7 +184,9 @@ fn a_load_pair_within_a_page_reads_both_words() {
     m.mem_write(data + 8, &SECOND.to_le_bytes())
         .expect("data is in RAM");
     m.reg_write(Reg::X1, data);
-    let out = m.step(RunBudget::Instructions(1));
+    let out = m.step(RunBudget::Instructions(
+        rusty_box_core::InstructionCount::new(1),
+    ));
     assert_eq!(out.stop, StopReason::BudgetExhausted);
     assert_eq!(m.reg_read(Reg::X3), FIRST);
     assert_eq!(m.reg_read(Reg::X4), SECOND);
@@ -211,7 +221,9 @@ fn second_element_aborts<S: rusty_box_aarch64::GuestStorage, I: Instrumentation>
     m: &mut VirtMachine<S, NoEl2, I>,
     write: bool,
 ) {
-    let out = m.step(RunBudget::Instructions(1));
+    let out = m.step(RunBudget::Instructions(
+        rusty_box_core::InstructionCount::new(1),
+    ));
     assert_eq!(out.stop, StopReason::BudgetExhausted);
     let esr = m.sysreg_read(SysReg::ESR_EL1).expect("ESR_EL1");
     assert_eq!(esr >> 26, EC_DATA_ABORT_SAME_EL, "ESR {esr:#x}");

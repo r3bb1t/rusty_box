@@ -4,7 +4,7 @@
 //!
 //! Implements SHL, SHR, SAR, ROL, ROR, RCL, RCR, SHLD, SHRD for 64-bit operands
 
-use super::decoder::{BxSegregs, Instruction};
+use super::decoder::Instruction;
 use crate::config::BxLinAddress;
 
 impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::ExecCtx<'_, T> {
@@ -14,7 +14,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             Ok((self.get_gpr64(instr.dst() as usize), None))
         } else {
             let eaddr = self.resolve_addr64(instr);
-            let seg = BxSegregs::from(instr.seg());
+            let seg = instr.segment_reg();
             let seg_idx = seg as usize;
             let laddr = self.get_laddr64(seg_idx, eaddr);
             let (val, rmw_laddr) = self.read_rmw_linear_qword(seg, laddr)?;

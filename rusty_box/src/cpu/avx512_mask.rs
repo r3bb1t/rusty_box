@@ -6,7 +6,7 @@
 //! Mirrors Bochs `cpu/avx/avx512_mask{8,16,32,64}.cc`.
 
 use super::cpu::BxCpuC;
-use super::decoder::{BxSegregs, Instruction};
+use super::decoder::Instruction;
 
 /// Helper: read opmask register value (full 64-bit)
 #[inline]
@@ -71,7 +71,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     /// KMOVB KGb, Mb (VEX.L0.66.0F.W0 90 /r) — memory form
     pub fn kmovb_kgb_keb_m(&mut self, instr: &Instruction) -> super::Result<()> {
         let laddr = self.resolve_addr(instr);
-        let val = self.v_read_byte(BxSegregs::from(instr.seg()), laddr)? as u64;
+        let val = self.v_read_byte(instr.segment_reg(), laddr)? as u64;
         write_opmask_masked(self, instr.dst(), val, MASK_B);
         Ok(())
     }
@@ -79,7 +79,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     /// KMOVW KGw, Mw (VEX.L0.0F.W0 90 /r) — memory form
     pub fn kmovw_kgw_kew_m(&mut self, instr: &Instruction) -> super::Result<()> {
         let laddr = self.resolve_addr(instr);
-        let val = self.v_read_word(BxSegregs::from(instr.seg()), laddr)? as u64;
+        let val = self.v_read_word(instr.segment_reg(), laddr)? as u64;
         write_opmask_masked(self, instr.dst(), val, MASK_W);
         Ok(())
     }
@@ -87,7 +87,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     /// KMOVD KGd, Md (VEX.L0.66.0F.W1 90 /r) — memory form
     pub fn kmovd_kgd_ked_m(&mut self, instr: &Instruction) -> super::Result<()> {
         let laddr = self.resolve_addr(instr);
-        let val = self.v_read_dword(BxSegregs::from(instr.seg()), laddr)? as u64;
+        let val = self.v_read_dword(instr.segment_reg(), laddr)? as u64;
         write_opmask_masked(self, instr.dst(), val, MASK_D);
         Ok(())
     }
@@ -95,7 +95,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     /// KMOVQ KGq, Mq (VEX.L0.0F.W1 90 /r) — memory form
     pub fn kmovq_kgq_keq_m(&mut self, instr: &Instruction) -> super::Result<()> {
         let laddr = self.resolve_addr(instr);
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         // KMOVQ moves all 64 bits regardless of mode — Bochs avx512_mask64.cc
         // KMOVQ_KGqKEqM uses read_virtual_qword unconditionally. Reading a
         // dword outside long mode would silently zero the upper half of the
@@ -111,7 +111,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     pub fn kmovb_keb_kgb_m(&mut self, instr: &Instruction) -> super::Result<()> {
         let val = read_opmask(self, instr.src()) as u8;
         let laddr = self.resolve_addr(instr);
-        self.v_write_byte(BxSegregs::from(instr.seg()), laddr, val)?;
+        self.v_write_byte(instr.segment_reg(), laddr, val)?;
         Ok(())
     }
 
@@ -119,7 +119,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     pub fn kmovw_kew_kgw_m(&mut self, instr: &Instruction) -> super::Result<()> {
         let val = read_opmask(self, instr.src()) as u16;
         let laddr = self.resolve_addr(instr);
-        self.v_write_word(BxSegregs::from(instr.seg()), laddr, val)?;
+        self.v_write_word(instr.segment_reg(), laddr, val)?;
         Ok(())
     }
 
@@ -127,7 +127,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     pub fn kmovd_ked_kgd_m(&mut self, instr: &Instruction) -> super::Result<()> {
         let val = read_opmask(self, instr.src()) as u32;
         let laddr = self.resolve_addr(instr);
-        self.v_write_dword(BxSegregs::from(instr.seg()), laddr, val)?;
+        self.v_write_dword(instr.segment_reg(), laddr, val)?;
         Ok(())
     }
 
@@ -135,7 +135,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     pub fn kmovq_keq_kgq_m(&mut self, instr: &Instruction) -> super::Result<()> {
         let val = read_opmask(self, instr.src());
         let laddr = self.resolve_addr(instr);
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         // Bochs avx512_mask64.cc KMOVQ_KEqKGqM stores with write_virtual_qword
         // in every mode: an opmask is 64 bits wide regardless of the CPU's
         // operand size, and VEX.W1 here selects the opmask width, not the

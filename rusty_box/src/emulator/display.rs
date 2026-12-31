@@ -243,7 +243,7 @@ impl<T: Instrumentation, E: SliceEngine<T>> Emulator<T, E> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "std"))]
 mod tests {
     use super::*;
 

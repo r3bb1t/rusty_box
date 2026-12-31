@@ -252,7 +252,9 @@ fn run(ram: &mut [u8], setup: Setup, instructions: u64) -> VirtMachine<LentStora
     m.reg_write(Reg::X11, setup.cntkctl);
     m.reg_write(Reg::X12, setup.mdscr);
     m.reg_write(Reg::X13, RAM_BASE + setup.el0_code);
-    let out = m.step(RunBudget::Instructions(instructions));
+    let out = m.step(RunBudget::Instructions(
+        rusty_box_core::InstructionCount::new(instructions),
+    ));
     assert_eq!(out.stop, StopReason::BudgetExhausted);
     m
 }
@@ -279,7 +281,9 @@ fn run_el1<'a>(
     for &(reg, value) in regs {
         m.reg_write(reg, value);
     }
-    let out = m.step(RunBudget::Instructions(instructions));
+    let out = m.step(RunBudget::Instructions(
+        rusty_box_core::InstructionCount::new(instructions),
+    ));
     assert_eq!(out.stop, StopReason::BudgetExhausted);
     m
 }

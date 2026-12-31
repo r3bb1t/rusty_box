@@ -18,6 +18,7 @@
 
 use rusty_box_aarch64::board::{FLASH0_BASE, RAM_BASE};
 use rusty_box_aarch64::boot::{LinuxImage, fdt};
+use rusty_box_aarch64::snapshot::{ArmSnapshotFault, MachineSnapshotFault};
 use rusty_box_aarch64::{
     Cpu, CpuConfig, CpuModel, El, LentStorage, Levels, MachineBuilder, MemoryLoan, NoEl2,
     PowerState, Pstate, PstateRefusal, RamSize, Reg, RunBudget, StopReason, SysReg, VirtConfig,
@@ -514,7 +515,9 @@ fn the_el2_timer_interrupts_on_ppi_10() {
     let mut ram = vec![0u8; RAM_LEN];
     let mut m = bare(&mut ram);
     load(&mut m, &PROGRAM);
-    let out = m.step(RunBudget::Instructions(1_000_000));
+    let out = m.step(RunBudget::Instructions(
+        rusty_box_core::InstructionCount::new(1_000_000),
+    ));
     assert_eq!(out.stop, StopReason::PoweredOff);
     assert_eq!(m.power().state(), PowerState::PoweredOff);
     assert_eq!(m.reg_read(Reg::X20), 3, "three timer interrupts");
@@ -596,7 +599,9 @@ fn moving_cntvoff_el2_past_cval_interrupts_at_once() {
     let mut ram = vec![0u8; RAM_LEN];
     let mut m = bare(&mut ram);
     load(&mut m, &PROGRAM);
-    let out = m.step(RunBudget::Instructions(1_000_000));
+    let out = m.step(RunBudget::Instructions(
+        rusty_box_core::InstructionCount::new(1_000_000),
+    ));
     assert_eq!(out.stop, StopReason::PoweredOff, "the interrupt arrived");
     assert_eq!(m.reg_read(Reg::X5), 27, "INTID 27, PPI 11");
     let spins = m.reg_read(Reg::X23);
@@ -709,7 +714,9 @@ fn a_virtual_interrupt_reaches_el1_and_its_eoi_reaches_el2() {
     let mut ram = vec![0u8; RAM_LEN];
     let mut m = bare(&mut ram);
     load(&mut m, &PROGRAM);
-    let out = m.step(RunBudget::Instructions(1_000_000));
+    let out = m.step(RunBudget::Instructions(
+        rusty_box_core::InstructionCount::new(1_000_000),
+    ));
     assert_eq!(
         out.stop,
         StopReason::PoweredOff,
@@ -804,7 +811,9 @@ fn a_virtual_irq_input_wakes_wfi_shows_in_isr_and_survives_a_snapshot() {
     let mut m = bare(&mut ram);
     load(&mut m, &PROGRAM);
     m.reg_write(Reg::X9, 0);
-    let out = m.step(RunBudget::Instructions(200));
+    let out = m.step(RunBudget::Instructions(
+        rusty_box_core::InstructionCount::new(200),
+    ));
     assert_eq!(
         out.stop,
         StopReason::BudgetExhausted,
@@ -826,7 +835,9 @@ fn a_virtual_irq_input_wakes_wfi_shows_in_isr_and_survives_a_snapshot() {
         .restore_snapshot(&mut image.as_slice())
         .expect("restores");
     restored.reg_write(Reg::X9, 1);
-    let out = restored.step(RunBudget::Instructions(20));
+    let out = restored.step(RunBudget::Instructions(
+        rusty_box_core::InstructionCount::new(20),
+    ));
     assert_eq!(out.stop, StopReason::BudgetExhausted);
     assert_eq!(
         restored.reg_read(Reg::X6),
@@ -850,7 +861,9 @@ fn a_reset_keeps_the_virtual_interface() {
         load(m, &[(0x00, 0xB940_0022), (0x04, 0x1400_0000)]);
         m.reg_write(Reg::Pc, RAM_BASE);
         m.reg_write(Reg::X1, addr);
-        let out = m.step(RunBudget::Instructions(1));
+        let out = m.step(RunBudget::Instructions(
+            rusty_box_core::InstructionCount::new(1),
+        ));
         assert_eq!(out.stop, StopReason::BudgetExhausted);
         m.reg_read(Reg::X2)
     };
@@ -861,7 +874,9 @@ fn a_reset_keeps_the_virtual_interface() {
     load(&mut m, &[(0x00, 0xB900_0022), (0x04, 0x1400_0000)]);
     m.reg_write(Reg::X1, gich_hcr);
     m.reg_write(Reg::X2, 1);
-    let out = m.step(RunBudget::Instructions(1));
+    let out = m.step(RunBudget::Instructions(
+        rusty_box_core::InstructionCount::new(1),
+    ));
     assert_eq!(out.stop, StopReason::BudgetExhausted);
     assert_eq!(read(&mut m, gich_hcr), 1);
     let iidr = read(&mut m, gicv_iidr);
@@ -1063,7 +1078,9 @@ fn without_virtualization_the_virtual_interface_is_not_there() {
     let mut ram = vec![0u8; RAM_LEN];
     let mut m = bare_without_el2(&mut ram);
     load(&mut m, &PROGRAM);
-    let out = m.step(RunBudget::Instructions(1_000));
+    let out = m.step(RunBudget::Instructions(
+        rusty_box_core::InstructionCount::new(1_000),
+    ));
     assert_eq!(
         out.stop,
         StopReason::BudgetExhausted,
@@ -1154,7 +1171,9 @@ fn each_virtual_interface_frame_decodes_8_kib() {
     let mut ram = vec![0u8; RAM_LEN];
     let mut m = bare(&mut ram);
     load(&mut m, &PROGRAM);
-    let out = m.step(RunBudget::Instructions(1_000));
+    let out = m.step(RunBudget::Instructions(
+        rusty_box_core::InstructionCount::new(1_000),
+    ));
     assert_eq!(
         out.stop,
         StopReason::BudgetExhausted,
@@ -1212,7 +1231,9 @@ fn a_snapshot_keeps_the_el2_state_and_needs_virtualization() {
     m.sysreg_write(SysReg::TPIDR_EL2, 0x1234)
         .expect("and TPIDR_EL2");
     m.set_sp_el2(RAM_BASE + 0x8000);
-    let out = m.step(RunBudget::Instructions(2));
+    let out = m.step(RunBudget::Instructions(
+        rusty_box_core::InstructionCount::new(2),
+    ));
     assert_eq!(out.stop, StopReason::BudgetExhausted);
     assert_eq!(m.reg_read(Reg::Pc), VBAR + 0x200);
     let mut image = Vec::new();
@@ -1256,9 +1277,9 @@ fn a_snapshot_keeps_the_el2_state_and_needs_virtualization() {
     let before = (without.cpu_snapshot(), without.ticks());
     assert_eq!(
         without.restore_snapshot(&mut image.as_slice()),
-        Err(SnapError::Invalid(
-            "snapshot is of a machine built differently"
-        ))
+        Err(SnapError::Rejected(ArmSnapshotFault::Machine(
+            MachineSnapshotFault::MachineBuiltDifferently
+        )))
     );
     assert_eq!(
         (without.cpu_snapshot(), without.ticks()),
@@ -1430,7 +1451,9 @@ fn the_armv9p2_model_runs_a_guest_under_stage_2_and_fine_grained_traps() {
     let mut ram = vec![0u8; RAM_LEN];
     let mut m = bare_of(CpuModel::Armv9p2, &mut ram);
     load(&mut m, &PROGRAM);
-    let out = m.step(RunBudget::Instructions(1_000));
+    let out = m.step(RunBudget::Instructions(
+        rusty_box_core::InstructionCount::new(1_000),
+    ));
     assert_eq!(out.stop, StopReason::PoweredOff);
     assert_eq!(m.reg_read(Reg::X10), 2 << 2, "CurrentEL: EL2 out of reset");
     let pfr0 = m.reg_read(Reg::X11);
@@ -1530,7 +1553,9 @@ fn without_virtualization_the_armv9p2_model_is_unchanged() {
             (0x18, SPIN),
         ],
     );
-    let out = m.step(RunBudget::Instructions(6));
+    let out = m.step(RunBudget::Instructions(
+        rusty_box_core::InstructionCount::new(6),
+    ));
     assert_eq!(out.stop, StopReason::BudgetExhausted);
     assert_eq!(m.reg_read(Reg::Pc), RAM_BASE + 0x18);
     let read = [Reg::X10, Reg::X11, Reg::X12, Reg::X13, Reg::X14, Reg::X15].map(|r| m.reg_read(r));

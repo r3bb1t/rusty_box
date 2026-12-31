@@ -6,7 +6,7 @@ use rusty_box::cpu::{CpuEmulator, CpuError};
 use rusty_box::iodev::IoPort;
 
 use crate::memory::{PAGE, PDPT, physical};
-use crate::{BuildError, GuestFault};
+use crate::{BuildError, ExceptionCode, FaultVector, GuestFault, UserVa};
 
 pub(crate) const BOOT: u32 = PAGE;
 const KERNEL_STACK_TOP: u32 = 3 * PAGE;
@@ -61,7 +61,7 @@ const BOOTSTRAP: &[u8] = &[
 ];
 const BOOT_DISPATCHES: u64 = 29;
 
-pub(crate) fn enter(cpu: &mut CpuEmulator, entry: u32, stack: u32) -> Result<(), BuildError> {
+pub(crate) fn enter(cpu: &mut CpuEmulator, entry: UserVa, stack: UserVa) -> Result<(), BuildError> {
     let mut memory = cpu.memory();
     // The builder installed the first three GDT entries. Extend that table
     // with the DPL3 flat code and data segments and the available 32-bit TSS.
@@ -102,10 +102,10 @@ pub(crate) fn enter(cpu: &mut CpuEmulator, entry: u32, stack: u32) -> Result<(),
         )?;
     }
     for (index, word) in [
-        entry,
+        entry.bits(),
         u32::from(USER_CODE),
         0x202,
-        stack,
+        stack.bits(),
         u32::from(USER_DATA),
     ]
     .iter()
@@ -117,8 +117,8 @@ pub(crate) fn enter(cpu: &mut CpuEmulator, entry: u32, stack: u32) -> Result<(),
     let regs = cpu.regs();
     if !matches!(run.stop, SessionStop::Budget)
         || run.instructions != BOOT_DISPATCHES
-        || regs.read(EIP) != entry
-        || regs.read(ESP) != stack
+        || regs.read(EIP) != entry.bits()
+        || regs.read(ESP) != stack.bits()
         || regs.read(CS) != USER_CODE
         || regs.read(SS) != USER_DATA
         || regs.read(CR0) & 0x8001_0001 != 0x8001_0001
@@ -127,7 +127,7 @@ pub(crate) fn enter(cpu: &mut CpuEmulator, entry: u32, stack: u32) -> Result<(),
         || regs.read(CR3) != u64::from(PDPT)
     {
         return Err(BuildError::Bootstrap {
-            ip: regs.read(EIP),
+            ip: UserVa::new(regs.read(EIP)),
             stop: run.stop,
         });
     }
@@ -149,7 +149,7 @@ fn interrupt_gate(address: u32, attr: u8) -> [u8; 8] {
 #[derive(Clone, Copy)]
 pub(crate) enum Boundary {
     SystemCall,
-    Fault(u8),
+    Fault(FaultVector),
 }
 
 pub(crate) fn boundary(cpu: &mut CpuEmulator, stop: &SessionStop) -> Option<Boundary> {
@@ -169,17 +169,17 @@ pub(crate) fn boundary(cpu: &mut CpuEmulator, stop: &SessionStop) -> Option<Boun
     if *port == IoPort::new(u16::from(SYSCALL_PORT)) {
         return Some(Boundary::SystemCall);
     }
-    if *port == IoPort::new(u16::from(FAULT_PORT)) && regs.read(EAX) < 32 {
-        return Some(Boundary::Fault(regs.read(EAX) as u8));
+    if *port == IoPort::new(u16::from(FAULT_PORT)) {
+        return FaultVector::decode(regs.read(EAX)).map(Boundary::Fault);
     }
     None
 }
 
-pub(crate) fn fault(cpu: &mut CpuEmulator, vector: u8) -> rusty_box::Result<GuestFault> {
+pub(crate) fn fault(cpu: &mut CpuEmulator, vector: FaultVector) -> rusty_box::Result<GuestFault> {
     let regs = cpu.regs();
     let stack = regs.read(ESP);
-    let address = (vector == 14).then(|| regs.read(CR2) as u32);
-    let pushes_error = matches!(vector, 8 | 10..=14 | 17 | 21 | 29 | 30);
+    let address = (vector.number() == 14).then(|| UserVa::new(regs.read(CR2) as u32));
+    let pushes_error = matches!(vector.number(), 8 | 10..=14 | 17 | 21 | 29 | 30);
     let mut words = [0; 8];
     // Supervisor stack is identity-mapped. The engine created this frame,
     // including the error word for the specified architectural exceptions.
@@ -189,8 +189,8 @@ pub(crate) fn fault(cpu: &mut CpuEmulator, vector: u8) -> rusty_box::Result<Gues
     let second = u32::from_le_bytes([words[4], words[5], words[6], words[7]]);
     Ok(GuestFault {
         vector,
-        instruction: if pushes_error { second } else { first },
-        error_code: pushes_error.then_some(first),
+        instruction: UserVa::new(if pushes_error { second } else { first }),
+        error_code: pushes_error.then_some(ExceptionCode::new(first)),
         address,
     })
 }

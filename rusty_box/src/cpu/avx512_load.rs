@@ -174,7 +174,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         op: &mut BxPackedZmmRegister,
         mask: u64,
     ) -> super::Result<()> {
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let elements = byte_elements(instr.get_vl());
 
         if instr.as64_l() != 0 {
@@ -206,7 +206,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         op: &mut BxPackedZmmRegister,
         mask: u64,
     ) -> super::Result<()> {
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let elements = word_elements(instr.get_vl());
 
         if instr.as64_l() != 0 {
@@ -241,7 +241,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         op: &mut BxPackedZmmRegister,
         mask: u64,
     ) -> super::Result<()> {
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let elements = dword_elements(instr.get_vl());
 
         if instr.as64_l() != 0 {
@@ -276,7 +276,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         op: &mut BxPackedZmmRegister,
         mask: u64,
     ) -> super::Result<()> {
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let elements = qword_elements(instr.get_vl());
 
         if instr.as64_l() != 0 {
@@ -322,7 +322,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         op: &BxPackedZmmRegister,
         mask: u64,
     ) -> super::Result<()> {
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let elements = dword_elements(instr.get_vl());
 
         if instr.as64_l() != 0 {
@@ -360,7 +360,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         op: &BxPackedZmmRegister,
         mask: u64,
     ) -> super::Result<()> {
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let elements = qword_elements(instr.get_vl());
 
         if instr.as64_l() != 0 {
@@ -400,7 +400,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         instr: &Instruction,
     ) -> super::Result<BxPackedZmmRegister> {
         let eaddr = self.resolve_addr(instr);
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let mut tmp = BxPackedZmmRegister::default();
         match instr.get_vl() {
             0 => tmp.set_zmm128(0, self.v_read_xmmword(seg, eaddr)?),
@@ -416,7 +416,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         instr: &Instruction,
     ) -> super::Result<BxPackedZmmRegister> {
         let eaddr = self.resolve_addr(instr);
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let mut tmp = BxPackedZmmRegister::default();
         tmp.set_zmm128(0, self.v_read_xmmword(seg, eaddr)?);
         Ok(tmp)
@@ -428,7 +428,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         instr: &Instruction,
     ) -> super::Result<BxPackedZmmRegister> {
         let eaddr = self.resolve_addr(instr);
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let mut tmp = BxPackedZmmRegister::default();
         match instr.get_vl() {
             0 => tmp.set_zmm64u(0, self.v_read_qword(seg, eaddr)?),
@@ -491,7 +491,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         instr: &Instruction,
     ) -> super::Result<BxPackedZmmRegister> {
         let eaddr = self.resolve_addr(instr);
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let mut tmp = BxPackedZmmRegister::default();
         match instr.get_vl() {
             0 => tmp.set_zmm32u(0, self.v_read_dword(seg, eaddr)?),
@@ -507,7 +507,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         instr: &Instruction,
     ) -> super::Result<BxPackedZmmRegister> {
         let eaddr = self.resolve_addr(instr);
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let mut tmp = BxPackedZmmRegister::default();
         match instr.get_vl() {
             0 => tmp.set_zmm16u(0, self.v_read_word(seg, eaddr)?),
@@ -629,7 +629,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         instr: &Instruction,
     ) -> super::Result<BxPackedZmmRegister> {
         let eaddr = self.resolve_addr(instr);
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let vl = instr.get_vl();
         let mut tmp = BxPackedZmmRegister::default();
         if instr.get_evex_b() != 0 {
@@ -649,7 +649,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         instr: &Instruction,
     ) -> super::Result<BxPackedZmmRegister> {
         let eaddr = self.resolve_addr(instr);
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let vl = instr.get_vl();
         let mut tmp = BxPackedZmmRegister::default();
         if instr.get_evex_b() != 0 {
@@ -675,7 +675,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             return Ok(tmp);
         }
         let eaddr = self.resolve_addr(instr);
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         if instr.get_evex_b() != 0 {
             let val = self.v_read_dword(seg, eaddr)?;
             for n in 0..dword_elements(vl) {
@@ -699,7 +699,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             return Ok(tmp);
         }
         let eaddr = self.resolve_addr(instr);
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         if instr.get_evex_b() != 0 {
             let val = self.v_read_qword(seg, eaddr)?;
             for n in 0..qword_elements(vl) {
@@ -717,7 +717,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         instr: &Instruction,
     ) -> super::Result<BxPackedZmmRegister> {
         let eaddr = self.resolve_addr(instr);
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let vl = instr.get_vl();
         let mut tmp = BxPackedZmmRegister::default();
         if instr.get_evex_b() != 0 {
@@ -743,7 +743,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             return Ok(tmp);
         }
         let eaddr = self.resolve_addr(instr);
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         if instr.get_evex_b() != 0 {
             let val = self.v_read_dword(seg, eaddr)?;
             for n in 0..qword_elements(vl) {
@@ -765,7 +765,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         instr: &Instruction,
     ) -> super::Result<BxPackedZmmRegister> {
         let eaddr = self.resolve_addr(instr);
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let mut tmp = BxPackedZmmRegister::default();
         tmp.set_zmm32u(0, self.v_read_dword(seg, eaddr)?);
         Ok(tmp)
@@ -777,7 +777,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         instr: &Instruction,
     ) -> super::Result<BxPackedZmmRegister> {
         let eaddr = self.resolve_addr(instr);
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let mut tmp = BxPackedZmmRegister::default();
         tmp.set_zmm64u(0, self.v_read_qword(seg, eaddr)?);
         Ok(tmp)
@@ -792,7 +792,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         let mut tmp = BxPackedZmmRegister::default();
         if self.scalar_element_mask(instr) {
             let eaddr = self.resolve_addr(instr);
-            let seg = BxSegregs::from(instr.seg());
+            let seg = instr.segment_reg();
             tmp.set_zmm32u(0, self.v_read_dword(seg, eaddr)?);
         }
         Ok(tmp)
@@ -806,7 +806,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         let mut tmp = BxPackedZmmRegister::default();
         if self.scalar_element_mask(instr) {
             let eaddr = self.resolve_addr(instr);
-            let seg = BxSegregs::from(instr.seg());
+            let seg = instr.segment_reg();
             tmp.set_zmm64u(0, self.v_read_qword(seg, eaddr)?);
         }
         Ok(tmp)
@@ -1032,7 +1032,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         op: &BxPackedZmmRegister,
         mask: u64,
     ) -> super::Result<()> {
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let elements = byte_elements(instr.get_vl());
 
         if instr.as64_l() != 0 {
@@ -1068,7 +1068,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         op: &BxPackedZmmRegister,
         mask: u64,
     ) -> super::Result<()> {
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let elements = word_elements(instr.get_vl());
 
         if instr.as64_l() != 0 {

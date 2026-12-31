@@ -44,7 +44,12 @@ fn guest_executes_and_updates_independently_borrowed_banks() {
     let mut machine = Aarch64Machine::new(cpu, board);
     machine.reg_write(Reg::X1, 0x2000);
     assert_eq!(
-        machine.step(RunBudget::Instructions(4)).unwrap().stop,
+        machine
+            .step(RunBudget::Instructions(
+                rusty_box_aarch64::InstructionCount::new(4)
+            ))
+            .unwrap()
+            .stop,
         StopReason::BudgetExhausted
     );
     assert_eq!(machine.reg_read(Reg::X2), 1);
@@ -66,7 +71,12 @@ fn guest_executes_and_updates_independently_borrowed_banks() {
             .unwrap();
     });
     assert_eq!(
-        machine.step(RunBudget::Instructions(4)).unwrap().stop,
+        machine
+            .step(RunBudget::Instructions(
+                rusty_box_aarch64::InstructionCount::new(4)
+            ))
+            .unwrap()
+            .stop,
         StopReason::BudgetExhausted
     );
     assert_eq!(machine.reg_read(Reg::X2), 2);
@@ -205,7 +215,12 @@ fn guest_sees_independent_irq_and_fiq_levels() {
     machine.reg_write(Reg::X2, 0x2000);
     for lines in [0x80, 0xC0, 0x40, 0] {
         assert_eq!(
-            machine.step(RunBudget::Instructions(2)).unwrap().stop,
+            machine
+                .step(RunBudget::Instructions(
+                    rusty_box_aarch64::InstructionCount::new(2)
+                ))
+                .unwrap()
+                .stop,
             StopReason::BudgetExhausted
         );
         assert_eq!(machine.reg_read(Reg::X10) & 0xC0, lines);
@@ -251,18 +266,27 @@ fn typed_device_subscribers_stop_after_the_guest_write_commits() {
     let mut machine = Aarch64Machine::new(cpu, board);
     machine.reg_write(Reg::X1, 0x5000);
     let untouched = machine.reg_read(Reg::X2);
-    let written = machine.step(RunBudget::Instructions(3)).unwrap();
+    let written = machine
+        .step(RunBudget::Instructions(
+            rusty_box_aarch64::InstructionCount::new(3),
+        ))
+        .unwrap();
     assert_eq!(written.stop, rusty_box_aarch64::StopReason::StopRequested);
-    assert_eq!(written.progress.instructions(), Some(2));
+    assert_eq!(
+        written.progress.instructions(),
+        Some(rusty_box_aarch64::InstructionCount::new(2))
+    );
     assert_eq!(machine.board().devices().device().output(), 42);
     assert_eq!(machine.reg_read(Reg::X2), untouched);
     assert_eq!(
         machine
-            .step(RunBudget::Instructions(1))
+            .step(RunBudget::Instructions(
+                rusty_box_aarch64::InstructionCount::new(1)
+            ))
             .unwrap()
             .progress
             .instructions(),
-        Some(1)
+        Some(rusty_box_aarch64::InstructionCount::new(1))
     );
     assert_eq!(machine.reg_read(Reg::X2), 7);
 }
@@ -379,12 +403,22 @@ fn editing_only_a_device_preserves_the_guest_exclusive_reservation() {
     machine.reg_write(Reg::X1, 256);
     machine.reg_write(Reg::X2, 99);
     assert_eq!(
-        machine.step(RunBudget::Instructions(1)).unwrap().stop,
+        machine
+            .step(RunBudget::Instructions(
+                rusty_box_aarch64::InstructionCount::new(1)
+            ))
+            .unwrap()
+            .stop,
         StopReason::BudgetExhausted
     );
     machine.with_devices_mut(|mut devices| devices.get::<Mounted>().set_input(7));
     assert_eq!(
-        machine.step(RunBudget::Instructions(1)).unwrap().stop,
+        machine
+            .step(RunBudget::Instructions(
+                rusty_box_aarch64::InstructionCount::new(1)
+            ))
+            .unwrap()
+            .stop,
         StopReason::BudgetExhausted
     );
     assert_eq!(
@@ -455,13 +489,23 @@ fn a_guest_translation_survives_a_device_edit_until_the_host_edits_ram() {
         machine.reg_write(reg, value);
     }
     assert_eq!(
-        machine.step(RunBudget::Instructions(7)).unwrap().stop,
+        machine
+            .step(RunBudget::Instructions(
+                rusty_box_aarch64::InstructionCount::new(7)
+            ))
+            .unwrap()
+            .stop,
         StopReason::BudgetExhausted
     );
     assert_eq!(machine.reg_read(Reg::X4), 41);
     machine.with_devices_mut(|mut devices| devices.get::<Mounted>().set_input(7));
     assert_eq!(
-        machine.step(RunBudget::Instructions(1)).unwrap().stop,
+        machine
+            .step(RunBudget::Instructions(
+                rusty_box_aarch64::InstructionCount::new(1)
+            ))
+            .unwrap()
+            .stop,
         StopReason::BudgetExhausted
     );
     assert_eq!(
@@ -473,7 +517,12 @@ fn a_guest_translation_survives_a_device_edit_until_the_host_edits_ram() {
         .with_board_mut(|board| board.write_ram(PhysAddr::new(0x3000), &0x5703u64.to_le_bytes()))
         .unwrap();
     assert_eq!(
-        machine.step(RunBudget::Instructions(1)).unwrap().stop,
+        machine
+            .step(RunBudget::Instructions(
+                rusty_box_aarch64::InstructionCount::new(1)
+            ))
+            .unwrap()
+            .stop,
         StopReason::BudgetExhausted
     );
     assert_eq!(
@@ -504,11 +553,13 @@ fn guest_refetches_modified_ram_and_rom_cannot_be_written() {
     let mut machine = Aarch64Machine::new(cpu, board);
     assert_eq!(
         machine
-            .step(RunBudget::Instructions(8))
+            .step(RunBudget::Instructions(
+                rusty_box_aarch64::InstructionCount::new(8)
+            ))
             .unwrap()
             .progress
             .instructions(),
-        Some(8)
+        Some(rusty_box_aarch64::InstructionCount::new(8))
     );
     assert_eq!(machine.reg_read(Reg::X0), 1);
     let clock = machine.clock();
@@ -523,11 +574,13 @@ fn guest_refetches_modified_ram_and_rom_cannot_be_written() {
     });
     assert_eq!(
         machine
-            .step(RunBudget::Instructions(1))
+            .step(RunBudget::Instructions(
+                rusty_box_aarch64::InstructionCount::new(1)
+            ))
             .unwrap()
             .progress
             .instructions(),
-        Some(1)
+        Some(rusty_box_aarch64::InstructionCount::new(1))
     );
     assert_eq!(machine.reg_read(Reg::X0), 2);
 }
@@ -657,20 +710,24 @@ fn a_board_deadline_can_patch_executable_ram_and_unsettled_deadlines_are_errors(
     let mut machine = Aarch64Machine::new(cpu, board);
     assert_eq!(
         machine
-            .step(RunBudget::Ticks(4))
+            .step(RunBudget::Ticks(rusty_box_aarch64::VmDuration::from_ticks(
+                4
+            )))
             .unwrap()
             .progress
             .instructions(),
-        Some(4)
+        Some(rusty_box_aarch64::InstructionCount::new(4))
     );
     assert_eq!(machine.reg_read(Reg::X0), 1);
     assert_eq!(
         machine
-            .step(RunBudget::Ticks(2))
+            .step(RunBudget::Ticks(rusty_box_aarch64::VmDuration::from_ticks(
+                2
+            )))
             .unwrap()
             .progress
             .instructions(),
-        Some(2)
+        Some(rusty_box_aarch64::InstructionCount::new(2))
     );
     assert_eq!(
         machine.reg_read(Reg::X0),
@@ -684,7 +741,9 @@ fn a_board_deadline_can_patch_executable_ram_and_unsettled_deadlines_are_errors(
         board.deadline = Some(now);
     });
     assert_eq!(
-        machine.step(RunBudget::Ticks(1)),
+        machine.step(RunBudget::Ticks(rusty_box_aarch64::VmDuration::from_ticks(
+            1
+        ))),
         Err(InvalidDeadline { now, reported: now })
     );
     assert_eq!(machine.clock().now(), now);

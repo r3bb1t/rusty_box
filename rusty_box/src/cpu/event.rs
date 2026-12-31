@@ -997,7 +997,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> BxCpuC<T> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "std"))]
 mod tests {
     use super::*;
     use crate::config::BxPhyAddress;

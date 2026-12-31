@@ -480,7 +480,7 @@ pub struct PhyAccess<'a> {
 #[derive(Debug, Copy, Clone)]
 pub struct PrefetchEvent {
     pub what: PrefetchHint,
-    pub seg: u8,
+    pub seg: rusty_box_decoder::BxSegregs,
     pub offset: BxEffAddress,
 }
 

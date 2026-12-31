@@ -2391,7 +2391,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
                     let offset = self.resolve_addr(instr);
                     let ev = super::instrumentation::PrefetchEvent {
                         what: hint,
-                        seg: instr.seg(),
+                        seg: instr.segment_reg(),
                         offset,
                     };
                     self.instrumentation.fire_prefetch_hint(&ev);
@@ -5367,7 +5367,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "std"))]
 mod tests {
     use super::*;
     use crate::config::{BxEffAddress, BxPhyAddress};

@@ -507,7 +507,7 @@ impl IntoIterator for CandidateList {
 /// `u64`. They are the same width, and this is where that is stated once.
 const _: () = assert!(core::mem::size_of::<BxPhyAddress>() == core::mem::size_of::<u64>());
 
-#[cfg(test)]
+#[cfg(all(test, feature = "std"))]
 mod tests {
     use super::*;
     use crate::config::A20Mask;
@@ -870,7 +870,7 @@ mod tests {
                 // area still lands in exactly this host byte through the slow
                 // path. What the hardware and the shadow must agree on is
                 // where the byte ENDS UP, which is what a guest can observe.
-                if window.perms.write {
+                if window.perms.allows_write() {
                     let stamp = 0x5Au8.wrapping_add((gpa >> 12) as u8);
                     let mut data = [stamp];
                     // The verdict matters as much as the bytes: a planned

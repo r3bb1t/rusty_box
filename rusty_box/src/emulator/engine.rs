@@ -335,6 +335,8 @@ impl<T: Instrumentation> SliceEngine<T> for SoftwareEngine {
                 request.tick_denominator,
             )
         }?;
-        Ok(Progress::Instructions(retired))
+        Ok(Progress::Instructions(
+            rusty_box_core::InstructionCount::new(retired),
+        ))
     }
 }

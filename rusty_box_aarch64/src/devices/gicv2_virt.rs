@@ -58,8 +58,7 @@
 //!   0xF8); `GICV_APR0` is an alias of `GICH_APR` and the other `GICV_APRn`
 //!   are RAZ/WI, as §5.5.12 suggests.
 
-use rusty_box_core::SnapError;
-use rusty_box_core::snap::{SnapRead, SnapResult, SnapWrite};
+use rusty_box_core::snap::{SnapError, SnapRead, SnapWrite};
 
 // GICV_CTLR has GICC_CTLR's bits (Table 5-11), and GICH_VMCR aliases them
 // (Table 5-4); the virtual CPU interface's two register sets are the
@@ -74,6 +73,7 @@ use super::gicv2::{
     group_mask, preempts, read_through,
 };
 use crate::cpu::VirtualLines;
+use crate::snapshot::{ArmSnapshotFault, GicV2VirtualSnapshotFault, SnapResult};
 
 /// The List registers: four, as the GIC-400 implements (DDI 0471B
 /// `GICH_VTR.ListRegs` 3), and QEMU (`GIC_NR_LR`).
@@ -665,7 +665,7 @@ impl VirtInterface {
         HwDeactivation(None)
     }
 
-    pub(crate) fn save<W: SnapWrite>(&self, w: &mut W) -> SnapResult {
+    pub(crate) fn save<W: SnapWrite>(&self, w: &mut W) -> SnapResult<(), W::Error> {
         w.write_u32(self.hcr)?;
         w.write_u32(self.ctlr)?;
         w.write_bytes(&[self.pmr, self.bpr, self.abpr])?;
@@ -679,7 +679,7 @@ impl VirtInterface {
     /// Reads the virtual interface's section of the image and refuses one
     /// whose registers hold bits they cannot: nothing changes before the
     /// caller accepts the result.
-    pub(crate) fn restore<R: SnapRead>(r: &mut R) -> Result<Self, SnapError> {
+    pub(crate) fn restore<R: SnapRead>(r: &mut R) -> SnapResult<Self, R::Error> {
         let hcr = r.read_u32()?;
         let ctlr = r.read_u32()?;
         let mut points = [0u8; 3];
@@ -691,19 +691,19 @@ impl VirtInterface {
             *word = r.read_u32()?;
         }
         if hcr & !HCR_MASK != 0 || ctlr & !CTLR_MASK != 0 || pmr & !PMR_MASK != 0 {
-            return Err(SnapError::Invalid(
-                "GIC virtual interface register with bits it does not keep",
-            ));
+            return Err(SnapError::Rejected(ArmSnapshotFault::GicV2Virtual(
+                GicV2VirtualSnapshotFault::GICVirtualInterfaceRegisterBitsItDoesNotKeep,
+            )));
         }
         if !(MIN_BPR..=7).contains(&bpr) || !(MIN_ABPR..=7).contains(&abpr) {
-            return Err(SnapError::Invalid(
-                "GIC virtual binary point outside its register's range",
-            ));
+            return Err(SnapError::Rejected(ArmSnapshotFault::GicV2Virtual(
+                GicV2VirtualSnapshotFault::GICVirtualBinaryPointOutsideRegisterSRange,
+            )));
         }
         if lr.iter().any(|&lr| lr & !LR_MASK != 0) {
-            return Err(SnapError::Invalid(
-                "GIC List register with reserved bits set",
-            ));
+            return Err(SnapError::Rejected(ArmSnapshotFault::GicV2Virtual(
+                GicV2VirtualSnapshotFault::GICListRegisterReservedBitsSet,
+            )));
         }
         Ok(Self {
             hcr,

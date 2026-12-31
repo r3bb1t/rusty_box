@@ -141,13 +141,23 @@ fn run_both<I: Instrumentation + Default + PartialEq + core::fmt::Debug>(
     let mut a = machine(&mut ram_a, I::default(), program);
     let mut b = machine(&mut ram_b, I::default(), program);
     loop {
-        let stepped = a.step(RunBudget::Instructions(slice));
+        let stepped = a.step(RunBudget::Instructions(
+            rusty_box_core::InstructionCount::new(slice),
+        ));
         let mut single = StopReason::BudgetExhausted;
         while b.instructions() < a.instructions() && single == StopReason::BudgetExhausted {
-            single = b.step(RunBudget::Instructions(1)).stop;
+            single = b
+                .step(RunBudget::Instructions(
+                    rusty_box_core::InstructionCount::new(1),
+                ))
+                .stop;
         }
         if stepped.stop != StopReason::BudgetExhausted && single == StopReason::BudgetExhausted {
-            single = b.step(RunBudget::Instructions(1)).stop;
+            single = b
+                .step(RunBudget::Instructions(
+                    rusty_box_core::InstructionCount::new(1),
+                ))
+                .stop;
         }
         assert_eq!(stepped.stop, single, "slice {slice}, tick {}", a.ticks());
         assert_eq!(a.instructions(), b.instructions(), "slice {slice}");

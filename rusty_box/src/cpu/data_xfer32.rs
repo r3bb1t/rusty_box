@@ -4,7 +4,7 @@
 // Mirrors Bochs cpp/cpu/data_xfer32.cc
 
 use crate::config::BxEffAddress;
-use crate::cpu::decoder::{BxSegregs, Instruction};
+use crate::cpu::decoder::Instruction;
 
 /// MOV_GdEd_R: MOV r32, r/m32 (register form)
 /// Opcode: 0x8B, ModRM: r32, r/m32 (register)
@@ -54,7 +54,7 @@ pub fn MOV_GdEd_M<T: crate::cpu::instrumentation::Instrumentation>(
     instr: &Instruction,
 ) -> Result<(), crate::cpu::CpuError> {
     let eaddr = cpu.resolve_addr(instr);
-    let seg = BxSegregs::from(instr.seg());
+    let seg = instr.segment_reg();
     let val = cpu.v_read_dword(seg, eaddr)?;
     let dst_idx = instr.dst() as usize;
     cpu.set_gpr32(dst_idx, val);
@@ -70,7 +70,7 @@ pub fn MOV_EdGd_M<T: crate::cpu::instrumentation::Instrumentation>(
     instr: &Instruction,
 ) -> Result<(), crate::cpu::CpuError> {
     let eaddr = cpu.resolve_addr(instr);
-    let seg = BxSegregs::from(instr.seg());
+    let seg = instr.segment_reg();
     let val = cpu.get_gpr32(instr.src() as usize);
     cpu.v_write_dword(seg, eaddr, val)?;
     Ok(())
@@ -84,7 +84,7 @@ pub fn MOV_EdId_M<T: crate::cpu::instrumentation::Instrumentation>(
     instr: &Instruction,
 ) -> Result<(), crate::cpu::CpuError> {
     let eaddr = cpu.resolve_addr(instr);
-    let seg = BxSegregs::from(instr.seg());
+    let seg = instr.segment_reg();
     let imm = instr.id();
     cpu.v_write_dword(seg, eaddr, imm)?;
     Ok(())
@@ -97,7 +97,7 @@ pub fn MOVZX_GdEb_M<T: crate::cpu::instrumentation::Instrumentation>(
     instr: &Instruction,
 ) -> Result<(), crate::cpu::CpuError> {
     let eaddr = cpu.resolve_addr(instr);
-    let seg = BxSegregs::from(instr.seg());
+    let seg = instr.segment_reg();
     let val = cpu.v_read_byte(seg, eaddr)?;
     let dst_reg = instr.dst() as usize;
     cpu.set_gpr32(dst_reg, val as u32);
@@ -111,7 +111,7 @@ pub fn MOVZX_GdEw_M<T: crate::cpu::instrumentation::Instrumentation>(
     instr: &Instruction,
 ) -> Result<(), crate::cpu::CpuError> {
     let eaddr = cpu.resolve_addr(instr);
-    let seg = BxSegregs::from(instr.seg());
+    let seg = instr.segment_reg();
     let val = cpu.v_read_word(seg, eaddr)?;
     let dst_reg = instr.dst() as usize;
     cpu.set_gpr32(dst_reg, val as u32);
@@ -244,7 +244,7 @@ pub fn MOV_EAXOd<T: crate::cpu::instrumentation::Instrumentation>(
     cpu: &mut crate::cpu::exec_ctx::ExecCtx<'_, T>,
     instr: &Instruction,
 ) -> Result<(), crate::cpu::CpuError> {
-    let seg = crate::cpu::decoder::BxSegregs::from(instr.seg());
+    let seg = instr.segment_reg();
     let offset = BxEffAddress::from_u32(instr.id());
     let value = cpu.v_read_dword(seg, offset)?;
     cpu.set_eax(value);
@@ -259,7 +259,7 @@ pub fn MOV_OdEAX<T: crate::cpu::instrumentation::Instrumentation>(
     cpu: &mut crate::cpu::exec_ctx::ExecCtx<'_, T>,
     instr: &Instruction,
 ) -> Result<(), crate::cpu::CpuError> {
-    let seg = crate::cpu::decoder::BxSegregs::from(instr.seg());
+    let seg = instr.segment_reg();
     let offset = BxEffAddress::from_u32(instr.id());
     let eax_val = cpu.eax();
     cpu.v_write_dword(seg, offset, eax_val)?;

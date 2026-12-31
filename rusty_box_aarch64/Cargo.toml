@@ -13,6 +13,7 @@ repository.workspace = true
 homepage.workspace = true
 
 [dependencies]
+rusty_box_bximage = { path = "../rusty_box_bximage" }
 rusty_box_core = { workspace = true }
 # The display vocabulary (`DisplaySink`, `Resolution`) the virtio-gpu device
 # shows its frames through, shared with the x86 machine's display cards.
@@ -41,8 +42,10 @@ crossterm = "0.29"
 default = []
 custom-board = []
 # Additive, as in rusty_box_core: neither changes the shape of the core.
-alloc = ["rusty_box_core/alloc"]
-std = ["alloc", "rusty_box_core/std"]
+alloc = ["rusty_box_core/alloc", "rusty_box_bximage/alloc"]
+std = ["alloc", "rusty_box_core/std", "rusty_box_bximage/std"]
+qemu-state = ["rusty_box_core/qemu-state"]
+qemu-interop = ["std", "rusty_box_bximage/qemu-interop"]
 
 [lints]
 workspace = true

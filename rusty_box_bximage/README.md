@@ -1,6 +1,16 @@
 # rusty_box_bximage
 
-`rusty_box_bximage` creates blank disk images for Rusty Box, compatible with the images Bochs' `bximage` tool makes. It parses human sizes like `20G` and `512M`, computes Bochs-style hard-disk geometry, and writes raw flat hard-disk and floppy images. Its only dependency is `thiserror`: it does not depend on the emulator core. It never attaches or boots an image; callers such as `rusty_box_gui` decide what to do with the file.
+`rusty_box_bximage` reads and writes raw and QCOW2 disk images. It also provides Bochs-compatible hard-disk geometry, floppy formats, and size parsing.
+
+## QCOW2
+
+The default build uses `no_std` with caller-owned storage and scratch. `ReadStore` and `WriteStore` address the image file. `ReadDisk` and `WriteDisk` address the virtual disk and can also represent other image formats. Use `BufferStore` for caller-owned mutable memory or enable `std` for the file adapters in `files`.
+
+`files::open` detects raw and QCOW2 images. The QCOW2 reader supports v2 and v3, internal snapshots, compressed clusters, backing chains and external data files. `files::open_snapshot` opens a saved disk view. The writable interface supports standalone images, including copy-on-write updates with internal snapshots, persistent bitmaps, resizing, and reference count checks. `conversion` can flatten a readable disk view into a standalone image. `CreateOptions::new` uses sparse QCOW2 v3 with 64 KiB clusters and 16-bit refcounts.
+
+Use the optional `luks` feature for read-only access to supported QEMU LUKS images with a supplied passphrase. The optional `zstd-encoder` feature provides a hosted Zstandard encoder. A freestanding caller can supply a codec through the typed compression interface.
+
+The pinned interoperability workflow exercises these interfaces against QEMU 11.2.0. Saved QEMU VM state can be preserved and inspected separately from the disk view. CPU and device state continuation inside Rusty Box is still pending. [QEMU interoperability workflow](../.github/workflows/qemu-interop.yml)
 
 ## Flat images, and when they are sparse
 
@@ -160,3 +170,44 @@ This README is the crate's documentation (`#![doc = include_str!("../README.md")
 cargo test --release -p rusty_box_bximage          # unit tests and doc tests
 cargo test --release -p rusty_box_bximage --doc    # the examples above only
 ```
+
+## QCOW2 images
+
+The default build uses `no_std` and requires no allocator. Use the
+`disk::ReadDisk` and `disk::WriteDisk` capabilities over a `storage`
+implementation. `storage::SliceStore` reads borrowed bytes, and
+`storage::BufferStore` grows an image inside caller-provided space.
+Enable `std` for opening files and for the Bochs raw-image creation helpers.
+
+The QCOW2 driver reads v2 and v3 images, internal snapshots, external data
+and backing disks. The hosted reader resolves local backing and data files
+and supports DEFLATE and Zstandard reads. Freestanding DEFLATE reads can use
+`qcow2::CompressionWorkspace` with caller-provided scratch.
+
+On an existing PC configuration, attach a QCOW2 image using `--disk` or
+`disk.path`. Workstation detects the image header. Use `--disk-format qcow2`
+to require the format explicitly, and `--disk-snapshot NAME` to open a
+read-only view of its saved sectors. The same flags work with an Arm
+configuration. On Arm the TOML options are `virt.disk_format` and
+`virt.disk_snapshot`.
+
+Create a sparse QCOW2 disk for a PC configuration with
+`--create-disk system.qcow2 --disk-format qcow2 --create-disk-size 20G`.
+An existing image is retained unless replacement is explicitly requested.
+File creation and attachment report errors with structured source chains.
+
+Internal snapshot sectors and a checkpoint's saved machine state are
+available through separate readers. The optional QEMU migration framing
+reads v3 stream records. Native continuation of arbitrary QEMU CPU and
+device state requires machine-specific translation.
+
+Run the suite against the pinned QEMU 11.2.0 build with
+`cargo test --release -p rusty_box_bximage --features qemu-interop`.
+Put the image tools and x86_64 and AArch64 system emulators on `PATH`.
+For a build from source, set `QEMU_BIOS_DIR` to the upstream `pc-bios`
+directory. The tests create and modify disposable disk images.
+
+Enable `luks` to read standalone LUKS1 images using the AES-XTS,
+plain64 and PBKDF2-SHA256 profile. Pass a secret explicitly through
+`qcow2::Image::open_luks` or `files::open_luks`. Keyslot creation,
+key rotation and encrypted writes are separate from this read capability.

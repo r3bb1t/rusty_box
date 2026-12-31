@@ -6,7 +6,7 @@
 //! indirect branch tracking, and legacy endbranch treatment.
 
 use super::Result;
-use super::decoder::{BxSegregs, Instruction};
+use super::decoder::{BxSegregs, CetBranchTracking, Instruction};
 use crate::config::{BxEffAddress, BxLinAddress};
 
 // CET control MSR bit constants — matches Bochs cet.cc
@@ -124,10 +124,14 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
 
     /// Track indirect branch if not suppressed (with DS-prefix no-track check).
     /// Bochs cet.cc track_indirect_if_not_suppressed()
-    pub(super) fn track_indirect_if_not_suppressed(&mut self, seg_override_cet: u8, cpl: u8) {
+    pub(super) fn track_indirect_if_not_suppressed(
+        &mut self,
+        tracking: CetBranchTracking,
+        cpl: u8,
+    ) {
         if self.endbranch_enabled_and_not_suppressed(cpl) {
             // DS segment override acts as no-track prefix when enabled
-            if seg_override_cet == BxSegregs::Ds as u8
+            if tracking == CetBranchTracking::NoTrackPrefix
                 && (self.msr.ia32_cet_control[usize::from(cpl == 3)]
                     & CET_ENABLE_NO_TRACK_INDIRECT_BRANCH_PREFIX)
                     != 0
@@ -546,7 +550,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         }
 
         let eaddr = self.resolve_addr(instr);
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let laddr = if self.long64_mode() {
             self.get_laddr64(seg as usize, eaddr)
         } else {
@@ -688,7 +692,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         }
 
         let eaddr = self.resolve_addr(instr);
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let laddr = if self.long64_mode() {
             self.get_laddr64(seg as usize, eaddr)
         } else {
@@ -736,7 +740,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         }
 
         let eaddr = self.resolve_addr(instr);
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let laddr = if self.long64_mode() {
             self.get_laddr64(seg as usize, eaddr)
         } else {
@@ -759,7 +763,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         }
 
         let eaddr = self.resolve_addr(instr);
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let laddr = if self.long64_mode() {
             self.get_laddr64(seg as usize, eaddr)
         } else {
@@ -784,7 +788,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         }
 
         let eaddr = self.resolve_addr(instr);
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let laddr = if self.long64_mode() {
             self.get_laddr64(seg as usize, eaddr)
         } else {
@@ -810,7 +814,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         }
 
         let eaddr = self.resolve_addr(instr);
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let laddr = if self.long64_mode() {
             self.get_laddr64(seg as usize, eaddr)
         } else {
@@ -855,7 +859,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
 // and assert observable side-effects (MSR bits, SSP, shadow-stack memory).
 // ============================================================================
 
-#[cfg(test)]
+#[cfg(all(test, feature = "std"))]
 mod tests {
 
     /// Emulator construction needs a bigger stack than the default 2 MiB test
@@ -936,7 +940,7 @@ mod tests {
 
                 // Indirect CALL / JMP would emit this after applying the new target.
                 // Pass CS as the segment override (i.e. NO no-track DS prefix).
-                cpu.track_indirect_if_not_suppressed(BxSegregs::Cs as u8, 0);
+                cpu.track_indirect_if_not_suppressed(CetBranchTracking::Track, 0);
 
                 assert_ne!(
                     cpu.msr.ia32_cet_control[0] & CET_WAIT_FOR_ENBRANCH,
@@ -961,7 +965,7 @@ mod tests {
                     CET_ENDBRANCH_ENABLED | CET_ENABLE_NO_TRACK_INDIRECT_BRANCH_PREFIX;
 
                 // DS segment override + NO_TRACK feature \u2192 suppress tracking.
-                cpu.track_indirect_if_not_suppressed(BxSegregs::Ds as u8, 0);
+                cpu.track_indirect_if_not_suppressed(CetBranchTracking::NoTrackPrefix, 0);
                 assert_eq!(
                     cpu.msr.ia32_cet_control[0] & CET_WAIT_FOR_ENBRANCH,
                     0,
@@ -970,7 +974,7 @@ mod tests {
 
                 // Same instruction without the NO_TRACK feature: must track.
                 cpu.msr.ia32_cet_control[0] = CET_ENDBRANCH_ENABLED; // drop NO_TRACK feature
-                cpu.track_indirect_if_not_suppressed(BxSegregs::Ds as u8, 0);
+                cpu.track_indirect_if_not_suppressed(CetBranchTracking::NoTrackPrefix, 0);
                 assert_ne!(
                     cpu.msr.ia32_cet_control[0] & CET_WAIT_FOR_ENBRANCH,
                     0,

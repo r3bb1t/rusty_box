@@ -130,7 +130,12 @@ impl WasmEmulatorApp {
                 .disk_bytes(
                     AtaSlot::PRIMARY_MASTER,
                     DISK_DATA.to_vec(),
-                    DiskGeometry::new(DLX_CYLINDERS.into(), DLX_HEADS, DLX_SPT),
+                    DiskGeometry::decode(rusty_box::emulator::EncodedChs {
+                        cylinders: DLX_CYLINDERS.into(),
+                        heads: DLX_HEADS,
+                        sectors_per_track: DLX_SPT,
+                    })
+                    .unwrap(),
                 )
                 .build()?;
             emu.display().force_update();
@@ -640,7 +645,9 @@ impl eframe::App for WasmEmulatorApp {
             if let Some(ref mut emu) = self.emulator {
                 let mut frame_executed = 0u64;
                 while frame_executed < FRAME_BUDGET {
-                    match emu.step(RunBudget::Instructions(BATCH_SIZE)) {
+                    match emu.step(RunBudget::Instructions(
+                        rusty_box::emulator::InstructionCount::new(BATCH_SIZE),
+                    )) {
                         Ok(outcome) => {
                             // Whichever unit the machine measures in: this is a
                             // frame budget, not an instruction count.

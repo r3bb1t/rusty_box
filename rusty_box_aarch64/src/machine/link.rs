@@ -192,7 +192,7 @@ impl<'first, 'second, A: DeviceMap, B: DeviceMap, P: Protocol, const N: usize, c
                 .checked_add(quantum.ticks())
                 .map(VmInstant::from_ticks)
                 .ok_or(PairError::TimeOverflow)?;
-            let budget = RunBudget::Ticks(quantum.ticks());
+            let budget = RunBudget::Ticks(quantum);
             let first = self
                 .first
                 .step(budget)

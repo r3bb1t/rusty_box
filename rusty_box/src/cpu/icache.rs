@@ -511,6 +511,22 @@ fn normalize_decode_result(
     }
 }
 
+#[cfg(test)]
+#[test]
+fn illegal_segment_moves_become_invalid_instructions() {
+    for bytes in [[0x8C, 0xF0], [0x8E, 0xF8], [0x8E, 0xC8]] {
+        let mut instruction = Instruction::EMPTY;
+        let result =
+            rusty_box_decoder::decode32::fetch_decode32_inplace(&bytes, true, &mut instruction);
+        assert!(matches!(
+            result,
+            Err(DecodeError::InvalidSegmentRegister { .. })
+        ));
+        normalize_decode_result(&mut instruction, result).unwrap();
+        assert_eq!(instruction.get_ia_opcode(), Opcode::IaError);
+    }
+}
+
 #[inline]
 fn is_incomplete_decode_error(error: &DecodeError) -> bool {
     matches!(
@@ -1258,7 +1274,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> BxCpuC<T> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "std"))]
 mod smc_mask_tests {
 
     /// Emulator construction needs a bigger stack than the default 2 MiB test
@@ -1509,7 +1525,7 @@ mod smc_mask_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "std"))]
 mod const_initialiser_tests {
     use super::*;
 
@@ -1555,7 +1571,7 @@ mod const_initialiser_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "std"))]
 mod power_on_state_tests {
     use super::*;
 

@@ -105,7 +105,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         self.the_i387.fip = self.prev_rip;
 
         if !instr.mod_c0() {
-            let seg_idx = instr.seg() as usize;
+            let seg_idx = instr.segment_reg() as usize;
             self.the_i387.fds = self.sregs[seg_idx].selector.value;
             // Resolve the effective address that the instruction references.
             let eaddr = self.resolve_addr(instr);

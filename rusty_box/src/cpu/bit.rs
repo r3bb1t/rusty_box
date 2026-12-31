@@ -1,6 +1,6 @@
 //! Bit manipulation instructions: SETcc
 //! Matching Bochs bit.cc
-use super::decoder::{BxSegregs, Instruction};
+use super::decoder::Instruction;
 
 impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::ExecCtx<'_, T> {
     // =========================================================================
@@ -15,7 +15,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             self.write_8bit_regx(dst, ext, val);
         } else {
             let eaddr = self.resolve_addr(instr);
-            let seg = BxSegregs::from(instr.seg());
+            let seg = instr.segment_reg();
             self.v_write_byte(seg, eaddr, val)?;
         }
         Ok(())

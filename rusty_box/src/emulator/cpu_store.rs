@@ -131,7 +131,7 @@ const _: () = {
     assert_send::<OwnedCpus<()>>();
 };
 
-#[cfg(test)]
+#[cfg(all(test, feature = "std"))]
 mod tests {
     use super::*;
     use crate::cpu::builder::BxCpuBuilder;

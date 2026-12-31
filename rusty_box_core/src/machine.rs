@@ -13,6 +13,7 @@
 //! that mistake a compile error instead.
 //!
 //! ```
+//! use rusty_box_core::VmDuration;
 //! use rusty_box_core::input::{KeyboardInput, Typed};
 //! use rusty_box_core::machine::{Machine, RunOutcome, SerialPort};
 //! use rusty_box_core::run::RunBudget;
@@ -22,7 +23,7 @@
 //! fn log_in<M: Machine>(machine: &mut M, needle: &[u8], rounds: usize) -> Result<bool, M::Error> {
 //!     let mut seen = Vec::new();
 //!     for _ in 0..rounds {
-//!         let outcome = machine.step(RunBudget::Ticks(5_000_000))?;
+//!         let outcome = machine.step(RunBudget::Ticks(VmDuration::from_ticks(5_000_000)))?;
 //!         if let Some(mut port) = machine.serial(0) {
 //!             seen.extend(port.take_output());
 //!         }

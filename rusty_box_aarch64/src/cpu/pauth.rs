@@ -15,7 +15,7 @@
 //! FEAT_CONSTPACFIELD or FEAT_PAuth_LR. The keys, UNKNOWN at reset, reset
 //! to the board's own fixed values ([`PacKeys::RESET`]).
 
-use rusty_box_core::snap::{SnapRead, SnapResult, SnapWrite};
+use rusty_box_core::snap::{SnapRead, SnapWrite};
 
 use super::el2::HCR_API;
 use super::exception::{AccessSyndrome, Exception, SyndromeClass};
@@ -26,6 +26,7 @@ use super::mmu::DataAccess;
 use super::op::Extend;
 use super::{Cpu, El, Levels};
 use crate::bus::{AccessWidth, PhysBus};
+use crate::snapshot::SnapResult;
 
 /// One 128-bit pointer authentication key, `APxxKeyHi_EL1:APxxKeyLo_EL1`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -529,7 +530,7 @@ impl<L: Levels> Cpu<L> {
 
     /// The pointer authentication state a snapshot carries, for a processor
     /// implementing FEAT_PAuth: the ten key registers.
-    pub(crate) fn save_pauth<W: SnapWrite>(&self, w: &mut W) -> SnapResult {
+    pub(crate) fn save_pauth<W: SnapWrite>(&self, w: &mut W) -> SnapResult<(), W::Error> {
         if !self.implements(Feature::PAuth) {
             return Ok(());
         }
@@ -540,7 +541,7 @@ impl<L: Levels> Cpu<L> {
     }
 
     /// The inverse of [`Cpu::save_pauth`].
-    pub(crate) fn restore_pauth<R: SnapRead>(&mut self, r: &mut R) -> SnapResult {
+    pub(crate) fn restore_pauth<R: SnapRead>(&mut self, r: &mut R) -> SnapResult<(), R::Error> {
         if !self.implements(Feature::PAuth) {
             return Ok(());
         }

@@ -3,7 +3,7 @@
 //! Based on Bochs mult64.cc
 
 use super::cpu::Exception;
-use super::decoder::{BxSegregs, Instruction};
+use super::decoder::Instruction;
 use super::error::Result;
 
 impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::ExecCtx<'_, T> {
@@ -41,7 +41,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     pub fn mul_rax_eq_m(&mut self, instr: &Instruction) -> Result<()> {
         let op1 = self.rax(); // RAX
         let eaddr = self.resolve_addr64(instr);
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let seg_idx = seg as usize;
         let laddr = self.get_laddr64(seg_idx, eaddr);
         let op2 = self.read_linear_qword(seg, laddr)?;
@@ -97,7 +97,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     pub fn imul_rax_eq_m(&mut self, instr: &Instruction) -> Result<()> {
         let op1 = self.rax() as i64;
         let eaddr = self.resolve_addr64(instr);
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let seg_idx = seg as usize;
         let laddr = self.get_laddr64(seg_idx, eaddr);
         let op2 = self.read_linear_qword(seg, laddr)? as i64;
@@ -160,7 +160,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     /// Matching Bochs LOAD_Eq + DIV_RAXEqR
     pub fn div_rax_eq_m(&mut self, instr: &Instruction) -> Result<()> {
         let eaddr = self.resolve_addr64(instr);
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let seg_idx = seg as usize;
         let laddr = self.get_laddr64(seg_idx, eaddr);
         let op2 = self.read_linear_qword(seg, laddr)?;
@@ -252,7 +252,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         }
 
         let eaddr = self.resolve_addr64(instr);
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let seg_idx = seg as usize;
         let laddr = self.get_laddr64(seg_idx, eaddr);
         let op2 = self.read_linear_qword(seg, laddr)? as i64;
@@ -309,7 +309,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
 
         let op1 = self.get_gpr64(dst_reg) as i64;
         let eaddr = self.resolve_addr64(instr);
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let seg_idx = seg as usize;
         let laddr = self.get_laddr64(seg_idx, eaddr);
         let op2 = self.read_linear_qword(seg, laddr)? as i64;
@@ -362,7 +362,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         let dst_reg = instr.dst() as usize;
 
         let eaddr = self.resolve_addr64(instr);
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let seg_idx = seg as usize;
         let laddr = self.get_laddr64(seg_idx, eaddr);
         let op1 = self.read_linear_qword(seg, laddr)? as i64;
@@ -416,7 +416,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         let dst_reg = instr.dst() as usize;
 
         let eaddr = self.resolve_addr64(instr);
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let seg_idx = seg as usize;
         let laddr = self.get_laddr64(seg_idx, eaddr);
         let op1 = self.read_linear_qword(seg, laddr)? as i64;

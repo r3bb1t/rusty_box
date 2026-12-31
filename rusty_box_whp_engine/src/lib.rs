@@ -791,7 +791,9 @@ mod tests {
         // mov al, MARK ; out 0xE9, al ; hlt
         let mut machine = fast_machine_running(&[0xB0, MARK, 0xE6, DEBUG_PORT, 0xF4]);
         machine
-            .step(RunBudget::Ticks(1_000_000))
+            .step(RunBudget::Ticks(rusty_box_core::VmDuration::from_ticks(
+                1_000_000,
+            )))
             .expect("the hypervisor runs the guest");
 
         let written: std::vec::Vec<u8> = machine
@@ -831,7 +833,9 @@ mod tests {
             0xF4,       //                             hlt
         ]);
         machine
-            .step(RunBudget::Ticks(1_000_000))
+            .step(RunBudget::Ticks(rusty_box_core::VmDuration::from_ticks(
+                1_000_000,
+            )))
             .expect("the hypervisor runs the guest and the shadow finishes its accesses");
 
         let written: std::vec::Vec<u8> = machine
@@ -895,14 +899,18 @@ mod tests {
             .expect("load");
         interpreted.reg_write(X86Reg::Rip, CODE);
         interpreted
-            .step(RunBudget::Ticks(1_000_000))
+            .step(RunBudget::Ticks(rusty_box_core::VmDuration::from_ticks(
+                1_000_000,
+            )))
             .expect("the interpreter runs the guest");
         let by_the_interpreter: std::vec::Vec<u8> = console_output(&mut interpreted);
 
         let _turn = a_turn_on_the_hardware();
         let mut on_hardware = fast_machine_running(asking);
         on_hardware
-            .step(RunBudget::Ticks(1_000_000))
+            .step(RunBudget::Ticks(rusty_box_core::VmDuration::from_ticks(
+                1_000_000,
+            )))
             .expect("the hypervisor runs the guest");
         let by_the_hardware: std::vec::Vec<u8> = on_hardware
             .with_machine(console_output)
@@ -955,14 +963,18 @@ mod tests {
             .expect("load");
         interpreted.reg_write(X86Reg::Rip, CODE);
         interpreted
-            .step(RunBudget::Ticks(1_000_000))
+            .step(RunBudget::Ticks(rusty_box_core::VmDuration::from_ticks(
+                1_000_000,
+            )))
             .expect("the interpreter runs the guest");
         let by_the_interpreter: std::vec::Vec<u8> = console_output(&mut interpreted);
 
         let _turn = a_turn_on_the_hardware();
         let mut on_hardware = fast_machine_running(asking);
         on_hardware
-            .step(RunBudget::Ticks(1_000_000))
+            .step(RunBudget::Ticks(rusty_box_core::VmDuration::from_ticks(
+                1_000_000,
+            )))
             .expect("the hypervisor runs the guest");
         let by_the_hardware: std::vec::Vec<u8> = on_hardware
             .with_machine(console_output)
@@ -988,7 +1000,9 @@ mod tests {
     #[test]
     fn an_instruction_budget_is_refused_by_an_engine_that_counts_none() {
         let mut machine = machine_running(&[0xF4]);
-        match machine.step(RunBudget::Instructions(10)) {
+        match machine.step(RunBudget::Instructions(
+            rusty_box_core::InstructionCount::new(10),
+        )) {
             Err(Error::Engine(EngineRefusal::NoInstructionCount)) => {}
             other => panic!("an instruction budget must be refused, not accepted: {other:?}"),
         }
@@ -1131,7 +1145,9 @@ mod tests {
             machine.reg_write(X86Reg::Rip, CODE);
             for _ in 0..8 {
                 let outcome = machine
-                    .step(RunBudget::Ticks(1_000_000))
+                    .step(RunBudget::Ticks(rusty_box_core::VmDuration::from_ticks(
+                        1_000_000,
+                    )))
                     .expect("the interpreter runs the guest");
                 if outcome.stop == StopReason::Halted {
                     break;
@@ -1168,7 +1184,9 @@ mod tests {
             let mut machine = fast_machine_running(baseline);
             for _ in 0..8 {
                 machine
-                    .step(RunBudget::Ticks(1_000_000))
+                    .step(RunBudget::Ticks(rusty_box_core::VmDuration::from_ticks(
+                        1_000_000,
+                    )))
                     .expect("the hypervisor runs the guest");
             }
             machine
@@ -1179,7 +1197,9 @@ mod tests {
             let mut machine = fast_machine_running(with_errand);
             for _ in 0..8 {
                 machine
-                    .step(RunBudget::Ticks(1_000_000))
+                    .step(RunBudget::Ticks(rusty_box_core::VmDuration::from_ticks(
+                        1_000_000,
+                    )))
                     .expect("the hypervisor runs the guest");
             }
             let (count, ips) = machine
@@ -1899,7 +1919,11 @@ mod tests {
         let mut written = std::vec::Vec::new();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         loop {
-            let outcome = machine.step(RunBudget::Ticks(500_000)).expect("a step");
+            let outcome = machine
+                .step(RunBudget::Ticks(rusty_box_core::VmDuration::from_ticks(
+                    500_000,
+                )))
+                .expect("a step");
             written.extend(
                 machine
                     .with_machine(console_output)

@@ -7,62 +7,313 @@
 //! the same shape with the host removed: `std` supplies an adapter, and so
 //! could a UEFI firmware volume, an in-memory buffer, or a replay log.
 //!
-//! Errors carry `&'static str`, not formatted text. Every message a device
-//! produces is a fixed statement about its own state — "PIT mode is out of
-//! range" — so allocation buys nothing, and the layer above is free to add
-//! context in whatever richer form it has.
+//! Transport failures and device validation failures retain their types across
+//! readers, nested sections and machines. This keeps streams usable without an
+//! allocator and lets hosted adapters preserve the original I/O error.
 
-/// Why a snapshot could not be read or written.
-///
-/// `#[non_exhaustive]` because this crosses a crate boundary and will grow;
-/// callers that must react to a specific cause match the ones they know and
-/// fall back on the rest.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum SnapError {
-    /// The source ran out of bytes mid-record.
-    Truncated,
-    /// A section body was not fully consumed by the device that owns it.
-    TrailingBytes,
-    /// A device wrote more than the length it declared. The section is named
-    /// because the writer is bounded per section and the tag identifies which.
-    Overran { section: u32 },
-    /// A device wrote less than the length it declared.
-    UnderRan { section: u32 },
-    /// A computed length does not fit, or exceeds the implementation bound.
-    LengthOutOfRange,
-    /// The bytes are structurally fine but describe a state the device cannot
-    /// be in. The message is the device's own statement of what was wrong.
-    Invalid(&'static str),
-    /// The host's own I/O failed. Deliberately opaque: a `no_std` consumer has
-    /// no `std::io::Error` to carry, and the layer that has one keeps it.
-    Host,
+mod bounded;
+#[cfg(feature = "qemu-state")]
+pub mod qemu;
+use core::convert::Infallible;
+use core::fmt;
+
+pub use bounded::BoundedReader;
+
+macro_rules! unit {
+    ($name:ident, $raw:ty, $get:ident) => {
+        #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+        pub struct $name($raw);
+
+        impl $name {
+            pub const fn new(value: $raw) -> Self {
+                Self(value)
+            }
+
+            pub const fn $get(self) -> $raw {
+                self.0
+            }
+        }
+    };
 }
 
-impl core::fmt::Display for SnapError {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+unit!(StreamOffset, u64, bytes);
+unit!(ByteCount, u64, bytes);
+unit!(SectionTag, u32, wire);
+unit!(SectionLength, u64, bytes);
+unit!(ItemCount, usize, items);
+unit!(ItemLimit, usize, items);
+unit!(LengthLimit, usize, bytes);
+unit!(EncodedBoolean, u8, byte);
+unit!(EncodedSnapshotVersion, u32, wire);
+
+/// Why a length could not be interpreted on this host or in the format.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LengthFault {
+    CountExceedsLimit {
+        found: u32,
+        limit: ItemLimit,
+    },
+    BytesExceedLimit {
+        found: ByteCount,
+        limit: ByteCount,
+    },
+    CountDoesNotFitHost {
+        found: u32,
+    },
+    BytesDoNotFitHost {
+        found: ByteCount,
+    },
+    SumOverflow {
+        base: ByteCount,
+        addition: ByteCount,
+    },
+    ProductOverflow {
+        part: ByteCount,
+        count: u64,
+    },
+    BufferLengthDoesNotFitWire,
+}
+
+impl fmt::Display for LengthFault {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "snapshot length: {self:?}")
+    }
+}
+
+impl core::error::Error for LengthFault {}
+
+/// Failure in snapshot framing or transport. An offset is unknown for a
+/// reborrowed slice whose original start was not recorded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StreamError<E> {
+    Truncated {
+        at: Option<StreamOffset>,
+        requested: ByteCount,
+        available: ByteCount,
+    },
+    TrailingBytes {
+        section: Option<SectionTag>,
+        remaining: ByteCount,
+    },
+    SectionOverrun {
+        section: SectionTag,
+        declared: SectionLength,
+        attempted: SectionLength,
+    },
+    SectionUnderrun {
+        section: SectionTag,
+        declared: SectionLength,
+        written: SectionLength,
+    },
+    NonCanonicalBoolean {
+        at: Option<StreamOffset>,
+        found: EncodedBoolean,
+    },
+    Length(LengthFault),
+    Read {
+        at: Option<StreamOffset>,
+        source: E,
+    },
+    Write {
+        at: Option<StreamOffset>,
+        source: E,
+    },
+}
+
+impl<E> StreamError<E> {
+    pub fn map_source<F, C: FnOnce(E) -> F>(self, convert: C) -> StreamError<F> {
         match self {
-            Self::Truncated => f.write_str("snapshot ended mid-record"),
-            Self::TrailingBytes => f.write_str("snapshot section has trailing bytes"),
-            Self::Overran { section } => {
-                write!(f, "snapshot section {section} overran its declared length")
+            Self::Truncated {
+                at,
+                requested,
+                available,
+            } => StreamError::Truncated {
+                at,
+                requested,
+                available,
+            },
+            Self::TrailingBytes { section, remaining } => {
+                StreamError::TrailingBytes { section, remaining }
             }
-            Self::UnderRan { section } => {
-                write!(
-                    f,
-                    "snapshot section {section} under-ran its declared length"
-                )
+            Self::SectionOverrun {
+                section,
+                declared,
+                attempted,
+            } => StreamError::SectionOverrun {
+                section,
+                declared,
+                attempted,
+            },
+            Self::SectionUnderrun {
+                section,
+                declared,
+                written,
+            } => StreamError::SectionUnderrun {
+                section,
+                declared,
+                written,
+            },
+            Self::NonCanonicalBoolean { at, found } => {
+                StreamError::NonCanonicalBoolean { at, found }
             }
-            Self::LengthOutOfRange => f.write_str("snapshot length is out of range"),
-            Self::Invalid(what) => f.write_str(what),
-            Self::Host => f.write_str("snapshot host I/O failed"),
+            Self::Length(source) => StreamError::Length(source),
+            Self::Read { at, source } => StreamError::Read {
+                at,
+                source: convert(source),
+            },
+            Self::Write { at, source } => StreamError::Write {
+                at,
+                source: convert(source),
+            },
         }
     }
 }
 
-impl core::error::Error for SnapError {}
+impl<E> From<LengthFault> for StreamError<E> {
+    fn from(source: LengthFault) -> Self {
+        Self::Length(source)
+    }
+}
 
-pub type SnapResult<T = ()> = Result<T, SnapError>;
+impl<E: fmt::Display> fmt::Display for StreamError<E> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Truncated {
+                requested,
+                available,
+                ..
+            } => {
+                write!(
+                    f,
+                    "snapshot ended mid-record: needed {} bytes, found {}",
+                    requested.bytes(),
+                    available.bytes()
+                )
+            }
+            Self::TrailingBytes { section, remaining } => {
+                write!(
+                    f,
+                    "snapshot section {section:?} has {} trailing bytes",
+                    remaining.bytes()
+                )
+            }
+            Self::SectionOverrun {
+                section,
+                declared,
+                attempted,
+            } => {
+                write!(
+                    f,
+                    "snapshot section {} wrote {} of {} declared bytes",
+                    section.wire(),
+                    attempted.bytes(),
+                    declared.bytes()
+                )
+            }
+            Self::SectionUnderrun {
+                section,
+                declared,
+                written,
+            } => {
+                write!(
+                    f,
+                    "snapshot section {} wrote {} of {} declared bytes",
+                    section.wire(),
+                    written.bytes(),
+                    declared.bytes()
+                )
+            }
+            Self::NonCanonicalBoolean { at, found } => {
+                write!(
+                    f,
+                    "non-canonical snapshot boolean {} at {at:?}",
+                    found.byte()
+                )
+            }
+            Self::Length(source) => source.fmt(f),
+            Self::Read { at, source } => write!(f, "reading snapshot at {at:?}: {source}"),
+            Self::Write { at, source } => write!(f, "writing snapshot at {at:?}: {source}"),
+        }
+    }
+}
+
+impl<E: core::error::Error + 'static> core::error::Error for StreamError<E> {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::Length(source) => Some(source),
+            Self::Read { source, .. } | Self::Write { source, .. } => Some(source),
+            _ => None,
+        }
+    }
+}
+
+/// A snapshot operation failed in the stream or in the machine or device
+/// consuming it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SnapError<V, E = Infallible> {
+    Stream(StreamError<E>),
+    Rejected(V),
+}
+
+impl<V, E> SnapError<V, E> {
+    pub fn map_fault<F, C: FnOnce(V) -> F>(self, convert: C) -> SnapError<F, E> {
+        match self {
+            Self::Stream(source) => SnapError::Stream(source),
+            Self::Rejected(source) => SnapError::Rejected(convert(source)),
+        }
+    }
+
+    pub fn map_source<F, C: FnOnce(E) -> F>(self, convert: C) -> SnapError<V, F> {
+        match self {
+            Self::Stream(source) => SnapError::Stream(source.map_source(convert)),
+            Self::Rejected(source) => SnapError::Rejected(source),
+        }
+    }
+}
+
+impl<V> SnapError<V> {
+    /// Lift a validation result into a fallible transport.
+    pub fn with_transport<E>(self) -> SnapError<V, E> {
+        self.map_source(|impossible| match impossible {})
+    }
+}
+
+impl<V, E> From<StreamError<E>> for SnapError<V, E> {
+    fn from(source: StreamError<E>) -> Self {
+        Self::Stream(source)
+    }
+}
+
+impl<V, E> From<LengthFault> for SnapError<V, E> {
+    fn from(source: LengthFault) -> Self {
+        Self::Stream(source.into())
+    }
+}
+
+impl<V: fmt::Display, E: fmt::Display> fmt::Display for SnapError<V, E> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Stream(source) => source.fmt(f),
+            Self::Rejected(source) => source.fmt(f),
+        }
+    }
+}
+
+impl<V, E> core::error::Error for SnapError<V, E>
+where
+    V: core::error::Error + 'static,
+    E: core::error::Error + 'static,
+{
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::Stream(source) => Some(source),
+            Self::Rejected(source) => Some(source),
+        }
+    }
+}
+
+pub type SnapResult<T, V, E = Infallible> = Result<T, SnapError<V, E>>;
+pub type StreamResult<E, T = ()> = Result<T, StreamError<E>>;
 
 /// Somewhere a snapshot body can be written.
 ///
@@ -70,37 +321,39 @@ pub type SnapResult<T = ()> = Result<T, SnapError>;
 /// bytes and inherits the encoding. Little-endian throughout, matching the
 /// on-disk format this port already writes.
 pub trait SnapWrite {
-    fn write_bytes(&mut self, bytes: &[u8]) -> SnapResult;
+    type Error;
+
+    fn write_bytes(&mut self, bytes: &[u8]) -> StreamResult<Self::Error>;
 
     #[inline]
-    fn write_u8(&mut self, value: u8) -> SnapResult {
+    fn write_u8(&mut self, value: u8) -> StreamResult<Self::Error> {
         self.write_bytes(&[value])
     }
 
     /// A bool occupies one byte, `1` or `0` — the encoding already on disk, and
     /// the only two [`SnapRead::read_bool`] will accept back.
     #[inline]
-    fn write_bool(&mut self, value: bool) -> SnapResult {
+    fn write_bool(&mut self, value: bool) -> StreamResult<Self::Error> {
         self.write_u8(u8::from(value))
     }
 
     #[inline]
-    fn write_u16(&mut self, value: u16) -> SnapResult {
+    fn write_u16(&mut self, value: u16) -> StreamResult<Self::Error> {
         self.write_bytes(&value.to_le_bytes())
     }
 
     #[inline]
-    fn write_u32(&mut self, value: u32) -> SnapResult {
+    fn write_u32(&mut self, value: u32) -> StreamResult<Self::Error> {
         self.write_bytes(&value.to_le_bytes())
     }
 
     #[inline]
-    fn write_u64(&mut self, value: u64) -> SnapResult {
+    fn write_u64(&mut self, value: u64) -> StreamResult<Self::Error> {
         self.write_bytes(&value.to_le_bytes())
     }
 
     #[inline]
-    fn write_i64(&mut self, value: i64) -> SnapResult {
+    fn write_i64(&mut self, value: i64) -> StreamResult<Self::Error> {
         self.write_bytes(&value.to_le_bytes())
     }
 }
@@ -111,10 +364,16 @@ pub trait SnapWrite {
 /// snapshot, never a partial success, because a device that got half its state
 /// cannot tell which half.
 pub trait SnapRead {
-    fn read_bytes(&mut self, out: &mut [u8]) -> SnapResult;
+    type Error;
+
+    fn position(&self) -> Option<StreamOffset> {
+        None
+    }
+
+    fn read_bytes(&mut self, out: &mut [u8]) -> StreamResult<Self::Error>;
 
     #[inline]
-    fn read_u8(&mut self) -> SnapResult<u8> {
+    fn read_u8(&mut self) -> StreamResult<Self::Error, u8> {
         let mut byte = [0u8; 1];
         self.read_bytes(&mut byte)?;
         Ok(byte[0])
@@ -128,37 +387,41 @@ pub trait SnapRead {
     /// place. This is the format's rule, not an implementor's choice, so it
     /// lives in the default rather than in each reader.
     #[inline]
-    fn read_bool(&mut self) -> SnapResult<bool> {
+    fn read_bool(&mut self) -> StreamResult<Self::Error, bool> {
+        let at = self.position();
         match self.read_u8()? {
             0 => Ok(false),
             1 => Ok(true),
-            _ => Err(SnapError::Invalid("snapshot boolean is not canonical")),
+            found => Err(StreamError::NonCanonicalBoolean {
+                at,
+                found: EncodedBoolean::new(found),
+            }),
         }
     }
 
     #[inline]
-    fn read_u16(&mut self) -> SnapResult<u16> {
+    fn read_u16(&mut self) -> StreamResult<Self::Error, u16> {
         let mut bytes = [0u8; 2];
         self.read_bytes(&mut bytes)?;
         Ok(u16::from_le_bytes(bytes))
     }
 
     #[inline]
-    fn read_u32(&mut self) -> SnapResult<u32> {
+    fn read_u32(&mut self) -> StreamResult<Self::Error, u32> {
         let mut bytes = [0u8; 4];
         self.read_bytes(&mut bytes)?;
         Ok(u32::from_le_bytes(bytes))
     }
 
     #[inline]
-    fn read_u64(&mut self) -> SnapResult<u64> {
+    fn read_u64(&mut self) -> StreamResult<Self::Error, u64> {
         let mut bytes = [0u8; 8];
         self.read_bytes(&mut bytes)?;
         Ok(u64::from_le_bytes(bytes))
     }
 
     #[inline]
-    fn read_i64(&mut self) -> SnapResult<i64> {
+    fn read_i64(&mut self) -> StreamResult<Self::Error, i64> {
         let mut bytes = [0u8; 8];
         self.read_bytes(&mut bytes)?;
         Ok(i64::from_le_bytes(bytes))
@@ -172,28 +435,30 @@ pub trait SnapRead {
     /// a corrupt stream cannot make a caller loop billions of times before the
     /// truncation is noticed. Both bounds apply; the tighter one wins.
     #[inline]
-    fn read_count(&mut self, maximum: usize) -> SnapResult<usize> {
-        let value = usize::try_from(self.read_u32()?)
-            .map_err(|_| SnapError::Invalid("snapshot count does not fit usize"))?;
-        if value > maximum.min(MAX_COUNT) {
-            return Err(SnapError::Invalid("snapshot count exceeds bound"));
+    fn read_count(&mut self, maximum: ItemLimit) -> StreamResult<Self::Error, ItemCount> {
+        let found = self.read_u32()?;
+        let limit = ItemLimit::new(maximum.items().min(MAX_COUNT));
+        let value =
+            usize::try_from(found).map_err(|_| LengthFault::CountDoesNotFitHost { found })?;
+        if value > limit.items() {
+            return Err(LengthFault::CountExceedsLimit { found, limit }.into());
         }
-        Ok(value)
+        Ok(ItemCount::new(value))
     }
 
-    /// Read a byte length, under the same two bounds as [`Self::read_count`]
-    /// with [`MAX_SECTION_LEN`] as the format's own ceiling.
+    /// Read a byte length within both the caller's and the format's limits.
     #[inline]
-    fn read_len(&mut self, maximum: usize) -> SnapResult<usize> {
-        let value = self.read_u64()?;
-        if value
-            > u64::try_from(maximum)
+    fn read_len(&mut self, maximum: LengthLimit) -> StreamResult<Self::Error, usize> {
+        let found = ByteCount::new(self.read_u64()?);
+        let limit = ByteCount::new(
+            u64::try_from(maximum.bytes())
                 .unwrap_or(u64::MAX)
-                .min(MAX_SECTION_LEN)
-        {
-            return Err(SnapError::Invalid("snapshot length exceeds bound"));
+                .min(MAX_SECTION_LEN),
+        );
+        if found > limit {
+            return Err(LengthFault::BytesExceedLimit { found, limit }.into());
         }
-        usize::try_from(value).map_err(|_| SnapError::Invalid("snapshot length does not fit usize"))
+        usize::try_from(found.bytes()).map_err(|_| LengthFault::BytesDoNotFitHost { found }.into())
     }
 }
 
@@ -203,16 +468,24 @@ pub trait SnapRead {
 /// records is written, and each level hands the next a `&mut` — without this
 /// the inner level would have to take the outer one by value and give it back.
 impl<T: SnapWrite + ?Sized> SnapWrite for &mut T {
+    type Error = T::Error;
+
     #[inline]
-    fn write_bytes(&mut self, bytes: &[u8]) -> SnapResult {
+    fn write_bytes(&mut self, bytes: &[u8]) -> StreamResult<Self::Error> {
         (**self).write_bytes(bytes)
     }
 }
 
 /// A reborrow reads wherever the thing it borrows reads, for the same reason.
 impl<T: SnapRead + ?Sized> SnapRead for &mut T {
+    type Error = T::Error;
+
+    fn position(&self) -> Option<StreamOffset> {
+        (**self).position()
+    }
+
     #[inline]
-    fn read_bytes(&mut self, out: &mut [u8]) -> SnapResult {
+    fn read_bytes(&mut self, out: &mut [u8]) -> StreamResult<Self::Error> {
         (**self).read_bytes(out)
     }
 }
@@ -221,10 +494,16 @@ impl<T: SnapRead + ?Sized> SnapRead for &mut T {
 /// front. This is the source a `no_std` machine restoring from a firmware
 /// volume has, and the one a test that just saved into a buffer wants back.
 impl SnapRead for &[u8] {
+    type Error = Infallible;
+
     #[inline]
-    fn read_bytes(&mut self, out: &mut [u8]) -> SnapResult {
+    fn read_bytes(&mut self, out: &mut [u8]) -> StreamResult<Self::Error> {
         if out.len() > self.len() {
-            return Err(SnapError::Truncated);
+            return Err(StreamError::Truncated {
+                at: None,
+                requested: ByteCount::new(out.len() as u64),
+                available: ByteCount::new(self.len() as u64),
+            });
         }
         let (head, tail) = self.split_at(out.len());
         out.copy_from_slice(head);
@@ -237,8 +516,10 @@ impl SnapRead for &[u8] {
 /// which `push`-shaped growth reports by aborting, so this never returns `Err`.
 #[cfg(feature = "alloc")]
 impl SnapWrite for alloc::vec::Vec<u8> {
+    type Error = Infallible;
+
     #[inline]
-    fn write_bytes(&mut self, bytes: &[u8]) -> SnapResult {
+    fn write_bytes(&mut self, bytes: &[u8]) -> StreamResult<Self::Error> {
         self.extend_from_slice(bytes);
         Ok(())
     }
@@ -268,13 +549,13 @@ pub const SECTION_VERSION: u32 = 1;
 /// nothing tighter, so a device says what it is adding and not, every time,
 /// which ceiling it is adding under.
 #[inline]
-pub fn checked_section_len_add(lhs: u64, rhs: u64) -> SnapResult<u64> {
+pub fn checked_section_len_add(lhs: u64, rhs: u64) -> Result<u64, LengthFault> {
     checked_len_add(lhs, rhs, MAX_SECTION_LEN)
 }
 
 /// [`checked_len_mul`] against the format's own ceiling.
 #[inline]
-pub fn checked_section_len_mul(lhs: u64, rhs: u64) -> SnapResult<u64> {
+pub fn checked_section_len_mul(lhs: u64, rhs: u64) -> Result<u64, LengthFault> {
     checked_len_mul(lhs, rhs, MAX_SECTION_LEN)
 }
 
@@ -286,7 +567,10 @@ pub fn checked_section_len_mul(lhs: u64, rhs: u64) -> SnapResult<u64> {
 /// fills it — the whole section is derived from a single `&D`.
 pub trait SnapshotSection {
     /// This device's identity in the stream.
-    const TAG: u32;
+    const TAG: SectionTag;
+
+    /// A device-specific validation error.
+    type Fault;
 
     /// What a restore hands back for the machine to act on. `()` means the
     /// device's state is entirely its own: nothing outside it has to move.
@@ -295,11 +579,14 @@ pub trait SnapshotSection {
     /// The exact byte length [`Self::save`] will write. Validating the state it
     /// would serialize is part of the answer, so an unserializable device fails
     /// here rather than half-way through a section body.
-    fn snapshot_len(&self) -> SnapResult<u64>;
+    fn snapshot_len(&self) -> SnapResult<SectionLength, Self::Fault>;
 
-    fn save<W: SnapWrite>(&self, writer: &mut W) -> SnapResult;
+    fn save<W: SnapWrite>(&self, writer: &mut W) -> SnapResult<(), Self::Fault, W::Error>;
 
-    fn restore<R: SnapRead>(&mut self, reader: &mut R) -> SnapResult<Self::Restored>;
+    fn restore<R: SnapRead>(
+        &mut self,
+        reader: &mut R,
+    ) -> SnapResult<Self::Restored, Self::Fault, R::Error>;
 }
 
 /// Add `len` to `base`, refusing a total that cannot be represented or that
@@ -309,20 +596,33 @@ pub trait SnapshotSection {
 /// is checked rather than trusted: a length that wrapped would declare a small
 /// section and then write a large one.
 #[inline]
-pub fn checked_len_add(base: u64, len: u64, bound: u64) -> SnapResult<u64> {
-    match base.checked_add(len) {
-        Some(total) if total <= bound => Ok(total),
-        _ => Err(SnapError::LengthOutOfRange),
-    }
+pub fn checked_len_add(base: u64, len: u64, bound: u64) -> Result<u64, LengthFault> {
+    let found = base.checked_add(len).ok_or(LengthFault::SumOverflow {
+        base: ByteCount::new(base),
+        addition: ByteCount::new(len),
+    })?;
+    check_wire_bound(found, bound)
 }
 
 /// Multiply, with the same rule.
 #[inline]
-pub fn checked_len_mul(lhs: u64, rhs: u64, bound: u64) -> SnapResult<u64> {
-    match lhs.checked_mul(rhs) {
-        Some(total) if total <= bound => Ok(total),
-        _ => Err(SnapError::LengthOutOfRange),
+pub fn checked_len_mul(lhs: u64, rhs: u64, bound: u64) -> Result<u64, LengthFault> {
+    let found = lhs.checked_mul(rhs).ok_or(LengthFault::ProductOverflow {
+        part: ByteCount::new(lhs),
+        count: rhs,
+    })?;
+    check_wire_bound(found, bound)
+}
+
+#[inline]
+fn check_wire_bound(found: u64, limit: u64) -> Result<u64, LengthFault> {
+    if found > limit {
+        return Err(LengthFault::BytesExceedLimit {
+            found: ByteCount::new(found),
+            limit: ByteCount::new(limit),
+        });
     }
+    Ok(found)
 }
 
 #[cfg(test)]
@@ -345,10 +645,21 @@ mod tests {
         }
     }
 
+    #[derive(Debug, PartialEq, Eq)]
+    struct BufferFull;
+
     impl SnapWrite for Buffer {
-        fn write_bytes(&mut self, bytes: &[u8]) -> SnapResult {
+        type Error = BufferFull;
+
+        fn write_bytes(&mut self, bytes: &[u8]) -> StreamResult<Self::Error> {
             let end = self.len + bytes.len();
-            let room = self.bytes.get_mut(self.len..end).ok_or(SnapError::Host)?;
+            let room = self
+                .bytes
+                .get_mut(self.len..end)
+                .ok_or(StreamError::Write {
+                    at: Some(StreamOffset::new(self.len as u64)),
+                    source: BufferFull,
+                })?;
             room.copy_from_slice(bytes);
             self.len = end;
             Ok(())
@@ -356,13 +667,19 @@ mod tests {
     }
 
     impl SnapRead for Buffer {
-        fn read_bytes(&mut self, out: &mut [u8]) -> SnapResult {
+        type Error = Infallible;
+
+        fn read_bytes(&mut self, out: &mut [u8]) -> StreamResult<Self::Error> {
             let end = self.read + out.len();
             let taken = self
                 .bytes
                 .get(self.read..end)
                 .filter(|_| end <= self.len)
-                .ok_or(SnapError::Truncated)?;
+                .ok_or(StreamError::Truncated {
+                    at: Some(StreamOffset::new(self.read as u64)),
+                    requested: ByteCount::new(out.len() as u64),
+                    available: ByteCount::new(self.len.saturating_sub(self.read) as u64),
+                })?;
             out.copy_from_slice(taken);
             self.read = end;
             Ok(())
@@ -405,8 +722,20 @@ mod tests {
         buffer.write_u8(2).unwrap();
         assert_eq!(
             buffer.read_bool(),
-            Err(SnapError::Invalid("snapshot boolean is not canonical"))
+            Err(StreamError::NonCanonicalBoolean {
+                at: None,
+                found: EncodedBoolean::new(2)
+            })
         );
+    }
+
+    #[test]
+    fn malformed_boolean_reports_the_encoded_byte() {
+        let mut source: &[u8] = &[0xFF];
+        assert!(matches!(
+            source.read_bool(),
+            Err(StreamError::NonCanonicalBoolean { found, .. }) if found.byte() == 0xff
+        ));
     }
 
     /// The byte order is the format's, not the host's. Asserting it explicitly
@@ -425,7 +754,9 @@ mod tests {
         let mut buffer = Buffer::default();
         buffer.write_u16(0xBEEF).unwrap();
         let mut too_much = [0u8; 4];
-        assert_eq!(buffer.read_bytes(&mut too_much), Err(SnapError::Truncated));
+        assert!(
+            matches!(buffer.read_bytes(&mut too_much), Err(StreamError::Truncated { requested, available, .. }) if requested.bytes() == 4 && available.bytes() == 2)
+        );
     }
 
     /// Saving into a buffer and reading it straight back is the round trip
@@ -441,7 +772,10 @@ mod tests {
         assert_eq!(source.read_u32().unwrap(), 0xFEED_FACE);
         assert!(source.read_bool().unwrap());
         assert_eq!(source.len(), 0, "a source is consumed as it is read");
-        assert_eq!(source.read_u8(), Err(SnapError::Truncated));
+        assert!(matches!(
+            source.read_u8(),
+            Err(StreamError::Truncated { .. })
+        ));
     }
 
     /// A count is bounded by what the field can mean AND by the format's own
@@ -454,15 +788,21 @@ mod tests {
         buffer.write_u32(9).unwrap();
         buffer.write_u32(u32::MAX).unwrap();
 
-        assert_eq!(buffer.read_count(8), Ok(4));
+        assert_eq!(buffer.read_count(ItemLimit::new(8)), Ok(ItemCount::new(4)));
         assert_eq!(
-            buffer.read_count(8),
-            Err(SnapError::Invalid("snapshot count exceeds bound")),
+            buffer.read_count(ItemLimit::new(8)),
+            Err(StreamError::Length(LengthFault::CountExceedsLimit {
+                found: 9,
+                limit: ItemLimit::new(8)
+            })),
             "the caller's own bound is the tighter one here"
         );
         assert_eq!(
-            buffer.read_count(usize::MAX),
-            Err(SnapError::Invalid("snapshot count exceeds bound")),
+            buffer.read_count(ItemLimit::new(usize::MAX)),
+            Err(StreamError::Length(LengthFault::CountExceedsLimit {
+                found: u32::MAX,
+                limit: ItemLimit::new(MAX_COUNT)
+            })),
             "MAX_COUNT still applies when the caller names no tighter bound"
         );
     }
@@ -475,14 +815,20 @@ mod tests {
         buffer.write_u64(64).unwrap();
         buffer.write_u64(MAX_SECTION_LEN + 1).unwrap();
 
-        assert_eq!(buffer.read_len(32), Ok(16));
+        assert_eq!(buffer.read_len(LengthLimit::new(32)), Ok(16));
         assert_eq!(
-            buffer.read_len(32),
-            Err(SnapError::Invalid("snapshot length exceeds bound"))
+            buffer.read_len(LengthLimit::new(32)),
+            Err(StreamError::Length(LengthFault::BytesExceedLimit {
+                found: ByteCount::new(64),
+                limit: ByteCount::new(32)
+            }))
         );
         assert_eq!(
-            buffer.read_len(usize::MAX),
-            Err(SnapError::Invalid("snapshot length exceeds bound"))
+            buffer.read_len(LengthLimit::new(usize::MAX)),
+            Err(StreamError::Length(LengthFault::BytesExceedLimit {
+                found: ByteCount::new(MAX_SECTION_LEN + 1),
+                limit: ByteCount::new(MAX_SECTION_LEN)
+            }))
         );
     }
 
@@ -490,19 +836,47 @@ mod tests {
     #[test]
     fn length_arithmetic_refuses_to_wrap_or_exceed_its_bound() {
         assert_eq!(checked_len_add(2, 3, 16), Ok(5));
-        assert_eq!(
+        assert!(matches!(
             checked_len_add(u64::MAX, 1, u64::MAX),
-            Err(SnapError::LengthOutOfRange)
-        );
-        assert_eq!(
+            Err(LengthFault::SumOverflow { .. })
+        ));
+        assert!(matches!(
             checked_len_add(10, 10, 16),
-            Err(SnapError::LengthOutOfRange)
-        );
+            Err(LengthFault::BytesExceedLimit { .. })
+        ));
         assert_eq!(checked_len_mul(4, 4, 16), Ok(16));
-        assert_eq!(
+        assert!(matches!(
             checked_len_mul(u64::MAX, 2, u64::MAX),
-            Err(SnapError::LengthOutOfRange)
-        );
-        assert_eq!(checked_len_mul(5, 4, 16), Err(SnapError::LengthOutOfRange));
+            Err(LengthFault::ProductOverflow { .. })
+        ));
+        assert!(matches!(
+            checked_len_mul(5, 4, 16),
+            Err(LengthFault::BytesExceedLimit { .. })
+        ));
     }
+}
+
+/// Snapshot serialization for a specific machine and format.
+///
+/// Preparation takes ownership of an inactive machine. The codec returns its
+/// prepared machine only after validating the state it read. The caller binds
+/// the matching disks and decides when to activate it.
+pub trait StateCodec<M> {
+    type Profile;
+    type Fault;
+    type Prepared;
+
+    fn prepare<R: SnapRead>(
+        &self,
+        reader: &mut R,
+        profile: &Self::Profile,
+        machine: M,
+    ) -> SnapResult<Self::Prepared, Self::Fault, R::Error>;
+
+    fn save<W: SnapWrite>(
+        &self,
+        machine: &mut M,
+        profile: &Self::Profile,
+        writer: &mut W,
+    ) -> SnapResult<(), Self::Fault, W::Error>;
 }

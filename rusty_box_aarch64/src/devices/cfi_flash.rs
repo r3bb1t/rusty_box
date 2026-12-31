@@ -25,11 +25,11 @@
 //! to the machine's storage and is lent to each access, so the same model
 //! serves a bank the machine owns and one a caller lends it.
 
-use rusty_box_core::SnapError;
-use rusty_box_core::snap::{SnapRead, SnapResult, SnapWrite};
+use rusty_box_core::snap::{SnapError, SnapRead, SnapWrite};
 
 use crate::bus::{AccessWidth, RegOffset};
 use crate::identity::FlashIdentity;
+use crate::snapshot::{ArmSnapshotFault, FlashSnapshotFault, SnapResult};
 
 /// Bank width in bytes.
 const BANK_WIDTH: u64 = 4;
@@ -469,7 +469,7 @@ impl CfiFlash {
 
     /// The command state, for a snapshot. The array is the machine's storage
     /// and is saved with it.
-    pub(crate) fn save<W: SnapWrite>(&self, w: &mut W) -> SnapResult {
+    pub(crate) fn save<W: SnapWrite>(&self, w: &mut W) -> SnapResult<(), W::Error> {
         w.write_bytes(&[self.cmd, self.wcycle, self.status])?;
         w.write_u32(self.counter)?;
         match self.blk_offset {
@@ -480,16 +480,17 @@ impl CfiFlash {
             None => w.write_bool(false)?,
         }
         w.write_bytes(&self.blk_bytes)
+            .map_err(rusty_box_core::snap::SnapError::from)
     }
 
-    pub(crate) fn restore<R: SnapRead>(&mut self, r: &mut R) -> SnapResult {
+    pub(crate) fn restore<R: SnapRead>(&mut self, r: &mut R) -> SnapResult<(), R::Error> {
         let mut head = [0u8; 3];
         r.read_bytes(&mut head)?;
         [self.cmd, self.wcycle, self.status] = head;
         if self.wcycle > 3 {
-            return Err(SnapError::Invalid(
-                "CFI flash write cycle is past the last one a command has",
-            ));
+            return Err(SnapError::Rejected(ArmSnapshotFault::Flash(
+                FlashSnapshotFault::CFIFlashWriteCyclePastLastOneCommand,
+            )));
         }
         self.counter = r.read_u32()?;
         self.blk_offset = if r.read_bool()? {
@@ -503,11 +504,12 @@ impl CfiFlash {
             .blk_offset
             .is_some_and(|blk| blk % WRITEBLOCK_SIZE as u64 != 0 || blk >= self.len)
         {
-            return Err(SnapError::Invalid(
-                "CFI flash buffered write is not at a write block in the bank",
-            ));
+            return Err(SnapError::Rejected(ArmSnapshotFault::Flash(
+                FlashSnapshotFault::CFIFlashBufferedWriteNotAtWriteBlockBank,
+            )));
         }
         r.read_bytes(&mut self.blk_bytes)
+            .map_err(rusty_box_core::snap::SnapError::from)
     }
 }
 
@@ -523,11 +525,16 @@ mod tests {
     }
 
     impl SnapWrite for Image {
-        fn write_bytes(&mut self, bytes: &[u8]) -> SnapResult {
+        type Error = core::convert::Infallible;
+
+        fn write_bytes(&mut self, bytes: &[u8]) -> rusty_box_core::snap::StreamResult<Self::Error> {
             let end = self.len + bytes.len();
             self.bytes
                 .get_mut(self.len..end)
-                .ok_or(SnapError::Truncated)?
+                .ok_or(rusty_box_core::snap::LengthFault::BytesExceedLimit {
+                    found: rusty_box_core::snap::ByteCount::new(end as u64),
+                    limit: rusty_box_core::snap::ByteCount::new((64 + WRITEBLOCK_SIZE) as u64),
+                })?
                 .copy_from_slice(bytes);
             self.len = end;
             Ok(())
@@ -539,7 +546,7 @@ mod tests {
     #[test]
     fn a_restored_buffered_write_must_lie_on_a_block_in_the_bank() {
         let bank = SECTOR_LEN * 4;
-        let image = |blk: u64| -> Result<Image, SnapError> {
+        let image = |blk: u64| -> SnapResult<Image> {
             let mut w = Image {
                 bytes: [0; 64 + WRITEBLOCK_SIZE],
                 len: 0,
@@ -558,7 +565,10 @@ mod tests {
         assert_eq!(restore(WRITEBLOCK_SIZE as u64), Ok(()));
         for wrong in [bank, u64::MAX - 1, WRITEBLOCK_SIZE as u64 + 4] {
             assert!(
-                matches!(restore(wrong), Err(SnapError::Invalid(_))),
+                matches!(
+                    restore(wrong),
+                    Err(SnapError::Rejected(ArmSnapshotFault::Flash(_)))
+                ),
                 "{wrong:#x}"
             );
         }

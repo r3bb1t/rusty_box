@@ -21,8 +21,8 @@
 
 use bitflags::bitflags;
 
-use super::BxSegregs;
 use super::opcode::Opcode;
+use super::{BxSegregs, EncodedSegment, SegmentDecodeFault};
 
 // ============================================================================
 // GprIndex — General-purpose register index enum
@@ -212,7 +212,7 @@ pub struct Operands {
     /// Source register 3 / CET segment override (shared slot)
     pub(crate) src3: u8,
     /// Segment register override (see `BxSegregs`)
-    pub(crate) segment: u8,
+    pub(crate) segment: BxSegregs,
     /// Memory base register index (see `GprIndex`; Nil = no base)
     pub(crate) base: u8,
     /// Memory index register index (Rsp/4 = no index)
@@ -265,7 +265,7 @@ impl Operands {
         src1: 0,
         src2: 0,
         src3: 0,
-        segment: 0,
+        segment: BxSegregs::Es,
         base: 0,
         index: 0,
         scale: 0,
@@ -569,22 +569,28 @@ impl Instruction {
     // Segment register accessors
     // ============================================================
 
-    /// Get segment register
-    #[inline]
-    pub const fn seg(&self) -> u8 {
-        self.operands.segment
+    pub const fn source_segment(&self) -> Result<BxSegregs, SegmentDecodeFault> {
+        EncodedSegment::new(self.operands.src1).decode_source()
+    }
+
+    pub const fn destination_segment(&self) -> Result<BxSegregs, SegmentDecodeFault> {
+        EncodedSegment::new(self.operands.dst).decode_destination()
     }
 
     /// Set segment register
     #[inline]
     pub fn set_seg(&mut self, val: BxSegregs) {
-        self.operands.segment = val as u8;
+        self.operands.segment = val;
     }
 
-    /// Get CET segment override (shares slot with src3)
+    /// Identify the CET no-track prefix encoded in the shared src3 slot.
     #[inline]
-    pub const fn seg_override_cet(&self) -> u8 {
-        self.operands.src3
+    pub const fn cet_branch_tracking(&self) -> CetBranchTracking {
+        if self.operands.src3 == BxSegregs::Ds.encoded() {
+            CetBranchTracking::NoTrackPrefix
+        } else {
+            CetBranchTracking::Track
+        }
     }
 
     /// Set CET segment override (shares slot with src3)
@@ -959,13 +965,19 @@ impl Instruction {
 
     /// Get the segment register as a typed `BxSegregs`.
     pub const fn segment_reg(&self) -> BxSegregs {
-        BxSegregs::from_u8(self.operands.segment)
+        self.operands.segment
     }
 }
 
 // ============================================================================
 // Typed getter enums
 // ============================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CetBranchTracking {
+    Track,
+    NoTrackPrefix,
+}
 
 /// Operand size for this instruction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

@@ -42,7 +42,12 @@ impl Console {
     }
 
     pub fn pump(&mut self) -> ConsoleResult<StopReason> {
-        let stop = self.machine.step(RunBudget::Ticks(TICKS))?.stop;
+        let stop = self
+            .machine
+            .step(RunBudget::Ticks(rusty_box_core::VmDuration::from_ticks(
+                TICKS,
+            )))?
+            .stop;
         self.output.extend(
             self.machine
                 .serial(0)

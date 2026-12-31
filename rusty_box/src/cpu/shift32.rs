@@ -4,7 +4,7 @@
 //!
 //! Implements SHL, SHR, SAR, ROL, ROR, SHLD, SHRD for 32-bit operands
 
-use super::decoder::{BxSegregs, Instruction};
+use super::decoder::Instruction;
 
 impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::ExecCtx<'_, T> {
     /// Bochs BX_CLEAR_64BIT_HIGH — called on count==0 for register form.
@@ -23,7 +23,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             Ok((self.get_gpr32(instr.dst() as usize), None))
         } else {
             let eaddr = self.resolve_addr(instr);
-            let seg = BxSegregs::from(instr.seg());
+            let seg = instr.segment_reg();
             let val = self.v_read_rmw_dword(seg, eaddr)?;
             Ok((val, Some(())))
         }

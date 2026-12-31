@@ -89,13 +89,25 @@ fn access<D: DeviceMap>(devices: D, target: u64) -> f64 {
     let mut machine = Aarch64Machine::new(cpu(), board);
     machine.reg_write(Reg::X1, target);
     assert_eq!(
-        machine.step(RunBudget::Instructions(WARMUP)).unwrap().stop,
+        machine
+            .step(RunBudget::Instructions(
+                rusty_box_aarch64::InstructionCount::new(WARMUP)
+            ))
+            .unwrap()
+            .stop,
         StopReason::BudgetExhausted
     );
     let start = Instant::now();
-    let outcome = machine.step(RunBudget::Instructions(WORK)).unwrap();
+    let outcome = machine
+        .step(RunBudget::Instructions(
+            rusty_box_aarch64::InstructionCount::new(WORK),
+        ))
+        .unwrap();
     let elapsed = start.elapsed();
-    assert_eq!(outcome.progress.instructions(), Some(WORK));
+    assert_eq!(
+        outcome.progress.instructions(),
+        Some(rusty_box_aarch64::InstructionCount::new(WORK))
+    );
     assert_eq!(machine.reg_read(Reg::X0), (WARMUP + WORK) / 4);
     elapsed.as_secs_f64() * 1e9 / WORK as f64
 }
@@ -222,13 +234,23 @@ fn idle() -> f64 {
     .unwrap();
     let mut machine = Aarch64Machine::new(cpu(), board);
     assert_eq!(
-        machine.step(RunBudget::Ticks(32)).unwrap().stop,
+        machine
+            .step(RunBudget::Ticks(rusty_box_aarch64::VmDuration::from_ticks(
+                32
+            )))
+            .unwrap()
+            .stop,
         StopReason::Halted
     );
     let start = Instant::now();
     for _ in 0..IDLE_SLICES {
         assert_eq!(
-            machine.step(RunBudget::Ticks(32)).unwrap().stop,
+            machine
+                .step(RunBudget::Ticks(rusty_box_aarch64::VmDuration::from_ticks(
+                    32
+                )))
+                .unwrap()
+                .stop,
             StopReason::Halted
         );
     }
@@ -245,12 +267,21 @@ fn timed_irq() -> f64 {
     for _ in 0..IRQ_SAMPLES {
         machine.reset();
         assert_eq!(
-            machine.step(RunBudget::Ticks(32)).unwrap().stop,
+            machine
+                .step(RunBudget::Ticks(rusty_box_aarch64::VmDuration::from_ticks(
+                    32
+                )))
+                .unwrap()
+                .stop,
             StopReason::Halted
         );
         set_inputs(&mut machine, 90, 5);
         let start = Instant::now();
-        let outcome = machine.step(RunBudget::Ticks(32)).unwrap();
+        let outcome = machine
+            .step(RunBudget::Ticks(rusty_box_aarch64::VmDuration::from_ticks(
+                32,
+            )))
+            .unwrap();
         nanos += start.elapsed().as_nanos();
         assert_eq!(outcome.stop, StopReason::Halted);
         assert_eq!(output(&machine), 95);

@@ -35,8 +35,7 @@
 //! other than a call (`SVC`, `HVC`) being a cycle but no instruction
 //! executed.
 
-use rusty_box_core::SnapError;
-use rusty_box_core::snap::{SnapRead, SnapResult, SnapWrite};
+use rusty_box_core::snap::{SnapError, SnapRead, SnapWrite};
 
 use super::el2::{
     MDCR_HCCD, MDCR_HLP, MDCR_HPMD, MDCR_HPME, MDCR_HPMFZO, MDCR_HPMN, MDCR_TPM, MDCR_TPMCR,
@@ -46,6 +45,7 @@ use super::features::{Feature, Features};
 use super::fgt::{FgtReg, FineGrainedTrap};
 use super::sysreg::{Direction, SysRegError, SysRegKey, WriteEffect, trap_to_el1, trap_to_el2};
 use super::{Cpu, El, Levels};
+use crate::snapshot::{ArmSnapshotFault, PmuSnapshotFault, SnapResult};
 
 /// The most event counters a processor here has: the Cortex-A57's six
 /// (DDI 0488H 11.2.3), which the Armv9.2 model has too.
@@ -1640,7 +1640,7 @@ impl<L: Levels> Cpu<L> {
 
     /// The PMU's registers, its counters as the instructions retired so far
     /// leave them; nothing without FEAT_PMUv3.
-    pub(crate) fn save_pmu<W: SnapWrite>(&self, w: &mut W) -> SnapResult {
+    pub(crate) fn save_pmu<W: SnapWrite>(&self, w: &mut W) -> SnapResult<(), W::Error> {
         if !self.implements(Feature::PmuV3) {
             return Ok(());
         }
@@ -1657,13 +1657,14 @@ impl<L: Levels> Cpu<L> {
             w.write_u64(value)?;
         }
         w.write_u64(counts.ovs)
+            .map_err(rusty_box_core::snap::SnapError::from)
     }
 
     /// The inverse of [`Cpu::save_pmu`], once the instruction count is
     /// restored: the counters are current to it. Refuses a register
     /// holding a bit no write keeps, and a counter past those the processor
     /// has holding anything.
-    pub(crate) fn restore_pmu<R: SnapRead>(&mut self, r: &mut R) -> SnapResult {
+    pub(crate) fn restore_pmu<R: SnapRead>(&mut self, r: &mut R) -> SnapResult<(), R::Error> {
         if !self.implements(Feature::PmuV3) {
             self.pmu = Pmu::reset(self.imp.features, self.imp.pmu, self.retired);
             return Ok(());
@@ -1701,9 +1702,9 @@ impl<L: Levels> Cpu<L> {
                 && (beyond & (1 << n) == 0 || (value == 0 && evtyper[n] == 0))
         });
         if !controls_kept || !counters_kept {
-            return Err(SnapError::Invalid(
-                "snapshot's PMU registers hold bits this processor cannot set",
-            ));
+            return Err(SnapError::Rejected(ArmSnapshotFault::Pmu(
+                PmuSnapshotFault::SPMURegistersHoldBitsProcessorCannotSet,
+            )));
         }
         self.pmu.controls = PmuControls {
             pmcr,

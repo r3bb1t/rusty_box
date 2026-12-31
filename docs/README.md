@@ -95,7 +95,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut machine = Aarch64Machine::new(cpu, board);
     machine.reg_write(Reg::X0, 39);
 
-    let run = machine.step(RunBudget::Instructions(1))?;
+    let run = machine.step(RunBudget::Instructions(rusty_box::emulator::InstructionCount::new(1)))?;
     println!("X0 = {}, stop = {:?}", machine.reg_read(Reg::X0), run.stop);
     Ok(())
 }
@@ -158,9 +158,9 @@ use rusty_box::emulator::RunBudget;
 use rusty_box::replay::{Action, replay};
 
 let log = [
-    Action::Step(RunBudget::Ticks(50_000)).record(&mut first)?,
+    Action::Step(RunBudget::Ticks(rusty_box::emulator::VmDuration::from_ticks(50_000))).record(&mut first)?,
     Action::Serial { port: 0, bytes: b"hello\n" }.record(&mut first)?,
-    Action::Step(RunBudget::Ticks(50_000)).record(&mut first)?,
+    Action::Step(RunBudget::Ticks(rusty_box::emulator::VmDuration::from_ticks(50_000))).record(&mut first)?,
 ];
 replay(&mut second, &log)?;
 ```

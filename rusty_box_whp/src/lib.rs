@@ -55,7 +55,8 @@ pub use caps::{
 pub use deadline::{DeadlineTimer, DeadlineWake};
 pub use partition::{
     Canceller, HostPages, InterceptCounter, InterceptCounters, InterruptRequester, LateProperty,
-    LocalApicMode, PAGE_SIZE, Partition, PartitionConfig, RuntimeCounters, Vcpu, VpCounters,
+    LocalApicMode, PAGE_SIZE, PageCount, Partition, PartitionConfig, ProcessorCount,
+    RuntimeCounters, SecurityDomain, Vcpu, VpCounters,
 };
 /// Re-exported so a caller mapping memory into a partition need not also name
 /// the core crate. It is core's type, not this crate's: a permission on a
@@ -65,10 +66,11 @@ pub use rusty_box_core::GpaPerms;
 use rusty_box_whp_sys as sys;
 pub use rusty_box_whp_sys::{
     ALL_REGS, AccessType, ApicRegister, ApicStatePage, ApicVector, ApicWriteType, CpuidAccess,
-    DestinationMode, Exit, ExitReason, InternalActivity, InterruptKind, InterruptRequest,
+    DestinationMode, Exit, ExitReason, HResult, InternalActivity, InterruptKind, InterruptRequest,
     InterruptedDelivery, InterruptedKind, InterruptionType, IoPortAccess, MemoryAccess, MsrAccess,
     PendingExtIntEvent, PendingInterruption, PendingInterruptionRead, Reg, SegmentRegister,
-    TableRegister, TriggerMode, UNEXCHANGED_REGS, VpContext, WhpError, WhpErrorKind, WhpResult,
+    TableRegister, TriggerMode, UNEXCHANGED_REGS, VpContext, WhpError, WhpErrorKind, WhpOperation,
+    WhpResult,
 };
 // The seam's three vocabularies — register shapes, errors, and the exits a
 // processor produces — under the names a caller of this crate uses them by.

@@ -1260,52 +1260,66 @@ impl BxCmosC {
 
 #[cfg(feature = "std")]
 impl crate::snapshot::SnapshotSection for BxCmosC {
+    type Fault = crate::snapshot::PcSnapshotFault;
     type Restored = ();
 
-    const TAG: u32 = crate::snapshot::SEC_CMOS;
+    const TAG: rusty_box_core::snap::SectionTag =
+        rusty_box_core::snap::SectionTag::new(crate::snapshot::SEC_CMOS);
 
     /// Exact length of the versioned CMOS v3 section payload.
-    fn snapshot_len(&self) -> SnapResult<u64> {
-        let ram_len = u64::try_from(CMOS_SIZE)
-            .map_err(|_| cmos_snapshot_invalid("CMOS RAM length does not fit u64"))?;
-        if ram_len > bounds::MAX_SNAPSHOT_SECTION_LEN {
-            return Err(cmos_snapshot_invalid("CMOS RAM exceeds snapshot bound"));
-        }
-        let len = checked_snapshot_len_add(4, ram_len)?;
-        let len = checked_snapshot_len_add(len, 1)?; // standard address
-        let len = checked_snapshot_len_add(len, 1)?; // NMI mask
-        let len = checked_snapshot_len_add(len, 8)?; // timeval
-        let len = checked_snapshot_len_add(len, 4)?; // periodic interval
-        let len = checked_snapshot_len_add(len, 3)?; // handle presence bits
-        let len = checked_snapshot_len_add(len, 1)?; // timeval change
-        let len = checked_snapshot_len_add(len, 3)?; // IRQ state
-        let len = checked_snapshot_len_add(len, 1)?; // extended address
-        let handle_count = [
-            self.periodic_timer_handle,
-            self.one_second_timer_handle,
-            self.uip_timer_handle,
-        ]
-        .iter()
-        .filter(|handle| handle.is_some())
-        .count();
-        let handle_len = checked_snapshot_len_mul(
-            u64::try_from(handle_count)
-                .map_err(|_| cmos_snapshot_invalid("CMOS timer count does not fit u64"))?,
-            8,
-        )?;
-        checked_snapshot_len_add(len, handle_len)
+    fn snapshot_len(&self) -> SnapResult<rusty_box_core::snap::SectionLength> {
+        let len = (|| -> SnapResult<u64> {
+            let ram_len = u64::try_from(CMOS_SIZE).map_err(|_| {
+                SnapError::Rejected(crate::snapshot::PcSnapshotFault::Cmos(
+                    crate::snapshot::CmosSnapshotFault::RAMLengthDoesNotFitU64,
+                ))
+            })?;
+            if ram_len > bounds::MAX_SNAPSHOT_SECTION_LEN {
+                return Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Cmos(
+                    crate::snapshot::CmosSnapshotFault::RAMExceedsBound,
+                )));
+            }
+            let len = checked_snapshot_len_add(4, ram_len)?;
+            let len = checked_snapshot_len_add(len, 1)?; // standard address
+            let len = checked_snapshot_len_add(len, 1)?; // NMI mask
+            let len = checked_snapshot_len_add(len, 8)?; // timeval
+            let len = checked_snapshot_len_add(len, 4)?; // periodic interval
+            let len = checked_snapshot_len_add(len, 3)?; // handle presence bits
+            let len = checked_snapshot_len_add(len, 1)?; // timeval change
+            let len = checked_snapshot_len_add(len, 3)?; // IRQ state
+            let len = checked_snapshot_len_add(len, 1)?; // extended address
+            let handle_count = [
+                self.periodic_timer_handle,
+                self.one_second_timer_handle,
+                self.uip_timer_handle,
+            ]
+            .iter()
+            .filter(|handle| handle.is_some())
+            .count();
+            let handle_len = checked_snapshot_len_mul(
+                u64::try_from(handle_count).map_err(|_| {
+                    SnapError::Rejected(crate::snapshot::PcSnapshotFault::Cmos(
+                        crate::snapshot::CmosSnapshotFault::TimerCountDoesNotFitU64,
+                    ))
+                })?,
+                8,
+            )?;
+            Ok(checked_snapshot_len_add(len, handle_len)?)
+        })()?;
+        Ok(rusty_box_core::snap::SectionLength::new(len))
     }
 
     /// Stream every mutable RTC register and timer-owner reference.  Live
     /// port registrations and host resources are intentionally not encoded.
-    fn save<W: SnapWrite>(&self, writer: &mut W) -> SnapResult<()> {
+    fn save<W: SnapWrite>(&self, writer: &mut W) -> SnapResult<(), W::Error> {
         validate_cmos_snapshot(
             &self.ram,
             self.address,
             self.cmos_ext_mem_addr,
             self.timeval_change,
             self.periodic_interval_usec,
-        )?;
+        )
+        .map_err(crate::snapshot::SnapError::with_transport)?;
         writer.write_u32(SNAPSHOT_SECTION_VERSION)?;
         writer.write_bytes(&self.ram)?;
         writer.write_u8(self.address)?;
@@ -1319,15 +1333,17 @@ impl crate::snapshot::SnapshotSection for BxCmosC {
         writer.write_bool(self.irq_enabled)?;
         writer.write_bool(self.irq8_pending)?;
         writer.write_bool(self.irq8_lower_pending)?;
-        writer.write_u8(self.cmos_ext_mem_addr)
+        Ok(writer.write_u8(self.cmos_ext_mem_addr)?)
     }
 
     /// Restore mutable RTC state without registering timers or raising/lowering
     /// IRQ8.  The machine validates the raw timer handles against its restored
     /// owner table and applies the final level only after full restoration.
-    fn restore<R: SnapRead>(&mut self, reader: &mut R) -> SnapResult<()> {
+    fn restore<R: SnapRead>(&mut self, reader: &mut R) -> SnapResult<(), R::Error> {
         if reader.read_u32()? != SNAPSHOT_SECTION_VERSION {
-            return Err(cmos_snapshot_invalid("unsupported CMOS section version"));
+            return Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Cmos(
+                crate::snapshot::CmosSnapshotFault::UnsupportedCMOSSectionVersion,
+            )));
         }
 
         let mut ram = [0u8; CMOS_SIZE];
@@ -1351,7 +1367,8 @@ impl crate::snapshot::SnapshotSection for BxCmosC {
             cmos_ext_mem_addr,
             timeval_change,
             periodic_interval_usec,
-        )?;
+        )
+        .map_err(crate::snapshot::SnapError::with_transport)?;
 
         self.ram = ram;
         self.address = address;
@@ -1399,33 +1416,31 @@ impl BxCmosC {
 }
 
 #[cfg(feature = "std")]
-fn cmos_snapshot_invalid(message: &'static str) -> SnapError {
-    SnapError::Invalid(message)
-}
-
-#[cfg(feature = "std")]
 fn write_cmos_snapshot_handle<W: SnapWrite>(
     writer: &mut W,
     handle: Option<usize>,
-) -> SnapResult<()> {
+) -> SnapResult<(), W::Error> {
     writer.write_bool(handle.is_some())?;
     if let Some(handle) = handle {
-        writer.write_u64(
-            u64::try_from(handle)
-                .map_err(|_| cmos_snapshot_invalid("CMOS timer handle does not fit u64"))?,
-        )?;
+        writer.write_u64(u64::try_from(handle).map_err(|_| {
+            SnapError::Rejected(crate::snapshot::PcSnapshotFault::Cmos(
+                crate::snapshot::CmosSnapshotFault::TimerHandleDoesNotFitU64,
+            ))
+        })?)?;
     }
     Ok(())
 }
 
 #[cfg(feature = "std")]
-fn read_cmos_snapshot_handle<R: SnapRead>(reader: &mut R) -> SnapResult<Option<usize>> {
+fn read_cmos_snapshot_handle<R: SnapRead>(reader: &mut R) -> SnapResult<Option<usize>, R::Error> {
     if !reader.read_bool()? {
         return Ok(None);
     }
-    usize::try_from(reader.read_u64()?)
-        .map(Some)
-        .map_err(|_| cmos_snapshot_invalid("CMOS timer handle does not fit usize"))
+    usize::try_from(reader.read_u64()?).map(Some).map_err(|_| {
+        SnapError::Rejected(crate::snapshot::PcSnapshotFault::Cmos(
+            crate::snapshot::CmosSnapshotFault::TimerHandleDoesNotFitUsize,
+        ))
+    })
 }
 
 #[cfg(feature = "std")]
@@ -1437,43 +1452,53 @@ fn validate_cmos_snapshot(
     periodic_interval_usec: u32,
 ) -> SnapResult<()> {
     if address > 0x7F {
-        return Err(cmos_snapshot_invalid("CMOS address is out of range"));
+        return Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Cmos(
+            crate::snapshot::CmosSnapshotFault::AddressOutRange,
+        )));
     }
     if cmos_ext_mem_addr & 0x80 == 0 {
-        return Err(cmos_snapshot_invalid(
-            "CMOS extended address is out of range",
-        ));
+        return Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Cmos(
+            crate::snapshot::CmosSnapshotFault::ExtendedAddressOutRange,
+        )));
     }
 
     let stat_a = cmos_snapshot_register(ram, REG_STAT_A)?;
     let stat_b = cmos_snapshot_register(ram, REG_STAT_B)?;
     let stat_c = cmos_snapshot_register(ram, REG_STAT_C)?;
     if stat_b & 0x08 != 0 || stat_b & 0x90 == 0x90 {
-        return Err(cmos_snapshot_invalid("CMOS status-B mode bits are invalid"));
+        return Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Cmos(
+            crate::snapshot::CmosSnapshotFault::StatusBModeBitsAreInvalid,
+        )));
     }
     if stat_c & 0x0F != 0 || (stat_c & 0x80 != 0 && stat_c & 0x70 == 0) {
-        return Err(cmos_snapshot_invalid("CMOS status-C flags are invalid"));
+        return Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Cmos(
+            crate::snapshot::CmosSnapshotFault::StatusCFlagsAreInvalid,
+        )));
     }
     if cmos_snapshot_register(ram, REG_STAT_D)? != 0x80 {
-        return Err(cmos_snapshot_invalid("CMOS status-D mode is invalid"));
+        return Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Cmos(
+            crate::snapshot::CmosSnapshotFault::StatusDModeInvalid,
+        )));
     }
     if timeval_change && stat_b & 0x80 == 0 {
-        return Err(cmos_snapshot_invalid(
-            "CMOS timeval-change state is invalid",
-        ));
+        return Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Cmos(
+            crate::snapshot::CmosSnapshotFault::TimevalChangeStateInvalid,
+        )));
     }
     if periodic_interval_usec != cmos_periodic_interval_usec(stat_a)? {
-        return Err(cmos_snapshot_invalid(
-            "CMOS periodic interval does not match status-A",
-        ));
+        return Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Cmos(
+            crate::snapshot::CmosSnapshotFault::PeriodicIntervalDoesNotMatchStatus,
+        )));
     }
     Ok(())
 }
 #[cfg(feature = "std")]
 fn cmos_snapshot_register(ram: &[u8; CMOS_SIZE], address: u8) -> SnapResult<u8> {
-    ram.get(usize::from(address))
-        .copied()
-        .ok_or_else(|| cmos_snapshot_invalid("CMOS register address is out of range"))
+    ram.get(usize::from(address)).copied().ok_or_else(|| {
+        SnapError::Rejected(crate::snapshot::PcSnapshotFault::Cmos(
+            crate::snapshot::CmosSnapshotFault::RegisterAddressOutRange,
+        ))
+    })
 }
 
 #[cfg(feature = "std")]
@@ -1486,9 +1511,16 @@ fn cmos_periodic_interval_usec(stat_a: u8) -> SnapResult<u32> {
     let effective_nibble = if nibble <= 2 { nibble + 7 } else { nibble };
     let numerator = 1_000_000u64
         .checked_shl(u32::from(effective_nibble - 1))
-        .ok_or_else(|| cmos_snapshot_invalid("CMOS periodic interval overflows"))?;
-    u32::try_from(numerator / 32_768)
-        .map_err(|_| cmos_snapshot_invalid("CMOS periodic interval is out of range"))
+        .ok_or_else(|| {
+            SnapError::Rejected(crate::snapshot::PcSnapshotFault::Cmos(
+                crate::snapshot::CmosSnapshotFault::PeriodicIntervalOverflows,
+            ))
+        })?;
+    u32::try_from(numerator / 32_768).map_err(|_| {
+        SnapError::Rejected(crate::snapshot::PcSnapshotFault::Cmos(
+            crate::snapshot::CmosSnapshotFault::PeriodicIntervalOutRange,
+        ))
+    })
 }
 
 // ─── Device-API conversion ───────────────────────────────────────────────────
@@ -1559,9 +1591,8 @@ impl rusty_box_devices::api::TimedDevice for BxCmosC {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::snapshot::SnapshotReader;
     #[cfg(feature = "std")]
-    use crate::snapshot::SnapshotSection;
+    use crate::snapshot::{SnapshotReader, SnapshotSection};
 
     #[test]
     fn test_cmos_creation() {

@@ -89,7 +89,9 @@ where
     let mut at = Vec::new();
     let limit = patience();
     loop {
-        let outcome = match machine.step(RunBudget::Ticks(SLICE_TICKS)) {
+        let outcome = match machine.step(RunBudget::Ticks(rusty_box_core::VmDuration::from_ticks(
+            SLICE_TICKS,
+        ))) {
             Ok(outcome) => outcome,
             Err(error) => {
                 eprintln!("  {label}: the run ended with an error: {error}");
@@ -160,7 +162,9 @@ fn boot_fast(machine: &mut FastMachine<()>, label: &str) -> Reached {
     let mut wedged = None;
     let limit = patience();
     loop {
-        let outcome = match machine.step(RunBudget::Ticks(SLICE_TICKS)) {
+        let outcome = match machine.step(RunBudget::Ticks(rusty_box_core::VmDuration::from_ticks(
+            SLICE_TICKS,
+        ))) {
             Ok(outcome) => outcome,
             Err(FastMachineFault::Wedged { waited }) => {
                 println!("RESULT wedged waited={:.1}", waited.as_secs_f64());

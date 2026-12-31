@@ -14,6 +14,7 @@ mod i386;
 mod io;
 mod memory;
 mod stack;
+mod units;
 
 pub use elf::{ElfError, Image};
 pub use io::{BufferedIo, Io, IoError, Output};
@@ -22,9 +23,13 @@ use rusty_box::cpu::memory_session::SessionStop;
 use rusty_box::cpu::registers::{EAX, EBX, ECX, EDX};
 use rusty_box::cpu::{CpuEmulator, CpuError};
 pub use stack::StackError;
+pub use units::{
+    BufferLength, DispatchBudget, DispatchCount, ExceptionCode, ExitStatus, FaultVector,
+    SyscallCount, SyscallNumber, UserVa,
+};
 
 use crate::i386::Boundary;
-use crate::memory::AddressSpace;
+use crate::memory::{Access, AddressSpace};
 use crate::stack::Stack;
 
 const SYS_EXIT: u32 = 1;
@@ -45,7 +50,7 @@ pub enum BuildError {
     #[error(transparent)]
     Engine(#[from] rusty_box::Error),
     #[error("x86 bootstrap failed at IP {ip:#x} with {stop:?}")]
-    Bootstrap { ip: u32, stop: SessionStop },
+    Bootstrap { ip: UserVa, stop: SessionStop },
 }
 
 /// Initial argument and environment byte strings without their trailing NUL.
@@ -58,25 +63,25 @@ pub struct Launch<'a> {
 /// An owned lifecycle event that can be published through `Emit`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ProgramStarted {
-    pub entry: u32,
-    pub initial_stack: u32,
+    pub entry: UserVa,
+    pub initial_stack: UserVa,
 }
 
 /// Low eight bits of Linux `exit`'s argument, equivalent to `WEXITSTATUS`.
 /// This value is also a typed application event.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ProgramExited {
-    pub status: u8,
+    pub status: ExitStatus,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GuestFault {
-    pub vector: u8,
+    pub vector: FaultVector,
     /// Saved guest EIP. For x86 traps this may name the following instruction.
-    pub instruction: u32,
-    pub error_code: Option<u32>,
+    pub instruction: UserVa,
+    pub error_code: Option<ExceptionCode>,
     /// Faulting linear address for a page fault.
-    pub address: Option<u32>,
+    pub address: Option<UserVa>,
 }
 
 #[derive(Debug)]
@@ -84,7 +89,7 @@ pub enum Stop {
     Budget,
     Exited(ProgramExited),
     Fault(GuestFault),
-    UnsupportedSystemCall { number: u32 },
+    UnsupportedSystemCall { number: SyscallNumber },
     Engine(SessionStop),
 }
 
@@ -93,17 +98,20 @@ pub struct Run {
     pub stop: Stop,
     /// Engine count delta including supervisor instructions. REP and fault
     /// accounting follows `CpuEmulator`. It can exceed the dispatch budget.
-    pub engine_count: u64,
+    pub engine_count: DispatchCount,
     /// Number of ABI requests acknowledged during this call.
-    pub syscalls: u64,
+    pub syscalls: SyscallCount,
 }
 
 #[derive(Debug, thiserror::Error)]
 pub enum RunError {
     #[error("the process is already finished")]
     Finished,
-    #[error("the I/O provider reported {transferred} bytes for a {offered}-byte buffer")]
-    IoCount { transferred: usize, offered: usize },
+    #[error("the I/O provider reported {transferred:?} for a buffer of {offered:?}")]
+    IoCount {
+        transferred: BufferLength,
+        offered: BufferLength,
+    },
     #[error("the CPU did not complete the pending supervisor port instruction")]
     Unacknowledged,
     #[error(transparent)]
@@ -114,6 +122,18 @@ pub enum RunError {
     Memory(#[from] MemoryError),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProcessStatus {
+    Runnable,
+    Finished,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PendingBoundary {
+    None,
+    SystemCall,
+}
+
 /// One process and its I/O provider. Each launch starts with fresh CPU and
 /// memory. The provider is owned by value and may itself borrow caller data.
 /// Keep this value across budget returns to resume the same process.
@@ -121,11 +141,11 @@ pub enum RunError {
 /// The I/O view cannot stay borrowed across a run.
 ///
 /// ```compile_fail,E0502
-/// use rusty_box_linux_user::{Io, LinuxI386User};
+/// use rusty_box_linux_user::{DispatchBudget, Io, LinuxI386User};
 ///
 /// fn overlapping_io_access<I: Io>(process: &mut LinuxI386User<I>) {
 ///     let streams = process.io();
-///     let result = process.run(1);
+///     let result = process.run(DispatchBudget::new(1));
 ///     let retained = (streams, result);
 ///     drop(retained);
 /// }
@@ -135,8 +155,8 @@ pub struct LinuxI386User<I> {
     space: AddressSpace,
     io: I,
     start: ProgramStarted,
-    pending_syscall: bool,
-    finished: bool,
+    pending: PendingBoundary,
+    status: ProcessStatus,
 }
 
 impl Image<'_> {
@@ -162,8 +182,8 @@ impl Image<'_> {
             space,
             io,
             start,
-            pending_syscall: false,
-            finished: false,
+            pending: PendingBoundary::None,
+            status: ProcessStatus::Runnable,
         })
     }
 }
@@ -183,61 +203,63 @@ impl<I: Io> LinuxI386User<I> {
 
     /// Read checked, guest-readable addresses from the stable process map.
     /// Supervisor frames and unmapped guard pages are outside this view.
-    pub fn read_memory(&mut self, address: u32, out: &mut [u8]) -> Result<(), MemoryError> {
+    pub fn read_memory(&mut self, address: UserVa, out: &mut [u8]) -> Result<(), MemoryError> {
         self.space.read(&mut self.cpu, address, out)
     }
 
     /// Run a bounded slice. Supervisor work counts against the same dispatch
     /// budget. A zero budget does no work. Budget returns preserve progress;
     /// all other stops and errors end the process and prohibit a retry.
-    pub fn run(&mut self, dispatch_budget: u64) -> Result<Run, RunError> {
-        if self.finished {
+    pub fn run(&mut self, dispatch_budget: DispatchBudget) -> Result<Run, RunError> {
+        if self.status == ProcessStatus::Finished {
             return Err(RunError::Finished);
         }
         // A provider that unwinds after committing an effect leaves this
         // process terminal even if its caller catches the unwind.
-        self.finished = true;
+        self.status = ProcessStatus::Finished;
         let result = self.run_slice(dispatch_budget);
-        self.finished = !matches!(
+        if matches!(
             &result,
             Ok(Run {
                 stop: Stop::Budget,
                 ..
             })
-        );
+        ) {
+            self.status = ProcessStatus::Runnable;
+        }
         result
     }
 
-    fn run_slice(&mut self, budget: u64) -> Result<Run, RunError> {
+    fn run_slice(&mut self, budget: DispatchBudget) -> Result<Run, RunError> {
         let mut run = Run {
             stop: Stop::Budget,
-            engine_count: 0,
-            syscalls: 0,
+            engine_count: DispatchCount::new(0),
+            syscalls: SyscallCount::new(0),
         };
-        while run.engine_count < budget {
-            if self.pending_syscall {
+        while run.engine_count.count() < budget.count() {
+            if self.pending == PendingBoundary::SystemCall {
                 // This completes the already validated OUT exactly once and
                 // preserves registers. Finish it before editing registers or RAM,
                 // which invalidates a pending scalar port operation in the core.
                 if !self.cpu.service_scalar_io(|_| Some(0))? {
                     return Err(RunError::Unacknowledged);
                 }
-                self.pending_syscall = false;
-                run.engine_count += 1;
-                run.syscalls += 1;
+                self.pending = PendingBoundary::None;
+                run.engine_count.advance(1);
+                run.syscalls.acknowledge();
                 if let Some(stop) = self.system_call()? {
                     run.stop = stop;
                     break;
                 }
                 continue;
             }
-            let cpu_run = self.cpu.run(budget - run.engine_count);
-            run.engine_count = run.engine_count.saturating_add(cpu_run.instructions);
+            let cpu_run = self.cpu.run(budget.count() - run.engine_count.count());
+            run.engine_count.advance(cpu_run.instructions);
             if matches!(cpu_run.stop, SessionStop::Budget) {
                 break;
             }
             match i386::boundary(&mut self.cpu, &cpu_run.stop) {
-                Some(Boundary::SystemCall) => self.pending_syscall = true,
+                Some(Boundary::SystemCall) => self.pending = PendingBoundary::SystemCall,
                 Some(Boundary::Fault(vector)) => {
                     run.stop = Stop::Fault(i386::fault(&mut self.cpu, vector)?);
                     break;
@@ -255,10 +277,14 @@ impl<I: Io> LinuxI386User<I> {
         let regs = self.cpu.regs();
         let number = regs.read(EAX);
         let fd = regs.read(EBX);
-        let address = regs.read(ECX);
+        let address = UserVa::new(regs.read(ECX));
         let len = (regs.read(EDX) as usize).min(MAX_IO);
         let result = match number {
-            SYS_EXIT => return Ok(Some(Stop::Exited(ProgramExited { status: fd as u8 }))),
+            SYS_EXIT => {
+                return Ok(Some(Stop::Exited(ProgramExited {
+                    status: ExitStatus::new(fd as u8),
+                })));
+            }
             SYS_READ if fd == 0 => self.read_stdin(address, len)?,
             SYS_WRITE if fd == 1 || fd == 2 => {
                 let stream = if fd == 1 {
@@ -269,7 +295,11 @@ impl<I: Io> LinuxI386User<I> {
                 self.write_stream(stream, address, len)?
             }
             SYS_READ | SYS_WRITE => -EBADF,
-            _ => return Ok(Some(Stop::UnsupportedSystemCall { number })),
+            _ => {
+                return Ok(Some(Stop::UnsupportedSystemCall {
+                    number: SyscallNumber::new(number),
+                }));
+            }
         };
         // Linux i386 returns only EAX; the architectural IRET restores the
         // original user IP, CS, flags and stack from the frame.
@@ -277,11 +307,15 @@ impl<I: Io> LinuxI386User<I> {
         Ok(None)
     }
 
-    fn read_stdin(&mut self, address: u32, len: usize) -> Result<i32, RunError> {
+    fn read_stdin(&mut self, address: UserVa, len: usize) -> Result<i32, RunError> {
         if len == 0 {
             return Ok(0);
         }
-        if self.space.validate(address, len, true).is_err() {
+        if self
+            .space
+            .validate(address, BufferLength::new(len), Access::Write)
+            .is_err()
+        {
             return Ok(-EFAULT);
         }
         let mut buffer = [0; MAX_IO];
@@ -293,7 +327,12 @@ impl<I: Io> LinuxI386User<I> {
         Ok(count as i32)
     }
 
-    fn write_stream(&mut self, stream: Output, address: u32, len: usize) -> Result<i32, RunError> {
+    fn write_stream(
+        &mut self,
+        stream: Output,
+        address: UserVa,
+        len: usize,
+    ) -> Result<i32, RunError> {
         if len == 0 {
             return Ok(0);
         }
@@ -313,8 +352,8 @@ impl<I: Io> LinuxI386User<I> {
 fn checked_count(transferred: usize, offered: usize) -> Result<usize, RunError> {
     if transferred > offered {
         return Err(RunError::IoCount {
-            transferred,
-            offered,
+            transferred: BufferLength::new(transferred),
+            offered: BufferLength::new(offered),
         });
     }
     Ok(transferred)

@@ -11,7 +11,7 @@
 
 use super::avx512_round::{f32_fixupimm, f32_reduce, f64_fixupimm, f64_reduce, range_control};
 use super::cpu::BxCpuC;
-use super::decoder::{BxSegregs, Instruction};
+use super::decoder::Instruction;
 use super::softfloat3e::f32_addsub::{f32_add, f32_sub};
 use super::softfloat3e::f32_compare::{f32_max, f32_min};
 use super::softfloat3e::f32_div::f32_div;
@@ -652,7 +652,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             // a masked-off scalar performs no access and cannot fault.
             let val = if (mask & 1) != 0 {
                 let laddr = self.resolve_addr(instr);
-                let seg = BxSegregs::from(instr.seg());
+                let seg = instr.segment_reg();
                 self.v_read_dword(seg, laddr)?
             } else {
                 0
@@ -691,7 +691,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             // scalar element is masked off (Bochs VMOVSD_MASK_VsdWsdM).
             let val = if (mask & 1) != 0 {
                 let laddr = self.resolve_addr(instr);
-                let seg = BxSegregs::from(instr.seg());
+                let seg = instr.segment_reg();
                 self.v_read_qword(seg, laddr)?
             } else {
                 0
@@ -729,7 +729,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             if (mask & 1) != 0 {
                 let src = read_zmm(self, instr.src());
                 let laddr = self.resolve_addr(instr);
-                let seg = BxSegregs::from(instr.seg());
+                let seg = instr.segment_reg();
                 let bits = src.zmm32u(0);
                 self.v_write_dword(seg, laddr, bits)?;
             }
@@ -754,7 +754,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             if (mask & 1) != 0 {
                 let src = read_zmm(self, instr.src());
                 let eaddr = self.resolve_addr(instr);
-                let seg = BxSegregs::from(instr.seg());
+                let seg = instr.segment_reg();
                 let val = src.zmm64u(0);
                 let lo = val as u32;
                 let hi = (val >> 32) as u32;

@@ -25,29 +25,21 @@ pub(crate) enum DiskProvisionOutcome {
 #[cfg(not(target_arch = "wasm32"))]
 const SECTOR_BYTES: u64 = 512;
 
-/// Provision the configured startup disk image *idempotently*.
-///
-/// Unlike a raw create, this sanity-checks any existing image instead of forcing
-/// a rewrite on every launch:
-/// - image missing → create it;
-/// - image present and a valid flat image (non-empty, 512-byte aligned) → reuse
-///   it untouched (no multi-gigabyte rewrite, no data loss);
-/// - image present but not a usable flat image → error, telling the user to set
-///   `overwrite = true` or remove it.
-///
-/// `overwrite = true` still forces a fresh (truncating) create, for the rare case
-/// where the user really wants to start over.
+/// Reuse an existing disk without changing its metadata.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn provision_startup_disk(
     creation: &ResolvedDiskCreation,
+    selection: rusty_box_bximage::files::ImageSelection,
 ) -> Result<DiskProvisionOutcome, RunError> {
+    use rusty_box_bximage::files::{self, FileImageError};
+
     if creation.overwrite {
         return create_startup_disk(creation).map(DiskProvisionOutcome::Created);
     }
 
-    match std::fs::metadata(&creation.path) {
-        Ok(metadata) => {
-            let bytes = metadata.len();
+    match files::inspect_as(&creation.path, selection) {
+        Ok(info) => {
+            let bytes = info.capacity().bytes();
             if bytes == 0 || bytes % SECTOR_BYTES != 0 {
                 Err(RunError::InvalidExistingDiskImage {
                     path: creation.path.clone(),
@@ -60,11 +52,10 @@ pub(crate) fn provision_startup_disk(
                 })
             }
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+        Err(FileImageError::Open { source }) if source.kind() == std::io::ErrorKind::NotFound => {
             create_startup_disk(creation).map(DiskProvisionOutcome::Created)
         }
-        Err(source) => Err(RunError::FileRead {
-            kind: "disk",
+        Err(source) => Err(RunError::DiskImage {
             path: creation.path.clone(),
             source,
         }),
@@ -80,13 +71,38 @@ pub(crate) fn create_startup_disk(
     } else {
         ExistingFilePolicy::CreateNew
     };
-    rusty_box_bximage::create_flat_hard_disk(
-        &creation.path,
-        creation.size,
-        SectorSize::Bytes512,
-        policy,
-    )
-    .map_err(|source| RunError::DiskCreate { source })
+    create_hard_disk(&creation.path, creation.size, creation.format, policy)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn create_hard_disk(
+    path: &std::path::Path,
+    size: rusty_box_bximage::ImageSize,
+    format: crate::config::DiskFormatName,
+    policy: ExistingFilePolicy,
+) -> Result<CreatedImage, RunError> {
+    use rusty_box_bximage::disk::GuestCapacity;
+    use rusty_box_bximage::files::{self, FileImageError};
+    use rusty_box_bximage::qcow2::write::CreateOptions;
+
+    match format {
+        crate::config::DiskFormatName::Raw => {
+            rusty_box_bximage::create_flat_hard_disk(path, size, SectorSize::Bytes512, policy)
+                .map_err(|source| RunError::DiskCreate { source })
+        }
+        crate::config::DiskFormatName::Qcow2 => {
+            let image_error = |source| RunError::DiskImage {
+                path: path.to_owned(),
+                source,
+            };
+            let capacity = GuestCapacity::from_bytes(size.bytes())
+                .map_err(|source| image_error(FileImageError::Capacity(source)))?;
+            let geometry = rusty_box_bximage::qcow2_geometry(capacity)
+                .map_err(|source| RunError::DiskCreateSize { source })?;
+            files::create_with(path, CreateOptions::new(capacity), policy).map_err(image_error)?;
+            Ok(rusty_box_bximage::describe_qcow2(path, geometry))
+        }
+    }
 }
 
 #[cfg(feature = "gui-egui")]

@@ -21,6 +21,7 @@ default = []
 # shape of anything that exists without them (R0).
 alloc = []
 std = ["alloc"]
+qemu-state = []
 
 [lints]
 workspace = true

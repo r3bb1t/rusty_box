@@ -129,7 +129,9 @@ fn run_arm() -> Result<u64> {
     machine.reg_write(Reg::X3, 0x20000);
     machine.reg_write(Reg::X4, MESSAGE.len() as u64);
     let budget = 4 * MESSAGE.len() as u64 + 1;
-    let run = machine.step(RunBudget::Instructions(budget))?;
+    let run = machine.step(RunBudget::Instructions(
+        rusty_box_core::InstructionCount::new(budget),
+    ))?;
     if run.stop != StopReason::BudgetExhausted {
         return Err(format!("Unexpected Arm stop {:?}", run.stop).into());
     }

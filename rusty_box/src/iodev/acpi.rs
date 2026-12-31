@@ -20,6 +20,9 @@
 
 use bitflags::bitflags;
 use rusty_box_core::time::VmClock;
+use rusty_box_devices::pci::{
+    ConfigAccess, ConfigOffset, ConfigRead, ConfigValue, DevFn, PciDeviceNumber, PciFunctionNumber,
+};
 
 use super::IoPort;
 #[cfg(feature = "std")]
@@ -243,10 +246,6 @@ impl Default for BxAcpiCtrl {
 
 impl BxAcpiCtrl {
     #[cfg(feature = "std")]
-    fn invalid_snapshot_v3(message: &'static str) -> SnapError {
-        SnapError::Invalid(message)
-    }
-
     #[cfg(feature = "std")]
     fn validate_snapshot_v3_pci_identity(pci_conf: &[u8; PCI_CONF_SIZE]) -> SnapResult<()> {
         const PIIX4_PM_IDENTITY: [(usize, u8); 8] = [
@@ -262,9 +261,9 @@ impl BxAcpiCtrl {
 
         for &(offset, expected) in &PIIX4_PM_IDENTITY {
             if pci_conf[offset] != expected {
-                return Err(Self::invalid_snapshot_v3(
-                    "ACPI immutable PCI identity differs",
-                ));
+                return Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Acpi(
+                    crate::snapshot::AcpiSnapshotFault::ImmutablePCIIdentityDiffers,
+                )));
             }
         }
         Ok(())
@@ -295,9 +294,9 @@ impl BxAcpiCtrl {
             || pm_base > 0xFFC0
             || pm_base != pmbar & 0xFFC0
         {
-            return Err(Self::invalid_snapshot_v3(
-                "ACPI PM base is malformed or does not match its PCI BAR",
-            ));
+            return Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Acpi(
+                crate::snapshot::AcpiSnapshotFault::PMBaseMalformedOrDoesNotMatchPCIBAR,
+            )));
         }
 
         let sm_low = smbar & 0x0F;
@@ -306,9 +305,9 @@ impl BxAcpiCtrl {
             || sm_base > 0xFFF0
             || sm_base != smbar & 0xFFF0
         {
-            return Err(Self::invalid_snapshot_v3(
-                "ACPI SMBus base is malformed or does not match its PCI BAR",
-            ));
+            return Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Acpi(
+                crate::snapshot::AcpiSnapshotFault::SMBusBaseMalformedOrDoesNotMatchPCIBAR,
+            )));
         }
 
         Ok(())
@@ -333,27 +332,27 @@ impl BxAcpiCtrl {
         const PM_CONTROL_MASK: u16 = 0x3C07;
 
         if devfunc != self.devfunc {
-            return Err(Self::invalid_snapshot_v3(
-                "ACPI PCI device/function differs from live configuration",
-            ));
+            return Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Acpi(
+                crate::snapshot::AcpiSnapshotFault::PCIDeviceFunctionDiffersFromLiveConfiguration,
+            )));
         }
         if uefi_enabled != self.uefi_enabled {
-            return Err(Self::invalid_snapshot_v3(
-                "ACPI UEFI configuration differs from live configuration",
-            ));
+            return Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Acpi(
+                crate::snapshot::AcpiSnapshotFault::UEFIConfigurationDiffersFromLiveConfiguration,
+            )));
         }
         if pmsts & !PM_STATUS_MASK != 0
             || pmen & !PM_ENABLE_MASK != 0
             || pmcntrl & !PM_CONTROL_MASK != 0
         {
-            return Err(Self::invalid_snapshot_v3(
-                "ACPI PM register contains reserved bits",
-            ));
+            return Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Acpi(
+                crate::snapshot::AcpiSnapshotFault::PMRegisterContainsReservedBits,
+            )));
         }
         if usize::from(smbus_index) >= 32 {
-            return Err(Self::invalid_snapshot_v3(
-                "ACPI SMBus block index is invalid",
-            ));
+            return Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Acpi(
+                crate::snapshot::AcpiSnapshotFault::SMBusBlockIndexInvalid,
+            )));
         }
 
         Self::validate_snapshot_v3_pci_identity(pci_conf)?;
@@ -363,80 +362,98 @@ impl BxAcpiCtrl {
 
 #[cfg(feature = "std")]
 impl crate::snapshot::SnapshotSection for BxAcpiCtrl {
+    type Fault = crate::snapshot::PcSnapshotFault;
     type Restored = AcpiSnapshotRestore;
 
-    const TAG: u32 = crate::snapshot::SEC_ACPI;
+    const TAG: rusty_box_core::snap::SectionTag =
+        rusty_box_core::snap::SectionTag::new(crate::snapshot::SEC_ACPI);
 
     /// Exact byte count for the single-section ACPI v3 payload.
-    fn snapshot_len(&self) -> SnapResult<u64> {
-        self.validate_snapshot_v3_state(
-            self.devfunc,
-            self.uefi_enabled,
-            self.pmsts,
-            self.pmen,
-            self.pmcntrl,
-            self.smbus.index,
-            &self.pci_conf,
-            self.pm_base,
-            self.sm_base,
-        )?;
+    fn snapshot_len(&self) -> SnapResult<rusty_box_core::snap::SectionLength> {
+        let len = (|| -> SnapResult<u64> {
+            self.validate_snapshot_v3_state(
+                self.devfunc,
+                self.uefi_enabled,
+                self.pmsts,
+                self.pmen,
+                self.pmcntrl,
+                self.smbus.index,
+                &self.pci_conf,
+                self.pm_base,
+                self.sm_base,
+            )?;
 
-        let pmreg_len = checked_snapshot_len_mul(
-            u64::try_from(self.pmreg.len())
-                .map_err(|_| Self::invalid_snapshot_v3("ACPI PM register length does not fit"))?,
-            1,
-        )?;
-        let smbus_data_len = checked_snapshot_len_mul(
-            u64::try_from(self.smbus.data.len())
-                .map_err(|_| Self::invalid_snapshot_v3("ACPI SMBus data length does not fit"))?,
-            1,
-        )?;
-        let pci_conf_len = checked_snapshot_len_mul(
-            u64::try_from(self.pci_conf.len())
-                .map_err(|_| Self::invalid_snapshot_v3("ACPI PCI config length does not fit"))?,
-            1,
-        )?;
-        let pm_register_len = checked_snapshot_len_mul(3, 2)?;
-        let smbus_register_len = checked_snapshot_len_mul(7, 1)?;
-        let base_len = checked_snapshot_len_mul(2, 4)?;
+            let pmreg_len = checked_snapshot_len_mul(
+                u64::try_from(self.pmreg.len()).map_err(|_| {
+                    SnapError::Rejected(crate::snapshot::PcSnapshotFault::Acpi(
+                        crate::snapshot::AcpiSnapshotFault::PMRegisterLengthDoesNotFit,
+                    ))
+                })?,
+                1,
+            )?;
+            let smbus_data_len = checked_snapshot_len_mul(
+                u64::try_from(self.smbus.data.len()).map_err(|_| {
+                    SnapError::Rejected(crate::snapshot::PcSnapshotFault::Acpi(
+                        crate::snapshot::AcpiSnapshotFault::SMBusDataLengthDoesNotFit,
+                    ))
+                })?,
+                1,
+            )?;
+            let pci_conf_len = checked_snapshot_len_mul(
+                u64::try_from(self.pci_conf.len()).map_err(|_| {
+                    SnapError::Rejected(crate::snapshot::PcSnapshotFault::Acpi(
+                        crate::snapshot::AcpiSnapshotFault::PCIConfigLengthDoesNotFit,
+                    ))
+                })?,
+                1,
+            )?;
+            let pm_register_len = checked_snapshot_len_mul(3, 2)?;
+            let smbus_register_len = checked_snapshot_len_mul(7, 1)?;
+            let base_len = checked_snapshot_len_mul(2, 4)?;
 
-        let mut len = 0;
-        for component_len in [
-            4,
-            1,
-            1,
-            pm_register_len,
-            8,
-            1,
-            pmreg_len,
-            smbus_register_len,
-            smbus_data_len,
-            pci_conf_len,
-            1,
-            1,
-            base_len,
-        ] {
-            len = checked_snapshot_len_add(len, component_len)?;
-        }
-        if let Some(handle) = self.overflow_timer_handle {
-            u64::try_from(handle)
-                .map_err(|_| Self::invalid_snapshot_v3("ACPI timer handle does not fit"))?;
-            len = checked_snapshot_len_add(len, 8)?;
-        }
-        if self.realtime.is_some() {
-            len = checked_snapshot_len_add(len, 8)?;
-        }
-        if len > bounds::MAX_SNAPSHOT_SECTION_LEN {
-            return Err(Self::invalid_snapshot_v3(
-                "ACPI snapshot payload exceeds implementation bound",
-            ));
-        }
-        Ok(len)
+            let mut len = 0;
+            for component_len in [
+                4,
+                1,
+                1,
+                pm_register_len,
+                8,
+                1,
+                pmreg_len,
+                smbus_register_len,
+                smbus_data_len,
+                pci_conf_len,
+                1,
+                1,
+                base_len,
+            ] {
+                len = checked_snapshot_len_add(len, component_len)?;
+            }
+            if let Some(handle) = self.overflow_timer_handle {
+                u64::try_from(handle).map_err(|_| {
+                    SnapError::Rejected(crate::snapshot::PcSnapshotFault::Acpi(
+                        crate::snapshot::AcpiSnapshotFault::TimerHandleDoesNotFit,
+                    ))
+                })?;
+                len = checked_snapshot_len_add(len, 8)?;
+            }
+            if self.realtime.is_some() {
+                len = checked_snapshot_len_add(len, 8)?;
+            }
+            if len > bounds::MAX_SNAPSHOT_SECTION_LEN {
+                return Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Acpi(
+                    crate::snapshot::AcpiSnapshotFault::PayloadExceedsImplementationBound,
+                )));
+            }
+            Ok(len)
+        })()?;
+        Ok(rusty_box_core::snap::SectionLength::new(len))
     }
 
     /// Stream all serializable ACPI state into a versioned v3 section payload.
-    fn save<W: SnapWrite>(&self, writer: &mut W) -> SnapResult<()> {
-        self.snapshot_len()?;
+    fn save<W: SnapWrite>(&self, writer: &mut W) -> SnapResult<(), W::Error> {
+        self.snapshot_len()
+            .map_err(crate::snapshot::SnapError::with_transport)?;
 
         writer.write_u32(SNAPSHOT_SECTION_VERSION)?;
         writer.write_u8(self.devfunc)?;
@@ -447,10 +464,11 @@ impl crate::snapshot::SnapshotSection for BxAcpiCtrl {
         writer.write_u64(self.tmr_overflow_time)?;
         writer.write_bool(self.overflow_timer_handle.is_some())?;
         if let Some(handle) = self.overflow_timer_handle {
-            writer.write_u64(
-                u64::try_from(handle)
-                    .map_err(|_| Self::invalid_snapshot_v3("ACPI timer handle does not fit"))?,
-            )?;
+            writer.write_u64(u64::try_from(handle).map_err(|_| {
+                SnapError::Rejected(crate::snapshot::PcSnapshotFault::Acpi(
+                    crate::snapshot::AcpiSnapshotFault::TimerHandleDoesNotFit,
+                ))
+            })?)?;
         }
         writer.write_bytes(&self.pmreg)?;
         writer.write_u8(self.smbus.stat)?;
@@ -471,19 +489,22 @@ impl crate::snapshot::SnapshotSection for BxAcpiCtrl {
         }
         writer.write_bool(self.irq9_level)?;
         writer.write_u32(self.pm_base)?;
-        writer.write_u32(self.sm_base)
+        Ok(writer.write_u32(self.sm_base)?)
     }
 
     /// Restore ACPI state without changing live I/O registrations.
     ///
     /// PM/SM bases and the raw timer slot are returned for parent-owned
     /// validation and atomic topology relocation.
-    fn restore<R: SnapRead>(&mut self, reader: &mut R) -> SnapResult<AcpiSnapshotRestore> {
+    fn restore<R: SnapRead>(
+        &mut self,
+        reader: &mut R,
+    ) -> SnapResult<AcpiSnapshotRestore, R::Error> {
         let section_version = reader.read_u32()?;
         if section_version != SNAPSHOT_SECTION_VERSION {
-            return Err(Self::invalid_snapshot_v3(
-                "unsupported ACPI snapshot section version",
-            ));
+            return Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Acpi(
+                crate::snapshot::AcpiSnapshotFault::UnsupportedACPISectionVersion,
+            )));
         }
 
         let devfunc = reader.read_u8()?;
@@ -494,7 +515,9 @@ impl crate::snapshot::SnapshotSection for BxAcpiCtrl {
         let tmr_overflow_time = reader.read_u64()?;
         let overflow_timer_handle = if reader.read_bool()? {
             Some(usize::try_from(reader.read_u64()?).map_err(|_| {
-                Self::invalid_snapshot_v3("ACPI timer handle does not fit host index")
+                SnapError::Rejected(crate::snapshot::PcSnapshotFault::Acpi(
+                    crate::snapshot::AcpiSnapshotFault::TimerHandleDoesNotFitHostIndex,
+                ))
             })?)
         } else {
             None
@@ -531,11 +554,12 @@ impl crate::snapshot::SnapshotSection for BxAcpiCtrl {
             &pci_conf,
             pm_base,
             sm_base,
-        )?;
+        )
+        .map_err(crate::snapshot::SnapError::with_transport)?;
         if realtime_usec.is_some() != self.realtime.is_some() {
-            return Err(Self::invalid_snapshot_v3(
-                "ACPI realtime configuration does not match",
-            ));
+            return Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Acpi(
+                crate::snapshot::AcpiSnapshotFault::RealtimeConfigurationDoesNotMatch,
+            )));
         }
         // The realtime PM clock resumes at the reading it was saved with: the
         // host time between the save and this restore is not guest time.
@@ -1175,11 +1199,14 @@ impl BxAcpiCtrl {
 impl rusty_box_devices::pci::PciDevice for BxAcpiCtrl {
     type WriteEffects = AcpiWriteEffects;
 
-    const DEVFUNC: u8 = rusty_box_devices::pci::pci_device(1, 3);
+    const DEVFUNC: DevFn = DevFn::new(PciDeviceNumber::ONE, PciFunctionNumber::THREE);
 
     /// Write to PCI configuration space.
     /// Bochs: pci_write_handler() (acpi.cc)
-    fn pci_write(&mut self, address: u8, value: u32, io_len: u8) -> AcpiWriteEffects {
+    fn pci_write(&mut self, offset: ConfigOffset, value: ConfigValue) -> AcpiWriteEffects {
+        let address = offset.get();
+        let io_len = value.width().bytes();
+        let value = value.bits();
         let mut pm_base_change = false;
         let mut sm_base_change = false;
 
@@ -1278,15 +1305,8 @@ impl rusty_box_devices::pci::PciDevice for BxAcpiCtrl {
     }
 
     /// Read from PCI configuration space.
-    fn pci_read(&self, address: u8, io_len: u8) -> u32 {
-        let mut value: u32 = 0;
-        for i in 0..io_len as usize {
-            let addr = address as usize + i;
-            if addr < PCI_CONF_SIZE {
-                value |= (self.pci_conf[addr] as u32) << (i * 8);
-            }
-        }
-        value
+    fn pci_read(&self, access: ConfigAccess) -> ConfigRead {
+        ConfigRead::Value(access.read(&self.pci_conf))
     }
 }
 
@@ -1388,7 +1408,7 @@ impl rusty_box_devices::api::TimedDevice for BxAcpiCtrl {
 
 // ─── Tests ───────────────────────────────────────────────────────────────────
 
-#[cfg(test)]
+#[cfg(all(test, feature = "std"))]
 mod tests {
     use rusty_box_devices::pci::PciDevice;
 
@@ -1591,8 +1611,11 @@ mod tests {
         // Byte at 0x41: 0xB0
         // Low byte with the I/O indicator: the window is still at 0, so
         // nothing has moved yet.
-        assert_eq!(acpi.pci_write(0x40, 0x01, 1), AcpiWriteEffects::default());
-        let effects = acpi.pci_write(0x41, 0xB0, 1);
+        assert_eq!(
+            acpi.pci_write(ConfigOffset::new(0x40), ConfigValue::Byte(0x01)),
+            AcpiWriteEffects::default()
+        );
+        let effects = acpi.pci_write(ConfigOffset::new(0x41), ConfigValue::Byte(0xB0));
         assert!(effects.pm_base_changed);
         assert_eq!(acpi.pm_base, 0xB000);
     }
@@ -1652,7 +1675,7 @@ mod tests {
         // The BIOS smm_init: pci_config_writel(d, 0x58, value | (1 << 25)).
         // 0x58 is not a BAR, so nothing outside the device has to move.
         assert_eq!(
-            acpi.pci_write(0x58, 1 << 25, 4),
+            acpi.pci_write(ConfigOffset::new(0x58), ConfigValue::Dword(1 << 25)),
             AcpiWriteEffects::default()
         );
         acpi.generate_smi(0x00);
@@ -1721,11 +1744,14 @@ mod tests {
         let mut acpi = BxAcpiCtrl::new();
 
         // Establish a real PM base first.
-        assert!(acpi.pci_write(0x40, 0x0000_B000, 4).pm_base_changed);
+        assert!(
+            acpi.pci_write(ConfigOffset::new(0x40), ConfigValue::Dword(0x0000_B000))
+                .pm_base_changed
+        );
         assert_eq!(acpi.pm_base, 0xB000);
 
         // All-ones size probe must NOT relocate the window.
-        let effects = acpi.pci_write(0x40, 0xFFFF_FFFF, 4);
+        let effects = acpi.pci_write(ConfigOffset::new(0x40), ConfigValue::Dword(0xFFFF_FFFF));
         assert!(
             !effects.pm_base_changed,
             "a size probe must not signal a base change"
@@ -1733,15 +1759,18 @@ mod tests {
         assert_eq!(acpi.pm_base, 0xB000, "PM window must stay put");
 
         // Re-writing the same base is also not a change.
-        let effects = acpi.pci_write(0x40, 0x0000_B000, 4);
+        let effects = acpi.pci_write(ConfigOffset::new(0x40), ConfigValue::Dword(0x0000_B000));
         assert!(!effects.pm_base_changed);
         assert_eq!(acpi.pm_base, 0xB000);
 
         // The SM BAR behaves identically (16-port alignment -> 0xFFF0 probe).
-        assert!(acpi.pci_write(0x90, 0x0000_B100, 4).sm_base_changed);
+        assert!(
+            acpi.pci_write(ConfigOffset::new(0x90), ConfigValue::Dword(0x0000_B100))
+                .sm_base_changed
+        );
         let sm_base = acpi.sm_base;
         assert_eq!(sm_base, 0xB100);
-        let effects = acpi.pci_write(0x90, 0xFFFF_FFFF, 4);
+        let effects = acpi.pci_write(ConfigOffset::new(0x90), ConfigValue::Dword(0xFFFF_FFFF));
         assert!(
             !effects.sm_base_changed,
             "a size probe must not signal a base change"

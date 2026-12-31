@@ -142,7 +142,11 @@ fn run_instructions(emu: &mut Emulator, budget: u64) -> u64 {
     let mut executed_total = 0u64;
     while executed_total < budget {
         let chunk = (budget - executed_total).min(50_000_000);
-        let outcome = emu.step(RunBudget::Instructions(chunk)).expect("step");
+        let outcome = emu
+            .step(RunBudget::Instructions(
+                rusty_box_core::InstructionCount::new(chunk),
+            ))
+            .expect("step");
         assert!(
             !outcome.is_terminal(),
             "guest stopped ({:?}) inside the instruction budget",
@@ -152,7 +156,8 @@ fn run_instructions(emu: &mut Emulator, budget: u64) -> u64 {
         executed_total += outcome
             .progress
             .instructions()
-            .expect("this harness boots a uniprocessor machine");
+            .expect("this harness boots a uniprocessor machine")
+            .get();
     }
     executed_total
 }

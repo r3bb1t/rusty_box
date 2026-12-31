@@ -1,5 +1,7 @@
+use std::fs;
+#[cfg(test)]
+use std::io;
 use std::path::{Path, PathBuf};
-use std::{fs, io};
 
 use rusty_box::CpuidFreq;
 #[cfg(not(target_arch = "wasm32"))]
@@ -143,6 +145,8 @@ pub struct VirtToml {
     pub tablet: Option<bool>,
     pub disk: Option<PathBuf>,
     pub disk_read_only: Option<bool>,
+    pub disk_format: Option<DiskFormatName>,
+    pub disk_snapshot: Option<SavedDiskName>,
     pub spectre: Option<NamedToml<rusty_box_aarch64::SpectreReport>>,
     pub transport_order: Option<NamedToml<rusty_box_aarch64::TransportOrder>>,
     pub layout: Option<NamedToml<rusty_box_aarch64::DeviceLayout>>,
@@ -598,6 +602,8 @@ pub struct BootToml {
 #[serde(default, deny_unknown_fields)]
 pub struct DiskToml {
     pub path: Option<PathBuf>,
+    pub format: Option<DiskFormatName>,
+    pub snapshot: Option<SavedDiskName>,
     /// Where the guest's writes go (Bochs `mode=`); absent is `flat`.
     pub mode: Option<DiskModeName>,
     /// The file a volatile disk's journal is named after (Bochs `journal=`).
@@ -606,6 +612,77 @@ pub struct DiskToml {
     pub drive: Option<usize>,
     pub chs: Option<DiskGeometry>,
     pub create: Option<DiskCreateToml>,
+}
+
+/// Image format selection in VM configuration and command-line arguments.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize, clap::ValueEnum,
+)]
+#[serde(rename_all = "kebab-case")]
+pub enum DiskFormatName {
+    Raw,
+    Qcow2,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct SavedDiskName(String);
+
+impl TryFrom<String> for SavedDiskName {
+    type Error = rusty_box_bximage::qcow2::SnapshotFault;
+
+    fn try_from(name: String) -> Result<Self, Self::Error> {
+        rusty_box_bximage::qcow2::SnapshotName::new(name.as_bytes())?;
+        Ok(Self(name))
+    }
+}
+
+impl core::str::FromStr for SavedDiskName {
+    type Err = rusty_box_bximage::qcow2::SnapshotFault;
+
+    fn from_str(name: &str) -> Result<Self, Self::Err> {
+        Self::try_from(name.to_owned())
+    }
+}
+
+impl From<SavedDiskName> for String {
+    fn from(name: SavedDiskName) -> Self {
+        name.0
+    }
+}
+
+impl SavedDiskName {
+    pub fn key(
+        &self,
+    ) -> Result<rusty_box_bximage::qcow2::SnapshotKey<'_>, rusty_box_bximage::qcow2::SnapshotFault>
+    {
+        rusty_box_bximage::qcow2::SnapshotName::new(self.0.as_bytes())
+            .map(rusty_box_bximage::qcow2::SnapshotKey::Name)
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DiskSource {
+    pub format: Option<DiskFormatName>,
+    pub snapshot: Option<SavedDiskName>,
+}
+
+impl DiskSource {
+    pub fn selection(&self) -> rusty_box_bximage::files::ImageSelection {
+        use rusty_box_bximage::files::{DiskFormat, ImageSelection};
+        match self.format {
+            None => ImageSelection::Detect,
+            Some(DiskFormatName::Raw) => ImageSelection::Explicit(DiskFormat::Raw),
+            Some(DiskFormatName::Qcow2) => ImageSelection::Explicit(DiskFormat::Qcow2),
+        }
+    }
+
+    fn validate(&self) -> Result<(), RunError> {
+        if self.snapshot.is_some() && self.format == Some(DiskFormatName::Raw) {
+            return Err(RunError::SnapshotRequiresQcow);
+        }
+        Ok(())
+    }
 }
 
 /// The spelling of a disk's mode in a VM file and on the command line
@@ -904,7 +981,8 @@ pub struct ArmVirtConfig {
 /// file=…,format=raw,if=none` with a `virtio-blk-device` has it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VirtDisk {
-    /// A raw image: its bytes are the disk's, sector for sector.
+    pub source: DiskSource,
+    /// The file containing the attached disk image.
     pub path: PathBuf,
     /// Whether the guest may write it (QEMU's `readonly=on`).
     pub access: DiskAccess,
@@ -985,6 +1063,7 @@ pub struct VgaMode {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedDiskCreation {
+    pub format: DiskFormatName,
     pub path: PathBuf,
     pub size: rusty_box_bximage::ImageSize,
     pub overwrite: bool,
@@ -992,6 +1071,7 @@ pub struct ResolvedDiskCreation {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedDisk {
+    pub source: DiskSource,
     pub path: PathBuf,
     pub geometry: DiskGeometry,
     pub channel: usize,
@@ -1316,11 +1396,24 @@ fn resolve_arm_virt(
         None => RefreshHz::DEFAULT,
         Some(hz) => RefreshHz::new(hz).ok_or(RunError::InvalidRefreshRate { hz })?,
     };
+    let source = DiskSource {
+        format: args.disk_format.or(virt.disk_format),
+        snapshot: args.disk_snapshot.clone().or(virt.disk_snapshot.clone()),
+    };
+    source.validate()?;
+    let access = match &source.snapshot {
+        Some(_) => DiskAccess::ReadOnly,
+        None => DiskAccess::of_read_only(virt.disk_read_only.unwrap_or(false)),
+    };
     let disk = match args.disk.clone().or_else(|| path(&virt.disk)) {
         Some(path) => Some(VirtDisk {
+            source,
             path,
-            access: DiskAccess::of_read_only(virt.disk_read_only.unwrap_or(false)),
+            access,
         }),
+        None if source.format.is_some() || source.snapshot.is_some() => {
+            return Err(RunError::DiskSourceWithoutPath);
+        }
         None if virt.disk_read_only.is_some() => {
             return Err(RunError::VirtSettingWithoutDisk {
                 setting: "virt.disk_read_only",
@@ -1671,6 +1764,11 @@ impl ArmVirtConfig {
             tablet: Some(self.tablet),
             disk: self.disk.as_ref().map(|disk| disk.path.clone()),
             disk_read_only: self.disk.as_ref().map(|disk| disk.access.is_read_only()),
+            disk_format: self.disk.as_ref().and_then(|disk| disk.source.format),
+            disk_snapshot: self
+                .disk
+                .as_ref()
+                .and_then(|disk| disk.source.snapshot.clone()),
             display: self.display.map(|size| VirtDisplayToml {
                 width: Some(size.width),
                 height: Some(size.height),
@@ -1769,6 +1867,8 @@ impl PcConfig {
             match &disk.creation {
                 Some(creation) => DiskToml {
                     path: None,
+                    format: disk.source.format,
+                    snapshot: None,
                     mode,
                     journal,
                     channel: Some(disk.channel),
@@ -1782,6 +1882,8 @@ impl PcConfig {
                 },
                 None => DiskToml {
                     path: Some(disk.path.clone()),
+                    format: disk.source.format,
+                    snapshot: disk.source.snapshot.clone(),
                     mode,
                     journal,
                     channel: Some(disk.channel),
@@ -1910,11 +2012,24 @@ fn resolve_existing_disk(
     args: &Args,
     config_dir: Option<&Path>,
 ) -> Result<Option<ResolvedDisk>, RunError> {
+    let source = DiskSource {
+        format: args
+            .disk_format
+            .or_else(|| disk_toml.and_then(|disk| disk.format)),
+        snapshot: args
+            .disk_snapshot
+            .clone()
+            .or_else(|| disk_toml.and_then(|disk| disk.snapshot.clone())),
+    };
+    source.validate()?;
     let path = if let Some(path) = args.disk.clone() {
         path
     } else if let Some(path) = disk_toml.and_then(|disk| disk.path.clone()) {
         resolve_toml_path(config_dir, path)
     } else {
+        if source.format.is_some() || source.snapshot.is_some() {
+            return Err(RunError::DiskSourceWithoutPath);
+        }
         return Ok(None);
     };
 
@@ -1926,13 +2041,14 @@ fn resolve_existing_disk(
             validate_disk_geometry(geometry)?;
             geometry
         }
-        None => auto_detect_chs(&path)?,
+        None => auto_detect_chs_as(&path, &source)?,
     };
     let channel = disk_toml.and_then(|disk| disk.channel).unwrap_or(0);
     let drive = disk_toml.and_then(|disk| disk.drive).unwrap_or(0);
     let mode = resolve_disk_mode(disk_toml, args, config_dir)?;
 
     Ok(Some(ResolvedDisk {
+        source,
         path,
         geometry,
         channel,
@@ -2026,6 +2142,22 @@ fn resolve_created_disk(
     } else {
         return Err(RunError::MissingDiskCreatePath);
     };
+    if args.disk_snapshot.is_some() || disk_toml.is_some_and(|disk| disk.snapshot.is_some()) {
+        return Err(RunError::SnapshotWithCreate);
+    }
+    let selection = args
+        .disk_format
+        .or_else(|| disk_toml.and_then(|disk| disk.format));
+    let format = selection.unwrap_or_else(|| {
+        if path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("qcow2"))
+        {
+            DiskFormatName::Qcow2
+        } else {
+            DiskFormatName::Raw
+        }
+    });
     let size = match args.create_disk_size {
         Some(size) => size.0,
         None => match toml_create.and_then(|create| create.size.as_deref()) {
@@ -2039,13 +2171,20 @@ fn resolve_created_disk(
             .and_then(|create| create.overwrite)
             .unwrap_or(false);
 
-    // `calculate_hard_disk_geometry` already rejects cylinder counts >= BOCHS_MAX_CYLINDERS
-    // (2^24) via `BxImageError::CylinderOverflow`, matching Bochs bximage. Anything it
-    // returns fits the u32 geometry field, so no extra GUI-side cap is needed.
-    let geometry = rusty_box_bximage::calculate_hard_disk_geometry(
-        size,
-        rusty_box_bximage::SectorSize::Bytes512,
-    )
+    let geometry = match format {
+        DiskFormatName::Raw => rusty_box_bximage::calculate_hard_disk_geometry(
+            size,
+            rusty_box_bximage::SectorSize::Bytes512,
+        ),
+        DiskFormatName::Qcow2 => {
+            let capacity = rusty_box_bximage::disk::GuestCapacity::from_bytes(size.bytes())
+                .map_err(|source| RunError::DiskImage {
+                    path: path.clone(),
+                    source: rusty_box_bximage::files::FileImageError::Capacity(source),
+                })?;
+            rusty_box_bximage::qcow2_geometry(capacity)
+        }
+    }
     .map_err(|source| RunError::DiskCreateSize { source })?;
 
     let channel = disk_toml.and_then(|disk| disk.channel).unwrap_or(0);
@@ -2055,17 +2194,21 @@ fn resolve_created_disk(
         heads: geometry.heads as u8,
         sectors_per_track: geometry.sectors_per_track as u8,
     };
-    // The disk is created flat and then opened as the mode says, so the
-    // mode and the creation are independent.
+    // Disk format and the guest's write policy are independent.
     let mode = resolve_disk_mode(disk_toml, args, config_dir)?;
 
     Ok(Some(ResolvedDisk {
+        source: DiskSource {
+            format: selection,
+            snapshot: None,
+        },
         path: path.clone(),
         geometry,
         channel,
         drive,
         mode,
         creation: Some(ResolvedDiskCreation {
+            format,
             path,
             size,
             overwrite,
@@ -2197,6 +2340,10 @@ fn ensure_nonzero(field: &'static str, value: u32) -> Result<(), RunError> {
 }
 
 fn auto_detect_chs(path: &Path) -> Result<DiskGeometry, RunError> {
+    auto_detect_chs_as(path, &DiskSource::default())
+}
+
+fn auto_detect_chs_as(path: &Path, disk: &DiskSource) -> Result<DiskGeometry, RunError> {
     const SECTOR_SIZE: u64 = 512;
     const HEADS: u64 = 16;
     const SECTORS_PER_TRACK: u64 = 63;
@@ -2205,12 +2352,26 @@ fn auto_detect_chs(path: &Path) -> Result<DiskGeometry, RunError> {
     // only when the physical cylinder count would exceed the emulator's limit (2^24).
     const MAX_CYLINDERS: u64 = rusty_box_bximage::BOCHS_MAX_CYLINDERS - 1;
 
-    let metadata = fs::metadata(path).map_err(|source| RunError::FileRead {
-        kind: "disk",
-        path: path.to_owned(),
-        source: map_metadata_error(source),
-    })?;
-    let len = metadata.len();
+    use rusty_box_bximage::disk::ReadDisk;
+    let len = match &disk.snapshot {
+        Some(snapshot) => {
+            let key = snapshot.key().map_err(RunError::SnapshotSelector)?;
+            rusty_box_bximage::files::open_snapshot(path, key)
+                .map_err(|source| RunError::DiskImage {
+                    path: path.to_owned(),
+                    source,
+                })?
+                .capacity()
+                .bytes()
+        }
+        None => rusty_box_bximage::files::inspect_as(path, disk.selection())
+            .map_err(|source| RunError::DiskImage {
+                path: path.to_owned(),
+                source,
+            })?
+            .capacity()
+            .bytes(),
+    };
     if len == 0 || len % SECTOR_SIZE != 0 {
         return Err(RunError::InvalidDiskSize {
             path: path.to_owned(),
@@ -2297,10 +2458,6 @@ fn host_xsave_components() -> u64 {
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn detect_disk_geometry(path: &Path) -> Result<DiskGeometry, RunError> {
     auto_detect_chs(path)
-}
-
-fn map_metadata_error(error: io::Error) -> io::Error {
-    error
 }
 
 #[cfg(test)]
@@ -3562,6 +3719,7 @@ chs = { cylinders = 306, heads = 4, sectors_per_track = 17 }
                 vga_bios: Some(PathBuf::from("roms/vgabios.bin")),
                 boot_order: vec![BootDevice::Cdrom, BootDevice::Disk],
                 disk: Some(ResolvedDisk {
+                    source: crate::config::DiskSource::default(),
                     path: PathBuf::from("c.img"),
                     geometry: DiskGeometry {
                         cylinders: geometry.cylinders as u32,
@@ -3574,6 +3732,7 @@ chs = { cylinders = 306, heads = 4, sectors_per_track = 17 }
                         journal: Some(PathBuf::from("c.journal")),
                     },
                     creation: Some(ResolvedDiskCreation {
+                        format: crate::config::DiskFormatName::Raw,
                         path: PathBuf::from("c.img"),
                         size,
                         overwrite: true,
@@ -3656,10 +3815,12 @@ chs = { cylinders = 306, heads = 4, sectors_per_track = 17 }
         let disks = [
             None,
             Some(VirtDisk {
+                source: crate::config::DiskSource::default(),
                 path: PathBuf::from("alpine.img"),
                 access: DiskAccess::ReadWrite,
             }),
             Some(VirtDisk {
+                source: crate::config::DiskSource::default(),
                 path: PathBuf::from("base.img"),
                 access: DiskAccess::ReadOnly,
             }),
@@ -4127,6 +4288,7 @@ chs = { cylinders = 306, heads = 4, sectors_per_track = 17 }
         assert_eq!(
             virt.disk,
             Some(VirtDisk {
+                source: crate::config::DiskSource::default(),
                 path: PathBuf::from("flag.img"),
                 access: DiskAccess::ReadOnly,
             })
@@ -4146,6 +4308,7 @@ chs = { cylinders = 306, heads = 4, sectors_per_track = 17 }
         assert_eq!(
             resolved.arm_virt().and_then(|virt| virt.disk.clone()),
             Some(VirtDisk {
+                source: crate::config::DiskSource::default(),
                 path: dir.join("alpine.img"),
                 access: DiskAccess::ReadWrite,
             })

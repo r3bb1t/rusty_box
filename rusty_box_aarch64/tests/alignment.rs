@@ -120,7 +120,9 @@ fn load<S: GuestStorage, I: Instrumentation>(m: &mut VirtMachine<S, NoEl2, I>, w
 /// Run the one instruction at `RAM_BASE` and return what it reported:
 /// `(ESR_EL1, FAR_EL1)` after the Data Abort it must take.
 fn fault<S: GuestStorage, I: Instrumentation>(m: &mut VirtMachine<S, NoEl2, I>) -> (u64, u64) {
-    let out = m.step(RunBudget::Instructions(1));
+    let out = m.step(RunBudget::Instructions(
+        rusty_box_core::InstructionCount::new(1),
+    ));
     assert_eq!(out.stop, StopReason::BudgetExhausted);
     let esr = m.sysreg_read(SysReg::ESR_EL1).expect("ESR_EL1");
     let far = m.sysreg_read(SysReg::FAR_EL1).expect("FAR_EL1");
@@ -140,7 +142,9 @@ fn fault<S: GuestStorage, I: Instrumentation>(m: &mut VirtMachine<S, NoEl2, I>) 
 fn fault_on_a_warm_tlb<S: GuestStorage, I: Instrumentation>(
     m: &mut VirtMachine<S, NoEl2, I>,
 ) -> (u64, u64) {
-    let out = m.step(RunBudget::Instructions(1));
+    let out = m.step(RunBudget::Instructions(
+        rusty_box_core::InstructionCount::new(1),
+    ));
     assert_eq!(out.stop, StopReason::BudgetExhausted);
     assert_eq!(
         m.reg_read(Reg::Pc),
@@ -228,7 +232,9 @@ fn a_q_register_load_from_device_memory_at_a_16_byte_boundary_loads() {
     let at = RAM_BASE + 0x1010;
     m.mem_write(at, &Q_VALUE.to_le_bytes()).expect("in RAM");
     m.reg_write(Reg::X1, at);
-    let out = m.step(RunBudget::Instructions(1));
+    let out = m.step(RunBudget::Instructions(
+        rusty_box_core::InstructionCount::new(1),
+    ));
     assert_eq!(out.stop, StopReason::BudgetExhausted);
     assert_eq!(m.vreg_read(v(0)), Q_VALUE);
     assert_eq!(m.reg_read(Reg::Pc), RAM_BASE + 4);
@@ -261,7 +267,9 @@ fn a_q_register_pair_load_from_device_memory_at_a_doubleword_boundary_loads() {
     m.mem_write(at + 16, &SECOND_Q.to_le_bytes())
         .expect("in RAM");
     m.reg_write(Reg::X1, at);
-    let out = m.step(RunBudget::Instructions(1));
+    let out = m.step(RunBudget::Instructions(
+        rusty_box_core::InstructionCount::new(1),
+    ));
     assert_eq!(out.stop, StopReason::BudgetExhausted);
     assert_eq!(m.vreg_read(v(0)), Q_VALUE);
     assert_eq!(m.vreg_read(v(1)), SECOND_Q);
@@ -376,7 +384,9 @@ fn a_misaligned_load_from_normal_memory_already_in_the_tlb_loads() {
     map_test_pages(&mut m);
     m.mem_write(RAM_BASE + 0x5000, &PAGE_BYTES).expect("in RAM");
     m.reg_write(Reg::X1, 0x8000_1000);
-    let out = m.step(RunBudget::Instructions(2));
+    let out = m.step(RunBudget::Instructions(
+        rusty_box_core::InstructionCount::new(2),
+    ));
     assert_eq!(out.stop, StopReason::BudgetExhausted);
     assert_eq!(m.reg_read(Reg::Pc), RAM_BASE + 8);
     assert_eq!(m.reg_read(Reg::X3), 0x5544_3322);
@@ -508,7 +518,9 @@ const NORMAL_DWORDS_PA: u64 = RAM_BASE + 0x5008;
 
 /// Run the one instruction at `RAM_BASE`, which must complete.
 fn completes<S: GuestStorage, I: Instrumentation>(m: &mut VirtMachine<S, NoEl2, I>) {
-    let out = m.step(RunBudget::Instructions(1));
+    let out = m.step(RunBudget::Instructions(
+        rusty_box_core::InstructionCount::new(1),
+    ));
     assert_eq!(out.stop, StopReason::BudgetExhausted);
     assert_eq!(m.reg_read(Reg::Pc), RAM_BASE + 4, "no fault");
 }

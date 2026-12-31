@@ -432,7 +432,10 @@ fn a_snapshot_keeps_the_el2_and_0_regimes_translations() {
         el2,
         ..m.tlb_context()
     };
-    assert_eq!(restored::<WithEl2>(&without, &image), Err(NO_CONTEXT));
+    assert_eq!(
+        restored::<WithEl2>(&without, &image),
+        Err(rusty_box_core::snap::SnapError::Rejected(NO_CONTEXT))
+    );
 
     // The processor's own snapshot, `HCR_EL2.E2H` with it.
     let mut saved = Vec::new();

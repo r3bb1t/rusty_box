@@ -1003,7 +1003,7 @@ impl BxMemC {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "std"))]
 mod handler_tests {
 
     /// Emulator construction needs a bigger stack than the default 2 MiB test

@@ -1402,47 +1402,56 @@ impl BxPitC {
 
 #[cfg(feature = "std")]
 impl crate::snapshot::SnapshotSection for BxPitC {
+    type Fault = crate::snapshot::PcSnapshotFault;
     type Restored = ();
 
-    const TAG: u32 = crate::snapshot::SEC_PIT;
+    const TAG: rusty_box_core::snap::SectionTag =
+        rusty_box_core::snap::SectionTag::new(crate::snapshot::SEC_PIT);
 
     /// Exact length of the versioned PIT v3 section payload.
-    fn snapshot_len(&self) -> SnapResult<u64> {
-        const COUNTER_LEN: u64 = 33;
-        if PIT_NUM_COUNTERS > bounds::MAX_SNAPSHOT_COUNT {
-            return Err(pit_snapshot_invalid(
-                "PIT counter count exceeds implementation bound",
-            ));
-        }
-        let counters = checked_snapshot_len_mul(
-            u64::try_from(PIT_NUM_COUNTERS)
-                .map_err(|_| pit_snapshot_invalid("PIT counter count does not fit u64"))?,
-            COUNTER_LEN,
-        )?;
-        let len = checked_snapshot_len_add(4, counters)?;
-        let len = checked_snapshot_len_add(len, 8)?; // total ticks
-        let len = checked_snapshot_len_add(len, 1)?; // timer-handle presence
-        let len = if self.timer_handle.is_some() {
-            checked_snapshot_len_add(len, 8)?
-        } else {
-            len
-        };
-        let len = checked_snapshot_len_add(len, 3)?; // speaker state
-        let len = checked_snapshot_len_add(len, 1)?; // irq_enabled (HPET legacy gate)
-        let len = checked_snapshot_len_add(len, 8)?; // icount phase
-        let len = checked_snapshot_len_add(len, 8)?; // usec phase
-        let len = checked_snapshot_len_add(len, 16)?; // icount remainder
-        let len = checked_snapshot_len_add(len, 16)?; // PIT-tick remainder
-        checked_snapshot_len_add(len, 1) // realtime topology
+    fn snapshot_len(&self) -> SnapResult<rusty_box_core::snap::SectionLength> {
+        let len = (|| -> SnapResult<u64> {
+            const COUNTER_LEN: u64 = 33;
+            if PIT_NUM_COUNTERS > bounds::MAX_SNAPSHOT_COUNT {
+                return Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Pit(
+                    crate::snapshot::PitSnapshotFault::CounterCountExceedsImplementationBound,
+                )));
+            }
+            let counters = checked_snapshot_len_mul(
+                u64::try_from(PIT_NUM_COUNTERS).map_err(|_| {
+                    SnapError::Rejected(crate::snapshot::PcSnapshotFault::Pit(
+                        crate::snapshot::PitSnapshotFault::CounterCountDoesNotFitU64,
+                    ))
+                })?,
+                COUNTER_LEN,
+            )?;
+            let len = checked_snapshot_len_add(4, counters)?;
+            let len = checked_snapshot_len_add(len, 8)?; // total ticks
+            let len = checked_snapshot_len_add(len, 1)?; // timer-handle presence
+            let len = if self.timer_handle.is_some() {
+                checked_snapshot_len_add(len, 8)?
+            } else {
+                len
+            };
+            let len = checked_snapshot_len_add(len, 3)?; // speaker state
+            let len = checked_snapshot_len_add(len, 1)?; // irq_enabled (HPET legacy gate)
+            let len = checked_snapshot_len_add(len, 8)?; // icount phase
+            let len = checked_snapshot_len_add(len, 8)?; // usec phase
+            let len = checked_snapshot_len_add(len, 16)?; // icount remainder
+            let len = checked_snapshot_len_add(len, 16)?; // PIT-tick remainder
+            Ok(checked_snapshot_len_add(len, 1)?) // realtime topology
+        })()?;
+        Ok(rusty_box_core::snap::SectionLength::new(len))
     }
 
     /// Stream all mutable PIT counter and phase state.  Registered handlers,
     /// clock selection, and the configured instruction rate remain live.
-    fn save<W: SnapWrite>(&self, writer: &mut W) -> SnapResult<()> {
-        validate_pit_phase(self.ips, self.usec_remainder, self.pit_usec_accumulator)?;
+    fn save<W: SnapWrite>(&self, writer: &mut W) -> SnapResult<(), W::Error> {
+        validate_pit_phase(self.ips, self.usec_remainder, self.pit_usec_accumulator)
+            .map_err(crate::snapshot::SnapError::with_transport)?;
         writer.write_u32(SNAPSHOT_SECTION_VERSION)?;
         for counter in &self.counters {
-            validate_pit_counter(counter)?;
+            validate_pit_counter(counter).map_err(crate::snapshot::SnapError::with_transport)?;
             write_pit_counter(writer, counter)?;
         }
         writer.write_u64(self.total_ticks)?;
@@ -1455,21 +1464,23 @@ impl crate::snapshot::SnapshotSection for BxPitC {
         writer.write_u64(self.total_usec)?;
         writer.write_bytes(&self.usec_remainder.to_le_bytes())?;
         writer.write_bytes(&self.pit_usec_accumulator.to_le_bytes())?;
-        writer.write_bool(self.external_time)
+        Ok(writer.write_bool(self.external_time)?)
     }
 
     /// Restore mutable PIT state without touching its callback topology or
     /// generating IRQ0 edges.  PC-system owner validation is intentionally
     /// deferred until its full timer table has been restored.
-    fn restore<R: SnapRead>(&mut self, reader: &mut R) -> SnapResult<()> {
+    fn restore<R: SnapRead>(&mut self, reader: &mut R) -> SnapResult<(), R::Error> {
         if reader.read_u32()? != SNAPSHOT_SECTION_VERSION {
-            return Err(pit_snapshot_invalid("unsupported PIT section version"));
+            return Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Pit(
+                crate::snapshot::PitSnapshotFault::UnsupportedPITSectionVersion,
+            )));
         }
 
         let mut counters = self.counters.clone();
         for counter in &mut counters {
             read_pit_counter(reader, counter)?;
-            validate_pit_counter(counter)?;
+            validate_pit_counter(counter).map_err(crate::snapshot::SnapError::with_transport)?;
         }
         let total_ticks = reader.read_u64()?;
         let timer_handle = read_snapshot_handle(reader)?;
@@ -1487,11 +1498,12 @@ impl crate::snapshot::SnapshotSection for BxPitC {
         let pit_usec_accumulator = u128::from_le_bytes(pit_usec_accumulator);
         let realtime_sync = reader.read_bool()?;
         if realtime_sync != self.external_time {
-            return Err(pit_snapshot_invalid(
-                "PIT realtime configuration does not match",
-            ));
+            return Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Pit(
+                crate::snapshot::PitSnapshotFault::RealtimeConfigurationDoesNotMatch,
+            )));
         }
-        validate_pit_phase(self.ips, usec_remainder, pit_usec_accumulator)?;
+        validate_pit_phase(self.ips, usec_remainder, pit_usec_accumulator)
+            .map_err(crate::snapshot::SnapError::with_transport)?;
 
         self.counters = counters;
         self.total_ticks = total_ticks;
@@ -1523,34 +1535,38 @@ impl BxPitC {
 }
 
 #[cfg(feature = "std")]
-fn pit_snapshot_invalid(message: &'static str) -> SnapError {
-    SnapError::Invalid(message)
-}
-
-#[cfg(feature = "std")]
-fn write_snapshot_handle<W: SnapWrite>(writer: &mut W, handle: Option<usize>) -> SnapResult<()> {
+fn write_snapshot_handle<W: SnapWrite>(
+    writer: &mut W,
+    handle: Option<usize>,
+) -> SnapResult<(), W::Error> {
     writer.write_bool(handle.is_some())?;
     if let Some(handle) = handle {
-        writer.write_u64(
-            u64::try_from(handle)
-                .map_err(|_| pit_snapshot_invalid("PIT timer handle does not fit u64"))?,
-        )?;
+        writer.write_u64(u64::try_from(handle).map_err(|_| {
+            SnapError::Rejected(crate::snapshot::PcSnapshotFault::Pit(
+                crate::snapshot::PitSnapshotFault::TimerHandleDoesNotFitU64,
+            ))
+        })?)?;
     }
     Ok(())
 }
 
 #[cfg(feature = "std")]
-fn read_snapshot_handle<R: SnapRead>(reader: &mut R) -> SnapResult<Option<usize>> {
+fn read_snapshot_handle<R: SnapRead>(reader: &mut R) -> SnapResult<Option<usize>, R::Error> {
     if !reader.read_bool()? {
         return Ok(None);
     }
-    usize::try_from(reader.read_u64()?)
-        .map(Some)
-        .map_err(|_| pit_snapshot_invalid("PIT timer handle does not fit usize"))
+    usize::try_from(reader.read_u64()?).map(Some).map_err(|_| {
+        SnapError::Rejected(crate::snapshot::PcSnapshotFault::Pit(
+            crate::snapshot::PitSnapshotFault::TimerHandleDoesNotFitUsize,
+        ))
+    })
 }
 
 #[cfg(feature = "std")]
-fn write_pit_counter<W: SnapWrite>(writer: &mut W, counter: &PitCounter) -> SnapResult<()> {
+fn write_pit_counter<W: SnapWrite>(
+    writer: &mut W,
+    counter: &PitCounter,
+) -> SnapResult<(), W::Error> {
     writer.write_u8(counter.mode)?;
     writer.write_u16(counter.inlatch)?;
     writer.write_u16(counter.count)?;
@@ -1573,19 +1589,24 @@ fn write_pit_counter<W: SnapWrite>(writer: &mut W, counter: &PitCounter) -> Snap
     writer.write_bool(counter.state_bit_1)?;
     writer.write_bool(counter.state_bit_2)?;
     writer.write_u32(counter.next_change_time)?;
-    writer.write_u32(counter.out_transitions)
+    Ok(writer.write_u32(counter.out_transitions)?)
 }
 
 #[cfg(feature = "std")]
-fn read_pit_counter<R: SnapRead>(reader: &mut R, counter: &mut PitCounter) -> SnapResult<()> {
+fn read_pit_counter<R: SnapRead>(
+    reader: &mut R,
+    counter: &mut PitCounter,
+) -> SnapResult<(), R::Error> {
     counter.mode = reader.read_u8()?;
     counter.inlatch = reader.read_u16()?;
     counter.count = reader.read_u16()?;
     counter.count_binary = reader.read_u16()?;
     counter.outlatch = reader.read_u16()?;
     counter.rw_mode = reader.read_u8()?;
-    counter.read_state = rw_state_from_wire(reader.read_u8()?)?;
-    counter.write_state = rw_state_from_wire(reader.read_u8()?)?;
+    counter.read_state = rw_state_from_wire(reader.read_u8()?)
+        .map_err(crate::snapshot::SnapError::with_transport)?;
+    counter.write_state = rw_state_from_wire(reader.read_u8()?)
+        .map_err(crate::snapshot::SnapError::with_transport)?;
     counter.count_lsb_latched = reader.read_bool()?;
     counter.count_msb_latched = reader.read_bool()?;
     counter.status_latched = reader.read_bool()?;
@@ -1621,27 +1642,37 @@ fn rw_state_from_wire(value: u8) -> SnapResult<RWState> {
         1 => Ok(RWState::MsByte),
         2 => Ok(RWState::LsByteMultiple),
         3 => Ok(RWState::MsByteMultiple),
-        _ => Err(pit_snapshot_invalid("PIT read/write state is out of range")),
+        _ => Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Pit(
+            crate::snapshot::PitSnapshotFault::ReadWriteStateOutRange,
+        ))),
     }
 }
 
 #[cfg(feature = "std")]
 fn validate_pit_counter(counter: &PitCounter) -> SnapResult<()> {
     if counter.mode > 5 {
-        return Err(pit_snapshot_invalid("PIT mode is out of range"));
+        return Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Pit(
+            crate::snapshot::PitSnapshotFault::ModeOutRange,
+        )));
     }
     if !(1..=3).contains(&counter.rw_mode) {
-        return Err(pit_snapshot_invalid("PIT read/write mode is out of range"));
+        return Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Pit(
+            crate::snapshot::PitSnapshotFault::ReadWriteModeOutRange,
+        )));
     }
     if counter.status_latched {
         let status_rw_mode = (counter.latched_status >> 4) & 0x03;
         let status_mode = (counter.latched_status >> 1) & 0x07;
         if counter.latched_status & 0x08 != 0 || status_rw_mode == 0 || status_mode > 5 {
-            return Err(pit_snapshot_invalid("PIT latched status is invalid"));
+            return Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Pit(
+                crate::snapshot::PitSnapshotFault::LatchedStatusInvalid,
+            )));
         }
     }
     if counter.bcd_mode && counter.count_binary > 16_665 {
-        return Err(pit_snapshot_invalid("PIT BCD count is out of range"));
+        return Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Pit(
+            crate::snapshot::PitSnapshotFault::BCDCountOutRange,
+        )));
     }
     Ok(())
 }
@@ -1653,10 +1684,14 @@ fn validate_pit_phase(
     pit_usec_accumulator: u128,
 ) -> SnapResult<()> {
     if (ips == 0 && usec_remainder != 0) || (ips != 0 && usec_remainder >= u128::from(ips)) {
-        return Err(pit_snapshot_invalid("PIT icount remainder is invalid"));
+        return Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Pit(
+            crate::snapshot::PitSnapshotFault::IcountRemainderInvalid,
+        )));
     }
     if pit_usec_accumulator >= u128::from(USEC_PER_SECOND) {
-        return Err(pit_snapshot_invalid("PIT tick remainder is invalid"));
+        return Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Pit(
+            crate::snapshot::PitSnapshotFault::TickRemainderInvalid,
+        )));
     }
     Ok(())
 }

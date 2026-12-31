@@ -44,43 +44,95 @@ pub const BX_ISA_EXTENSIONS_ARRAY_SIZE: usize = 5;
 // Re-export X86Feature from features.rs as the canonical ISA feature enum.
 pub use features::X86Feature;
 
-/// Segment register encoding
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// Segment addressed by the decoder or emulator.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[repr(u8)]
 pub enum BxSegregs {
+    #[default]
     Es = 0,
     Cs = 1,
     Ss = 2,
     Ds = 3,
     Fs = 4,
     Gs = 5,
-    // NULL now has to fit in 3 bits.
+    /// The decoder's internal no-segment marker.
     Null = 7,
 }
 
-/// Returns `true` if `seg` encodes the null segment register (value 7).
-pub fn is_null_seg_reg(seg: u8) -> bool {
-    seg == BxSegregs::Null as _
-}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EncodedSegment(u8);
 
-impl BxSegregs {
-    /// Convert from raw u8 to BxSegregs (const-compatible).
-    pub const fn from_u8(val: u8) -> Self {
-        match val {
-            0 => BxSegregs::Es,
-            1 => BxSegregs::Cs,
-            2 => BxSegregs::Ss,
-            3 => BxSegregs::Ds,
-            4 => BxSegregs::Fs,
-            5 => BxSegregs::Gs,
-            7 => BxSegregs::Null,
-            _ => BxSegregs::Ds,
+impl EncodedSegment {
+    pub const fn new(bits: u8) -> Self {
+        Self(bits)
+    }
+
+    pub const fn bits(self) -> u8 {
+        self.0
+    }
+
+    pub const fn decode(self) -> Result<BxSegregs, SegmentDecodeFault> {
+        match self.0 {
+            0 => Ok(BxSegregs::Es),
+            1 => Ok(BxSegregs::Cs),
+            2 => Ok(BxSegregs::Ss),
+            3 => Ok(BxSegregs::Ds),
+            4 => Ok(BxSegregs::Fs),
+            5 => Ok(BxSegregs::Gs),
+            7 => Ok(BxSegregs::Null),
+            _ => Err(SegmentDecodeFault::ReservedEncoding { found: self }),
+        }
+    }
+
+    pub const fn decode_source(self) -> Result<BxSegregs, SegmentDecodeFault> {
+        match self.decode() {
+            Ok(BxSegregs::Null) => Err(SegmentDecodeFault::ReservedEncoding { found: self }),
+            decoded => decoded,
+        }
+    }
+
+    pub const fn decode_destination(self) -> Result<BxSegregs, SegmentDecodeFault> {
+        match self.decode_source() {
+            Ok(BxSegregs::Cs) => Err(SegmentDecodeFault::CodeRegisterDestination),
+            decoded => decoded,
         }
     }
 }
 
-impl From<u8> for BxSegregs {
-    fn from(val: u8) -> Self {
-        BxSegregs::from_u8(val)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SegmentDecodeFault {
+    ReservedEncoding { found: EncodedSegment },
+    CodeRegisterDestination,
+}
+
+impl core::fmt::Display for SegmentDecodeFault {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::ReservedEncoding { found } => {
+                write!(f, "reserved segment register encoding {}", found.bits())
+            }
+            Self::CodeRegisterDestination => f.write_str("instruction cannot load the CS register"),
+        }
+    }
+}
+
+impl core::error::Error for SegmentDecodeFault {}
+
+impl BxSegregs {
+    pub const fn encoded(self) -> u8 {
+        self as u8
+    }
+
+    pub const fn is_null(self) -> bool {
+        matches!(self, Self::Null)
+    }
+}
+
+impl TryFrom<EncodedSegment> for BxSegregs {
+    type Error = SegmentDecodeFault;
+
+    fn try_from(value: EncodedSegment) -> Result<Self, Self::Error> {
+        value.decode()
     }
 }
 

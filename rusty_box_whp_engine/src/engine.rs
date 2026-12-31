@@ -32,7 +32,7 @@ use rusty_box::iodev::ioapic::IoApicDeliveryMode;
 use rusty_box::iodev::irq::{IoApicDelivery, IoApicDestinationMode, IoApicTrigger};
 use rusty_box::memory::BxMemC;
 use rusty_box::memory::plan::MemoryPlan;
-use rusty_box_core::{EngineFault, EngineFaultKind};
+use rusty_box_core::{EngineFault, EngineFaultKind, EngineOperation};
 use rusty_box_whp::{
     DestinationMode, Exit, ExitReason, ExtendedVmExits, InterceptCounters, InterruptKind,
     InterruptRequest, LocalApicMode, MsrExits, Partition, PartitionConfig, RuntimeCounters,
@@ -1030,17 +1030,17 @@ fn choose_the_local_apic(
                 "this machine's devices run on host time, which needs the hypervisor's own \
                  local APIC, and the platform offers neither x2APIC nor xAPIC: {error}"
             );
-            Err(CpuError::EngineFault(EngineFault::with_code(
+            Err(CpuError::EngineFault(EngineFault::with_backend_status(
                 EngineFaultKind::Unsupported,
-                "no hypervisor local APIC on this host",
-                error.hresult(),
+                EngineOperation::SelectLocalApic,
+                error.hresult().map(rusty_box_whp::HResult::backend_code),
             )))
         }
         // `wanted` is never empty, so a loop that fell through recorded a
         // refusal; this arm exists because the compiler cannot know that.
         None => Err(CpuError::EngineFault(EngineFault::new(
             EngineFaultKind::Unsupported,
-            "no hypervisor local APIC on this host",
+            EngineOperation::SelectLocalApic,
         ))),
     }
 }
@@ -1070,7 +1070,7 @@ fn start<'a>(
                 .processor_features;
             let mut config = PartitionConfig::new().map_err(platform_failed)?;
             config
-                .processor_count(1)
+                .processor_count(rusty_box_whp::ProcessorCount::ONE)
                 .map_err(platform_failed)?
                 .processor_features(banked)
                 .map_err(platform_failed)?;
@@ -1176,6 +1176,15 @@ pub(crate) fn bring_up<T: Instrumentation>(machine: &mut Emulator<T, WhpEngine>)
         })
 }
 
+fn memory_operation(operation: rusty_box_whp::WhpOperation) -> EngineOperation {
+    match operation {
+        rusty_box_whp::WhpOperation::UnmapPages | rusty_box_whp::WhpOperation::UnmapGpaRange => {
+            EngineOperation::UnmapMemory
+        }
+        _ => EngineOperation::MapMemory,
+    }
+}
+
 /// The machine's vocabulary for a mapping this engine could not apply.
 ///
 /// Keeps what [`platform_failed`] cannot: the failing API and the platform's
@@ -1184,7 +1193,11 @@ pub(crate) fn bring_up<T: Instrumentation>(machine: &mut Emulator<T, WhpEngine>)
 /// who is told only that something was unsupported.
 fn mapping_failed(error: &WhpError) -> EngineFault {
     tracing::error!("installing this machine's guest-physical map failed: {error}");
-    EngineFault::with_code(EngineFaultKind::Memory, error.call(), error.hresult())
+    EngineFault::with_backend_status(
+        EngineFaultKind::Memory,
+        memory_operation(error.operation()),
+        error.hresult().map(rusty_box_whp::HResult::backend_code),
+    )
 }
 
 /// Install the machine's guest-physical map into the partition, replacing
@@ -1218,10 +1231,7 @@ fn install_the_machines_map(
 ) -> core::result::Result<MemoryPlan, EngineFault> {
     let plan = MemoryPlan::derive(memory).map_err(|error| {
         tracing::error!("this machine has no stable guest-physical map: {error:?}");
-        EngineFault::new(
-            EngineFaultKind::Memory,
-            "deriving a partially resident machine's map",
-        )
+        EngineFault::new(EngineFaultKind::Memory, EngineOperation::DeriveMemoryMap)
     })?;
     let old: &[GpaWindow] = installed.map_or(&[], MemoryPlan::windows);
     if old == plan.windows() {
@@ -1245,7 +1255,7 @@ fn install_the_machines_map(
             .allocation_slice(window.host.get(), window.len)
             .ok_or(EngineFault::new(
                 EngineFaultKind::Memory,
-                "a plan window fell outside the machine's allocation",
+                EngineOperation::ResolveMappedMemory,
             ))?;
         // The machine owns this allocation in a boxed slice that never moves,
         // and owns this engine beside it, so the mapping cannot outlive the
@@ -1284,7 +1294,11 @@ fn map_window(
             "installing guest memory at {gpa:#x} failed: {error}. One process runs one \
              machine on this engine; a second needs a second process."
         );
-        EngineFault::with_code(EngineFaultKind::Memory, error.call(), error.hresult())
+        EngineFault::with_backend_status(
+            EngineFaultKind::Memory,
+            memory_operation(error.operation()),
+            error.hresult().map(rusty_box_whp::HResult::backend_code),
+        )
     })
 }
 
@@ -1349,7 +1363,7 @@ impl<T: Instrumentation> SliceEngine<T> for WhpEngine {
                 // harder failure to find of the two.
                 _ => DeliveryRoute::Refused(EngineFault::new(
                     EngineFaultKind::Unsupported,
-                    "an I/O APIC SMI has no path to the shadow",
+                    EngineOperation::DeliverSmi,
                 )),
             };
         };
@@ -1373,10 +1387,10 @@ impl<T: Instrumentation> SliceEngine<T> for WhpEngine {
                     "the partition's APIC refused vector {:#04x}: {error}",
                     delivery.vector
                 );
-                DeliveryRoute::Refused(EngineFault::with_code(
+                DeliveryRoute::Refused(EngineFault::with_backend_status(
                     EngineFaultKind::Vcpu,
-                    "WHvRequestInterrupt",
-                    error.hresult(),
+                    EngineOperation::RequestInterrupt,
+                    error.hresult().map(rusty_box_whp::HResult::backend_code),
                 ))
             }
         }
@@ -1403,10 +1417,10 @@ impl<T: Instrumentation> SliceEngine<T> for WhpEngine {
         match (asserted, self.controls.first()) {
             (true, Some(control)) => control.raise_ext_int().map_err(|error| {
                 tracing::error!("a processor could not be fetched out of its run: {error}");
-                EngineFault::with_code(
+                EngineFault::with_backend_status(
                     EngineFaultKind::Vcpu,
-                    "WHvCancelRunVirtualProcessor",
-                    error.hresult(),
+                    EngineOperation::CancelProcessorRun,
+                    error.hresult().map(rusty_box_whp::HResult::backend_code),
                 )
             }),
             _ => Ok(()),
@@ -1423,10 +1437,10 @@ impl<T: Instrumentation> SliceEngine<T> for WhpEngine {
         for control in &self.controls {
             if let Err(error) = control.machine_was_reset() {
                 tracing::error!("a processor could not be fetched out of its run: {error}");
-                refused.get_or_insert(EngineFault::with_code(
+                refused.get_or_insert(EngineFault::with_backend_status(
                     EngineFaultKind::Vcpu,
-                    "WHvCancelRunVirtualProcessor",
-                    error.hresult(),
+                    EngineOperation::CancelProcessorRun,
+                    error.hresult().map(rusty_box_whp::HResult::backend_code),
                 ));
             }
         }

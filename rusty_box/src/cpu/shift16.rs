@@ -4,7 +4,7 @@
 //!
 //! Implements SHL, SHR, SAR, ROL, ROR for 16-bit operands
 
-use super::decoder::{BxSegregs, Instruction};
+use super::decoder::Instruction;
 
 impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::ExecCtx<'_, T> {
     // ---- 16-bit read/write helpers for shift instructions ----
@@ -13,7 +13,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             Ok((self.get_gpr16(instr.dst() as usize), None))
         } else {
             let eaddr = self.resolve_addr(instr);
-            let seg = BxSegregs::from(instr.seg());
+            let seg = instr.segment_reg();
             let val = self.v_read_rmw_word(seg, eaddr)?;
             Ok((val, Some(())))
         }

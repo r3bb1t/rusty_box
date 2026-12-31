@@ -4,8 +4,6 @@ use alloc::vec::Vec;
 #[cfg(feature = "std")]
 use tempfile::tempfile;
 
-#[cfg(feature = "std")]
-use super::residency::snapshot_invalid;
 use super::residency::{BlockGeometry, Residency};
 use super::{BxMemoryStubC, MemoryError, Result};
 #[cfg(feature = "std")]
@@ -25,8 +23,11 @@ const BX_MEM_VECTOR_ALIGN: usize = 4096;
 #[cfg(feature = "std")]
 #[inline]
 fn guest_block_index(guest_block: u32) -> SnapResult<usize> {
-    usize::try_from(guest_block)
-        .map_err(|_| snapshot_invalid("snapshot guest block conversion failed"))
+    usize::try_from(guest_block).map_err(|_| {
+        crate::snapshot::SnapError::Rejected(crate::snapshot::PcSnapshotFault::Memory(
+            crate::snapshot::MemorySnapshotFault::GuestBlockConversionFailed,
+        ))
+    })
 }
 
 /// One page of guest RAM, carrying the allocation's alignment in its type.
@@ -400,20 +401,22 @@ impl BxMemoryStubC {
     #[cfg(feature = "std")]
     fn snapshot_resident_block(&self, slot: usize, len: usize) -> SnapResult<&[u8]> {
         let offset = self.residency.snapshot_slot_offset(slot, len)?;
-        let start = self
-            .vector_offset
-            .checked_add(offset)
-            .ok_or_else(|| snapshot_invalid("snapshot resident block offset overflow"))?;
+        let start = self.vector_offset.checked_add(offset).ok_or_else(|| {
+            crate::snapshot::SnapError::Rejected(crate::snapshot::PcSnapshotFault::Memory(
+                crate::snapshot::MemorySnapshotFault::ResidentBlockOffsetOverflow,
+            ))
+        })?;
         Ok(&self.backing.as_slice()[start..start + len])
     }
 
     #[cfg(feature = "std")]
     fn snapshot_resident_block_mut(&mut self, slot: usize, len: usize) -> SnapResult<&mut [u8]> {
         let offset = self.residency.snapshot_slot_offset(slot, len)?;
-        let start = self
-            .vector_offset
-            .checked_add(offset)
-            .ok_or_else(|| snapshot_invalid("snapshot resident block offset overflow"))?;
+        let start = self.vector_offset.checked_add(offset).ok_or_else(|| {
+            crate::snapshot::SnapError::Rejected(crate::snapshot::PcSnapshotFault::Memory(
+                crate::snapshot::MemorySnapshotFault::ResidentBlockOffsetOverflow,
+            ))
+        })?;
         Ok(&mut self.backing.as_mut_slice()[start..start + len])
     }
 
@@ -439,14 +442,28 @@ impl BxMemoryStubC {
         &mut self,
         guest_block: u32,
         out: &mut W,
-    ) -> SnapResult<()> {
-        let guest_block = guest_block_index(guest_block)?;
-        let logical_len = self.residency.snapshot_logical_block_len(guest_block)?;
-        match self.residency.snapshot_residency(guest_block)? {
+    ) -> SnapResult<(), W::Error> {
+        let guest_block =
+            guest_block_index(guest_block).map_err(crate::snapshot::SnapError::with_transport)?;
+        let logical_len = self
+            .residency
+            .snapshot_logical_block_len(guest_block)
+            .map_err(crate::snapshot::SnapError::with_transport)?;
+        match self
+            .residency
+            .snapshot_residency(guest_block)
+            .map_err(crate::snapshot::SnapError::with_transport)?
+        {
             MemorySnapshotResidency::Resident { slot } => {
-                let slot = usize::try_from(slot)
-                    .map_err(|_| snapshot_invalid("snapshot resident slot conversion failed"))?;
-                out.write_bytes(self.snapshot_resident_block(slot, logical_len)?)
+                let slot = usize::try_from(slot).map_err(|_| {
+                    crate::snapshot::SnapError::Rejected(crate::snapshot::PcSnapshotFault::Memory(
+                        crate::snapshot::MemorySnapshotFault::ResidentSlotConversionFailed,
+                    ))
+                })?;
+                Ok(out.write_bytes(
+                    self.snapshot_resident_block(slot, logical_len)
+                        .map_err(crate::snapshot::SnapError::with_transport)?,
+                )?)
             }
             MemorySnapshotResidency::Swapped => {
                 self.residency
@@ -465,14 +482,24 @@ impl BxMemoryStubC {
         guest_block: u32,
         saved: MemorySnapshotResidency,
         input: &mut R,
-    ) -> SnapResult<()> {
-        let guest_block = guest_block_index(guest_block)?;
-        let logical_len = self.residency.snapshot_logical_block_len(guest_block)?;
+    ) -> SnapResult<(), R::Error> {
+        let guest_block =
+            guest_block_index(guest_block).map_err(crate::snapshot::SnapError::with_transport)?;
+        let logical_len = self
+            .residency
+            .snapshot_logical_block_len(guest_block)
+            .map_err(crate::snapshot::SnapError::with_transport)?;
         match saved {
             MemorySnapshotResidency::Resident { slot } => {
-                let slot = usize::try_from(slot)
-                    .map_err(|_| snapshot_invalid("snapshot resident slot conversion failed"))?;
-                input.read_bytes(self.snapshot_resident_block_mut(slot, logical_len)?)
+                let slot = usize::try_from(slot).map_err(|_| {
+                    crate::snapshot::SnapError::Rejected(crate::snapshot::PcSnapshotFault::Memory(
+                        crate::snapshot::MemorySnapshotFault::ResidentSlotConversionFailed,
+                    ))
+                })?;
+                Ok(input.read_bytes(
+                    self.snapshot_resident_block_mut(slot, logical_len)
+                        .map_err(crate::snapshot::SnapError::with_transport)?,
+                )?)
             }
             MemorySnapshotResidency::Swapped => {
                 self.residency

@@ -48,7 +48,7 @@ use rusty_box_core::GpaPerms;
 mod error;
 mod vcpu;
 
-pub use error::{WhpError, WhpErrorKind, WhpResult};
+pub use error::{HResult, WhpError, WhpErrorKind, WhpOperation, WhpResult};
 pub use vcpu::{
     ALL_REGS, AccessType, ApicRegister, ApicStatePage, ApicVector, ApicWriteType, CpuidAccess,
     DestinationMode, Exit, ExitReason, InternalActivity, InterruptKind, InterruptRequest,
@@ -83,7 +83,7 @@ pub struct RawPartition(core::num::NonZeroIsize);
 impl RawPartition {
     /// Accept a handle the platform just returned, or refuse it as a contract
     /// violation.
-    pub(crate) fn new(handle: isize, call: &'static str) -> WhpResult<Self> {
+    pub(crate) fn new(handle: isize, call: WhpOperation) -> WhpResult<Self> {
         match core::num::NonZeroIsize::new(handle) {
             Some(nz) if nz.get() != -1 => Ok(Self(nz)),
             _ => Err(WhpError::contract(call)),
@@ -442,9 +442,12 @@ mod tests {
 
     #[test]
     fn the_two_handles_the_platform_calls_invalid_are_both_refused() {
-        assert!(RawPartition::new(0, "test").is_err());
-        assert!(RawPartition::new(-1, "test").is_err());
-        assert_eq!(RawPartition::new(7, "test").map(RawPartition::get), Ok(7));
+        assert!(RawPartition::new(0, WhpOperation::CreatePartition).is_err());
+        assert!(RawPartition::new(-1, WhpOperation::CreatePartition).is_err());
+        assert_eq!(
+            RawPartition::new(7, WhpOperation::CreatePartition).map(RawPartition::get),
+            Ok(7)
+        );
     }
 
     /// A handle is the only thing a partition holds, so this is what makes

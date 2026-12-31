@@ -873,6 +873,7 @@ struct VirtSettings {
     disk_enabled: bool,
     disk_path: String,
     disk_read_only: bool,
+    original_disk: Option<crate::config::VirtDisk>,
     /// How many times a second the window shows the picture.
     refresh_hz: u32,
 }
@@ -940,6 +941,7 @@ impl VirtSettings {
                 .disk
                 .as_ref()
                 .is_some_and(|disk| disk.access.is_read_only()),
+            original_disk: config.disk.clone(),
             refresh_hz: config.refresh.get(),
         };
         match &config.boot {
@@ -1049,9 +1051,19 @@ impl VirtSettings {
             keyboard: self.keyboard,
             tablet: self.tablet,
             disk: attached_disk_path(self.disk_enabled, &self.disk_path)?.map(|path| {
+                let source = self
+                    .original_disk
+                    .as_ref()
+                    .filter(|disk| disk.path == path)
+                    .map_or_else(crate::config::DiskSource::default, |disk| {
+                        disk.source.clone()
+                    });
                 crate::config::VirtDisk {
+                    access: crate::config::DiskAccess::of_read_only(
+                        self.disk_read_only || source.snapshot.is_some(),
+                    ),
+                    source,
                     path,
-                    access: crate::config::DiskAccess::of_read_only(self.disk_read_only),
                 }
             }),
             refresh,
@@ -1235,6 +1247,7 @@ impl NativeVmSettings {
                 self.virt.disk_path = text;
                 self.virt.disk_enabled = true;
                 self.virt.disk_read_only = false;
+                self.virt.original_disk = None;
             }
         }
     }
@@ -1335,7 +1348,15 @@ impl NativeVmSettings {
                     crate::config::DiskMode::Volatile { journal }
                 }
             };
+            let source = config
+                .disk
+                .as_ref()
+                .filter(|disk| disk.path == path)
+                .map_or_else(crate::config::DiskSource::default, |disk| {
+                    disk.source.clone()
+                });
             config.disk = Some(crate::config::ResolvedDisk {
+                source,
                 path,
                 geometry,
                 channel: self.disk_channel,
@@ -1980,6 +2001,7 @@ struct NewDiskDraft {
     /// The file name, offered from the VM's name.
     name: String,
     size: crate::hard_disk::DiskSize,
+    format: crate::config::DiskFormatName,
     /// The number the Custom chip carries, in `DiskSize::CUSTOM_UNIT`s.
     custom: u32,
     /// Where the disk is saved; a browser downloads it instead.
@@ -2000,6 +2022,7 @@ impl NewDiskDraft {
         Self {
             name: crate::hard_disk::default_disk_name(vm_name),
             size,
+            format: crate::config::DiskFormatName::Raw,
             custom: size_in_custom_units(size),
             #[cfg(not(target_arch = "wasm32"))]
             folder: DiskFolder::Documents,
@@ -2050,6 +2073,27 @@ fn draw_new_disk_form(ui: &mut egui::Ui, draft: &mut NewDiskDraft) -> NewDiskAct
                 .add(egui::TextEdit::singleline(&mut draft.name).desired_width(240.0))
                 .changed()
             {
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    draft.conflict = None;
+                }
+                draft.error = None;
+            }
+        });
+        field_row(ui, "Format", |ui| {
+            use crate::config::DiskFormatName;
+            let previous = draft.format;
+            ui.selectable_value(&mut draft.format, DiskFormatName::Raw, "Raw");
+            ui.selectable_value(&mut draft.format, DiskFormatName::Qcow2, "QCOW2");
+            if previous != draft.format && !draft.name.trim().is_empty() {
+                let extension = match draft.format {
+                    DiskFormatName::Raw => "img",
+                    DiskFormatName::Qcow2 => "qcow2",
+                };
+                draft.name = std::path::Path::new(draft.name.trim())
+                    .with_extension(extension)
+                    .to_string_lossy()
+                    .into_owned();
                 #[cfg(not(target_arch = "wasm32"))]
                 {
                     draft.conflict = None;
@@ -5096,12 +5140,14 @@ impl NativeShellApp {
         }
         draft.conflict = None;
         let size = draft.size;
+        let format = draft.format;
         let by = HeldBy {
             name: self.vm_name(&self.shown_vm()).to_owned(),
         };
         let created = match self.take_disk(&path, by) {
             Ok(hold) => {
-                let created = crate::hard_disk::create_disk(&path, size, existing);
+                let created = crate::hard_disk::create_disk(&path, size, format, existing)
+                    .map_err(|error| error.to_string());
                 drop(hold);
                 created
             }
@@ -7234,7 +7280,9 @@ impl WebShellApp {
                     frame_executed,
                     web_time::Instant::now().duration_since(frame_start),
                 ) {
-                    match emu.step(RunBudget::Instructions(WEB_BATCH_SIZE)) {
+                    match emu.step(RunBudget::Instructions(
+                        rusty_box::emulator::InstructionCount::new(WEB_BATCH_SIZE),
+                    )) {
                         Ok(outcome) => {
                             // Whichever unit the machine measures in: this
                             // paces a frame, and a frame is over when enough
@@ -7591,8 +7639,10 @@ impl WebShellApp {
             draft.error = Some("Give the disk a name.".to_owned());
             return;
         }
-        let downloaded = create_browser_hard_disk_bytes(&name, draft.size.image_size())
-            .and_then(|(bytes, _created)| download_bytes(&name, bytes));
+        let downloaded =
+            create_browser_hard_disk_bytes(&name, draft.size.image_size(), draft.format)
+                .map_err(|error| error.to_string())
+                .and_then(|download| download_bytes(&name, download.bytes));
         match downloaded {
             Ok(()) => self.new_disk = None,
             Err(message) => draft.error = Some(message),
@@ -8343,27 +8393,68 @@ fn download_bytes(filename: &str, bytes: Vec<u8>) -> Result<(), String> {
 }
 
 #[cfg(target_arch = "wasm32")]
+struct BrowserDownload {
+    bytes: Vec<u8>,
+}
+
+#[cfg(target_arch = "wasm32")]
+#[derive(Debug, thiserror::Error)]
+enum BrowserDiskFault {
+    #[error(transparent)]
+    Capacity(#[from] rusty_box_bximage::disk::AddressFault),
+    #[error(transparent)]
+    Raw(#[from] rusty_box_bximage::BxImageError),
+    #[error(transparent)]
+    Qcow(
+        #[from]
+        rusty_box_bximage::qcow2::write::WriteError<rusty_box_bximage::storage::VecStoreError>,
+    ),
+    #[error("browser downloads are capped at {limit:?}, requested {size:?}")]
+    DownloadTooLarge {
+        size: rusty_box_bximage::disk::ByteCount,
+        limit: rusty_box_bximage::disk::ByteCount,
+    },
+}
+
+#[cfg(target_arch = "wasm32")]
 fn create_browser_hard_disk_bytes(
     filename: &str,
     size: ImageSize,
-) -> Result<(Vec<u8>, BxCreatedImage), String> {
-    let geometry = calculate_hard_disk_geometry(size, SectorSize::Bytes512)
-        .map_err(|error| error.to_string())?;
-    if geometry.final_bytes > BROWSER_MAX_DOWNLOAD_BYTES {
-        return Err(
-            "browser downloads are capped at 64 MiB; use the desktop app for larger disks"
-                .to_owned(),
-        );
+    format: crate::config::DiskFormatName,
+) -> Result<BrowserDownload, BrowserDiskFault> {
+    use rusty_box_bximage::disk::{ByteCount, GuestCapacity};
+    use rusty_box_bximage::qcow2::write::{self, CreateOptions};
+    use rusty_box_bximage::storage::VecStore;
+
+    let limit = ByteCount::from_bytes(BROWSER_MAX_DOWNLOAD_BYTES);
+    let bytes = if format == crate::config::DiskFormatName::Qcow2 {
+        let capacity = GuestCapacity::from_bytes(size.bytes())?;
+        let store = write::create(VecStore::default(), CreateOptions::new(capacity))?;
+        store.into_bytes()
+    } else {
+        let geometry = calculate_hard_disk_geometry(size, SectorSize::Bytes512)?;
+        if geometry.final_bytes > limit.bytes() {
+            return Err(BrowserDiskFault::DownloadTooLarge {
+                size: ByteCount::from_bytes(geometry.final_bytes),
+                limit,
+            });
+        }
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        rusty_box_bximage::create_flat_hard_disk_to_writer(
+            filename,
+            &mut cursor,
+            size,
+            SectorSize::Bytes512,
+        )?;
+        cursor.into_inner()
+    };
+    if bytes.len() as u64 > limit.bytes() {
+        return Err(BrowserDiskFault::DownloadTooLarge {
+            size: ByteCount::of(&bytes),
+            limit,
+        });
     }
-    let mut cursor = std::io::Cursor::new(Vec::new());
-    let created = rusty_box_bximage::create_flat_hard_disk_to_writer(
-        filename,
-        &mut cursor,
-        size,
-        SectorSize::Bytes512,
-    )
-    .map_err(|error| error.to_string())?;
-    Ok((cursor.into_inner(), created))
+    Ok(BrowserDownload { bytes })
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -8576,6 +8667,7 @@ mod tests {
     ) -> crate::config::ResolvedConfig {
         let mut config = test_virt_config();
         config.arm_virt_mut().expect("an Arm board").disk = Some(crate::config::VirtDisk {
+            source: crate::config::DiskSource::default(),
             path: path.to_path_buf(),
             access,
         });
@@ -8816,6 +8908,7 @@ mod tests {
         let disk = unique_temp_path("rusty-box-gui-shared-disk");
         let mut config = test_resolved_config();
         config.pc_mut().expect("a PC").disk = Some(crate::config::ResolvedDisk {
+            source: crate::config::DiskSource::default(),
             path: disk.clone(),
             geometry: crate::args::DiskGeometry {
                 cylinders: 20,
@@ -8826,6 +8919,7 @@ mod tests {
             drive: 0,
             mode: crate::config::DiskMode::Flat,
             creation: Some(crate::config::ResolvedDiskCreation {
+                format: crate::config::DiskFormatName::Raw,
                 path: disk,
                 size: rusty_box_bximage::ImageSize::mib(10),
                 overwrite: false,
@@ -10236,6 +10330,31 @@ mod tests {
         assert_eq!(applied.arm_virt().expect("an Arm board").disk, None);
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn arm_settings_keep_a_snapshot_on_its_original_disk() {
+        use crate::config::{DiskAccess, DiskFormatName, DiskSource, SavedDiskName};
+
+        let mut config = test_virt_config_on(Path::new("base.qcow2"), DiskAccess::ReadOnly);
+        let source = DiskSource {
+            format: Some(DiskFormatName::Qcow2),
+            snapshot: Some(SavedDiskName::try_from("checkpoint".to_owned()).unwrap()),
+        };
+        config.arm_virt_mut().unwrap().disk.as_mut().unwrap().source = source.clone();
+        let mut settings = NativeVmSettings::from_config(&config);
+        settings.virt.disk_read_only = false;
+        settings.apply_to_config(&mut config).unwrap();
+        let disk = config.arm_virt().unwrap().disk.as_ref().unwrap();
+        assert_eq!(disk.source, source);
+        assert_eq!(disk.access, DiskAccess::ReadOnly);
+
+        settings.attach_created_disk(Path::new("base.qcow2"));
+        settings.apply_to_config(&mut config).unwrap();
+        let disk = config.arm_virt().unwrap().disk.as_ref().unwrap();
+        assert_eq!(disk.source, DiskSource::default());
+        assert_eq!(disk.access, DiskAccess::ReadWrite);
+    }
+
     /// A disk the new-disk sheet makes for an Arm board is one its guest
     /// writes; a file chosen in place of the disk is used as the disk it
     /// replaces was.
@@ -10458,6 +10577,7 @@ mod tests {
     fn overwriting_launch(disk: &std::path::Path) -> crate::runner::LaunchVm {
         let mut config = test_resolved_config();
         config.pc_mut().expect("a PC").disk = Some(crate::config::ResolvedDisk {
+            source: crate::config::DiskSource::default(),
             path: disk.to_path_buf(),
             geometry: crate::args::DiskGeometry {
                 cylinders: 16,
@@ -10468,6 +10588,7 @@ mod tests {
             drive: 0,
             mode: crate::config::DiskMode::Flat,
             creation: Some(crate::config::ResolvedDiskCreation {
+                format: crate::config::DiskFormatName::Raw,
                 path: disk.to_path_buf(),
                 size: rusty_box_bximage::ImageSize::mib(8),
                 overwrite: true,
@@ -11141,6 +11262,7 @@ mod tests {
         let mut config = test_resolved_config();
         let disk_path = unique_temp_path("rusty-box-gui-created-settings");
         config.pc_mut().expect("a PC").disk = Some(crate::config::ResolvedDisk {
+            source: crate::config::DiskSource::default(),
             path: disk_path.clone(),
             geometry: crate::args::DiskGeometry {
                 cylinders: 20,
@@ -11151,6 +11273,7 @@ mod tests {
             drive: 0,
             mode: crate::config::DiskMode::Flat,
             creation: Some(crate::config::ResolvedDiskCreation {
+                format: crate::config::DiskFormatName::Raw,
                 path: disk_path.clone(),
                 size: rusty_box_bximage::ImageSize::mib(10),
                 overwrite: false,
@@ -11178,6 +11301,7 @@ mod tests {
         let disk_path = unique_temp_path("rusty-box-gui-volatile-settings");
         let journal = disk_path.with_extension("journal");
         config.pc_mut().expect("a PC").disk = Some(crate::config::ResolvedDisk {
+            source: crate::config::DiskSource::default(),
             path: disk_path.clone(),
             geometry: crate::args::DiskGeometry {
                 cylinders: 20,

@@ -14,7 +14,7 @@
 //! - FTST: compare ST(0) with +0.0
 //! - FXAM: examine ST(0) and set C3/C2/C1/C0 based on class
 
-use super::super::decoder::{BxSegregs, Instruction, Opcode};
+use super::super::decoder::{Instruction, Opcode};
 use super::super::i387::*;
 use super::super::softfloat3e::extf80_class::extf80_class;
 use super::super::softfloat3e::extf80_compare::extf80_compare;
@@ -163,7 +163,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         let pop_stack = instr.get_ia_opcode() == Opcode::FcompSingleReal;
 
         let eaddr = self.resolve_addr(instr);
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let load_reg = self.v_read_dword(seg, eaddr)?;
 
         self.fpu_update_last_instruction(instr);
@@ -220,7 +220,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         let pop_stack = instr.get_ia_opcode() == Opcode::FcompDoubleReal;
 
         let eaddr = self.resolve_addr(instr);
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         // Read 64-bit float as two 32-bit halves (little-endian)
         let lo = self.v_read_dword(seg, eaddr)? as u64;
         let hi = self.v_read_dword(seg, eaddr.wrapping_add(4))? as u64;
@@ -280,7 +280,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         let pop_stack = instr.get_ia_opcode() == Opcode::FicompWordInteger;
 
         let eaddr = self.resolve_addr(instr);
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let load_reg = self.v_read_word(seg, eaddr)? as i16;
 
         self.fpu_update_last_instruction(instr);
@@ -334,7 +334,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         let pop_stack = instr.get_ia_opcode() == Opcode::FicompDwordInteger;
 
         let eaddr = self.resolve_addr(instr);
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let load_reg = self.v_read_dword(seg, eaddr)? as i32;
 
         self.fpu_update_last_instruction(instr);

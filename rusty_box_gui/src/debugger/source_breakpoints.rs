@@ -958,7 +958,7 @@ mod tests {
             rusty_box_symbols_fixtures::pe::pe64_file(&rusty_box_symbols_fixtures::pe::Pe64Spec {
                 time_date_stamp: 1,
                 size_of_image: 0x2000,
-                image_base: PROGRAM,
+                image_base: rusty_box_symbols_fixtures::pe::FixtureVa::new(PROGRAM),
                 section_alignment: PAGE_ALIGNED,
                 sections: Vec::new(),
                 exception: None,

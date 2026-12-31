@@ -1,0 +1,77 @@
+name: QEMU interoperability
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/qemu-interop.yml'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rusty_box_bximage/**'
+      - 'rusty_box_core/src/snap.rs'
+      - 'rusty_box_core/src/snap/**'
+      - 'rusty_box/Cargo.toml'
+      - 'rusty_box/src/emulator/builder.rs'
+      - 'rusty_box/src/iodev/harddrv.rs'
+      - 'rusty_box/src/iodev/hdimage.rs'
+      - 'rusty_box/tests/qcow2_boot.rs'
+      - 'rusty_box_aarch64/Cargo.toml'
+      - 'rusty_box_aarch64/src/disk.rs'
+      - 'rusty_box_aarch64/src/machine.rs'
+      - 'rusty_box_aarch64/src/devices/virtio/**'
+      - 'rusty_box_aarch64/tests/qcow2_boot.*'
+      - 'rusty_box_aarch64/tests/support/qemu_virt.rs'
+      - 'rusty_box_aarch64/tests/unit/virtio_block.rs'
+  workflow_dispatch:
+
+jobs:
+  qcow2:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      QEMU_VERSION: '11.2.0'
+      QEMU_ARCHIVE_SHA256: baae6eac4a6dbeffaff194e23f0fe7f72514480071bb2d0f0e9b70c3b4aaded5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Install QEMU build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential libglib2.0-dev libpixman-1-dev libzstd-dev \
+            ninja-build pkg-config python3-venv libgcrypt20-dev
+
+      - name: Build pinned QEMU system emulators and image tools
+        run: |
+          cd "$RUNNER_TEMP"
+          curl --fail --silent --show-error --location \
+            --output "qemu-$QEMU_VERSION.tar.xz" \
+            "https://download.qemu.org/qemu-$QEMU_VERSION.tar.xz"
+          printf '%s  %s\n' "$QEMU_ARCHIVE_SHA256" "qemu-$QEMU_VERSION.tar.xz" | sha256sum --check
+          tar xf "qemu-$QEMU_VERSION.tar.xz"
+          mkdir qemu-build
+          cd qemu-build
+          "../qemu-$QEMU_VERSION/configure" --target-list=x86_64-softmmu,aarch64-softmmu \
+            --without-default-features --enable-tools --enable-system --enable-tcg \
+            --enable-fdt=internal --enable-zstd --enable-gcrypt --disable-werror --disable-debug-info
+          ninja qemu-img qemu-io qemu-system-x86_64 qemu-system-aarch64
+          ./qemu-img --version
+          echo "$PWD" >> "$GITHUB_PATH"
+          echo "QEMU_BIOS_DIR=$RUNNER_TEMP/qemu-$QEMU_VERSION/pc-bios" >> "$GITHUB_ENV"
+
+      - name: Exchange QCOW2 images and checkpoints with QEMU
+        run: cargo test --locked --release -p rusty_box_bximage --features qemu-interop
+
+      - name: Transfer QEMU disk sectors through PC ATA and Arm virtio-blk
+        run: |
+          cargo test --locked --release -p rusty_box --features qemu-interop --lib qemu_disk_
+          cargo test --locked --release -p rusty_box_aarch64 --features qemu-interop --lib qemu_disk_
+
+      - name: Boot PC and Arm QCOW2 guests in QEMU and Rusty Box
+        run: |
+          cargo test --locked --release -p rusty_box --features qemu-interop --test qcow2_boot
+          cargo test --locked --release -p rusty_box_aarch64 --features qemu-interop --test qcow2_boot
+
+      - name: Read authorized LUKS image through a supplied passphrase
+        run: >
+          cargo test --locked --release -p rusty_box_bximage
+          --features luks,qemu-interop --test qemu_luks -- --ignored

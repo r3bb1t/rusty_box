@@ -41,13 +41,14 @@ pub mod snap;
 pub mod time;
 
 pub use engine::{
-    EngineCaps, EngineFault, EngineFaultKind, GUEST_PAGE, GpaOverlap, GpaPerms, GpaPlan,
-    GpaPlanError, GpaWindow, HostOffset, VpIndex,
+    BackendCode, DirtyTracking, EncodedExitReason, EngineCaps, EngineExit, EngineFault,
+    EngineFaultKind, EngineOperation, GUEST_PAGE, GpaAccess, GpaOverlap, GpaPerms, GpaPlan,
+    GpaPlanError, GpaWindow, HostOffset, PermissionFault, VpIndex,
 };
 pub use float::FloatExt;
 pub use reset::ResetReason;
 pub use ring_buffer::RingBuffer;
-pub use run::{MixedProgress, Progress, RunBudget};
+pub use run::{InstructionCount, MixedProgress, Progress, RunBudget};
 pub use snap::{
     MAX_COUNT, MAX_SECTION_LEN, SnapError, SnapRead, SnapResult, SnapWrite, SnapshotSection,
 };

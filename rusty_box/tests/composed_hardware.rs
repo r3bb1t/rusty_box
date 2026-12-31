@@ -521,11 +521,21 @@ fn two_distinct_models_mount_together_and_a_detached_mailbox_can_move() {
 
     let mut saved = Vec::new();
     let save_error = pc.save_snapshot(&mut saved).unwrap_err();
-    assert_eq!(save_error.kind(), std::io::ErrorKind::Unsupported);
+    assert!(matches!(
+        save_error,
+        rusty_box::snapshot::SnapError::Rejected(
+            rusty_box::snapshot::PcSnapshotFault::HostMappingsPresent
+        )
+    ));
     assert!(saved.is_empty());
     let mut restore = std::io::Cursor::new([0; 8]);
     let restore_error = pc.restore_snapshot(&mut restore).unwrap_err();
-    assert_eq!(restore_error.kind(), std::io::ErrorKind::Unsupported);
+    assert!(matches!(
+        restore_error,
+        rusty_box::snapshot::SnapError::Rejected(
+            rusty_box::snapshot::PcSnapshotFault::HostMappingsPresent
+        )
+    ));
     assert_eq!(restore.position(), 0);
 
     program(&mut pc, RAM);

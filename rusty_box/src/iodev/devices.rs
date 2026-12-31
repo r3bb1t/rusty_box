@@ -15,15 +15,15 @@
 use alloc::format;
 #[cfg(feature = "alloc")]
 use alloc::string::String;
-#[cfg(feature = "std")]
-use std::io::{Error, ErrorKind};
 
 use rusty_box_devices::api::{
     ChipsetEffect, DeviceCtx, IoLen, IoPort, MmioDevice, PioDevice, SmramControl, WindowId,
     WindowOffset,
 };
 use rusty_box_devices::display::card::{StdVga, VgaCard};
-use rusty_box_devices::pci::PciDevice;
+use rusty_box_devices::pci::{
+    ConfigAccess, ConfigOffset, ConfigRead, ConfigValue, DevFn, PciDevice,
+};
 
 use super::acpi::BxAcpiCtrl;
 use super::cmos::{BxCmosC, CMOS_ADDR, CMOS_DATA};
@@ -197,6 +197,42 @@ fn bar_ports_code(base: Option<IoPort>) -> u16 {
     base.map_or(0, IoPort::get)
 }
 
+/// Configuration mechanism #1 address latch. Even disabled or reserved bits
+/// are retained for guest readback and native snapshot compatibility.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PciConfigAddress(u32);
+
+#[derive(Clone, Copy)]
+struct ConfigDataLane(u8);
+
+struct PciConfigTarget {
+    device: DevFn,
+    offset: ConfigOffset,
+}
+
+impl PciConfigAddress {
+    pub(crate) const fn from_bus(bits: u32) -> Self {
+        Self(bits)
+    }
+
+    pub(crate) const fn bus_bits(self) -> u32 {
+        self.0
+    }
+
+    fn target(self, lane: ConfigDataLane) -> Option<PciConfigTarget> {
+        let enabled = self.0 & 0x8000_0000 != 0;
+        let bus = (self.0 >> 16) as u8;
+        if !enabled || bus != 0 {
+            return None;
+        }
+        let register = (self.0 & 0xFC) as u8;
+        Some(PciConfigTarget {
+            device: DevFn::from_register((self.0 >> 8) as u8),
+            offset: ConfigOffset::new(register + lane.0),
+        })
+    }
+}
+
 /// Which register of the PCI host's port block an access names.
 ///
 /// The one decode `pci_io_read` and `pci_write` share, in the order Bochs's
@@ -206,9 +242,7 @@ fn bar_ports_code(base: Option<IoPort>) -> u16 {
 enum PciHostPort {
     ConfigAddress,
     /// How many bytes into the addressed configuration dword the access lands.
-    ConfigData {
-        offset: u8,
-    },
+    ConfigData(ConfigDataLane),
     Piix3,
     BusMaster,
     Unclaimed,
@@ -248,8 +282,8 @@ fn read_bmdma_prd(mem: &mut BxMemC, prd_addr: u32) -> (u32, u32) {
 /// type (0x0E), and interrupt pin (0x3D). Applied uniformly BEFORE any
 /// device's own `pci_write` runs. BARs, command/status, cache-line/latency,
 /// expansion ROM, and interrupt line are untouched by this filter.
-fn pci_common_reg_is_readonly(addr: u8) -> bool {
-    matches!(addr, 0x00..=0x03 | 0x08..=0x0B | 0x0E | 0x3D)
+fn pci_common_reg_is_readonly(addr: ConfigOffset) -> bool {
+    matches!(addr.get(), 0x00..=0x03 | 0x08..=0x0B | 0x0E | 0x3D)
 }
 
 /// Bochs devices.cc `bx_pci_device_c::pci_write_handler_common` — gate a raw
@@ -261,34 +295,30 @@ fn pci_common_reg_is_readonly(addr: u8) -> bool {
 /// still overwrites the read-only header-type byte at 0x0E — an obscure
 /// upstream quirk, not a bug to "fix").
 ///
-/// Returns `None` if the whole write must be dropped (starting offset is in
-/// `pci_common_reg_is_readonly`). Returns `Some((addr, value, len))` with the
-/// write to forward to the device otherwise; for a write starting at 0x3C
-/// (interrupt line) Bochs stores only that single byte
-/// (`pci_conf[0x3c] = (Bit8u)value`) regardless of `io_len`, so the returned
-/// write is clamped to one byte.
-fn pci_write_common_gate(reg_addr: u8, value: u32, io_len: u8) -> Option<(u8, u32, u8)> {
-    if pci_common_reg_is_readonly(reg_addr) {
+/// The interrupt-line register processes one byte even on a wider write.
+struct ConfigWrite {
+    offset: ConfigOffset,
+    value: ConfigValue,
+}
+
+fn pci_write_common_gate(write: ConfigWrite) -> Option<ConfigWrite> {
+    if pci_common_reg_is_readonly(write.offset) {
         None
-    } else if reg_addr == 0x3C {
-        Some((reg_addr, value & 0xFF, 1))
+    } else if write.offset.get() == 0x3C {
+        Some(ConfigWrite {
+            offset: write.offset,
+            value: ConfigValue::Byte(write.value.bits() as u8),
+        })
     } else {
-        Some((reg_addr, value, io_len))
+        Some(write)
     }
 }
 
-/// Runs the common-register gate, then hands whatever survives it to the
-/// device exactly once. `None` means the write was dropped before the device
-/// saw it, so there are no effects to apply.
+/// Apply the common gate before handing a config access to the device.
 #[must_use]
-fn pci_config_write<D: PciDevice>(
-    device: &mut D,
-    reg_addr: u8,
-    value: u32,
-    io_len: u8,
-) -> Option<D::WriteEffects> {
-    let (address, value, io_len) = pci_write_common_gate(reg_addr, value, io_len)?;
-    Some(device.pci_write(address, value, io_len))
+fn pci_config_write<D: PciDevice>(device: &mut D, write: ConfigWrite) -> Option<D::WriteEffects> {
+    let write = pci_write_common_gate(write)?;
+    Some(device.pci_write(write.offset, write.value))
 }
 
 bitflags::bitflags! {
@@ -370,7 +400,7 @@ pub(crate) struct MachineBoundaryEffects {
 #[cfg(feature = "std")]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct PlatformSnapshotRestore {
-    pub(crate) pci_conf_addr: u32,
+    pub(crate) pci_conf_addr: PciConfigAddress,
     pub(crate) port92_a20_gate: bool,
     pub(crate) port92_a20_change_pending: bool,
     pub(crate) port92_reset_request: Option<ResetReason>,
@@ -433,7 +463,7 @@ pub struct DeviceManager {
     /// PCI configuration-address register, port 0xCF8 — the machine's only
     /// copy, which port 0xCFC–0xCFF dispatch reads and a snapshot carries.
     /// Bochs: bx_devices_c::pci.confAddr (devices.cc)
-    pub(crate) pci_conf_addr: u32,
+    pub(crate) pci_conf_addr: PciConfigAddress,
     /// Work a guest I/O write asked for that needs the memory or I/O bus, so
     /// it waits for the next machine boundary. See [`PendingPlatformWork`].
     pub(crate) pending: PendingPlatformWork,
@@ -572,7 +602,7 @@ impl DeviceManager {
             pci2isa: BxPiix3::new(),
             serial: BxSerialC::new(1), // COM1 only
             fw_cfg: BxFwCfg::new(),
-            pci_conf_addr: 0,
+            pci_conf_addr: PciConfigAddress::default(),
             pending: PendingPlatformWork::empty(),
             bios_1meg_access_pending: None,
             cmos_reset_timer_sync: None,
@@ -701,7 +731,7 @@ impl DeviceManager {
             self.pci_bridge.reset();
             self.pci2isa.reset();
             self.ide.bus_master.reset();
-            self.pci_conf_addr = 0;
+            self.pci_conf_addr = PciConfigAddress::default();
             self.pending.set_to(
                 PendingPlatformWork::PCI_IDE_BAR4,
                 self.bmdma_ports_base != bar_ports(self.ide.bus_master.bmdma_base),
@@ -974,9 +1004,7 @@ impl DeviceManager {
             _ => {
                 let data_offset = port.offset_from(PCI_CONFIG_DATA);
                 if data_offset < PCI_CONFIG_DATA_PORT_COUNT {
-                    PciHostPort::ConfigData {
-                        offset: data_offset as u8,
-                    }
+                    PciHostPort::ConfigData(ConfigDataLane(data_offset as u8))
                 } else if self.bmdma_window_holds(port) {
                     PciHostPort::BusMaster
                 } else {
@@ -999,50 +1027,41 @@ impl DeviceManager {
 
     /// Route a PCI config space read to the correct device.
     /// Bochs: devices.cc bx_devices_c::pci_read_handler() (inline in read_handler)
-    fn pci_io_read(&self, port: IoPort, io_len: u8) -> u32 {
+    fn pci_io_read(&self, port: IoPort, width: IoLen) -> u32 {
         match self.decode_pci_port(port) {
             // Config address register (0xCF8)
-            PciHostPort::ConfigAddress => self.pci_conf_addr,
+            PciHostPort::ConfigAddress => self.pci_conf_addr.bus_bits(),
             // Config data register (0xCFC-0xCFF)
-            PciHostPort::ConfigData { offset } => {
-                let conf_addr = self.pci_conf_addr;
-                if conf_addr & 0x8000_0000 == 0 {
-                    return 0xFFFF_FFFF; // not enabled
-                }
-                let bus = ((conf_addr >> 16) & 0xFF) as u8;
-                let devfunc = ((conf_addr >> 8) & 0xFF) as u8;
-                let reg = (conf_addr & 0xFC) as u8;
-
-                if bus != 0 {
-                    return 0xFFFF_FFFF; // only bus 0 implemented
-                }
-
-                let reg_addr = reg.wrapping_add(offset);
-                self.pci_device_read(devfunc, reg_addr, io_len)
+            PciHostPort::ConfigData(lane) => {
+                let Some(target) = self.pci_conf_addr.target(lane) else {
+                    return u32::MAX;
+                };
+                self.pci_device_read(target.device, ConfigAccess::new(target.offset, width))
+                    .bus_bits()
             }
             // APM + ELCR + CPU reset ports → PIIX3
             PciHostPort::Piix3 => self.pci2isa.read(port),
-            PciHostPort::BusMaster => self.ide.bus_master.bmdma_read(port, io_len),
+            PciHostPort::BusMaster => self.ide.bus_master.bmdma_read(port, width.bytes()),
             PciHostPort::Unclaimed => 0xFFFF_FFFF,
         }
     }
 
     /// Dispatch a PCI config read to the correct device by devfunc.
     /// Bochs: DEV_pci_rd_memtype() routing in devices.cc
-    fn pci_device_read(&self, devfunc: u8, address: u8, io_len: u8) -> u32 {
+    fn pci_device_read(&self, devfunc: DevFn, access: ConfigAccess) -> ConfigRead {
         match devfunc {
             // i440FX host bridge
-            BxPciBridge::DEVFUNC => self.pci_bridge.pci_read(address, io_len),
+            BxPciBridge::DEVFUNC => self.pci_bridge.pci_read(access),
             // PIIX3 PCI-to-ISA bridge
-            BxPiix3::DEVFUNC => self.pci2isa.pci_read(address, io_len),
+            BxPiix3::DEVFUNC => self.pci2isa.pci_read(access),
             // PIIX3 IDE controller
-            BxPciIde::DEVFUNC => self.ide.bus_master.pci_read(address, io_len),
+            BxPciIde::DEVFUNC => self.ide.bus_master.pci_read(access),
             // PIIX4 ACPI controller
-            BxAcpiCtrl::DEVFUNC => self.acpi.pci_read(address, io_len),
+            BxAcpiCtrl::DEVFUNC => self.acpi.pci_read(access),
             // PCI VGA (returns 0xFFFFFFFF itself when pci_vga is off)
-            VgaCard::<StdVga>::DEVFUNC => self.vga.pci_read(address, io_len),
+            VgaCard::<StdVga>::DEVFUNC => self.vga.pci_read(access),
             // Unpopulated devfunc: enumeration reads all-ones
-            _ => 0xFFFF_FFFF,
+            _ => ConfigRead::Unclaimed,
         }
     }
 
@@ -1780,36 +1799,32 @@ impl DeviceManager {
     }
 
     /// PCI I/O read dispatch
-    pub(crate) fn pci_read(&self, port: IoPort, io_len: u8) -> u32 {
-        self.pci_io_read(port, io_len)
+    pub(crate) fn pci_read(&self, port: IoPort, width: IoLen) -> u32 {
+        self.pci_io_read(port, width)
     }
 
     /// PCI I/O write dispatch
-    pub(crate) fn pci_write(&mut self, port: IoPort, value: u32, io_len: u8) {
+    pub(crate) fn pci_write(&mut self, port: IoPort, value: u32, width: IoLen) {
+        let io_len = width.bytes();
         match self.decode_pci_port(port) {
             PciHostPort::ConfigAddress => {
-                self.pci_conf_addr = value;
+                self.pci_conf_addr = PciConfigAddress::from_bus(value);
             }
-            PciHostPort::ConfigData { offset } => {
-                let conf_addr = self.pci_conf_addr;
-                if conf_addr & 0x8000_0000 == 0 {
+            PciHostPort::ConfigData(lane) => {
+                let Some(target) = self.pci_conf_addr.target(lane) else {
                     return;
-                }
-                let bus = ((conf_addr >> 16) & 0xFF) as u8;
-                let devfunc = ((conf_addr >> 8) & 0xFF) as u8;
-                let reg = (conf_addr & 0xFC) as u8;
-                if bus != 0 {
-                    return;
-                }
-                let reg_addr = reg + offset;
+                };
+                let write = ConfigWrite {
+                    offset: target.offset,
+                    value: ConfigValue::from_bus(value, width),
+                };
                 // Bochs devices.cc pci_write_handler_common: gate on the
                 // write's STARTING offset only (pci_write_common_gate), then
                 // dispatch the (possibly 0x3C-clamped) write to the target
                 // device's pci_write exactly once, for every devfunc.
-                match devfunc {
+                match target.device {
                     BxPciBridge::DEVFUNC => {
-                        let effects =
-                            pci_config_write(&mut self.pci_bridge, reg_addr, value, io_len);
+                        let effects = pci_config_write(&mut self.pci_bridge, write);
                         if let Some(effects) = effects {
                             if effects.pam_changed {
                                 self.pending.insert(PendingPlatformWork::PAM);
@@ -1820,7 +1835,7 @@ impl DeviceManager {
                         }
                     }
                     BxPiix3::DEVFUNC => {
-                        let effects = pci_config_write(&mut self.pci2isa, reg_addr, value, io_len);
+                        let effects = pci_config_write(&mut self.pci2isa, write);
                         if let Some(effects) = effects {
                             if effects.bios_write_changed {
                                 self.pending.insert(PendingPlatformWork::BIOS_WRITE);
@@ -1834,8 +1849,7 @@ impl DeviceManager {
                         }
                     }
                     BxPciIde::DEVFUNC => {
-                        let effects =
-                            pci_config_write(&mut self.ide.bus_master, reg_addr, value, io_len);
+                        let effects = pci_config_write(&mut self.ide.bus_master, write);
                         if let Some(effects) = effects {
                             if effects.bmdma_base_changed {
                                 self.pending.insert(PendingPlatformWork::PCI_IDE_BAR4);
@@ -1843,7 +1857,7 @@ impl DeviceManager {
                         }
                     }
                     BxAcpiCtrl::DEVFUNC => {
-                        let effects = pci_config_write(&mut self.acpi, reg_addr, value, io_len);
+                        let effects = pci_config_write(&mut self.acpi, write);
                         if let Some(effects) = effects {
                             if effects.pm_base_changed {
                                 self.pending.insert(PendingPlatformWork::ACPI_PM_PORTS);
@@ -1854,7 +1868,7 @@ impl DeviceManager {
                         }
                     }
                     VgaCard::<StdVga>::DEVFUNC => {
-                        let effects = pci_config_write(&mut self.vga, reg_addr, value, io_len);
+                        let effects = pci_config_write(&mut self.vga, write);
                         if let Some(effects) = effects {
                             if effects.lfb || effects.mmio {
                                 self.pending.insert(PendingPlatformWork::VGA_BARS);
@@ -1996,26 +2010,27 @@ impl SystemControlPort {
 }
 
 #[cfg(feature = "std")]
-fn invalid_platform_snapshot(message: &'static str) -> SnapError {
-    SnapError::Invalid(message)
-}
-
-#[cfg(feature = "std")]
 fn validate_snapshot_io_base(base: u32, alignment: u32, span: u32) -> SnapResult<()> {
     if base == 0 {
         return Ok(());
     }
     if alignment == 0 || !alignment.is_power_of_two() || span == 0 || base & (alignment - 1) != 0 {
-        return Err(invalid_platform_snapshot(
-            "snapshot I/O mapping base is not canonically aligned",
+        return Err(SnapError::Rejected(
+            crate::snapshot::PcSnapshotFault::IoBus(
+                crate::snapshot::IoBusSnapshotFault::IOMappingBaseNotCanonicallyAligned,
+            ),
         ));
     }
-    let end = base
-        .checked_add(span - 1)
-        .ok_or_else(|| invalid_platform_snapshot("snapshot I/O mapping range overflows"))?;
+    let end = base.checked_add(span - 1).ok_or_else(|| {
+        SnapError::Rejected(crate::snapshot::PcSnapshotFault::IoBus(
+            crate::snapshot::IoBusSnapshotFault::IOMappingRangeOverflows,
+        ))
+    })?;
     if end > u32::from(u16::MAX) {
-        return Err(invalid_platform_snapshot(
-            "snapshot I/O mapping range exceeds the port space",
+        return Err(SnapError::Rejected(
+            crate::snapshot::PcSnapshotFault::IoBus(
+                crate::snapshot::IoBusSnapshotFault::IOMappingRangeExceedsPortSpace,
+            ),
         ));
     }
     Ok(())
@@ -2027,20 +2042,27 @@ fn validate_snapshot_memory_bar(base: u32, size: u32) -> SnapResult<()> {
         return Ok(());
     }
     if size == 0 || !size.is_power_of_two() || base & (size - 1) != 0 {
-        return Err(invalid_platform_snapshot(
-            "snapshot PCI memory BAR is not canonically aligned",
+        return Err(SnapError::Rejected(
+            crate::snapshot::PcSnapshotFault::IoBus(
+                crate::snapshot::IoBusSnapshotFault::PCIMemoryBARNotCanonicallyAligned,
+            ),
         ));
     }
-    base.checked_add(size - 1)
-        .ok_or_else(|| invalid_platform_snapshot("snapshot PCI memory BAR range overflows"))?;
+    base.checked_add(size - 1).ok_or_else(|| {
+        SnapError::Rejected(crate::snapshot::PcSnapshotFault::IoBus(
+            crate::snapshot::IoBusSnapshotFault::PCIMemoryBARRangeOverflows,
+        ))
+    })?;
     Ok(())
 }
 
 #[cfg(feature = "std")]
 fn validate_snapshot_mapping_flag(pending: bool, committed: u32, desired: u32) -> SnapResult<()> {
     if pending != (committed != desired) {
-        return Err(invalid_platform_snapshot(
-            "snapshot mapping flag and bases are incoherent",
+        return Err(SnapError::Rejected(
+            crate::snapshot::PcSnapshotFault::IoBus(
+                crate::snapshot::IoBusSnapshotFault::MappingFlagAndBasesAreIncoherent,
+            ),
         ));
     }
     Ok(())
@@ -2051,14 +2073,21 @@ impl SystemControlPort {
     /// Number of bytes emitted by the PLATFORM port-92 component body.
     pub(crate) fn snapshot_v3_body_len(&self) -> SnapResult<u64> {
         self.validate_snapshot_v3_state()?;
-        checked_snapshot_len_add(4, u64::from(self.reset_request.is_some()))
+        Ok(checked_snapshot_len_add(
+            4,
+            u64::from(self.reset_request.is_some()),
+        )?)
     }
 
     /// Stream the desired A20 state, its pending boundary bit, and a pending
     /// reset request. This is state capture only; it never updates the
     /// machine-wide A20 view or executes a reset.
-    pub(crate) fn save_snapshot_v3_body<W: SnapWrite>(&self, writer: &mut W) -> SnapResult<()> {
-        self.validate_snapshot_v3_state()?;
+    pub(crate) fn save_snapshot_v3_body<W: SnapWrite>(
+        &self,
+        writer: &mut W,
+    ) -> SnapResult<(), W::Error> {
+        self.validate_snapshot_v3_state()
+            .map_err(crate::snapshot::SnapError::with_transport)?;
 
         writer.write_u8(self.value)?;
         writer.write_bool(self.a20_gate)?;
@@ -2077,7 +2106,7 @@ impl SystemControlPort {
     pub(crate) fn restore_snapshot_v3_body<R: SnapRead>(
         &mut self,
         reader: &mut R,
-    ) -> SnapResult<()> {
+    ) -> SnapResult<(), R::Error> {
         let value = reader.read_u8()?;
         let a20_gate = reader.read_bool()?;
         let a20_change_pending = reader.read_bool()?;
@@ -2085,8 +2114,10 @@ impl SystemControlPort {
             match reader.read_u8()? {
                 0 => Some(ResetReason::Software),
                 _ => {
-                    return Err(invalid_platform_snapshot(
-                        "snapshot port 92h reset reason is invalid",
+                    return Err(SnapError::Rejected(
+                        crate::snapshot::PcSnapshotFault::IoBus(
+                            crate::snapshot::IoBusSnapshotFault::Port92hResetReasonInvalid,
+                        ),
                     ));
                 }
             }
@@ -2103,8 +2134,10 @@ impl SystemControlPort {
 
     fn validate_snapshot_v3_state(&self) -> SnapResult<()> {
         if matches!(self.reset_request, Some(ResetReason::Hardware)) {
-            return Err(invalid_platform_snapshot(
-                "port 92h cannot carry a hardware reset request",
+            return Err(SnapError::Rejected(
+                crate::snapshot::PcSnapshotFault::IoBus(
+                    crate::snapshot::IoBusSnapshotFault::Port92hCannotCarryHardwareResetRequest,
+                ),
             ));
         }
         Ok(())
@@ -2127,19 +2160,23 @@ impl DeviceManager {
         // PCI latch (4), seven deferred flags, three committed I/O bases
         // (6), three desired I/O bases (12), and two committed plus two
         // desired VGA BAR bases (16).
-        checked_snapshot_len_add(port92_len, 45)
+        Ok(checked_snapshot_len_add(port92_len, 45)?)
     }
 
     /// Stream deferred mapping/routing state. No device codec is nested here:
     /// fw_cfg, PCI/ACPI/VGA, and the other device families own their own
     /// section bodies.
-    pub(crate) fn save_snapshot_v3_body<W: SnapWrite>(&self, writer: &mut W) -> SnapResult<()> {
+    pub(crate) fn save_snapshot_v3_body<W: SnapWrite>(
+        &self,
+        writer: &mut W,
+    ) -> SnapResult<(), W::Error> {
         let desired_vga = self.vga.snapshot_v3_mapping_target();
         let committed_vga = self.vga.snapshot_v3_committed_mapping_target();
-        self.validate_snapshot_v3_state(desired_vga, committed_vga)?;
+        self.validate_snapshot_v3_state(desired_vga, committed_vga)
+            .map_err(crate::snapshot::SnapError::with_transport)?;
 
         self.port92.save_snapshot_v3_body(writer)?;
-        writer.write_u32(self.pci_conf_addr)?;
+        writer.write_u32(self.pci_conf_addr.bus_bits())?;
         // One bool per item, in this order — the v3 wire layout predates
         // `PendingPlatformWork` and is not changed by it. IOAPIC_ENABLE is
         // absent by design; see `PendingPlatformWork::SNAPSHOTTED`.
@@ -2155,7 +2192,7 @@ impl DeviceManager {
         writer.write_u32(committed_vga.lfb_base)?;
         writer.write_u32(committed_vga.mmio_base)?;
         writer.write_u32(desired_vga.lfb_base)?;
-        writer.write_u32(desired_vga.mmio_base)
+        Ok(writer.write_u32(desired_vga.mmio_base)?)
     }
 
     /// Decode pending PLATFORM effects without altering live I/O or memory
@@ -2165,9 +2202,9 @@ impl DeviceManager {
     pub(crate) fn restore_snapshot_v3_body<R: SnapRead>(
         &mut self,
         reader: &mut R,
-    ) -> SnapResult<PlatformSnapshotRestore> {
+    ) -> SnapResult<PlatformSnapshotRestore, R::Error> {
         self.port92.restore_snapshot_v3_body(reader)?;
-        let pci_conf_addr = reader.read_u32()?;
+        let pci_conf_addr = PciConfigAddress::from_bus(reader.read_u32()?);
         let mut pending = PendingPlatformWork::empty();
         for item in SNAPSHOT_PENDING_ORDER {
             pending.set_to(item, reader.read_bool()?);
@@ -2196,7 +2233,8 @@ impl DeviceManager {
             desired_vga_lfb_base,
             desired_vga_mmio_base,
             self.vga.lfb_size(),
-        )?;
+        )
+        .map_err(crate::snapshot::SnapError::with_transport)?;
 
         Ok(PlatformSnapshotRestore {
             pci_conf_addr,
@@ -2226,8 +2264,10 @@ impl DeviceManager {
         if self.acpi.pm_ports_registered != self.pm_ports_base.is_some()
             || self.acpi.sm_ports_registered != self.sm_ports_base.is_some()
         {
-            return Err(invalid_platform_snapshot(
-                "live ACPI port registration state is incoherent",
+            return Err(SnapError::Rejected(
+                crate::snapshot::PcSnapshotFault::IoBus(
+                    crate::snapshot::IoBusSnapshotFault::LiveACPIPortRegistrationStateIncoherent,
+                ),
             ));
         }
         Self::validate_snapshot_v3_topology(
@@ -2299,8 +2339,10 @@ impl DeviceManager {
         if pending.contains(PendingPlatformWork::VGA_BARS)
             != (committed_vga_mmio != desired_vga_mmio || committed_vga_lfb != desired_vga_lfb)
         {
-            return Err(invalid_platform_snapshot(
-                "snapshot VGA mapping flag and bases are incoherent",
+            return Err(SnapError::Rejected(
+                crate::snapshot::PcSnapshotFault::IoBus(
+                    crate::snapshot::IoBusSnapshotFault::VGAMappingFlagAndBasesAreIncoherent,
+                ),
             ));
         }
         Ok(())
@@ -2324,26 +2366,24 @@ impl DeviceManager {
         pci: super::pci_ide::PciIdeSnapshotTopology,
         acpi: super::acpi::AcpiSnapshotRestore,
         vga: rusty_box_devices::display::vga::VgaSnapshotRestoreTarget,
-    ) -> Result<()> {
+    ) -> SnapResult {
         if self.bmdma_ports_base != live_bmdma
             || self.pm_ports_base != live_pm
             || self.sm_ports_base != live_sm
             || self.vga.snapshot_v3_committed_mapping_target() != live_vga
         {
-            return Err(crate::Error::Io(Error::new(
-                ErrorKind::InvalidData,
-                "snapshot live mapping topology changed while restoring",
-            )));
+            return Err(SnapError::Rejected(
+                crate::snapshot::PcSnapshotFault::LiveMappingChanged,
+            ));
         }
 
         let (elcr1, elcr2) = (self.pci2isa.elcr1, self.pci2isa.elcr2);
         if (!self.pci2isa.elcr1_changed && self.irq.pic().master.edge_level != elcr1)
             || (!self.pci2isa.elcr2_changed && self.irq.pic().slave.edge_level != elcr2)
         {
-            return Err(crate::Error::Io(Error::new(
-                ErrorKind::InvalidData,
-                "snapshot PIIX and PIC trigger modes disagree",
-            )));
+            return Err(SnapError::Rejected(
+                crate::snapshot::PcSnapshotFault::PicTriggerMismatch,
+            ));
         }
         self.irq.pic_mut().set_mode(true, elcr1);
         self.irq.pic_mut().set_mode(false, elcr2);
@@ -2357,7 +2397,9 @@ impl DeviceManager {
             self.pci_bridge.smram_effect(),
             self.pci2isa.bios_rom_effect(),
         ] {
-            self.apply_chipset_effect(effect, mem)?;
+            self.apply_chipset_effect(effect, mem).map_err(|source| {
+                SnapError::Rejected(crate::snapshot::PcSnapshotFault::Apply(source))
+            })?;
         }
         self.pending.remove(
             PendingPlatformWork::PAM | PendingPlatformWork::SMRAM | PendingPlatformWork::BIOS_WRITE,
@@ -2385,11 +2427,17 @@ impl DeviceManager {
         let lfb_size = u64::from(self.vga.lfb_size());
         let old_lfb = bar_window(live_vga.lfb_base, lfb_size);
         let new_lfb = bar_window(vga.lfb_base, lfb_size);
-        mem.relocate_memory_handlers(lfb_id, old_lfb, new_lfb)?;
+        mem.relocate_memory_handlers(lfb_id, old_lfb, new_lfb)
+            .map_err(|source| {
+                SnapError::Rejected(crate::snapshot::PcSnapshotFault::Apply(source.into()))
+            })?;
         let mmio_size = u64::from(rusty_box_devices::display::vga::PCI_VGA_MMIO_SIZE);
         let old_mmio = bar_window(live_vga.mmio_base, mmio_size);
         let new_mmio = bar_window(vga.mmio_base, mmio_size);
-        mem.relocate_memory_handlers(registers_id, old_mmio, new_mmio)?;
+        mem.relocate_memory_handlers(registers_id, old_mmio, new_mmio)
+            .map_err(|source| {
+                SnapError::Rejected(crate::snapshot::PcSnapshotFault::Apply(source.into()))
+            })?;
         self.vga.commit_snapshot_v3_mapping_target(vga);
         self.pending.remove(PendingPlatformWork::VGA_BARS);
 
@@ -2398,7 +2446,7 @@ impl DeviceManager {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "std"))]
 mod tests {
     use crate::config::{A20Mask, BxLinAddress};
 
@@ -2636,8 +2684,12 @@ mod tests {
         on_big_stack(|| {
             let mut emu = guest_emulator(true);
             let lfb_size = u64::from(emu.device_manager.vga.lfb_size());
-            let initial_lfb =
-                emu.device_manager.vga.pci_read(0x10, 4) & !(emu.device_manager.vga.lfb_size() - 1);
+            let initial_lfb = emu
+                .device_manager
+                .vga
+                .pci_read(ConfigAccess::new(ConfigOffset::new(0x10), IoLen::Dword))
+                .bus_bits()
+                & !(emu.device_manager.vga.lfb_size() - 1);
 
             // Guest OUTs route through BxDevicesC; run_cpu_batch must consume
             // the requested boundary before this following guest memory access.
@@ -2690,8 +2742,12 @@ mod tests {
             // A conflicting target must fail atomically: the committed LFB
             // remains live, while both relocation latches remain queued for a
             // later retry.
-            let committed_lfb =
-                emu.device_manager.vga.pci_read(0x10, 4) & !(emu.device_manager.vga.lfb_size() - 1);
+            let committed_lfb = emu
+                .device_manager
+                .vga
+                .pci_read(ConfigAccess::new(ConfigOffset::new(0x10), IoLen::Dword))
+                .bus_bits()
+                & !(emu.device_manager.vga.lfb_size() - 1);
             let failed_target = 0xD000_0000u32;
             emu.memory
                 .register_memory_handlers(
@@ -2762,7 +2818,7 @@ mod tests {
             assert!(
                 dm.ide
                     .bus_master
-                    .pci_write(0x20, 0x0000_C001, 4)
+                    .pci_write(ConfigOffset::new(0x20), ConfigValue::Dword(0x0000_C001))
                     .bmdma_base_changed
             );
             assert!(dm.ide.bus_master.bmdma_present());
@@ -2885,7 +2941,7 @@ mod tests {
             assert!(
                 dm.ide
                     .bus_master
-                    .pci_write(0x20, 0x0000_C001, 4)
+                    .pci_write(ConfigOffset::new(0x20), ConfigValue::Dword(0x0000_C001))
                     .bmdma_base_changed
             );
             dm.register_pci_ide_bmdma_ports(&mut io);
@@ -2967,7 +3023,7 @@ mod tests {
             assert!(
                 dm.ide
                     .bus_master
-                    .pci_write(0x20, 0x0000_FFF1, 4)
+                    .pci_write(ConfigOffset::new(0x20), ConfigValue::Dword(0x0000_FFF1))
                     .bmdma_base_changed
             );
             dm.register_pci_ide_bmdma_ports(&mut io);
@@ -3029,11 +3085,11 @@ mod tests {
         const PIIX4_ACPI: u8 = 0x0B;
         const PCI_VGA: u8 = 0x10;
 
-        assert_eq!(BxPciBridge::DEVFUNC, I440FX_HOST_BRIDGE);
-        assert_eq!(BxPiix3::DEVFUNC, PIIX3_ISA_BRIDGE);
-        assert_eq!(BxPciIde::DEVFUNC, PIIX3_IDE);
-        assert_eq!(BxAcpiCtrl::DEVFUNC, PIIX4_ACPI);
-        assert_eq!(VgaCard::<StdVga>::DEVFUNC, PCI_VGA);
+        assert_eq!(BxPciBridge::DEVFUNC.encoded(), I440FX_HOST_BRIDGE);
+        assert_eq!(BxPiix3::DEVFUNC.encoded(), PIIX3_ISA_BRIDGE);
+        assert_eq!(BxPciIde::DEVFUNC.encoded(), PIIX3_IDE);
+        assert_eq!(BxAcpiCtrl::DEVFUNC.encoded(), PIIX4_ACPI);
+        assert_eq!(VgaCard::<StdVga>::DEVFUNC.encoded(), PCI_VGA);
 
         on_big_stack(|| {
             let mut dm = DeviceManager::new();
@@ -3049,7 +3105,11 @@ mod tests {
                 PCI_VGA,
             ] {
                 assert_ne!(
-                    dm.pci_device_read(devfunc, 0x00, 4),
+                    dm.pci_device_read(
+                        DevFn::from_register(devfunc),
+                        ConfigAccess::new(ConfigOffset::new(0), IoLen::Dword)
+                    )
+                    .bus_bits(),
                     0xFFFF_FFFF,
                     "no device answers enumeration at devfunc {devfunc:#04x}"
                 );
@@ -3067,7 +3127,9 @@ mod tests {
             let stub = BxMemoryStubC::create_and_init(1 << 20, 1 << 20, 4096).unwrap();
             let mut mem = BxMemC::new(stub, false);
 
-            let change = dm.vga.pci_write(0x18, 0xF000_0000, 4);
+            let change = dm
+                .vga
+                .pci_write(ConfigOffset::new(0x18), ConfigValue::Dword(0xF000_0000));
             assert!(change.mmio);
             dm.pending.insert(PendingPlatformWork::VGA_BARS);
             dm.reregister_vga_bars(&mut mem).unwrap();
@@ -3243,8 +3305,8 @@ mod tests {
 
             // Vendor/device ID (0x00-0x03) must stay read-only.
             let vendor_before = dm.pci2isa.pci_conf[0x00];
-            dm.pci_conf_addr = conf_addr(PIIX3, 0x00);
-            dm.pci_write(PCI_CONFIG_DATA, 0xDEAD_BEEF, 4);
+            dm.pci_conf_addr = PciConfigAddress::from_bus(conf_addr(PIIX3, 0x00));
+            dm.pci_write(PCI_CONFIG_DATA, 0xDEAD_BEEF, IoLen::Dword);
             assert_eq!(
                 dm.pci2isa.pci_conf[0x00], vendor_before,
                 "vendor ID must stay read-only"
@@ -3252,8 +3314,8 @@ mod tests {
 
             // Revision + class code (0x08-0x0B) must stay read-only.
             let class_before = dm.pci2isa.pci_conf[0x0A];
-            dm.pci_conf_addr = conf_addr(PIIX3, 0x08);
-            dm.pci_write(PCI_CONFIG_DATA, 0xFFFF_FFFF, 4);
+            dm.pci_conf_addr = PciConfigAddress::from_bus(conf_addr(PIIX3, 0x08));
+            dm.pci_write(PCI_CONFIG_DATA, 0xFFFF_FFFF, IoLen::Dword);
             assert_eq!(
                 dm.pci2isa.pci_conf[0x0A], class_before,
                 "class code must stay read-only"
@@ -3262,8 +3324,8 @@ mod tests {
             // Header type (0x0E) must stay read-only when a write STARTS
             // there (Bochs gates only on the starting offset).
             let htype_before = dm.pci2isa.pci_conf[0x0E];
-            dm.pci_conf_addr = conf_addr(PIIX3, 0x0C);
-            dm.pci_write(IoPort::new(0x0CFE), 0xFF, 1); // offset 2 -> reg_addr 0x0C+2 = 0x0E
+            dm.pci_conf_addr = PciConfigAddress::from_bus(conf_addr(PIIX3, 0x0C));
+            dm.pci_write(IoPort::new(0x0CFE), 0xFF, IoLen::Byte); // offset 2 -> reg_addr 0x0C+2 = 0x0E
             assert_eq!(
                 dm.pci2isa.pci_conf[0x0E], htype_before,
                 "header type must stay read-only when the write starts there"
@@ -3274,8 +3336,8 @@ mod tests {
             // unfiltered even though it spills into the read-only header-type
             // byte at 0x0E -- Bochs checks only the starting offset, there is
             // no per-byte mid-span protection.
-            dm.pci_conf_addr = conf_addr(PIIX3, 0x0C);
-            dm.pci_write(PCI_CONFIG_DATA, 0xFFFF_FFFF, 4);
+            dm.pci_conf_addr = PciConfigAddress::from_bus(conf_addr(PIIX3, 0x0C));
+            dm.pci_write(PCI_CONFIG_DATA, 0xFFFF_FFFF, IoLen::Dword);
             assert_eq!(
                 dm.pci2isa.pci_conf[0x0C], 0xFF,
                 "cache-line size byte must remain writable"
@@ -3294,8 +3356,8 @@ mod tests {
             // Interrupt pin (0x3D) must stay read-only when a write STARTS
             // there.
             let intpin_before = dm.pci2isa.pci_conf[0x3D];
-            dm.pci_conf_addr = conf_addr(PIIX3, 0x3C);
-            dm.pci_write(IoPort::new(0x0CFD), 0xFF, 1); // offset 1 -> reg_addr 0x3C+1 = 0x3D
+            dm.pci_conf_addr = PciConfigAddress::from_bus(conf_addr(PIIX3, 0x3C));
+            dm.pci_write(IoPort::new(0x0CFD), 0xFF, IoLen::Byte); // offset 1 -> reg_addr 0x3C+1 = 0x3D
             assert_eq!(
                 dm.pci2isa.pci_conf[0x3D], intpin_before,
                 "interrupt pin must stay read-only when the write starts there"
@@ -3306,8 +3368,8 @@ mod tests {
             // dword write starting at 0x3C must NOT reach 0x3D/0x3E/0x3F.
             let byte3e_before = dm.pci2isa.pci_conf[0x3E];
             let byte3f_before = dm.pci2isa.pci_conf[0x3F];
-            dm.pci_conf_addr = conf_addr(PIIX3, 0x3C);
-            dm.pci_write(PCI_CONFIG_DATA, 0xFFFF_FFFF, 4);
+            dm.pci_conf_addr = PciConfigAddress::from_bus(conf_addr(PIIX3, 0x3C));
+            dm.pci_write(PCI_CONFIG_DATA, 0xFFFF_FFFF, IoLen::Dword);
             assert_eq!(
                 dm.pci2isa.pci_conf[0x3C], 0xFF,
                 "interrupt line must remain writable"
@@ -3327,8 +3389,8 @@ mod tests {
             );
 
             // Command register (0x04) must remain writable through the filter.
-            dm.pci_conf_addr = conf_addr(PIIX3, 0x04);
-            dm.pci_write(PCI_CONFIG_DATA, 0x0F, 1);
+            dm.pci_conf_addr = PciConfigAddress::from_bus(conf_addr(PIIX3, 0x04));
+            dm.pci_write(PCI_CONFIG_DATA, 0x0F, IoLen::Byte);
             assert_eq!(
                 dm.pci2isa.pci_conf[0x04], 0x0F,
                 "command register must remain writable through the filter"
@@ -3336,8 +3398,8 @@ mod tests {
 
             // BAR4 (PCI IDE BM-DMA base, 0x20) must remain writable through
             // the filter — it is nowhere near the read-only byte set.
-            dm.pci_conf_addr = conf_addr(PCI_IDE, 0x20);
-            dm.pci_write(PCI_CONFIG_DATA, 0x0000_C001, 4);
+            dm.pci_conf_addr = PciConfigAddress::from_bus(conf_addr(PCI_IDE, 0x20));
+            dm.pci_write(PCI_CONFIG_DATA, 0x0000_C001, IoLen::Dword);
             assert!(
                 dm.ide.bus_master.bmdma_present(),
                 "BAR4 write must reach the device through the filter"
@@ -3365,10 +3427,10 @@ mod tests {
 
             // Host bridge is devfunc 0x00; SMRAM control lives at 0x72
             // (reg 0x70 + offset 2, since 0x72 & 0xFC == 0x70).
-            dm.pci_conf_addr = conf_addr(0x00, 0x72);
+            dm.pci_conf_addr = PciConfigAddress::from_bus(conf_addr(0x00, 0x72));
 
             // SMRAME|DOPEN (0x48): SMRAM open, unrestricted.
-            dm.pci_write(IoPort::new(0xCFE), 0x48, 1);
+            dm.pci_write(IoPort::new(0xCFE), 0x48, IoLen::Byte);
             assert!(
                 dm.pending.contains(PendingPlatformWork::SMRAM),
                 "writing 0x72 must set the deferred flag"
@@ -3389,8 +3451,8 @@ mod tests {
             );
 
             // SMRAME off (0x02): SMRAM fully disabled.
-            dm.pci_conf_addr = conf_addr(0x00, 0x72);
-            dm.pci_write(IoPort::new(0xCFE), 0x02, 1);
+            dm.pci_conf_addr = PciConfigAddress::from_bus(conf_addr(0x00, 0x72));
+            dm.pci_write(IoPort::new(0xCFE), 0x02, IoLen::Byte);
             assert!(dm.pending.contains(PendingPlatformWork::SMRAM));
             dm.apply_pending_machine_boundary(&mut io, &mut mem, &MmioRegistry::new())
                 .unwrap();
@@ -3406,8 +3468,8 @@ mod tests {
             // Illegal DOPEN&&DCLS combo (SMRAME|DOPEN|DCLS = 0x68): Bochs
             // BX_PANICs; rusty_box must not crash the host on a guest
             // register write and instead treats it as disabled.
-            dm.pci_conf_addr = conf_addr(0x00, 0x72);
-            dm.pci_write(IoPort::new(0xCFE), 0x68, 1);
+            dm.pci_conf_addr = PciConfigAddress::from_bus(conf_addr(0x00, 0x72));
+            dm.pci_write(IoPort::new(0xCFE), 0x68, IoLen::Byte);
             assert!(dm.pending.contains(PendingPlatformWork::SMRAM));
             dm.apply_pending_machine_boundary(&mut io, &mut mem, &MmioRegistry::new())
                 .unwrap();
@@ -3447,8 +3509,8 @@ mod tests {
             // PAM reg 0x59 controls area 12 (F0000): bit4=read, bit5=write.
             // Enable read+write shadow RAM on it. 0x59 & 0xFC == 0x58, so the
             // byte lands at data port 0xCFC + (0x59 - 0x58) == 0xCFD.
-            dm.pci_conf_addr = conf_addr(0x00, 0x59);
-            dm.pci_write(IoPort::new(0xCFD), 0x30, 1); // area12: read=1, write=1
+            dm.pci_conf_addr = PciConfigAddress::from_bus(conf_addr(0x00, 0x59));
+            dm.pci_write(IoPort::new(0xCFD), 0x30, IoLen::Byte); // area12: read=1, write=1
             assert!(dm.pending.contains(PendingPlatformWork::PAM));
             dm.apply_pending_machine_boundary(&mut io, &mut mem, &MmioRegistry::new())
                 .unwrap();
@@ -3618,7 +3680,7 @@ mod tests {
             let mut source = DeviceManager::new();
             source.port92.write(0x01);
             assert!(source.port92.reset_request.is_some());
-            source.pci_conf_addr = 0x8000_0900;
+            source.pci_conf_addr = PciConfigAddress::from_bus(0x8000_0900);
             source.pending.insert(PendingPlatformWork::PAM);
 
             let mut saved = Vec::new();
@@ -3633,7 +3695,7 @@ mod tests {
             io.init(&mut mem).unwrap();
             target.register_pci_handlers(&mut io);
             target.register_fw_cfg_handlers(&mut io);
-            target.pci_conf_addr = 0xA000_0000;
+            target.pci_conf_addr = PciConfigAddress::from_bus(0xA000_0000);
 
             assert_eq!(
                 io.read_handlers[usize::from(PORT_92H.get())].slot,
@@ -3662,7 +3724,8 @@ mod tests {
             assert_eq!(restored.pci_conf_addr, source.pci_conf_addr);
             assert!(restored.pending.contains(PendingPlatformWork::PAM));
             assert_eq!(
-                target.pci_conf_addr, 0xA000_0000,
+                target.pci_conf_addr.bus_bits(),
+                0xA000_0000,
                 "component decode must not overwrite the live latch before the commit"
             );
 

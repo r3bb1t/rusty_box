@@ -14,7 +14,10 @@
 //! space routing for all PCI devices.
 
 use rusty_box_devices::api::{ChipsetEffect, IoPort, PAM_AREAS, SmramControl};
-use rusty_box_devices::pci::{PciDevice, pci_device};
+use rusty_box_devices::pci::{
+    ConfigAccess, ConfigOffset, ConfigRead, ConfigValue, DevFn, PciDevice, PciDeviceNumber,
+    PciFunctionNumber,
+};
 
 #[cfg(feature = "std")]
 use crate::snapshot::{
@@ -26,20 +29,15 @@ use crate::snapshot::{
 const PCI_SNAPSHOT_IDENTITY_BYTES: [usize; 9] = [0, 1, 2, 3, 8, 9, 10, 11, 0x0E];
 
 #[cfg(feature = "std")]
-fn invalid_pci_snapshot(message: &'static str) -> SnapError {
-    SnapError::Invalid(message)
-}
-
-#[cfg(feature = "std")]
 fn validate_bridge_snapshot_identity(
     saved: &[u8; PCI_CONF_SIZE],
     live: &[u8; PCI_CONF_SIZE],
 ) -> SnapResult<()> {
     for index in PCI_SNAPSHOT_IDENTITY_BYTES {
         if saved[index] != live[index] {
-            return Err(invalid_pci_snapshot(
-                "snapshot i440FX PCI identity does not match live configuration",
-            ));
+            return Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Pci(
+                crate::snapshot::PciSnapshotFault::I440FXPCIIdentityDoesNotMatchLiveConfiguration,
+            )));
         }
     }
     Ok(())
@@ -215,25 +213,21 @@ impl BxPciBridge {
 impl PciDevice for BxPciBridge {
     type WriteEffects = PciBridgeWriteEffects;
 
-    const DEVFUNC: u8 = pci_device(0, 0);
+    const DEVFUNC: DevFn = DevFn::new(PciDeviceNumber::ZERO, PciFunctionNumber::ZERO);
 
     /// Read from PCI configuration space.
-    fn pci_read(&self, address: u8, io_len: u8) -> u32 {
-        let mut value: u32 = 0;
-        for i in 0..io_len as usize {
-            let addr = address as usize + i;
-            if addr < PCI_CONF_SIZE {
-                value |= (self.pci_conf[addr] as u32) << (i * 8);
-            }
-        }
-        value
+    fn pci_read(&self, access: ConfigAccess) -> ConfigRead {
+        ConfigRead::Value(access.read(&self.pci_conf))
     }
 
     /// Write to PCI configuration space.
     /// Bochs: bx_pci_bridge_c::pci_write_handler() (pci.cc) — i440FX path
     /// Returns which deferred memory-subsystem updates the caller must apply
     /// (PAM registers changed and/or the SMRAM control register was written).
-    fn pci_write(&mut self, address: u8, value: u32, io_len: u8) -> PciBridgeWriteEffects {
+    fn pci_write(&mut self, offset: ConfigOffset, value: ConfigValue) -> PciBridgeWriteEffects {
+        let address = offset.get();
+        let io_len = value.width().bytes();
+        let value = value.bits();
         let mut effects = PciBridgeWriteEffects::default();
         // BARs are read-only (pci.cc)
         if (0x10..0x34).contains(&address) {
@@ -430,27 +424,36 @@ impl BxPciBridge {
     /// payload. The enclosing PCI codec owns the section-version prefix.
     #[cfg(feature = "std")]
     pub(crate) fn snapshot_v3_body_len(&self) -> SnapResult<u64> {
-        let config_len = u64::try_from(PCI_CONF_SIZE)
-            .map_err(|_| invalid_pci_snapshot("i440FX config size does not fit u64"))?;
-        let drba_len = u64::try_from(self.drba.len())
-            .map_err(|_| invalid_pci_snapshot("i440FX DRBA size does not fit u64"))?;
+        let config_len = u64::try_from(PCI_CONF_SIZE).map_err(|_| {
+            SnapError::Rejected(crate::snapshot::PcSnapshotFault::Pci(
+                crate::snapshot::PciSnapshotFault::I440FXConfigSizeDoesNotFitU64,
+            ))
+        })?;
+        let drba_len = u64::try_from(self.drba.len()).map_err(|_| {
+            SnapError::Rejected(crate::snapshot::PcSnapshotFault::Pci(
+                crate::snapshot::PciSnapshotFault::I440FXDRBASizeDoesNotFitU64,
+            ))
+        })?;
         let mut len = checked_snapshot_len_mul(1, config_len)?;
         len = checked_snapshot_len_add(len, drba_len)?;
         len = checked_snapshot_len_add(len, 1)?;
         if len > bounds::MAX_SNAPSHOT_SECTION_LEN {
-            return Err(invalid_pci_snapshot(
-                "i440FX snapshot body exceeds section bound",
-            ));
+            return Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Pci(
+                crate::snapshot::PciSnapshotFault::I440FXBodyExceedsSectionBound,
+            )));
         }
         Ok(len)
     }
 
     /// Stream the mutable i440FX configuration and DRAM-detection state.
     #[cfg(feature = "std")]
-    pub(crate) fn save_snapshot_v3_body<W: SnapWrite>(&self, writer: &mut W) -> SnapResult<()> {
+    pub(crate) fn save_snapshot_v3_body<W: SnapWrite>(
+        &self,
+        writer: &mut W,
+    ) -> SnapResult<(), W::Error> {
         writer.write_bytes(&self.pci_conf)?;
         writer.write_bytes(&self.drba)?;
-        writer.write_u8(self.dram_detect)
+        Ok(writer.write_u8(self.dram_detect)?)
     }
 
     /// Restore this bridge's contribution to the combined PCI payload.
@@ -462,14 +465,15 @@ impl BxPciBridge {
     pub(crate) fn restore_snapshot_v3_body<R: SnapRead>(
         &mut self,
         reader: &mut R,
-    ) -> SnapResult<()> {
+    ) -> SnapResult<(), R::Error> {
         let mut pci_conf = [0u8; PCI_CONF_SIZE];
         let mut drba = [0u8; 8];
         reader.read_bytes(&mut pci_conf)?;
         reader.read_bytes(&mut drba)?;
         let dram_detect = reader.read_u8()?;
 
-        validate_bridge_snapshot_identity(&pci_conf, &self.pci_conf)?;
+        validate_bridge_snapshot_identity(&pci_conf, &self.pci_conf)
+            .map_err(crate::snapshot::SnapError::with_transport)?;
 
         let mut expected_dram_detect = 0u8;
         for ((&configured, &row_boundary), bit) in pci_conf[0x60..0x68]
@@ -482,9 +486,9 @@ impl BxPciBridge {
             }
         }
         if dram_detect != expected_dram_detect {
-            return Err(invalid_pci_snapshot(
-                "i440FX DRAM-detection bits do not match DRBA state",
-            ));
+            return Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Pci(
+                crate::snapshot::PciSnapshotFault::I440FXDRAMDetectionBitsDoNotMatchDRBAState,
+            )));
         }
 
         self.pci_conf = pci_conf;
@@ -528,10 +532,22 @@ mod tests {
 
     #[test]
     fn test_pci_device_macro() {
-        assert_eq!(pci_device(0, 0), 0x00); // Device 0, Func 0
-        assert_eq!(pci_device(1, 0), 0x08); // Device 1, Func 0
-        assert_eq!(pci_device(1, 1), 0x09); // Device 1, Func 1
-        assert_eq!(pci_device(1, 3), 0x0B); // Device 1, Func 3
+        assert_eq!(
+            DevFn::new(PciDeviceNumber::ZERO, PciFunctionNumber::ZERO).encoded(),
+            0x00
+        ); // Device 0, Func 0
+        assert_eq!(
+            DevFn::new(PciDeviceNumber::ONE, PciFunctionNumber::ZERO).encoded(),
+            0x08
+        ); // Device 1, Func 0
+        assert_eq!(
+            DevFn::new(PciDeviceNumber::ONE, PciFunctionNumber::ONE).encoded(),
+            0x09
+        ); // Device 1, Func 1
+        assert_eq!(
+            DevFn::new(PciDeviceNumber::ONE, PciFunctionNumber::THREE).encoded(),
+            0x0B
+        ); // Device 1, Func 3
     }
 
     #[test]
@@ -551,7 +567,7 @@ mod tests {
         let mut bridge = BxPciBridge::new();
         bridge.reset();
         // Write to command register — only bit 6 writable, others forced
-        bridge.pci_write(0x04, 0xFF, 1);
+        bridge.pci_write(ConfigOffset::new(0x04), ConfigValue::Byte(0xFF));
         assert_eq!(bridge.pci_conf[0x04], 0x46); // (0xFF & 0x40) | 0x06
     }
 
@@ -560,7 +576,7 @@ mod tests {
         let mut bridge = BxPciBridge::new();
         bridge.reset();
         let old_10 = bridge.pci_conf[0x10];
-        bridge.pci_write(0x10, 0xFFFFFFFF, 4);
+        bridge.pci_write(ConfigOffset::new(0x10), ConfigValue::Dword(0xFFFFFFFF));
         // BAR region (0x10-0x33) writes are ignored
         assert_eq!(bridge.pci_conf[0x10], old_10);
     }
@@ -570,10 +586,10 @@ mod tests {
         let mut bridge = BxPciBridge::new();
         bridge.reset();
         // Set DLCK (bit 4) — should lock DOPEN to 0
-        bridge.pci_write(0x72, 0x18, 1); // SMRAME=1, DLCK=1
+        bridge.pci_write(ConfigOffset::new(0x72), ConfigValue::Byte(0x18)); // SMRAME=1, DLCK=1
         assert_ne!(bridge.pci_conf[0x72] & 0x10, 0); // DLCK set
         // Try to set DOPEN — should fail because DLCK is set
-        bridge.pci_write(0x72, 0x48, 1); // DOPEN=1
+        bridge.pci_write(ConfigOffset::new(0x72), ConfigValue::Byte(0x48)); // DOPEN=1
         assert_eq!(bridge.pci_conf[0x72] & 0x40, 0); // DOPEN stays 0
     }
 
@@ -592,14 +608,14 @@ mod tests {
 
         // Seed a known "before" state directly (bypassing pci_write).
         bridge.pci_conf[0x07] = 0xAA; // 1010_1010
-        bridge.pci_write(0x07, 0xF0, 1); // write 1111_0000
+        bridge.pci_write(ConfigOffset::new(0x07), ConfigValue::Byte(0xF0)); // write 1111_0000
         // Bochs: new = (0xAA & 0xF0) & 0xFD = 0xA0 & 0xFD = 0xA0
         assert_eq!(bridge.pci_conf[0x07], 0xA0);
 
         // Bit1 (0x02) is unconditionally cleared by the formula, even though
         // reset() sets it.
         bridge.pci_conf[0x07] = 0x02; // only the reset "always" bit set
-        bridge.pci_write(0x07, 0xFF, 1); // guest clears everything
+        bridge.pci_write(ConfigOffset::new(0x07), ConfigValue::Byte(0xFF)); // guest clears everything
         assert_eq!(
             bridge.pci_conf[0x07], 0x00,
             "Bochs formula forces bit1 to 0 on any write, not 1"
@@ -609,7 +625,7 @@ mod tests {
         // actually zeroes the whole byte per Bochs's exact formula — a
         // faithful (if surprising) parity requirement, not a bug to "fix".
         bridge.pci_conf[0x07] = 0xFD;
-        bridge.pci_write(0x07, 0x00, 1);
+        bridge.pci_write(ConfigOffset::new(0x07), ConfigValue::Byte(0x00));
         assert_eq!(bridge.pci_conf[0x07], 0x00);
     }
 
@@ -618,7 +634,7 @@ mod tests {
         let mut bridge = BxPciBridge::new();
         bridge.reset();
         let before = bridge.pci_conf[0x06];
-        bridge.pci_write(0x06, 0xFF, 1);
+        bridge.pci_write(ConfigOffset::new(0x06), ConfigValue::Byte(0xFF));
         assert_eq!(bridge.pci_conf[0x06], before);
     }
 
@@ -635,7 +651,7 @@ mod tests {
 
         for addr in [0x73u8, 0xB4, 0xB9, 0xBA, 0xBB, 0xF0] {
             let before = bridge.pci_conf[addr as usize];
-            bridge.pci_write(addr, 0xFF, 1);
+            bridge.pci_write(ConfigOffset::new(addr), ConfigValue::Byte(0xFF));
             assert_eq!(
                 bridge.pci_conf[addr as usize], before,
                 "register {addr:#04x} must be read-only on the i440FX bridge"
@@ -652,7 +668,7 @@ mod tests {
         bridge.reset();
 
         // SMRAME|DOPEN (0x48): SMRAM open, unrestricted (DOPEN=1, DCLS=0).
-        let effects = bridge.pci_write(0x72, 0x48, 1);
+        let effects = bridge.pci_write(ConfigOffset::new(0x72), ConfigValue::Byte(0x48));
         assert!(effects.smram_changed);
         assert_eq!(
             bridge.smram_effect(),
@@ -663,7 +679,7 @@ mod tests {
         );
 
         // SMRAME off (0x02): SMRAM fully disabled.
-        let effects = bridge.pci_write(0x72, 0x02, 1);
+        let effects = bridge.pci_write(ConfigOffset::new(0x72), ConfigValue::Byte(0x02));
         assert!(effects.smram_changed);
         assert_eq!(
             bridge.smram_effect(),
@@ -673,7 +689,7 @@ mod tests {
         // Illegal DOPEN&&DCLS combo (SMRAME|DOPEN|DCLS = 0x68): Bochs
         // BX_PANICs here; we must not panic the host on a guest register
         // write, so we log and describe it as disabled instead.
-        let effects = bridge.pci_write(0x72, 0x68, 1);
+        let effects = bridge.pci_write(ConfigOffset::new(0x72), ConfigValue::Byte(0x68));
         assert!(effects.smram_changed);
         assert_eq!(
             bridge.smram_effect(),

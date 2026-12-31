@@ -48,7 +48,7 @@ use std::time::Instant;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct CiCommand {
-    /// Also run the slow steps: full `cargo test -p rusty_box` (integration
+    /// Also run the slow steps: the hosted `rusty_box` test suite (integration
     /// tests included) and the release GUI build.
     pub full: bool,
     /// Skip the DLX boot gate (needs the DLX disk image and several minutes).
@@ -829,9 +829,9 @@ fn shape_scan(dir: &std::path::Path, findings: &mut Vec<String>) -> Result<(), S
             findings.push(format!(
                 "{}:{}:{} {}",
                 dir.display(),
-                finding.line,
-                finding.column,
-                finding.what
+                finding.span().line().get(),
+                finding.span().column().get(),
+                finding.rule()
             ));
         }
         return Ok(());
@@ -852,9 +852,9 @@ fn shape_scan(dir: &std::path::Path, findings: &mut Vec<String>) -> Result<(), S
                 findings.push(format!(
                     "{}:{}:{} {}",
                     path.display(),
-                    finding.line,
-                    finding.column,
-                    finding.what
+                    finding.span().line().get(),
+                    finding.span().column().get(),
+                    finding.rule()
                 ));
             }
         }
@@ -1229,8 +1229,16 @@ const MATRIX: &[Step] = &[
         stdout_marker: None,
     },
     Step {
-        name: "lib tests (default features)",
-        args: &["test", "--release", "-p", "rusty_box", "--lib"],
+        name: "lib tests (std and egui)",
+        args: &[
+            "test",
+            "--release",
+            "-p",
+            "rusty_box",
+            "--features",
+            "std,gui-egui",
+            "--lib",
+        ],
         envs: &[],
         stdout_marker: None,
     },
@@ -1333,7 +1341,15 @@ const MATRIX: &[Step] = &[
         // example. A `no_run` example still has to compile, and one that
         // names a path the crate no longer exports fails only here.
         name: "doc examples",
-        args: &["test", "--release", "-p", "rusty_box", "--doc"],
+        args: &[
+            "test",
+            "--release",
+            "-p",
+            "rusty_box",
+            "--features",
+            "std,gui-egui",
+            "--doc",
+        ],
         envs: &[],
         stdout_marker: None,
     },
@@ -1456,7 +1472,14 @@ const MATRIX: &[Step] = &[
 const FULL_MATRIX: &[Step] = &[
     Step {
         name: "full test suite (integration included)",
-        args: &["test", "--release", "-p", "rusty_box"],
+        args: &[
+            "test",
+            "--release",
+            "-p",
+            "rusty_box",
+            "--features",
+            "std,gui-egui",
+        ],
         envs: &[],
         stdout_marker: None,
     },

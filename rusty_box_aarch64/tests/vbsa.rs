@@ -55,7 +55,11 @@ where
     }
     let spin = RAM_BASE + 4 * (program.len() as u64 - 1);
     assert_eq!(
-        machine.step(RunBudget::Instructions(10_000)).stop,
+        machine
+            .step(RunBudget::Instructions(
+                rusty_box_core::InstructionCount::new(10_000)
+            ))
+            .stop,
         StopReason::BudgetExhausted,
         "{cpu}"
     );

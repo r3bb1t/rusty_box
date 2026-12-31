@@ -3333,7 +3333,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             .or_else(|| self.translate_linear_system_read(laddr).ok())
     }
 }
-#[cfg(test)]
+#[cfg(all(test, feature = "std"))]
 mod tests {
     use super::*;
     use crate::config::BxEffAddress;

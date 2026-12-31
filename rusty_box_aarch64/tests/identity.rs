@@ -115,7 +115,9 @@ fn input_entry(
     m.reg_write(Reg::Pc, RAM_BASE);
     m.reg_write(Reg::X1, transport);
     m.reg_write(Reg::X2, select);
-    let out = m.step(RunBudget::Instructions(6));
+    let out = m.step(RunBudget::Instructions(
+        rusty_box_core::InstructionCount::new(6),
+    ));
     assert_eq!(out.stop, StopReason::BudgetExhausted);
     let size = m.reg_read(Reg::X3) as usize;
     let payload: Vec<u8> = [Reg::X4, Reg::X5, Reg::X6, Reg::X7]
@@ -186,7 +188,9 @@ fn guest_load<L: Levels>(m: &mut VirtMachine<LentStorage<'_>, L>, addr: u64) -> 
     m.reg_write(Reg::Pc, RAM_BASE);
     m.reg_write(Reg::X1, addr);
     m.reg_write(Reg::X2, 0x5555);
-    let out = m.step(RunBudget::Instructions(1));
+    let out = m.step(RunBudget::Instructions(
+        rusty_box_core::InstructionCount::new(1),
+    ));
     assert_eq!(out.stop, StopReason::BudgetExhausted);
     m.reg_read(Reg::X2)
 }
@@ -457,7 +461,9 @@ fn the_flash_reads_the_identitys_codes() {
             m.reg_write(Reg::X1, bank);
             m.reg_write(Reg::X3, 0x0090_0090);
             m.reg_write(Reg::X6, 0x00FF_00FF);
-            let out = m.step(RunBudget::Instructions(6));
+            let out = m.step(RunBudget::Instructions(
+                rusty_box_core::InstructionCount::new(6),
+            ));
             assert_eq!(out.stop, StopReason::BudgetExhausted);
             assert_eq!(m.reg_read(Reg::X2), manufacturer, "{bank:#x}");
             assert_eq!(m.reg_read(Reg::X4), device, "{bank:#x}");

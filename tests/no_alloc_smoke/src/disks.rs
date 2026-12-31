@@ -1,0 +1,103 @@
+use rusty_box_bximage::disk::{GuestCapacity, GuestOffset, ReadDisk, WriteDisk};
+use rusty_box_bximage::qcow2::write::{self, CreateOptions, WritableImage};
+use rusty_box_bximage::qcow2::{ClusterBits, Image, Layout, RefcountWidth};
+use rusty_box_bximage::storage::BufferStore;
+
+pub fn exercise_image(buffer: &mut [u8]) {
+    let store = BufferStore::empty(buffer);
+    let options = CreateOptions::v3(
+        GuestCapacity::from_bytes(8192).unwrap(),
+        Layout::Standard(ClusterBits::from_encoded(12).unwrap()),
+        RefcountWidth::Sixteen,
+    );
+    let store = write::create(store, options).unwrap();
+    let mut image = WritableImage::open(store).unwrap();
+    image.write(GuestOffset::ZERO, &[0x51; 512]).unwrap();
+    image.flush().unwrap();
+
+    let mut image = Image::open(image.into_store()).unwrap();
+    let mut sector = [0; 512];
+    image.read(GuestOffset::ZERO, &mut sector).unwrap();
+    assert_eq!(sector, [0x51; 512]);
+    assert!(image.snapshots().next_entry().unwrap().is_none());
+}
+
+pub fn attach_arm(disk: rusty_box_bximage::disk::Attachment, ram: &mut [u8]) {
+    use rusty_box_aarch64::{Disk, MachineBuilder, MemoryLoan, RamSize, VirtConfig};
+
+    let mut machine = MachineBuilder::new(VirtConfig::default())
+        .ram(RamSize::bytes(ram.len() as u64).unwrap())
+        .virtio_disk(Disk::from_attachment(disk))
+        .bare()
+        .build_in(MemoryLoan { ram, vars: &mut [] })
+        .unwrap();
+    let _ = core::hint::black_box(machine.step(rusty_box_core::RunBudget::Instructions(
+        rusty_box_core::InstructionCount::new(1),
+    )));
+}
+
+pub fn attach_pc(
+    disk: rusty_box_bximage::disk::Attachment,
+    storage: &mut core::mem::MaybeUninit<rusty_box::Emulator>,
+    cpus: &'static mut [&'static mut rusty_box::cpu::BxCpuC],
+    ram: rusty_box::memory::BxMemoryStubC,
+) {
+    use rusty_box::emulator::{AtaSlot, DiskGeometry, EmulatorConfig, MachineBuilder, RunBudget};
+
+    let machine = MachineBuilder::new(EmulatorConfig::default())
+        .disk_image(
+            AtaSlot::PRIMARY_MASTER,
+            disk,
+            DiskGeometry::decode(rusty_box::emulator::EncodedChs {
+                cylinders: 16,
+                heads: 16,
+                sectors_per_track: 63,
+            })
+            .unwrap(),
+        )
+        .build_at(storage, cpus, ram)
+        .unwrap();
+    let _ = core::hint::black_box(machine.step(RunBudget::Instructions(
+        rusty_box_core::InstructionCount::new(1),
+    )));
+}
+
+#[cfg(feature = "qemu-state")]
+pub fn exercise_qemu() {
+    use core::convert::Infallible;
+
+    use rusty_box_core::snap::qemu::{MigrationRecord, MigrationVersion};
+    use rusty_box_core::snap::{SnapWrite, StreamResult};
+
+    struct Output {
+        bytes: [u8; 9],
+        len: usize,
+    }
+
+    impl SnapWrite for Output {
+        type Error = Infallible;
+
+        fn write_bytes(&mut self, data: &[u8]) -> StreamResult<Self::Error> {
+            let end = self.len + data.len();
+            self.bytes[self.len..end].copy_from_slice(data);
+            self.len = end;
+            Ok(())
+        }
+    }
+
+    let mut sink = Output {
+        bytes: [0; 9],
+        len: 0,
+    };
+    MigrationVersion::V3.write(&mut sink).unwrap();
+    MigrationRecord::End.write(&mut sink).unwrap();
+    let mut source = core::hint::black_box(&sink.bytes[..sink.len]);
+    assert_eq!(
+        MigrationVersion::read(&mut source).unwrap(),
+        MigrationVersion::V3
+    );
+    assert_eq!(
+        MigrationRecord::read(&mut source).unwrap(),
+        MigrationRecord::End
+    );
+}

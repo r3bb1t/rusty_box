@@ -410,7 +410,7 @@ mod tests {
         build_pdb,
     };
     use rusty_box_symbols_fixtures::pe::{
-        PAGE_ALIGNED, Pe64Spec, SECTION_CODE, SpecSection, pe64_file,
+        FixtureRva, FixtureVa, PAGE_ALIGNED, Pe64Spec, SECTION_CODE, SpecSection, pe64_file,
     };
 
     use super::*;
@@ -1033,11 +1033,11 @@ mod tests {
         pe64_file(&Pe64Spec {
             time_date_stamp: WIDGET.time_date_stamp,
             size_of_image: WIDGET.size_of_image,
-            image_base: 0x7FF_0000_0000,
+            image_base: FixtureVa::new(0x7FF_0000_0000),
             section_alignment: PAGE_ALIGNED,
             sections: vec![SpecSection {
                 name: b".text",
-                rva: 0x1000,
+                rva: FixtureRva::new(0x1000),
                 bytes: vec![0xC3; 0x10],
                 characteristics: SECTION_CODE,
             }],

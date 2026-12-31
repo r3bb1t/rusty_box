@@ -2457,7 +2457,11 @@ impl BxLocalApic {
             || self.pending_cpu_event_len > PENDING_CPU_EVENT_CAPACITY
             || self.pending_cpu_event_head >= PENDING_CPU_EVENT_CAPACITY
         {
-            return Err(Self::snapshot_invalid("LAPIC FIFO shape is invalid"));
+            return Err(SnapError::Rejected(
+                crate::snapshot::PcSnapshotFault::Lapic(
+                    crate::snapshot::LapicSnapshotFault::FIFOShapeInvalid,
+                ),
+            ));
         }
         let mut len = 264u64;
         for handle in [
@@ -2472,8 +2476,11 @@ impl BxLocalApic {
         len = checked_snapshot_len_add(
             len,
             checked_snapshot_len_mul(
-                u64::try_from(self.pending_ipi_len)
-                    .map_err(|_| Self::snapshot_invalid("LAPIC IPI count overflows"))?,
+                u64::try_from(self.pending_ipi_len).map_err(|_| {
+                    SnapError::Rejected(crate::snapshot::PcSnapshotFault::Lapic(
+                        crate::snapshot::LapicSnapshotFault::IPICountOverflows,
+                    ))
+                })?,
                 11,
             )?,
         )?;
@@ -2485,7 +2492,11 @@ impl BxLocalApic {
                 .get(slot)
                 .copied()
                 .flatten()
-                .ok_or_else(|| Self::snapshot_invalid("LAPIC CPU-control FIFO has a hole"))?;
+                .ok_or_else(|| {
+                    SnapError::Rejected(crate::snapshot::PcSnapshotFault::Lapic(
+                        crate::snapshot::LapicSnapshotFault::CPUControlFIFOHole,
+                    ))
+                })?;
             len = checked_snapshot_len_add(
                 len,
                 if matches!(event, LocalApicCpuEvent::Sipi(_)) {
@@ -2512,11 +2523,15 @@ impl BxLocalApic {
                 1
             },
         )?;
-        checked_snapshot_len_add(len, 1)
+        Ok(checked_snapshot_len_add(len, 1)?)
     }
 
-    pub(crate) fn save_snapshot_v3_body<W: SnapWrite>(&self, writer: &mut W) -> SnapResult<()> {
-        self.snapshot_v3_body_len()?;
+    pub(crate) fn save_snapshot_v3_body<W: SnapWrite>(
+        &self,
+        writer: &mut W,
+    ) -> SnapResult<(), W::Error> {
+        self.snapshot_v3_body_len()
+            .map_err(crate::snapshot::SnapError::with_transport)?;
         writer.write_u64(self.base_addr.get())?;
         writer.write_u8(self.mode as u8)?;
         writer.write_bool(self.xapic)?;
@@ -2571,10 +2586,11 @@ impl BxLocalApic {
         Self::write_snapshot_handle(writer, self.mwaitx_timer_handle)?;
         writer.write_bool(self.mwaitx_timer_active)?;
         writer.write_bool(self.intr)?;
-        writer.write_u32(
-            u32::try_from(self.pending_ipi_len)
-                .map_err(|_| Self::snapshot_invalid("LAPIC IPI count overflows"))?,
-        )?;
+        writer.write_u32(u32::try_from(self.pending_ipi_len).map_err(|_| {
+            SnapError::Rejected(crate::snapshot::PcSnapshotFault::Lapic(
+                crate::snapshot::LapicSnapshotFault::IPICountOverflows,
+            ))
+        })?)?;
         for offset in 0..self.pending_ipi_len {
             let slot = (self.pending_ipi_head + offset) % PENDING_IPI_CAPACITY;
             let ipi = self
@@ -2582,17 +2598,22 @@ impl BxLocalApic {
                 .get(slot)
                 .copied()
                 .flatten()
-                .ok_or_else(|| Self::snapshot_invalid("LAPIC IPI FIFO has a hole"))?;
+                .ok_or_else(|| {
+                    SnapError::Rejected(crate::snapshot::PcSnapshotFault::Lapic(
+                        crate::snapshot::LapicSnapshotFault::IPIFIFOHole,
+                    ))
+                })?;
             writer.write_u32(ipi.dest)?;
             writer.write_u32(ipi.lo_cmd)?;
             writer.write_u8(ipi.shorthand)?;
             writer.write_bool(ipi.exclude_source)?;
             writer.write_bool(ipi.accepted)?;
         }
-        writer.write_u32(
-            u32::try_from(self.pending_cpu_event_len)
-                .map_err(|_| Self::snapshot_invalid("LAPIC CPU-control count overflows"))?,
-        )?;
+        writer.write_u32(u32::try_from(self.pending_cpu_event_len).map_err(|_| {
+            SnapError::Rejected(crate::snapshot::PcSnapshotFault::Lapic(
+                crate::snapshot::LapicSnapshotFault::CPUControlCountOverflows,
+            ))
+        })?)?;
         for offset in 0..self.pending_cpu_event_len {
             let slot = (self.pending_cpu_event_head + offset) % PENDING_CPU_EVENT_CAPACITY;
             match self
@@ -2600,8 +2621,11 @@ impl BxLocalApic {
                 .get(slot)
                 .copied()
                 .flatten()
-                .ok_or_else(|| Self::snapshot_invalid("LAPIC CPU-control FIFO has a hole"))?
-            {
+                .ok_or_else(|| {
+                    SnapError::Rejected(crate::snapshot::PcSnapshotFault::Lapic(
+                        crate::snapshot::LapicSnapshotFault::CPUControlFIFOHole,
+                    ))
+                })? {
                 LocalApicCpuEvent::Smi => writer.write_u8(0)?,
                 LocalApicCpuEvent::Nmi => writer.write_u8(1)?,
                 LocalApicCpuEvent::Init => writer.write_u8(2)?,
@@ -2621,55 +2645,94 @@ impl BxLocalApic {
             writer.write_u64(request.deadline_ticks)?;
             writer.write_bool(request.update_ticks_initial)?;
         }
-        writer.write_bool(self.timer_deactivate_request)
+        Ok(writer.write_bool(self.timer_deactivate_request)?)
     }
 
     pub(crate) fn restore_snapshot_v3_body<R: SnapRead>(
         &mut self,
         reader: &mut R,
-    ) -> SnapResult<LocalApicSnapshotRestore> {
+    ) -> SnapResult<LocalApicSnapshotRestore, R::Error> {
         let base_addr = reader.read_u64()?;
         if base_addr & 0xFFF != 0 {
-            return Err(Self::snapshot_invalid("LAPIC base is not page aligned"));
+            return Err(SnapError::Rejected(
+                crate::snapshot::PcSnapshotFault::Lapic(
+                    crate::snapshot::LapicSnapshotFault::BaseNotPageAligned,
+                ),
+            ));
         }
-        let mode = Self::read_snapshot_mode(reader.read_u8()?)?;
+        let mode = Self::read_snapshot_mode(reader.read_u8()?)
+            .map_err(crate::snapshot::SnapError::with_transport)?;
         if reader.read_bool()? != self.xapic {
-            return Err(Self::snapshot_invalid("LAPIC xAPIC capability mismatch"));
+            return Err(SnapError::Rejected(
+                crate::snapshot::PcSnapshotFault::Lapic(
+                    crate::snapshot::LapicSnapshotFault::XAPICCapabilityMismatch,
+                ),
+            ));
         }
         let xapic_ext = reader.read_u32()?;
         if xapic_ext & !(BX_XAPIC_EXT_SUPPORT_IER | BX_XAPIC_EXT_SUPPORT_SEOI) != 0 {
-            return Err(Self::snapshot_invalid("LAPIC xAPIC extensions are invalid"));
+            return Err(SnapError::Rejected(
+                crate::snapshot::PcSnapshotFault::Lapic(
+                    crate::snapshot::LapicSnapshotFault::XAPICExtensionsAreInvalid,
+                ),
+            ));
         }
         if reader.read_u32()? != self.apic_id {
-            return Err(Self::snapshot_invalid("LAPIC APIC ID mismatch"));
+            return Err(SnapError::Rejected(
+                crate::snapshot::PcSnapshotFault::Lapic(
+                    crate::snapshot::LapicSnapshotFault::APICIDMismatch,
+                ),
+            ));
         }
         let bus_cpu_count = reader.read_u32()?;
         if bus_cpu_count == 0 || bus_cpu_count != self.bus_cpu_count {
-            return Err(Self::snapshot_invalid("LAPIC CPU topology mismatch"));
+            return Err(SnapError::Rejected(
+                crate::snapshot::PcSnapshotFault::Lapic(
+                    crate::snapshot::LapicSnapshotFault::CPUTopologyMismatch,
+                ),
+            ));
         }
         let apic_version_id = reader.read_u32()?;
         if apic_version_id != self.apic_version_id {
-            return Err(Self::snapshot_invalid("LAPIC version capability mismatch"));
+            return Err(SnapError::Rejected(
+                crate::snapshot::PcSnapshotFault::Lapic(
+                    crate::snapshot::LapicSnapshotFault::VersionCapabilityMismatch,
+                ),
+            ));
         }
         let software_enabled = reader.read_bool()?;
         let spurious_vector = reader.read_u8()?;
         if !self.xapic && spurious_vector & 0x0F != 0x0F {
-            return Err(Self::snapshot_invalid(
-                "legacy LAPIC spurious vector is invalid",
+            return Err(SnapError::Rejected(
+                crate::snapshot::PcSnapshotFault::Lapic(
+                    crate::snapshot::LapicSnapshotFault::LegacyLAPICSpuriousVectorInvalid,
+                ),
             ));
         }
         let focus_disable = reader.read_bool()?;
         let task_priority = reader.read_u32()?;
         if task_priority & !0xFF != 0 {
-            return Err(Self::snapshot_invalid("LAPIC TPR has reserved bits"));
+            return Err(SnapError::Rejected(
+                crate::snapshot::PcSnapshotFault::Lapic(
+                    crate::snapshot::LapicSnapshotFault::TPRReservedBits,
+                ),
+            ));
         }
         let ldr = reader.read_u32()?;
         if mode != ApicMode::X2apicMode && ldr & !self.apic_id_mask() != 0 {
-            return Err(Self::snapshot_invalid("LAPIC LDR has reserved bits"));
+            return Err(SnapError::Rejected(
+                crate::snapshot::PcSnapshotFault::Lapic(
+                    crate::snapshot::LapicSnapshotFault::LDRReservedBits,
+                ),
+            ));
         }
         let dest_format = reader.read_u32()?;
         if dest_format & !0x0F != 0 {
-            return Err(Self::snapshot_invalid("LAPIC DFR has reserved bits"));
+            return Err(SnapError::Rejected(
+                crate::snapshot::PcSnapshotFault::Lapic(
+                    crate::snapshot::LapicSnapshotFault::DFRReservedBits,
+                ),
+            ));
         }
         let mut isr = [0; 8];
         let mut tmr = [0; 8];
@@ -2681,9 +2744,7 @@ impl BxLocalApic {
             }
         }
         if isr[0] & 0xFFFF != 0 || tmr[0] & 0xFFFF != 0 || irr[0] & 0xFFFF != 0 {
-            return Err(Self::snapshot_invalid(
-                "LAPIC interrupt registers contain reserved low vectors",
-            ));
+            return Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Lapic(crate::snapshot::LapicSnapshotFault::InterruptRegistersContainReservedLowVectors)));
         }
         let error_status = reader.read_u32()?;
         let shadow_error_status = reader.read_u32()?;
@@ -2694,7 +2755,8 @@ impl BxLocalApic {
         let mut lvt = [LvtBits::empty(); LVT_ENTRY_COUNT];
         for (index, entry) in lvt.iter_mut().enumerate() {
             let raw = reader.read_u32()?;
-            Self::validate_snapshot_lvt(index, raw)?;
+            Self::validate_snapshot_lvt(index, raw)
+                .map_err(crate::snapshot::SnapError::with_transport)?;
             *entry = LvtBits::from_raw(raw);
         }
         let timer_initial = reader.read_u32()?;
@@ -2711,11 +2773,17 @@ impl BxLocalApic {
             || (!reset_divisor
                 && timer_divide_factor != Self::snapshot_timer_divide_factor(timer_divconf))
         {
-            return Err(Self::snapshot_invalid("LAPIC timer divisor is invalid"));
+            return Err(SnapError::Rejected(
+                crate::snapshot::PcSnapshotFault::Lapic(
+                    crate::snapshot::LapicSnapshotFault::TimerDivisorInvalid,
+                ),
+            ));
         }
         if reader.read_bool()? != self.tsc_deadline_supported {
-            return Err(Self::snapshot_invalid(
-                "LAPIC TSC deadline capability mismatch",
+            return Err(SnapError::Rejected(
+                crate::snapshot::PcSnapshotFault::Lapic(
+                    crate::snapshot::LapicSnapshotFault::TSCDeadlineCapabilityMismatch,
+                ),
             ));
         }
         // Without the capability a timer write clears bit 18 (Bochs apic.cc
@@ -2723,9 +2791,7 @@ impl BxLocalApic {
         if !self.tsc_deadline_supported
             && lvt[LocalVectorTableEntry::Timer as usize].contains(LvtBits::TIMER_TSC_DEADLINE)
         {
-            return Err(Self::snapshot_invalid(
-                "LAPIC timer selects TSC-deadline mode the CPU does not support",
-            ));
+            return Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Lapic(crate::snapshot::LapicSnapshotFault::TimerSelectsTSCDeadlineModeCPUDoesNotSupport)));
         }
         let timer_active = reader.read_bool()?;
         let timer_handle = Self::read_snapshot_handle(reader)?;
@@ -2735,14 +2801,21 @@ impl BxLocalApic {
         let vmx_preemption_timer_fire = reader.read_u64()?;
         let vmx_preemption_timer_rate = reader.read_u32()?;
         if vmx_preemption_timer_rate >= u64::BITS {
-            return Err(Self::snapshot_invalid("LAPIC VMX timer rate is invalid"));
+            return Err(SnapError::Rejected(
+                crate::snapshot::PcSnapshotFault::Lapic(
+                    crate::snapshot::LapicSnapshotFault::VMXTimerRateInvalid,
+                ),
+            ));
         }
         let vmx_timer_active = reader.read_bool()?;
         let mwaitx_timer_handle = Self::read_snapshot_handle(reader)?;
         let mwaitx_timer_active = reader.read_bool()?;
         let intr = reader.read_bool()?;
-        let pending_ipi_len =
-            reader.read_count(PENDING_IPI_CAPACITY.min(bounds::MAX_SNAPSHOT_QUEUE_LEN))?;
+        let pending_ipi_len = reader
+            .read_count(rusty_box_core::snap::ItemLimit::new(
+                PENDING_IPI_CAPACITY.min(bounds::MAX_SNAPSHOT_QUEUE_LEN),
+            ))?
+            .items();
         let mut pending_ipis = [None; PENDING_IPI_CAPACITY];
         for destination in pending_ipis.iter_mut().take(pending_ipi_len) {
             let ipi = PendingIpi {
@@ -2752,11 +2825,15 @@ impl BxLocalApic {
                 exclude_source: reader.read_bool()?,
                 accepted: reader.read_bool()?,
             };
-            Self::validate_snapshot_ipi(ipi, bus_cpu_count)?;
+            Self::validate_snapshot_ipi(ipi, bus_cpu_count)
+                .map_err(crate::snapshot::SnapError::with_transport)?;
             *destination = Some(ipi);
         }
-        let pending_cpu_event_len =
-            reader.read_count(PENDING_CPU_EVENT_CAPACITY.min(bounds::MAX_SNAPSHOT_QUEUE_LEN))?;
+        let pending_cpu_event_len = reader
+            .read_count(rusty_box_core::snap::ItemLimit::new(
+                PENDING_CPU_EVENT_CAPACITY.min(bounds::MAX_SNAPSHOT_QUEUE_LEN),
+            ))?
+            .items();
         let mut pending_cpu_events = [None; PENDING_CPU_EVENT_CAPACITY];
         for destination in pending_cpu_events.iter_mut().take(pending_cpu_event_len) {
             *destination = Some(match reader.read_u8()? {
@@ -2765,8 +2842,10 @@ impl BxLocalApic {
                 2 => LocalApicCpuEvent::Init,
                 3 => LocalApicCpuEvent::Sipi(reader.read_u8()?),
                 _ => {
-                    return Err(Self::snapshot_invalid(
-                        "LAPIC CPU-control event tag is invalid",
+                    return Err(SnapError::Rejected(
+                        crate::snapshot::PcSnapshotFault::Lapic(
+                            crate::snapshot::LapicSnapshotFault::CPUControlEventTagInvalid,
+                        ),
                     ));
                 }
             });
@@ -2777,8 +2856,10 @@ impl BxLocalApic {
             None
         };
         if matches!(pending_eoi_vector, Some(vector) if vector < 0x10) {
-            return Err(Self::snapshot_invalid(
-                "LAPIC pending EOI contains a reserved low vector",
+            return Err(SnapError::Rejected(
+                crate::snapshot::PcSnapshotFault::Lapic(
+                    crate::snapshot::LapicSnapshotFault::PendingEOIContainsReservedLowVector,
+                ),
             ));
         }
         let timer_fired = reader.read_bool()?;
@@ -2792,21 +2873,23 @@ impl BxLocalApic {
         };
         let timer_deactivate_request = reader.read_bool()?;
         if vmx_timer_handle.is_some() || mwaitx_timer_handle.is_some() {
-            return Err(Self::snapshot_invalid(
-                "LAPIC auxiliary timer has no registered scheduler owner",
+            return Err(SnapError::Rejected(
+                crate::snapshot::PcSnapshotFault::Lapic(
+                    crate::snapshot::LapicSnapshotFault::AuxiliaryTimerNoRegisteredSchedulerOwner,
+                ),
             ));
         }
         if timer_activate_request.is_some() && timer_deactivate_request {
-            return Err(Self::snapshot_invalid(
-                "LAPIC timer cannot activate and deactivate simultaneously",
-            ));
+            return Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Lapic(crate::snapshot::LapicSnapshotFault::TimerCannotActivateAndDeactivateSimultaneously)));
         }
         let tsc_deadline =
             lvt[LocalVectorTableEntry::Timer as usize].contains(LvtBits::TIMER_TSC_DEADLINE);
         if let Some(request) = timer_activate_request {
             if !timer_active {
-                return Err(Self::snapshot_invalid(
-                    "LAPIC activation request has no active timer",
+                return Err(SnapError::Rejected(
+                    crate::snapshot::PcSnapshotFault::Lapic(
+                        crate::snapshot::LapicSnapshotFault::ActivationRequestNoActiveTimer,
+                    ),
                 ));
             }
             if request.update_ticks_initial {
@@ -2819,9 +2902,7 @@ impl BxLocalApic {
                 let deadline = ticks_initial
                     .saturating_add(u64::from(timer_initial) * u64::from(timer_divide_factor));
                 if request.deadline_ticks != deadline || (timer_initial == 0 && !tsc_deadline) {
-                    return Err(Self::snapshot_invalid(
-                        "LAPIC timer activation disagrees with its programming epoch",
-                    ));
+                    return Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Lapic(crate::snapshot::LapicSnapshotFault::TimerActivationDisagreesProgrammingEpoch)));
                 }
             } else if !tsc_deadline
                 || request.deadline_ticks == 0
@@ -2829,8 +2910,10 @@ impl BxLocalApic {
             {
                 // Armed through IA32_TSC_DEADLINE, which only TSC-deadline
                 // mode accepts (Bochs apic.cc `set_tsc_deadline`).
-                return Err(Self::snapshot_invalid(
-                    "LAPIC TSC-deadline activation is incoherent",
+                return Err(SnapError::Rejected(
+                    crate::snapshot::PcSnapshotFault::Lapic(
+                        crate::snapshot::LapicSnapshotFault::TSCDeadlineActivationIncoherent,
+                    ),
                 ));
             }
         }
@@ -2838,16 +2921,26 @@ impl BxLocalApic {
             || mwaitx_timer_active
             || (timer_current > timer_initial && !tsc_deadline)
         {
-            return Err(Self::snapshot_invalid("LAPIC timer state is inconsistent"));
+            return Err(SnapError::Rejected(
+                crate::snapshot::PcSnapshotFault::Lapic(
+                    crate::snapshot::LapicSnapshotFault::TimerStateInconsistent,
+                ),
+            ));
         }
         if vmx_timer_active {
             let expected = (vmx_preemption_timer_initial >> vmx_preemption_timer_rate)
                 .checked_add(u64::from(vmx_preemption_timer_value))
                 .and_then(|value| value.checked_shl(vmx_preemption_timer_rate))
-                .ok_or_else(|| Self::snapshot_invalid("LAPIC VMX timer epoch overflows"))?;
+                .ok_or_else(|| {
+                    SnapError::Rejected(crate::snapshot::PcSnapshotFault::Lapic(
+                        crate::snapshot::LapicSnapshotFault::VMXTimerEpochOverflows,
+                    ))
+                })?;
             if vmx_preemption_timer_fire != expected {
-                return Err(Self::snapshot_invalid(
-                    "LAPIC VMX timer fire epoch is invalid",
+                return Err(SnapError::Rejected(
+                    crate::snapshot::PcSnapshotFault::Lapic(
+                        crate::snapshot::LapicSnapshotFault::VMXTimerFireEpochInvalid,
+                    ),
                 ));
             }
         }
@@ -2958,24 +3051,27 @@ impl BxLocalApic {
     fn write_snapshot_handle<W: SnapWrite>(
         writer: &mut W,
         handle: Option<usize>,
-    ) -> SnapResult<()> {
+    ) -> SnapResult<(), W::Error> {
         writer.write_bool(handle.is_some())?;
         if let Some(handle) = handle {
-            writer.write_u64(
-                u64::try_from(handle)
-                    .map_err(|_| Self::snapshot_invalid("LAPIC timer handle overflows"))?,
-            )?;
+            writer.write_u64(u64::try_from(handle).map_err(|_| {
+                SnapError::Rejected(crate::snapshot::PcSnapshotFault::Lapic(
+                    crate::snapshot::LapicSnapshotFault::TimerHandleOverflows,
+                ))
+            })?)?;
         }
         Ok(())
     }
 
-    fn read_snapshot_handle<R: SnapRead>(reader: &mut R) -> SnapResult<Option<usize>> {
+    fn read_snapshot_handle<R: SnapRead>(reader: &mut R) -> SnapResult<Option<usize>, R::Error> {
         if !reader.read_bool()? {
             return Ok(None);
         }
-        usize::try_from(reader.read_u64()?)
-            .map(Some)
-            .map_err(|_| Self::snapshot_invalid("LAPIC timer handle does not fit host"))
+        usize::try_from(reader.read_u64()?).map(Some).map_err(|_| {
+            SnapError::Rejected(crate::snapshot::PcSnapshotFault::Lapic(
+                crate::snapshot::LapicSnapshotFault::TimerHandleDoesNotFitHost,
+            ))
+        })
     }
 
     fn read_snapshot_mode(raw: u8) -> SnapResult<ApicMode> {
@@ -2984,7 +3080,11 @@ impl BxLocalApic {
             1 => Ok(ApicMode::StateInvalid),
             2 => Ok(ApicMode::XapicMode),
             3 => Ok(ApicMode::X2apicMode),
-            _ => Err(Self::snapshot_invalid("LAPIC mode is invalid")),
+            _ => Err(SnapError::Rejected(
+                crate::snapshot::PcSnapshotFault::Lapic(
+                    crate::snapshot::LapicSnapshotFault::ModeInvalid,
+                ),
+            )),
         }
     }
 
@@ -2998,12 +3098,16 @@ impl BxLocalApic {
     /// `set_lvt_entry` stores them (Bochs apic.cc `set_lvt_entry`, `lvt_mask`)
     /// — so only a bit outside the mask marks an image no machine produced.
     fn validate_snapshot_lvt(index: usize, raw: u32) -> SnapResult<()> {
-        let mask = *LVT_MASKS
-            .get(index)
-            .ok_or_else(|| Self::snapshot_invalid("LAPIC LVT index is invalid"))?;
+        let mask = *LVT_MASKS.get(index).ok_or_else(|| {
+            SnapError::Rejected(crate::snapshot::PcSnapshotFault::Lapic(
+                crate::snapshot::LapicSnapshotFault::LVTIndexInvalid,
+            ))
+        })?;
         if raw & !mask != 0 {
-            return Err(Self::snapshot_invalid(
-                "LAPIC LVT has invalid reserved state",
+            return Err(SnapError::Rejected(
+                crate::snapshot::PcSnapshotFault::Lapic(
+                    crate::snapshot::LapicSnapshotFault::LVTInvalidReservedState,
+                ),
             ));
         }
         Ok(())
@@ -3015,8 +3119,10 @@ impl BxLocalApic {
             || ((ipi.lo_cmd >> 8) & 7) == ApicDeliveryMode::Reserved as u32
             || (ipi.shorthand != wire_shorthand && !(wire_shorthand == 3 && ipi.shorthand == 2))
         {
-            return Err(Self::snapshot_invalid(
-                "LAPIC pending IPI encoding is invalid",
+            return Err(SnapError::Rejected(
+                crate::snapshot::PcSnapshotFault::Lapic(
+                    crate::snapshot::LapicSnapshotFault::PendingIPIEncodingInvalid,
+                ),
             ));
         }
         if wire_shorthand == 0
@@ -3024,21 +3130,19 @@ impl BxLocalApic {
             && (ipi.dest & APIC_BUS_ID_MASK) != APIC_BUS_ID_MASK
             && ipi.dest >= bus_cpu_count
         {
-            return Err(Self::snapshot_invalid(
-                "LAPIC pending IPI destination is invalid",
+            return Err(SnapError::Rejected(
+                crate::snapshot::PcSnapshotFault::Lapic(
+                    crate::snapshot::LapicSnapshotFault::PendingIPIDestinationInvalid,
+                ),
             ));
         }
         Ok(())
-    }
-
-    fn snapshot_invalid(message: &'static str) -> SnapError {
-        SnapError::Invalid(message)
     }
 }
 
 // ─── Tests ──────────────────────────────────────────────────────────────────
 
-#[cfg(test)]
+#[cfg(all(test, feature = "std"))]
 mod tests {
     const TEST_LOCAL_APIC_ID: u32 = 3;
     const SOURCE_APIC_ID: u32 = 0;
@@ -3072,7 +3176,7 @@ mod tests {
         source.save_snapshot_v3_body(&mut bytes)?;
         let mut reader = SnapshotReader::new(bytes.as_slice(), bytes.len() as u64)?;
         target.restore_snapshot_v3_body(&mut reader)?;
-        reader.finish_exact()
+        Ok(reader.finish_exact()?)
     }
 
     fn lapic_with_pending_oneshot() -> BxLocalApic {

@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::prelude::v1::*;
 
 use crate::ImageSize;
 

@@ -31,6 +31,8 @@ pub mod guest_trace;
 mod hard_disk;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod library;
+#[cfg(all(feature = "qemu-state", not(target_arch = "wasm32")))]
+pub mod qemu_state;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod runner;
 #[cfg(all(not(target_arch = "wasm32"), feature = "gui-egui"))]

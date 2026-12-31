@@ -1,0 +1,369 @@
+//! Coordinate saved machine state and the writable disk generations it needs.
+//!
+//! The VM configuration supplies the expected slots and generation identities.
+//! A storage backend supplies the identities it verified while opening immutable
+//! generations. Snapshot labels, file paths and equal sizes are insufficient
+//! evidence of a match. Keep the generation leases live until activation.
+
+use crate::disk::ByteCount;
+
+macro_rules! value {
+    ($name:ident, $raw:ty, $ctor:ident, $get:ident) => {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+        #[repr(transparent)]
+        pub struct $name($raw);
+
+        impl $name {
+            pub const fn $ctor(raw: $raw) -> Self {
+                Self(raw)
+            }
+
+            pub const fn $get(self) -> $raw {
+                self.0
+            }
+        }
+    };
+}
+
+value!(DiskSlot, u16, new, index);
+value!(MediaIdentity, [u8; 32], from_bytes, bytes);
+value!(DiskGeneration, [u8; 32], from_bytes, bytes);
+value!(StateLength, u64, from_bytes, bytes);
+value!(StateOffset, u64, from_bytes, bytes);
+
+impl StateOffset {
+    pub const ZERO: Self = Self(0);
+}
+
+/// An identity for one immutable generation of one disk in a machine slot.
+///
+/// A storage backend is responsible for deriving these identities from its
+/// storage. They carry no format-specific semantics in the coordinator.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DiskBinding {
+    slot: DiskSlot,
+    medium: MediaIdentity,
+    generation: DiskGeneration,
+}
+
+impl DiskBinding {
+    pub const fn new(slot: DiskSlot, medium: MediaIdentity, generation: DiskGeneration) -> Self {
+        Self {
+            slot,
+            medium,
+            generation,
+        }
+    }
+
+    pub const fn slot(self) -> DiskSlot {
+        self.slot
+    }
+
+    pub const fn medium(self) -> MediaIdentity {
+        self.medium
+    }
+
+    pub const fn generation(self) -> DiskGeneration {
+        self.generation
+    }
+}
+
+/// Read-only machine-state data associated with a leased disk generation.
+pub trait ReadCheckpointState {
+    type Error;
+
+    fn state_length(&self) -> StateLength;
+
+    /// Read exactly `out.len()` bytes from the machine-state stream.
+    fn read_checkpoint_state(
+        &mut self,
+        offset: StateOffset,
+        out: &mut [u8],
+    ) -> Result<(), Self::Error>;
+}
+
+/// An opened disk generation with its backend-verified identity.
+///
+/// Provide only the binding verified for this disk. The backing generation
+/// must remain immutable for as long as the disk is leased here.
+pub struct BoundDisk<D> {
+    binding: DiskBinding,
+    disk: D,
+}
+
+impl<D> BoundDisk<D> {
+    pub const fn new(binding: DiskBinding, disk: D) -> Self {
+        Self { binding, disk }
+    }
+
+    pub const fn binding(&self) -> DiskBinding {
+        self.binding
+    }
+
+    pub fn into_disk(self) -> D {
+        self.disk
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum CheckpointFault {
+    #[error("checkpoint manifest repeats disk slot {slot:?}")]
+    DuplicateRequiredSlot { slot: DiskSlot },
+    #[error("opened checkpoint repeats disk slot {slot:?}")]
+    DuplicateOpenedSlot { slot: DiskSlot },
+    #[error("checkpoint slots {first:?} and {second:?} use the same writable medium {medium:?}")]
+    AliasedMedium {
+        first: DiskSlot,
+        second: DiskSlot,
+        medium: MediaIdentity,
+    },
+    #[error("checkpoint disk slot {slot:?} is missing")]
+    MissingDisk { slot: DiskSlot },
+    #[error("checkpoint disk slot {slot:?} is unexpected")]
+    UnexpectedDisk { slot: DiskSlot },
+    #[error("checkpoint disk slot {slot:?} expects medium {expected:?}, found {found:?}")]
+    MediumMismatch {
+        slot: DiskSlot,
+        expected: MediaIdentity,
+        found: MediaIdentity,
+    },
+    #[error("checkpoint disk slot {slot:?} expects generation {expected:?}, found {found:?}")]
+    GenerationMismatch {
+        slot: DiskSlot,
+        expected: DiskGeneration,
+        found: DiskGeneration,
+    },
+    #[error("state carrier slot {slot:?} is absent from the checkpoint manifest")]
+    CarrierNotRequired { slot: DiskSlot },
+    #[error("state carrier slot {slot:?} has no machine state")]
+    EmptyStateCarrier { slot: DiskSlot },
+    #[error(
+        "checkpoint peer slot {slot:?} contains an unexpected state stream of length {found:?}"
+    )]
+    UnexpectedState { slot: DiskSlot, found: StateLength },
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum StateReadError<E> {
+    #[error("state range at {offset:?} for {requested:?} extends past {length:?}")]
+    OutsideState {
+        offset: StateOffset,
+        requested: ByteCount,
+        length: StateLength,
+    },
+    #[error("reading machine state at {offset:?}")]
+    Backend {
+        offset: StateOffset,
+        #[source]
+        source: E,
+    },
+}
+
+/// All writable disks have been opened at their required generations.
+///
+/// Activation requires the token returned by [`Self::prepare`].
+///
+/// ```compile_fail
+/// use rusty_box_bximage::checkpoint::CheckpointSet;
+///
+/// fn resume_unprepared<D>(set: CheckpointSet<'_, D>) {
+///     set.activate(|_| ());
+/// }
+/// ```
+pub struct CheckpointSet<'a, D> {
+    disks: &'a mut [BoundDisk<D>],
+    carrier: usize,
+    length: StateLength,
+}
+
+impl<'a, D: ReadCheckpointState> CheckpointSet<'a, D> {
+    /// Match the exact set of writable disk slots in the checkpoint manifest.
+    ///
+    /// The caller identifies the state carrier. A zero-length state stream on
+    /// another disk makes it a peer, and that generation is still required.
+    /// No state is read until all bindings and roles have been verified.
+    pub fn validate(
+        required: &[DiskBinding],
+        carrier: DiskSlot,
+        disks: &'a mut [BoundDisk<D>],
+    ) -> Result<Self, CheckpointFault> {
+        if !required.iter().any(|entry| entry.slot == carrier) {
+            return Err(CheckpointFault::CarrierNotRequired { slot: carrier });
+        }
+
+        for (index, entry) in required.iter().enumerate() {
+            for earlier in &required[..index] {
+                if earlier.slot == entry.slot {
+                    return Err(CheckpointFault::DuplicateRequiredSlot { slot: entry.slot });
+                }
+                if earlier.medium == entry.medium {
+                    return Err(CheckpointFault::AliasedMedium {
+                        first: earlier.slot,
+                        second: entry.slot,
+                        medium: entry.medium,
+                    });
+                }
+            }
+        }
+
+        let mut carrier_index = None;
+        for (index, disk) in disks.iter().enumerate() {
+            let found = disk.binding();
+            let slot = found.slot;
+            if disks[..index]
+                .iter()
+                .any(|earlier| earlier.binding.slot == slot)
+            {
+                return Err(CheckpointFault::DuplicateOpenedSlot { slot });
+            }
+            let expected = required
+                .iter()
+                .find(|entry| entry.slot == slot)
+                .ok_or(CheckpointFault::UnexpectedDisk { slot })?;
+            if found.medium != expected.medium {
+                return Err(CheckpointFault::MediumMismatch {
+                    slot,
+                    expected: expected.medium,
+                    found: found.medium,
+                });
+            }
+            if found.generation != expected.generation {
+                return Err(CheckpointFault::GenerationMismatch {
+                    slot,
+                    expected: expected.generation,
+                    found: found.generation,
+                });
+            }
+            let length = disk.disk.state_length();
+            if slot == carrier {
+                if length.bytes() == 0 {
+                    return Err(CheckpointFault::EmptyStateCarrier { slot });
+                }
+                carrier_index = Some(Carrier { index, length });
+            } else if length.bytes() != 0 {
+                return Err(CheckpointFault::UnexpectedState {
+                    slot,
+                    found: length,
+                });
+            }
+        }
+
+        for entry in required {
+            if !disks.iter().any(|disk| disk.binding.slot == entry.slot) {
+                return Err(CheckpointFault::MissingDisk { slot: entry.slot });
+            }
+        }
+        let carrier = carrier_index.ok_or(CheckpointFault::MissingDisk { slot: carrier })?;
+        Ok(Self {
+            disks,
+            carrier: carrier.index,
+            length: carrier.length,
+        })
+    }
+
+    /// Read the verified carrier without obtaining an activation token.
+    pub fn inspect<M, E, F>(&mut self, inspect: F) -> Result<M, E>
+    where
+        F: FnOnce(&mut StateCarrier<'_, D>) -> Result<M, E>,
+    {
+        inspect(&mut StateCarrier {
+            disk: &mut self.disks[self.carrier].disk,
+            length: self.length,
+        })
+    }
+
+    /// Decode into a fresh, inactive machine. A failed decode creates no
+    /// activation token and releases the set's borrow.
+    pub fn prepare<M, E, F>(mut self, decode: F) -> Result<PreparedCheckpoint<'a, D, M>, E>
+    where
+        F: FnOnce(&mut StateCarrier<'_, D>) -> Result<M, E>,
+    {
+        let machine = self.inspect(decode)?;
+        Ok(PreparedCheckpoint {
+            disks: self.disks,
+            machine,
+        })
+    }
+}
+
+struct Carrier {
+    index: usize,
+    length: StateLength,
+}
+
+/// Read access to the state carried by a validated checkpoint set.
+pub struct StateCarrier<'a, D> {
+    disk: &'a mut D,
+    length: StateLength,
+}
+
+impl<D: ReadCheckpointState> StateCarrier<'_, D> {
+    pub const fn length(&self) -> StateLength {
+        self.length
+    }
+
+    pub fn read(
+        &mut self,
+        offset: StateOffset,
+        out: &mut [u8],
+    ) -> Result<(), StateReadError<D::Error>> {
+        let requested = ByteCount::of(out);
+        if offset
+            .bytes()
+            .checked_add(requested.bytes())
+            .is_none_or(|end| end > self.length.bytes())
+        {
+            return Err(StateReadError::OutsideState {
+                offset,
+                requested,
+                length: self.length,
+            });
+        }
+        self.disk
+            .read_checkpoint_state(offset, out)
+            .map_err(|source| StateReadError::Backend { offset, source })
+    }
+}
+
+/// A decoded machine with the exact disk generations its state requires.
+pub struct PreparedCheckpoint<'a, D, M> {
+    disks: &'a mut [BoundDisk<D>],
+    machine: M,
+}
+
+impl<'a, D, M> PreparedCheckpoint<'a, D, M> {
+    /// Pass the machine and its still-leased disks to the host's activation
+    /// path. This consumes the preparation token.
+    pub fn activate<A, F>(self, activate: F) -> A
+    where
+        F: FnOnce(ActivatedCheckpoint<'a, D, M>) -> A,
+    {
+        activate(ActivatedCheckpoint {
+            disks: self.disks,
+            machine: self.machine,
+        })
+    }
+}
+
+/// Parts available only after set validation and machine-state preparation.
+pub struct ActivatedCheckpoint<'a, D, M> {
+    disks: &'a mut [BoundDisk<D>],
+    machine: M,
+}
+
+impl<D, M> ActivatedCheckpoint<'_, D, M> {
+    pub fn machine_mut(&mut self) -> &mut M {
+        &mut self.machine
+    }
+
+    pub fn disks(&self) -> &[BoundDisk<D>] {
+        self.disks
+    }
+
+    pub fn disk_mut(&mut self, slot: DiskSlot) -> Option<&mut D> {
+        self.disks
+            .iter_mut()
+            .find(|disk| disk.binding.slot == slot)
+            .map(|disk| &mut disk.disk)
+    }
+}

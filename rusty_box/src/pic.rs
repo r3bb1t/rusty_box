@@ -1083,19 +1083,27 @@ impl BxPicC {
 
 #[cfg(feature = "std")]
 impl crate::snapshot::SnapshotSection for BxPicC {
+    type Fault = crate::snapshot::PcSnapshotFault;
     type Restored = DeferredIoApicEdges;
 
-    const TAG: u32 = crate::snapshot::SEC_PIC;
+    const TAG: rusty_box_core::snap::SectionTag =
+        rusty_box_core::snap::SectionTag::new(crate::snapshot::SEC_PIC);
 
-    fn snapshot_len(&self) -> crate::snapshot::SnapResult<u64> {
+    fn snapshot_len(&self) -> crate::snapshot::SnapResult<rusty_box_core::snap::SectionLength> {
         // Fixed body, then the v3 forwarding-queue length — always zero now
         // that the fabric forwards inside the raising call, and kept only so
         // the section layout does not move under existing images.
-        crate::snapshot::checked_snapshot_len_add(4 + 2 * 28 + 2, 4)
+        Ok(rusty_box_core::snap::SectionLength::new(
+            crate::snapshot::checked_snapshot_len_add(4 + 2 * 28 + 2, 4)?,
+        ))
     }
 
-    fn save<W: crate::snapshot::SnapWrite>(&self, writer: &mut W) -> crate::snapshot::SnapResult {
-        self.snapshot_len()?;
+    fn save<W: crate::snapshot::SnapWrite>(
+        &self,
+        writer: &mut W,
+    ) -> crate::snapshot::SnapResult<(), W::Error> {
+        self.snapshot_len()
+            .map_err(crate::snapshot::SnapError::with_transport)?;
         writer.write_u32(crate::snapshot::SNAPSHOT_SECTION_VERSION)?;
         for chip in [&self.master, &self.slave] {
             writer.write_bool(chip.master)?;
@@ -1125,24 +1133,28 @@ impl crate::snapshot::SnapshotSection for BxPicC {
         // The v3 forwarding-queue length. It is zero by construction: an edge
         // reaches the I/O APIC before the call that produced it returns, so
         // there is never a moment at which one is outstanding.
-        writer.write_u32(0)
+        Ok(writer.write_u32(0)?)
     }
 
     fn restore<R: crate::snapshot::SnapRead>(
         &mut self,
         reader: &mut R,
-    ) -> crate::snapshot::SnapResult<DeferredIoApicEdges> {
+    ) -> crate::snapshot::SnapResult<DeferredIoApicEdges, R::Error> {
         if reader.read_u32()? != crate::snapshot::SNAPSHOT_SECTION_VERSION {
-            return Err(crate::snapshot::SnapError::Invalid(
-                "unsupported PIC snapshot section version",
+            return Err(crate::snapshot::SnapError::Rejected(
+                crate::snapshot::PcSnapshotFault::Pic(
+                    crate::snapshot::PicSnapshotFault::UnsupportedPICSectionVersion,
+                ),
             ));
         }
         let mut chips = [self.master.clone(), self.slave.clone()];
         for (index, chip) in chips.iter_mut().enumerate() {
             let master = reader.read_bool()?;
             if master != (index == 0) {
-                return Err(crate::snapshot::SnapError::Invalid(
-                    "PIC chip topology does not match",
+                return Err(crate::snapshot::SnapError::Rejected(
+                    crate::snapshot::PcSnapshotFault::Pic(
+                        crate::snapshot::PicSnapshotFault::ChipTopologyDoesNotMatch,
+                    ),
                 ));
             }
             chip.master = master;
@@ -1173,22 +1185,30 @@ impl crate::snapshot::SnapshotSection for BxPicC {
                 matches!(chip.init.byte_expected, 0 | 3 | 4)
             };
             if chip.irq > 7 || chip.lowest_priority > 7 || !init_phase_valid {
-                return Err(crate::snapshot::SnapError::Invalid(
-                    "PIC state is malformed",
+                return Err(crate::snapshot::SnapError::Rejected(
+                    crate::snapshot::PcSnapshotFault::Pic(
+                        crate::snapshot::PicSnapshotFault::StateMalformed,
+                    ),
                 ));
             }
         }
         let irq_pending = reader.read_bool()?;
         let irq_cleared = reader.read_bool()?;
         let mut deferred = DeferredIoApicEdges {
-            len: reader.read_count(PIC_IOAPIC_FORWARD_CAPACITY)?,
+            len: reader
+                .read_count(rusty_box_core::snap::ItemLimit::new(
+                    PIC_IOAPIC_FORWARD_CAPACITY,
+                ))?
+                .items(),
             ..DeferredIoApicEdges::default()
         };
         for entry in deferred.edges.iter_mut().take(deferred.len) {
             let pin = reader.read_u8()?;
             if pin >= 16 {
-                return Err(crate::snapshot::SnapError::Invalid(
-                    "PIC forwarding IRQ is invalid",
+                return Err(crate::snapshot::SnapError::Rejected(
+                    crate::snapshot::PcSnapshotFault::Pic(
+                        crate::snapshot::PicSnapshotFault::ForwardingIRQInvalid,
+                    ),
                 ));
             }
             *entry = IoApicPinEdge {

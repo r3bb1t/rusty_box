@@ -1,0 +1,393 @@
+use std::boxed::Box;
+#[cfg(not(target_os = "linux"))]
+use std::fs::File;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::vec::Vec;
+
+use super::{DiskFormat, FileImageError, detect, lock};
+use crate::disk::{DiskAccess, GuestCapacity, GuestOffset, ReadDisk};
+use crate::qcow2::{Auxiliary, DataFile, FileSpan, Header, Image, OwnedCompression, QcowError};
+use crate::storage::{FileLength, FileOffset, FileStore, ReadStore};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GraphEdge {
+    Backing,
+    ExternalData,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChainDepth(u8);
+
+impl ChainDepth {
+    pub const MAX: Self = Self(32);
+
+    pub const fn levels(self) -> u8 {
+        self.0
+    }
+
+    fn next(self) -> Option<Self> {
+        (self.0 < Self::MAX.0).then_some(Self(self.0 + 1))
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum GraphFault {
+    #[error("image references a non-file path through {edge:?}")]
+    NonFileName { edge: GraphEdge },
+    #[error("image references an empty path through {edge:?}")]
+    EmptyName { edge: GraphEdge },
+    #[error("external data filename is missing from the header")]
+    ExternalNameMissing,
+    #[error("unrecognized backing format {name:?}")]
+    BackingFormat { name: Vec<u8> },
+    #[error("the backing at {} should be {expected:?}, found {actual:?}", path.display())]
+    FormatMismatch {
+        path: PathBuf,
+        expected: DiskFormat,
+        actual: DiskFormat,
+    },
+    #[error("the image chain exceeds {limit:?}")]
+    Depth { limit: ChainDepth },
+    #[error("the disk chain references the same file twice at {}", path.display())]
+    Alias { path: PathBuf },
+    #[error("could not read image reference for {edge:?}")]
+    ReadReference {
+        edge: GraphEdge,
+        #[source]
+        source: io::Error,
+    },
+    #[error("could not open {edge:?} image file {}", path.display())]
+    OpenReference {
+        edge: GraphEdge,
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+    #[error("could not identify image file {}", path.display())]
+    Identity {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+    #[error("raw backing size {length:?} cannot be rounded to a whole sector")]
+    RawSize { length: FileLength },
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum GraphReadFault {
+    #[error("no backing disk was resolved")]
+    NoBacking,
+    #[error("no external data file was resolved")]
+    NoDataFile,
+    #[error("could not read the raw backing at {at:?}")]
+    RawBacking {
+        at: FileOffset,
+        #[source]
+        source: io::Error,
+    },
+    #[error("could not read an external data file at {at:?}")]
+    ExternalData {
+        at: FileOffset,
+        #[source]
+        source: io::Error,
+    },
+    #[error("could not read a QCOW2 backing image")]
+    QcowBacking(#[source] Box<QcowError<io::Error, Self>>),
+}
+
+#[cfg(unix)]
+#[derive(PartialEq, Eq)]
+struct FileIdentity {
+    device: u64,
+    inode: u64,
+}
+
+#[cfg(not(unix))]
+#[derive(PartialEq, Eq)]
+struct FileIdentity(PathBuf);
+
+fn identity(store: &FileStore, path: &Path) -> Result<FileIdentity, GraphFault> {
+    let source_fault = |source| GraphFault::Identity {
+        path: path.to_path_buf(),
+        source,
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let metadata = store.file().metadata().map_err(source_fault)?;
+        Ok(FileIdentity {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+        })
+    }
+
+    #[cfg(not(unix))]
+    {
+        let _ = store;
+        path.canonicalize().map(FileIdentity).map_err(source_fault)
+    }
+}
+
+pub(super) type HostedImage = Image<FileStore, HostedAux, OwnedCompression>;
+type ReadError = QcowError<io::Error, GraphReadFault>;
+
+enum Backing {
+    Raw(RawBacking),
+    Qcow(Box<HostedImage>),
+}
+
+struct RawBacking {
+    store: FileStore,
+    length: FileLength,
+    capacity: GuestCapacity,
+}
+
+impl RawBacking {
+    fn new(store: FileStore, path: &Path) -> Result<Self, GraphFault> {
+        let length = store.length().map_err(|source| GraphFault::Identity {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        let capacity = length
+            .bytes()
+            .checked_next_multiple_of(512)
+            .and_then(|bytes| GuestCapacity::from_bytes(bytes).ok())
+            .ok_or(GraphFault::RawSize { length })?;
+        Ok(Self {
+            store,
+            length,
+            capacity,
+        })
+    }
+
+    fn read(&mut self, at: GuestOffset, out: &mut [u8]) -> Result<(), GraphReadFault> {
+        let prefix = self
+            .length
+            .bytes()
+            .saturating_sub(at.bytes())
+            .min(out.len() as u64) as usize;
+        if prefix == 0 {
+            out.fill(0);
+            return Ok(());
+        }
+        let offset = FileOffset::from_bytes(at.bytes());
+        self.store
+            .read_exact_at(offset, &mut out[..prefix])
+            .map_err(|source| GraphReadFault::RawBacking { at: offset, source })?;
+        out[prefix..].fill(0);
+        Ok(())
+    }
+}
+
+struct DataFileSource {
+    store: FileStore,
+    length: FileLength,
+}
+
+pub(super) struct HostedAux {
+    backing: Option<Backing>,
+    data_file: Option<DataFileSource>,
+}
+
+impl Auxiliary for HostedAux {
+    type Error = GraphReadFault;
+
+    fn backing_capacity(&self) -> Option<GuestCapacity> {
+        self.backing.as_ref().map(|backing| match backing {
+            Backing::Raw(raw) => raw.capacity,
+            Backing::Qcow(image) => image.capacity(),
+        })
+    }
+
+    fn external_length(&self) -> Option<FileLength> {
+        self.data_file.as_ref().map(|source| source.length)
+    }
+
+    fn read_backing(&mut self, at: GuestOffset, out: &mut [u8]) -> Result<(), Self::Error> {
+        match self.backing.as_mut().ok_or(GraphReadFault::NoBacking)? {
+            Backing::Raw(raw) => raw.read(at, out),
+            Backing::Qcow(image) => image
+                .read(at, out)
+                .map_err(|source: ReadError| GraphReadFault::QcowBacking(Box::new(source))),
+        }
+    }
+
+    fn read_external(&mut self, at: FileOffset, out: &mut [u8]) -> Result<(), Self::Error> {
+        let source = self.data_file.as_mut().ok_or(GraphReadFault::NoDataFile)?;
+        source
+            .store
+            .read_exact_at(at, out)
+            .map_err(|source| GraphReadFault::ExternalData { at, source })
+    }
+}
+
+/// Resolve local backing and external data files before lending the image
+/// to the guest. The chain is bounded and retains each inspected handle.
+pub(super) fn resolve(path: &Path, store: FileStore) -> Result<HostedImage, FileImageError> {
+    let mut seen = Vec::new();
+    register(&store, path, &mut seen)?;
+    resolve_qcow(path, store, ChainDepth(1), &mut seen)
+}
+
+fn register(
+    store: &FileStore,
+    path: &Path,
+    seen: &mut Vec<FileIdentity>,
+) -> Result<(), GraphFault> {
+    let id = identity(store, path)?;
+    if seen.contains(&id) {
+        return Err(GraphFault::Alias {
+            path: path.to_path_buf(),
+        });
+    }
+
+    seen.push(id);
+    Ok(())
+}
+
+fn resolve_qcow(
+    path: &Path,
+    mut store: FileStore,
+    depth: ChainDepth,
+    seen: &mut Vec<FileIdentity>,
+) -> Result<HostedImage, FileImageError> {
+    let header = Header::read(&mut store).map_err(|source| FileImageError::Inspect { source })?;
+
+    let data_file = if header.data_file() != DataFile::Embedded {
+        let span = header
+            .external_name()
+            .ok_or(GraphFault::ExternalNameMissing)?;
+        let edge = GraphEdge::ExternalData;
+        let target = referenced_path(path, &read_reference(&mut store, span, edge)?, edge)?;
+        let data = open_reference(&target, edge, seen)?;
+        let length = data.length().map_err(|source| GraphFault::Identity {
+            path: target,
+            source,
+        })?;
+        Some(DataFileSource {
+            store: data,
+            length,
+        })
+    } else {
+        None
+    };
+
+    let backing = if let Some(span) = header.backing_name() {
+        let edge = GraphEdge::Backing;
+        let name = read_reference(&mut store, span, edge)?;
+        let target = referenced_path(path, &name, edge)?;
+        let expected = header
+            .backing_format()
+            .map(|span| read_reference(&mut store, span, edge))
+            .transpose()?
+            .map(|name| match &name[..] {
+                b"raw" => Ok(DiskFormat::Raw),
+                b"qcow2" => Ok(DiskFormat::Qcow2),
+                _ => Err(GraphFault::BackingFormat { name }),
+            })
+            .transpose()?;
+        let mut parent = open_reference(&target, edge, seen)?;
+        let format = match expected {
+            Some(DiskFormat::Raw) => DiskFormat::Raw,
+            Some(DiskFormat::Qcow2) | None => detect(&target, &mut parent)?,
+        };
+        if let Some(expected) = expected {
+            if expected != format {
+                return Err(GraphFault::FormatMismatch {
+                    path: target,
+                    expected,
+                    actual: format,
+                }
+                .into());
+            }
+        }
+        let next = depth.next().ok_or(GraphFault::Depth {
+            limit: ChainDepth::MAX,
+        })?;
+        Some(match format {
+            DiskFormat::Qcow2 => {
+                Backing::Qcow(Box::new(resolve_qcow(&target, parent, next, seen)?))
+            }
+            DiskFormat::Raw => Backing::Raw(RawBacking::new(parent, &target)?),
+        })
+    } else {
+        None
+    };
+
+    Image::open_with(store, HostedAux { backing, data_file })
+        .map(|image| image.with_compression(OwnedCompression::new()))
+        .map_err(|source| FileImageError::Reader { source })
+}
+
+fn read_reference(
+    store: &mut FileStore,
+    span: FileSpan,
+    edge: GraphEdge,
+) -> Result<Vec<u8>, GraphFault> {
+    // All filenames and format names have been bounded by Header.
+    let mut bytes = std::vec![0; span.length().bytes() as usize];
+    store
+        .read_exact_at(span.offset(), &mut bytes)
+        .map_err(|source| GraphFault::ReadReference { edge, source })?;
+    Ok(bytes)
+}
+
+fn referenced_path(parent: &Path, name: &[u8], edge: GraphEdge) -> Result<PathBuf, GraphFault> {
+    if name.is_empty() {
+        return Err(GraphFault::EmptyName { edge });
+    }
+    // Local file names cannot select QEMU protocols. On Windows only an
+    // ASCII drive-letter colon is permitted.
+    let non_file = name.contains(&0)
+        || name
+            .iter()
+            .position(|&b| b == b':')
+            .is_some_and(|colon| !(cfg!(windows) && colon == 1 && name[0].is_ascii_alphabetic()))
+        || (cfg!(windows) && (name.starts_with(b"\\\\") || name.starts_with(b"//")));
+    if non_file {
+        return Err(GraphFault::NonFileName { edge });
+    }
+    #[cfg(unix)]
+    let path = {
+        use std::os::unix::ffi::OsStrExt;
+        Path::new(std::ffi::OsStr::from_bytes(name))
+    };
+    #[cfg(not(unix))]
+    let path = Path::new(core::str::from_utf8(name).map_err(|_| GraphFault::NonFileName { edge })?);
+
+    Ok(parent.parent().unwrap_or_else(|| Path::new(".")).join(path))
+}
+
+fn open_reference(
+    path: &Path,
+    edge: GraphEdge,
+    seen: &mut Vec<FileIdentity>,
+) -> Result<FileStore, FileImageError> {
+    let fail = |source| GraphFault::OpenReference {
+        edge,
+        path: path.to_path_buf(),
+        source,
+    };
+    if !path.metadata().map_err(fail)?.is_file() {
+        return Err(GraphFault::NonFileName { edge }.into());
+    }
+    #[cfg(target_os = "linux")]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(nix::libc::O_NONBLOCK)
+            .open(path)
+            .map_err(fail)?
+    };
+    #[cfg(not(target_os = "linux"))]
+    let file = File::open(path).map_err(fail)?;
+    if !file.metadata().map_err(fail)?.is_file() {
+        return Err(GraphFault::NonFileName { edge }.into());
+    }
+    let store = FileStore::new(file);
+    register(&store, path, seen)?;
+    lock(store.file(), DiskAccess::ReadOnly)?;
+    Ok(store)
+}

@@ -53,12 +53,16 @@ fn a_linear_breakpoint_stops_before_its_instruction_and_the_next_run_executes_it
         let mut emu = machine_with(&STRAIGHT);
         let at = CodeBreakpoint::Linear(CODE + 1);
         emu.set_code_breakpoints(&[at]).expect("set");
-        let outcome = emu.step(RunBudget::Instructions(100)).expect("step");
+        let outcome = emu
+            .step(RunBudget::Instructions(
+                rusty_box_core::InstructionCount::new(100),
+            ))
+            .expect("step");
         assert_eq!(outcome.stop, hit_at(at, CODE + 1));
         assert!(outcome.is_terminal(), "the host lowers the flag to run on");
         assert_eq!(
             outcome.progress,
-            Progress::Instructions(1),
+            Progress::Instructions(rusty_box_core::InstructionCount::new(1)),
             "only the nop retired"
         );
         assert_eq!(emu.reg_read(X86Reg::Rip), CODE + 1);
@@ -73,7 +77,11 @@ fn a_linear_breakpoint_stops_before_its_instruction_and_the_next_run_executes_it
         assert_eq!(code, STRAIGHT, "nothing was written into the guest");
         assert_eq!(emu.stopped_at_breakpoint(), None, "a hit is reported once");
         // With the flag still up, a step stops as any raised flag stops it.
-        let outcome = emu.step(RunBudget::Instructions(1)).expect("step");
+        let outcome = emu
+            .step(RunBudget::Instructions(
+                rusty_box_core::InstructionCount::new(1),
+            ))
+            .expect("step");
         assert_eq!(
             outcome.stop,
             StopReason::StopRequested,
@@ -82,7 +90,11 @@ fn a_linear_breakpoint_stops_before_its_instruction_and_the_next_run_executes_it
         assert_eq!(emu.reg_read(X86Reg::Rax), 1);
 
         run_on(&mut emu);
-        let outcome = emu.step(RunBudget::Instructions(100)).expect("step");
+        let outcome = emu
+            .step(RunBudget::Instructions(
+                rusty_box_core::InstructionCount::new(100),
+            ))
+            .expect("step");
         assert_eq!(
             emu.reg_read(X86Reg::Rax),
             1,
@@ -123,7 +135,11 @@ fn a_physical_breakpoint_stops_before_the_instruction_at_that_address() {
         // The machine maps linear to physical one to one.
         let at = CodeBreakpoint::Physical(CODE + 4);
         emu.set_code_breakpoints(&[at]).expect("set");
-        let outcome = emu.step(RunBudget::Instructions(100)).expect("step");
+        let outcome = emu
+            .step(RunBudget::Instructions(
+                rusty_box_core::InstructionCount::new(100),
+            ))
+            .expect("step");
         assert_eq!(outcome.stop, hit_at(at, CODE + 4));
         assert_eq!(emu.reg_read(X86Reg::Rip), CODE + 4);
         assert_eq!(emu.reg_read(X86Reg::Rax), 1);
@@ -136,13 +152,21 @@ fn a_breakpoint_in_a_loop_already_cached_hits_on_every_pass() {
         // inc rax ; inc rbx ; jmp back to the inc rax
         let mut emu = machine_with(&[0x48, 0xFF, 0xC0, 0x48, 0xFF, 0xC3, 0xEB, 0xF8]);
         // Run first, so the loop's traces are cached and linked.
-        let outcome = emu.step(RunBudget::Instructions(999)).expect("warm up");
+        let outcome = emu
+            .step(RunBudget::Instructions(
+                rusty_box_core::InstructionCount::new(999),
+            ))
+            .expect("warm up");
         assert_eq!(outcome.stop, StopReason::BudgetExhausted);
         let at = CodeBreakpoint::Linear(CODE + 3);
         emu.set_code_breakpoints(&[at]).expect("set");
         let mut rbx = None;
         for pass in 0..3 {
-            let outcome = emu.step(RunBudget::Instructions(1_000)).expect("step");
+            let outcome = emu
+                .step(RunBudget::Instructions(
+                    rusty_box_core::InstructionCount::new(1_000),
+                ))
+                .expect("step");
             assert_eq!(outcome.stop, hit_at(at, CODE + 3), "pass {pass}");
             assert_eq!(emu.reg_read(X86Reg::Rip), CODE + 3);
             let now = emu.reg_read(X86Reg::Rbx);
@@ -163,7 +187,11 @@ fn a_breakpoint_at_a_branch_target_hits_on_every_pass() {
         let at = CodeBreakpoint::Linear(CODE);
         emu.set_code_breakpoints(&[at]).expect("set");
         for pass in 0..4u64 {
-            let outcome = emu.step(RunBudget::Instructions(1_000)).expect("step");
+            let outcome = emu
+                .step(RunBudget::Instructions(
+                    rusty_box_core::InstructionCount::new(1_000),
+                ))
+                .expect("step");
             assert_eq!(outcome.stop, hit_at(at, CODE), "pass {pass}");
             assert_eq!(
                 emu.reg_read(X86Reg::Rax),
@@ -181,16 +209,30 @@ fn a_step_onto_a_breakpoint_reports_it_and_the_next_step_executes_it() {
         let mut emu = machine_with(&STRAIGHT);
         let at = CodeBreakpoint::Linear(CODE + 1);
         emu.set_code_breakpoints(&[at]).expect("set");
-        let outcome = emu.step(RunBudget::Instructions(1)).expect("step");
-        assert_eq!(outcome.progress, Progress::Instructions(1));
+        let outcome = emu
+            .step(RunBudget::Instructions(
+                rusty_box_core::InstructionCount::new(1),
+            ))
+            .expect("step");
+        assert_eq!(
+            outcome.progress,
+            Progress::Instructions(rusty_box_core::InstructionCount::new(1))
+        );
         assert_eq!(
             outcome.stop,
             hit_at(at, CODE + 1),
             "the boundary the step ends on is checked"
         );
         run_on(&mut emu);
-        let outcome = emu.step(RunBudget::Instructions(1)).expect("step");
-        assert_eq!(outcome.progress, Progress::Instructions(1));
+        let outcome = emu
+            .step(RunBudget::Instructions(
+                rusty_box_core::InstructionCount::new(1),
+            ))
+            .expect("step");
+        assert_eq!(
+            outcome.progress,
+            Progress::Instructions(rusty_box_core::InstructionCount::new(1))
+        );
         assert_eq!(emu.reg_read(X86Reg::Rax), 1);
         assert_eq!(outcome.stop, StopReason::BudgetExhausted);
     });
@@ -215,12 +257,20 @@ fn a_linear_breakpoint_is_met_through_another_mapping_of_its_page() {
         // Through the alias the breakpoint's address is never reached, and
         // the trace built for its physical page is cached.
         emu.reg_write(X86Reg::Rip, alias);
-        let outcome = emu.step(RunBudget::Instructions(10)).expect("alias run");
+        let outcome = emu
+            .step(RunBudget::Instructions(
+                rusty_box_core::InstructionCount::new(10),
+            ))
+            .expect("alias run");
         assert_eq!(outcome.stop, StopReason::BudgetExhausted);
         assert_eq!(emu.reg_read(X86Reg::Rbx), 1);
         // The same trace run at the breakpoint's own mapping stops there.
         emu.reg_write(X86Reg::Rip, CODE);
-        let outcome = emu.step(RunBudget::Instructions(10)).expect("run");
+        let outcome = emu
+            .step(RunBudget::Instructions(
+                rusty_box_core::InstructionCount::new(10),
+            ))
+            .expect("run");
         assert_eq!(outcome.stop, hit_at(at, CODE + 3));
         assert_eq!(
             emu.reg_read(X86Reg::Rbx),
@@ -261,7 +311,11 @@ fn breakpoints_past_their_slots_are_refused_and_the_set_before_stays() {
             emu.set_code_breakpoints(&linear),
             Err(BreakpointRefusal::TooManyLinear)
         );
-        let outcome = emu.step(RunBudget::Instructions(100)).expect("step");
+        let outcome = emu
+            .step(RunBudget::Instructions(
+                rusty_box_core::InstructionCount::new(100),
+            ))
+            .expect("step");
         assert_eq!(
             outcome.stop,
             hit_at(kept, CODE + 1),
@@ -277,7 +331,11 @@ fn an_empty_set_clears_the_breakpoints() {
         emu.set_code_breakpoints(&[CodeBreakpoint::Linear(CODE + 1)])
             .expect("set");
         emu.set_code_breakpoints(&[]).expect("clear");
-        let outcome = emu.step(RunBudget::Instructions(100)).expect("step");
+        let outcome = emu
+            .step(RunBudget::Instructions(
+                rusty_box_core::InstructionCount::new(100),
+            ))
+            .expect("step");
         assert_eq!(outcome.stop, StopReason::Halted);
         assert_eq!(emu.reg_read(X86Reg::Rax), 1);
     });

@@ -3,7 +3,7 @@
 //! Based on Bochs ctrl_xfer64.cc
 
 use super::cpu::{BxCpuC, Exception};
-use super::decoder::{BxSegregs, Instruction};
+use super::decoder::Instruction;
 use super::error::{CpuError, Result};
 
 impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::ExecCtx<'_, T> {
@@ -91,7 +91,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
 
         self.set_rip(new_rip);
         self.rsp_commit();
-        self.track_indirect_if_not_suppressed(instr.seg_override_cet(), cpl);
+        self.track_indirect_if_not_suppressed(instr.cet_branch_tracking(), cpl);
         self.on_ucnear_branch(super::instrumentation::BranchType::CallIndirect, new_rip);
         Ok(())
     }
@@ -108,7 +108,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
 
         // Bochs ctrl_xfer64.cc CALL64_Ep: read the offset, then the selector.
         // pointer, segment address pair
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let op1_64 = self.read_virtual_qword_64(seg, eaddr)?;
         let asize_mask = if instr.as64_l() != 0 {
             0xFFFFFFFFFFFFFFFFu64
@@ -166,7 +166,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
 
         // BX_NEXT_TRACE(i) \u2014 matching C++ ctrl_xfer64.cc
         self.async_event |= super::cpu::BX_ASYNC_EVENT_STOP_TRACE;
-        self.track_indirect_if_not_suppressed(instr.seg_override_cet(), self.cs_rpl());
+        self.track_indirect_if_not_suppressed(instr.cet_branch_tracking(), self.cs_rpl());
         self.on_ucnear_branch(super::instrumentation::BranchType::JmpIndirect, new_rip);
         Ok(())
     }
@@ -182,7 +182,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         let eaddr = self.resolve_addr64(instr);
 
         // Bochs ctrl_xfer64.cc JMP64_Ep: read the offset, then the selector.
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let op1_64 = self.read_virtual_qword_64(seg, eaddr)?;
         let asize_mask = if instr.as64_l() != 0 {
             0xFFFFFFFFFFFFFFFFu64
@@ -208,7 +208,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     /// Matching C++ ctrl_xfer64.cc — LOAD_Eq + CALL_EqR pattern
     pub fn call_eq_m(&mut self, instr: &Instruction) -> Result<()> {
         let eaddr = self.resolve_addr64(instr);
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let new_rip = self.read_virtual_qword_64(seg, eaddr)?;
 
         // Bochs LOAD_Eq then CALL_EqR: the target is read first, then
@@ -228,7 +228,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
 
         self.set_rip(new_rip);
         self.rsp_commit();
-        self.track_indirect_if_not_suppressed(instr.seg_override_cet(), cpl);
+        self.track_indirect_if_not_suppressed(instr.cet_branch_tracking(), cpl);
         self.on_ucnear_branch(super::instrumentation::BranchType::CallIndirect, new_rip);
         Ok(())
     }
@@ -246,7 +246,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     /// Matching C++ ctrl_xfer64.cc — LOAD_Eq + JMP_EqR pattern
     pub fn jmp_eq_m(&mut self, instr: &Instruction) -> Result<()> {
         let eaddr = self.resolve_addr64(instr);
-        let seg = BxSegregs::from(instr.seg());
+        let seg = instr.segment_reg();
         let new_rip = self.read_virtual_qword_64(seg, eaddr)?;
 
         if !self.is_canonical(new_rip) {
@@ -258,7 +258,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
 
         // BX_NEXT_TRACE(i) \u2014 matching JMP_EqR pattern (C++ ctrl_xfer64.cc)
         self.async_event |= super::cpu::BX_ASYNC_EVENT_STOP_TRACE;
-        self.track_indirect_if_not_suppressed(instr.seg_override_cet(), self.cs_rpl());
+        self.track_indirect_if_not_suppressed(instr.cet_branch_tracking(), self.cs_rpl());
         self.on_ucnear_branch(super::instrumentation::BranchType::JmpIndirect, new_rip);
         Ok(())
     }

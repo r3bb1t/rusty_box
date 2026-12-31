@@ -81,11 +81,12 @@
 //!   one: a write that finds the host's disk full stops QEMU's machine
 //!   (`werror=enospc`) until the user resumes it and the write is retried.
 
-use rusty_box_core::snap::{SnapRead, SnapResult, SnapWrite};
+use rusty_box_core::snap::{SnapRead, SnapWrite};
 
-use super::queue::{self, Chain, QueueFault};
+use super::queue::{self, Chain, QueueFault, ZeroScratch};
 use super::{Core, Vdev};
 use crate::disk::{Access, Disk, DiskOffset, SECTOR_SIZE};
+use crate::snapshot::SnapResult;
 
 /// The device's one queue.
 pub const QUEUE: usize = 0;
@@ -185,6 +186,7 @@ enum Cache {
 /// QEMU's `VirtIOBlock` over its disk.
 pub struct Block {
     disk: Disk,
+    zero_scratch: ZeroScratch,
     cache: Cache,
 }
 
@@ -193,6 +195,7 @@ impl Block {
     pub fn new(disk: Disk) -> Self {
         Self {
             disk,
+            zero_scratch: ZeroScratch::new(),
             cache: Cache::WriteBack,
         }
     }
@@ -338,8 +341,7 @@ impl Block {
             }
             _ => Outcome::status(Status::Unsupported),
         };
-        Self::complete(vdev, chain, status_at, outcome);
-        Ok(())
+        self.complete(vdev, chain, status_at, outcome)
     }
 
     /// `VIRTIO_BLK_T_GET_ID`: the identifier, NUL-padded to 20 bytes (5.2.6),
@@ -389,11 +391,17 @@ impl Block {
     /// bytes written from the start, the status byte past them. A used
     /// length is 32 bits, and a chain with more device-writable bytes is
     /// given back with the most it can say, all of them written.
-    fn complete(vdev: &mut Vdev<'_, '_>, chain: &Chain, status_at: u64, outcome: Outcome) {
+    fn complete(
+        &mut self,
+        vdev: &mut Vdev<'_, '_>,
+        chain: &Chain,
+        status_at: u64,
+        outcome: Outcome,
+    ) -> Result<(), QueueFault> {
         let data_len = chain.writable_len - 1;
         let written = if outcome.data < data_len {
             let rest = data_len - outcome.data;
-            let zeroed = chain.zero(vdev.ram, outcome.data, rest);
+            let zeroed = chain.zero(vdev.ram, outcome.data, rest, &mut self.zero_scratch)?;
             if zeroed == rest {
                 chain.writable_len
             } else {
@@ -405,6 +413,7 @@ impl Block {
         vdev.ram.store(status_at, &[outcome.status as u8]);
         vdev.push(QUEUE, chain, u32::try_from(written).unwrap_or(u32::MAX));
         vdev.notify(QUEUE);
+        Ok(())
     }
 
     /// QEMU `virtio_blk_sect_range_ok`, without its request limit: `size`
@@ -551,11 +560,12 @@ impl Block {
         Status::Ok
     }
 
-    pub fn save<W: SnapWrite>(&self, w: &mut W) -> SnapResult {
+    pub fn save<W: SnapWrite>(&self, w: &mut W) -> SnapResult<(), W::Error> {
         w.write_bool(self.cache == Cache::WriteBack)
+            .map_err(rusty_box_core::snap::SnapError::from)
     }
 
-    pub fn restore<R: SnapRead>(&mut self, r: &mut R) -> SnapResult {
+    pub fn restore<R: SnapRead>(&mut self, r: &mut R) -> SnapResult<(), R::Error> {
         self.cache = if r.read_bool()? {
             Cache::WriteBack
         } else {
@@ -565,6 +575,6 @@ impl Block {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "alloc"))]
 #[path = "../../../tests/unit/virtio_block.rs"]
 mod tests;

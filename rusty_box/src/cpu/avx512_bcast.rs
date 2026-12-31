@@ -224,7 +224,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             read_zmm(self, instr.src()).zmm32u(0)
         } else if (mask & cut_opmask_to(nelements)) != 0 {
             let eaddr = self.resolve_addr(instr);
-            self.v_read_dword(BxSegregs::from(instr.seg()), eaddr)?
+            self.v_read_dword(instr.segment_reg(), eaddr)?
         } else {
             // Bochs avx512_broadcast.cc VPBROADCASTD_MASK_VdqWdM.
             0
@@ -254,7 +254,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             read_zmm(self, instr.src()).zmm64u(0)
         } else if (mask & cut_opmask_to(nelements)) != 0 {
             let eaddr = self.resolve_addr(instr);
-            self.v_read_qword(BxSegregs::from(instr.seg()), eaddr)?
+            self.v_read_qword(instr.segment_reg(), eaddr)?
         } else {
             // Bochs avx512_broadcast.cc VPBROADCASTQ_MASK_VdqWqM.
             0
@@ -284,7 +284,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         // opmask performs no memory access at all.
         let src128 = if (mask & cut_opmask_to(dword_elements(vl))) != 0 {
             let eaddr = self.resolve_addr(instr);
-            let seg = BxSegregs::from(instr.seg());
+            let seg = instr.segment_reg();
             read_mem_128(self, seg, eaddr)?
         } else {
             [0u8; 16]
@@ -327,7 +327,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         // width and makes a mask selecting only those bits look non-empty.
         let src128 = if (mask & cut_opmask_to(qword_elements(vl))) != 0 {
             let eaddr = self.resolve_addr(instr);
-            let seg = BxSegregs::from(instr.seg());
+            let seg = instr.segment_reg();
             read_mem_128(self, seg, eaddr)?
         } else {
             [0u8; 16]
@@ -366,7 +366,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         let mask = read_opmask_for_write(self, instr);
         let src256 = if (mask & cut_opmask_to(dword_elements(vl))) != 0 {
             let eaddr = self.resolve_addr(instr);
-            let seg = BxSegregs::from(instr.seg());
+            let seg = instr.segment_reg();
             read_mem_256(self, seg, eaddr)?
         } else {
             [0u8; 32]
@@ -406,7 +406,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
         // (see evex_vbroadcasti64x2).
         let src256 = if (mask & cut_opmask_to(qword_elements(vl))) != 0 {
             let eaddr = self.resolve_addr(instr);
-            let seg = BxSegregs::from(instr.seg());
+            let seg = instr.segment_reg();
             read_mem_256(self, seg, eaddr)?
         } else {
             [0u8; 32]
@@ -457,7 +457,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             read_zmm(self, instr.src()).zmmubyte(0)
         } else if active != 0 {
             let eaddr = self.resolve_addr(instr);
-            self.v_read_byte(BxSegregs::from(instr.seg()), eaddr)?
+            self.v_read_byte(instr.segment_reg(), eaddr)?
         } else {
             0
         };
@@ -488,7 +488,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
             read_zmm(self, instr.src()).zmm16u(0)
         } else if (mask & cut_opmask_to(nelements)) != 0 {
             let eaddr = self.resolve_addr(instr);
-            self.v_read_word(BxSegregs::from(instr.seg()), eaddr)?
+            self.v_read_word(instr.segment_reg(), eaddr)?
         } else {
             0
         };

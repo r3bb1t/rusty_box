@@ -115,7 +115,7 @@ impl<D: DeviceMap, L: Levels, I: Instrumentation, const N: usize>
     /// use rusty_box_aarch64::{Aarch64Machine, NoEl2, RunBudget};
     /// use rusty_box_aarch64::board::address_space::{AddressSpace, DeviceMap};
     /// fn run_while_editing<D: DeviceMap>(machine: &mut Aarch64Machine<AddressSpace<'_, D>, NoEl2>) {
-    ///     machine.with_devices_mut(|_| machine.step(RunBudget::Ticks(1)));
+    ///     machine.with_devices_mut(|_| machine.step(RunBudget::Ticks(rusty_box_core::VmDuration::from_ticks(1))));
     /// }
     /// ```
     ///
@@ -242,7 +242,9 @@ impl<B: MachineBoard, L: Levels, I: Instrumentation> Aarch64Machine<B, L, I> {
             tick_bounded: matches!(budget, RunBudget::Ticks(_)),
         })?;
         Ok(BatchOutcome {
-            progress: Progress::Instructions(self.cpu.retired - started),
+            progress: Progress::Instructions(rusty_box_core::InstructionCount::new(
+                self.cpu.retired - started,
+            )),
             stop,
         })
     }
@@ -343,7 +345,12 @@ mod tests {
         );
         let mut machine = Aarch64Machine::new(cpu, board);
         assert_eq!(
-            machine.step(RunBudget::Instructions(8)).unwrap().stop,
+            machine
+                .step(RunBudget::Instructions(
+                    rusty_box_core::InstructionCount::new(8)
+                ))
+                .unwrap()
+                .stop,
             StopReason::BudgetExhausted
         );
         assert!(machine.cpu.has_cached_trace(0));
@@ -354,7 +361,12 @@ mod tests {
             .unwrap();
         assert!(!machine.cpu.has_cached_trace(0));
         assert_eq!(
-            machine.step(RunBudget::Instructions(1)).unwrap().stop,
+            machine
+                .step(RunBudget::Instructions(
+                    rusty_box_core::InstructionCount::new(1)
+                ))
+                .unwrap()
+                .stop,
             StopReason::BudgetExhausted
         );
         assert_eq!(machine.reg_read(Reg::X0), 2);

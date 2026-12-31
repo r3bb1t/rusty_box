@@ -230,24 +230,30 @@ const TIMER_WIRE_FIXED_LEN: u64 = 17;
 const FIRED_OWNER_WIRE_LEN: u64 = TIMER_OWNER_WIRE_LEN + 4;
 
 #[cfg(feature = "std")]
-fn snapshot_invalid_data(message: &'static str) -> SnapError {
-    SnapError::Invalid(message)
-}
-
-#[cfg(feature = "std")]
 fn snapshot_usize_to_u32(value: usize) -> SnapResult<u32> {
-    u32::try_from(value).map_err(|_| snapshot_invalid_data("snapshot value does not fit in u32"))
+    u32::try_from(value).map_err(|_| {
+        SnapError::Rejected(crate::snapshot::PcSnapshotFault::PcSystem(
+            crate::snapshot::PcSystemSnapshotFault::ValueDoesNotFitU32,
+        ))
+    })
 }
 
 #[cfg(feature = "std")]
 fn snapshot_usize_to_u64(value: usize) -> SnapResult<u64> {
-    u64::try_from(value).map_err(|_| snapshot_invalid_data("snapshot value does not fit in u64"))
+    u64::try_from(value).map_err(|_| {
+        SnapError::Rejected(crate::snapshot::PcSnapshotFault::PcSystem(
+            crate::snapshot::PcSystemSnapshotFault::ValueDoesNotFitU64,
+        ))
+    })
 }
 
 #[cfg(feature = "std")]
 fn max_lapic_timer_owners() -> SnapResult<usize> {
-    usize::try_from(crate::params::BX_MAX_SMP_THREADS_SUPPORTED)
-        .map_err(|_| snapshot_invalid_data("LAPIC timer capacity does not fit in usize"))
+    usize::try_from(crate::params::BX_MAX_SMP_THREADS_SUPPORTED).map_err(|_| {
+        SnapError::Rejected(crate::snapshot::PcSnapshotFault::PcSystem(
+            crate::snapshot::PcSystemSnapshotFault::LAPICTimerCapacityDoesNotFitUsize,
+        ))
+    })
 }
 
 #[cfg(feature = "std")]
@@ -267,32 +273,52 @@ fn timer_owner_wire_parts(owner: TimerOwner) -> SnapResult<(u8, u32)> {
         TimerOwner::VgaVertical => fixed(TIMER_OWNER_VGA_VERTICAL),
         TimerOwner::SerialFifo(port) => {
             if port >= crate::iodev::BX_FIXED_SERIAL_TIMER_OWNERS {
-                return Err(snapshot_invalid_data("serial timer owner is out of range"));
+                return Err(SnapError::Rejected(
+                    crate::snapshot::PcSnapshotFault::PcSystem(
+                        crate::snapshot::PcSystemSnapshotFault::SerialTimerOwnerOutRange,
+                    ),
+                ));
             }
             Ok((TIMER_OWNER_SERIAL_FIFO, snapshot_usize_to_u32(port)?))
         }
         TimerOwner::SerialTx(port) => {
             if port >= crate::iodev::BX_FIXED_SERIAL_TIMER_OWNERS {
-                return Err(snapshot_invalid_data("serial timer owner is out of range"));
+                return Err(SnapError::Rejected(
+                    crate::snapshot::PcSnapshotFault::PcSystem(
+                        crate::snapshot::PcSystemSnapshotFault::SerialTimerOwnerOutRange,
+                    ),
+                ));
             }
             Ok((TIMER_OWNER_SERIAL_TX, snapshot_usize_to_u32(port)?))
         }
         TimerOwner::Lapic(cpu) => {
             if cpu >= max_lapic_timer_owners()? {
-                return Err(snapshot_invalid_data("LAPIC timer owner is out of range"));
+                return Err(SnapError::Rejected(
+                    crate::snapshot::PcSnapshotFault::PcSystem(
+                        crate::snapshot::PcSystemSnapshotFault::LAPICTimerOwnerOutRange,
+                    ),
+                ));
             }
             Ok((TIMER_OWNER_LAPIC, snapshot_usize_to_u32(cpu)?))
         }
         TimerOwner::Slowdown => fixed(TIMER_OWNER_SLOWDOWN),
         TimerOwner::HdSeek(param) => {
             if param >= 4 {
-                return Err(snapshot_invalid_data("HD seek timer owner is out of range"));
+                return Err(SnapError::Rejected(
+                    crate::snapshot::PcSnapshotFault::PcSystem(
+                        crate::snapshot::PcSystemSnapshotFault::HDSeekTimerOwnerOutRange,
+                    ),
+                ));
             }
             Ok((TIMER_OWNER_HD_SEEK, snapshot_usize_to_u32(param)?))
         }
         TimerOwner::Hpet(index) => {
             if index >= crate::iodev::hpet::HPET_NUM_TIMERS {
-                return Err(snapshot_invalid_data("HPET timer owner is out of range"));
+                return Err(SnapError::Rejected(
+                    crate::snapshot::PcSnapshotFault::PcSystem(
+                        crate::snapshot::PcSystemSnapshotFault::HPETTimerOwnerOutRange,
+                    ),
+                ));
             }
             Ok((TIMER_OWNER_HPET, snapshot_usize_to_u32(index)?))
         }
@@ -300,14 +326,15 @@ fn timer_owner_wire_parts(owner: TimerOwner) -> SnapResult<(u8, u32)> {
 }
 
 #[cfg(feature = "std")]
-fn write_timer_owner<W: SnapWrite>(writer: &mut W, owner: TimerOwner) -> SnapResult<()> {
-    let (tag, argument) = timer_owner_wire_parts(owner)?;
+fn write_timer_owner<W: SnapWrite>(writer: &mut W, owner: TimerOwner) -> SnapResult<(), W::Error> {
+    let (tag, argument) =
+        timer_owner_wire_parts(owner).map_err(crate::snapshot::SnapError::with_transport)?;
     writer.write_u8(tag)?;
-    writer.write_u32(argument)
+    Ok(writer.write_u32(argument)?)
 }
 
 #[cfg(feature = "std")]
-fn read_timer_owner<R: SnapRead>(reader: &mut R) -> SnapResult<TimerOwner> {
+fn read_timer_owner<R: SnapRead>(reader: &mut R) -> SnapResult<TimerOwner, R::Error> {
     let tag = reader.read_u8()?;
     let argument = reader.read_u32()?;
 
@@ -315,7 +342,11 @@ fn read_timer_owner<R: SnapRead>(reader: &mut R) -> SnapResult<TimerOwner> {
         if argument == 0 {
             Ok(owner)
         } else {
-            Err(snapshot_invalid_data("fixed timer owner has an argument"))
+            Err(SnapError::Rejected(
+                crate::snapshot::PcSnapshotFault::PcSystem(
+                    crate::snapshot::PcSystemSnapshotFault::FixedTimerOwnerArgument,
+                ),
+            ))
         }
     };
 
@@ -331,47 +362,88 @@ fn read_timer_owner<R: SnapRead>(reader: &mut R) -> SnapResult<TimerOwner> {
         TIMER_OWNER_ACPI_PM_OVERFLOW => fixed(TimerOwner::AcpiPmOverflow),
         TIMER_OWNER_VGA_VERTICAL => fixed(TimerOwner::VgaVertical),
         TIMER_OWNER_SERIAL_FIFO => {
-            let port = usize::try_from(argument)
-                .map_err(|_| snapshot_invalid_data("serial timer owner argument is too large"))?;
+            let port = usize::try_from(argument).map_err(|_| {
+                SnapError::Rejected(crate::snapshot::PcSnapshotFault::PcSystem(
+                    crate::snapshot::PcSystemSnapshotFault::SerialTimerOwnerArgumentTooLarge,
+                ))
+            })?;
             if port >= crate::iodev::BX_FIXED_SERIAL_TIMER_OWNERS {
-                return Err(snapshot_invalid_data("serial timer owner is out of range"));
+                return Err(SnapError::Rejected(
+                    crate::snapshot::PcSnapshotFault::PcSystem(
+                        crate::snapshot::PcSystemSnapshotFault::SerialTimerOwnerOutRange,
+                    ),
+                ));
             }
             Ok(TimerOwner::SerialFifo(port))
         }
         TIMER_OWNER_SERIAL_TX => {
-            let port = usize::try_from(argument)
-                .map_err(|_| snapshot_invalid_data("serial timer owner argument is too large"))?;
+            let port = usize::try_from(argument).map_err(|_| {
+                SnapError::Rejected(crate::snapshot::PcSnapshotFault::PcSystem(
+                    crate::snapshot::PcSystemSnapshotFault::SerialTimerOwnerArgumentTooLarge,
+                ))
+            })?;
             if port >= crate::iodev::BX_FIXED_SERIAL_TIMER_OWNERS {
-                return Err(snapshot_invalid_data("serial timer owner is out of range"));
+                return Err(SnapError::Rejected(
+                    crate::snapshot::PcSnapshotFault::PcSystem(
+                        crate::snapshot::PcSystemSnapshotFault::SerialTimerOwnerOutRange,
+                    ),
+                ));
             }
             Ok(TimerOwner::SerialTx(port))
         }
         TIMER_OWNER_LAPIC => {
-            let cpu = usize::try_from(argument)
-                .map_err(|_| snapshot_invalid_data("LAPIC timer owner argument is too large"))?;
-            if cpu >= max_lapic_timer_owners()? {
-                return Err(snapshot_invalid_data("LAPIC timer owner is out of range"));
+            let cpu = usize::try_from(argument).map_err(|_| {
+                SnapError::Rejected(crate::snapshot::PcSnapshotFault::PcSystem(
+                    crate::snapshot::PcSystemSnapshotFault::LAPICTimerOwnerArgumentTooLarge,
+                ))
+            })?;
+            if cpu
+                >= max_lapic_timer_owners().map_err(crate::snapshot::SnapError::with_transport)?
+            {
+                return Err(SnapError::Rejected(
+                    crate::snapshot::PcSnapshotFault::PcSystem(
+                        crate::snapshot::PcSystemSnapshotFault::LAPICTimerOwnerOutRange,
+                    ),
+                ));
             }
             Ok(TimerOwner::Lapic(cpu))
         }
         TIMER_OWNER_SLOWDOWN => fixed(TimerOwner::Slowdown),
         TIMER_OWNER_HD_SEEK => {
-            let param = usize::try_from(argument)
-                .map_err(|_| snapshot_invalid_data("HD seek timer owner argument is too large"))?;
+            let param = usize::try_from(argument).map_err(|_| {
+                SnapError::Rejected(crate::snapshot::PcSnapshotFault::PcSystem(
+                    crate::snapshot::PcSystemSnapshotFault::HDSeekTimerOwnerArgumentTooLarge,
+                ))
+            })?;
             if param >= 4 {
-                return Err(snapshot_invalid_data("HD seek timer owner is out of range"));
+                return Err(SnapError::Rejected(
+                    crate::snapshot::PcSnapshotFault::PcSystem(
+                        crate::snapshot::PcSystemSnapshotFault::HDSeekTimerOwnerOutRange,
+                    ),
+                ));
             }
             Ok(TimerOwner::HdSeek(param))
         }
         TIMER_OWNER_HPET => {
-            let index = usize::try_from(argument)
-                .map_err(|_| snapshot_invalid_data("HPET timer owner argument is too large"))?;
+            let index = usize::try_from(argument).map_err(|_| {
+                SnapError::Rejected(crate::snapshot::PcSnapshotFault::PcSystem(
+                    crate::snapshot::PcSystemSnapshotFault::HPETTimerOwnerArgumentTooLarge,
+                ))
+            })?;
             if index >= crate::iodev::hpet::HPET_NUM_TIMERS {
-                return Err(snapshot_invalid_data("HPET timer owner is out of range"));
+                return Err(SnapError::Rejected(
+                    crate::snapshot::PcSnapshotFault::PcSystem(
+                        crate::snapshot::PcSystemSnapshotFault::HPETTimerOwnerOutRange,
+                    ),
+                ));
             }
             Ok(TimerOwner::Hpet(index))
         }
-        _ => Err(snapshot_invalid_data("unknown timer owner tag")),
+        _ => Err(SnapError::Rejected(
+            crate::snapshot::PcSnapshotFault::PcSystem(
+                crate::snapshot::PcSystemSnapshotFault::UnknownTimerOwnerTag,
+            ),
+        )),
     }
 }
 
@@ -382,13 +454,15 @@ fn validate_timer_id(id: &[u8; BX_MAX_TIMER_ID_LEN]) -> SnapResult<()> {
         if byte == 0 {
             terminated = true;
         } else if terminated {
-            return Err(snapshot_invalid_data(
-                "timer identifier has nonzero bytes after its terminator",
-            ));
+            return Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::PcSystem(crate::snapshot::PcSystemSnapshotFault::TimerIdentifierNonzeroBytesAfterTerminator)));
         }
     }
     if !terminated {
-        return Err(snapshot_invalid_data("timer identifier is not terminated"));
+        return Err(SnapError::Rejected(
+            crate::snapshot::PcSnapshotFault::PcSystem(
+                crate::snapshot::PcSystemSnapshotFault::TimerIdentifierNotTerminated,
+            ),
+        ));
     }
     Ok(())
 }
@@ -417,30 +491,54 @@ fn validate_snapshot_state_fields(
     a20_mask: A20Mask,
 ) -> SnapResult<()> {
     if ips == 0 {
-        return Err(snapshot_invalid_data("configured IPS is zero"));
+        return Err(SnapError::Rejected(
+            crate::snapshot::PcSnapshotFault::PcSystem(
+                crate::snapshot::PcSystemSnapshotFault::ConfiguredIPSZero,
+            ),
+        ));
     }
     if num_timers == 0 || num_timers > BX_MAX_TIMERS || num_timers > bounds::MAX_SNAPSHOT_COUNT {
-        return Err(snapshot_invalid_data("timer count is out of range"));
+        return Err(SnapError::Rejected(
+            crate::snapshot::PcSnapshotFault::PcSystem(
+                crate::snapshot::PcSystemSnapshotFault::TimerCountOutRange,
+            ),
+        ));
     }
     if num_fired > BX_MAX_TIMERS || num_fired > bounds::MAX_SNAPSHOT_QUEUE_LEN {
-        return Err(snapshot_invalid_data(
-            "fired timer queue count is out of range",
+        return Err(SnapError::Rejected(
+            crate::snapshot::PcSnapshotFault::PcSystem(
+                crate::snapshot::PcSystemSnapshotFault::FiredTimerQueueCountOutRange,
+            ),
         ));
     }
     if curr_countdown == 0 || curr_countdown_period == 0 || curr_countdown > curr_countdown_period {
-        return Err(snapshot_invalid_data("countdown state is inconsistent"));
+        return Err(SnapError::Rejected(
+            crate::snapshot::PcSnapshotFault::PcSystem(
+                crate::snapshot::PcSystemSnapshotFault::CountdownStateInconsistent,
+            ),
+        ));
     }
 
     let elapsed = u64::from(curr_countdown_period - curr_countdown);
-    let now = ticks_total
-        .checked_add(elapsed)
-        .ok_or_else(|| snapshot_invalid_data("timer epoch overflows"))?;
+    let now = ticks_total.checked_add(elapsed).ok_or_else(|| {
+        SnapError::Rejected(crate::snapshot::PcSnapshotFault::PcSystem(
+            crate::snapshot::PcSystemSnapshotFault::TimerEpochOverflows,
+        ))
+    })?;
     let next_countdown_event = ticks_total
         .checked_add(u64::from(curr_countdown_period))
-        .ok_or_else(|| snapshot_invalid_data("next countdown event overflows"))?;
+        .ok_or_else(|| {
+            SnapError::Rejected(crate::snapshot::PcSnapshotFault::PcSystem(
+                crate::snapshot::PcSystemSnapshotFault::NextCountdownEventOverflows,
+            ))
+        })?;
 
     if a20_mask != A20Mask::of_gate(enable_a20) {
-        return Err(snapshot_invalid_data("A20 state and mask disagree"));
+        return Err(SnapError::Rejected(
+            crate::snapshot::PcSnapshotFault::PcSystem(
+                crate::snapshot::PcSystemSnapshotFault::A20StateAndMaskDisagree,
+            ),
+        ));
     }
 
     let null_timer_flags = TimerFlags::IN_USE | TimerFlags::ACTIVE | TimerFlags::CONTINUOUS;
@@ -450,9 +548,7 @@ fn validate_snapshot_state_fields(
                 || timer.owner != TimerOwner::NullTimer
                 || timer.id != [0; BX_MAX_TIMER_ID_LEN]
             {
-                return Err(snapshot_invalid_data(
-                    "timer outside registered range carries live state",
-                ));
+                return Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::PcSystem(crate::snapshot::PcSystemSnapshotFault::TimerOutsideRegisteredRangeCarriesLiveState)));
             }
             continue;
         }
@@ -463,7 +559,11 @@ fn validate_snapshot_state_fields(
                 || timer.owner != TimerOwner::NullTimer
                 || timer.id != [0; BX_MAX_TIMER_ID_LEN]
             {
-                return Err(snapshot_invalid_data("null timer state is inconsistent"));
+                return Err(SnapError::Rejected(
+                    crate::snapshot::PcSnapshotFault::PcSystem(
+                        crate::snapshot::PcSystemSnapshotFault::NullTimerStateInconsistent,
+                    ),
+                ));
             }
         }
 
@@ -473,7 +573,11 @@ fn validate_snapshot_state_fields(
                 || timer.owner != TimerOwner::NullTimer
                 || timer.id != [0; BX_MAX_TIMER_ID_LEN]
             {
-                return Err(snapshot_invalid_data("unused timer has live state"));
+                return Err(SnapError::Rejected(
+                    crate::snapshot::PcSnapshotFault::PcSystem(
+                        crate::snapshot::PcSystemSnapshotFault::UnusedTimerLiveState,
+                    ),
+                ));
             }
             continue;
         }
@@ -481,33 +585,43 @@ fn validate_snapshot_state_fields(
         validate_timer_id(&timer.id)?;
         timer_owner_wire_parts(timer.owner)?;
         if index != 0 && timer.owner == TimerOwner::NullTimer {
-            return Err(snapshot_invalid_data("non-null timer uses null owner"));
+            return Err(SnapError::Rejected(
+                crate::snapshot::PcSnapshotFault::PcSystem(
+                    crate::snapshot::PcSystemSnapshotFault::NonNullTimerUsesNullOwner,
+                ),
+            ));
         }
         if index != 0
             && timers.iter().take(index).any(|previous| {
                 previous.flags.contains(TimerFlags::IN_USE) && previous.owner == timer.owner
             })
         {
-            return Err(snapshot_invalid_data(
-                "timer owner is registered more than once",
+            return Err(SnapError::Rejected(
+                crate::snapshot::PcSnapshotFault::PcSystem(
+                    crate::snapshot::PcSystemSnapshotFault::TimerOwnerRegisteredMoreOnce,
+                ),
             ));
         }
         if timer.period < MIN_ALLOWABLE_TIMER_PERIOD {
-            return Err(snapshot_invalid_data("timer period is zero"));
+            return Err(SnapError::Rejected(
+                crate::snapshot::PcSnapshotFault::PcSystem(
+                    crate::snapshot::PcSystemSnapshotFault::TimerPeriodZero,
+                ),
+            ));
         }
         if timer.flags.contains(TimerFlags::ACTIVE) {
             if timer.time_to_fire <= now {
-                return Err(snapshot_invalid_data(
-                    "active timer deadline is not in the future",
+                return Err(SnapError::Rejected(
+                    crate::snapshot::PcSnapshotFault::PcSystem(
+                        crate::snapshot::PcSystemSnapshotFault::ActiveTimerDeadlineNotFuture,
+                    ),
                 ));
             }
             // The countdown never overshoots the earliest active deadline: it
             // is only ever shortened toward a timer, so no active timer may
             // sit strictly before it.
             if timer.time_to_fire < next_countdown_event {
-                return Err(snapshot_invalid_data(
-                    "active timer precedes the next countdown event",
-                ));
+                return Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::PcSystem(crate::snapshot::PcSystemSnapshotFault::ActiveTimerPrecedesNextCountdownEvent)));
             }
         }
     }
@@ -520,11 +634,17 @@ fn validate_snapshot_state_fields(
     // it. Requiring an active timer exactly at `next_countdown_event` would
     // reject that valid, reachable running state — as a real Windows boot hits.
 
-    let triggered = timers
-        .get(triggered_timer)
-        .ok_or_else(|| snapshot_invalid_data("triggered timer is out of range"))?;
+    let triggered = timers.get(triggered_timer).ok_or_else(|| {
+        SnapError::Rejected(crate::snapshot::PcSnapshotFault::PcSystem(
+            crate::snapshot::PcSystemSnapshotFault::TriggeredTimerOutRange,
+        ))
+    })?;
     if triggered_timer >= num_timers || !triggered.flags.contains(TimerFlags::IN_USE) {
-        return Err(snapshot_invalid_data("triggered timer is not registered"));
+        return Err(SnapError::Rejected(
+            crate::snapshot::PcSnapshotFault::PcSystem(
+                crate::snapshot::PcSystemSnapshotFault::TriggeredTimerNotRegistered,
+            ),
+        ));
     }
 
     for (index, (&owner, &count)) in fired_owners
@@ -535,24 +655,32 @@ fn validate_snapshot_state_fields(
     {
         timer_owner_wire_parts(owner)?;
         if owner == TimerOwner::NullTimer {
-            return Err(snapshot_invalid_data(
-                "null timer cannot be pending for dispatch",
+            return Err(SnapError::Rejected(
+                crate::snapshot::PcSnapshotFault::PcSystem(
+                    crate::snapshot::PcSystemSnapshotFault::NullTimerCannotBePendingDispatch,
+                ),
             ));
         }
         if count == 0 {
-            return Err(snapshot_invalid_data("fired timer count is zero"));
+            return Err(SnapError::Rejected(
+                crate::snapshot::PcSnapshotFault::PcSystem(
+                    crate::snapshot::PcSystemSnapshotFault::FiredTimerCountZero,
+                ),
+            ));
         }
         if fired_owners
             .iter()
             .take(index)
             .any(|previous| *previous == owner)
         {
-            return Err(snapshot_invalid_data("fired timer owner is duplicated"));
+            return Err(SnapError::Rejected(
+                crate::snapshot::PcSnapshotFault::PcSystem(
+                    crate::snapshot::PcSystemSnapshotFault::FiredTimerOwnerDuplicated,
+                ),
+            ));
         }
         if !timer_owner_is_registered(timers, owner) {
-            return Err(snapshot_invalid_data(
-                "fired timer owner does not map to a registered timer",
-            ));
+            return Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::PcSystem(crate::snapshot::PcSystemSnapshotFault::FiredTimerOwnerDoesNotMapRegisteredTimer)));
         }
     }
 
@@ -1486,61 +1614,73 @@ impl BxPcSystemC {
 
 #[cfg(feature = "std")]
 impl crate::snapshot::SnapshotSection for BxPcSystemC {
+    type Fault = crate::snapshot::PcSnapshotFault;
     type Restored = ();
 
-    const TAG: u32 = crate::snapshot::SEC_PC_SYSTEM;
+    const TAG: rusty_box_core::snap::SectionTag =
+        rusty_box_core::snap::SectionTag::new(crate::snapshot::SEC_PC_SYSTEM);
 
     /// Return the exact v3 payload length for this PC-system object.
     ///
     /// The payload owns its section-version prefix and streams every timer
     /// slot, so the section writer never needs a staging buffer.
-    fn snapshot_len(&self) -> SnapResult<u64> {
-        self.validate_snapshot_v3_state()?;
+    fn snapshot_len(&self) -> SnapResult<rusty_box_core::snap::SectionLength> {
+        let len = (|| -> SnapResult<u64> {
+            self.validate_snapshot_v3_state()?;
 
-        let mut len = 0u64;
-        for field_len in [
-            4u64, // section version
-            8,    // configured IPS
-            4,    // current countdown
-            4,    // current countdown period
-            8,    // total ticks
-            8,    // last usec clock
-            8,    // usec since last clock
-            1,    // A20 enabled
-            8,    // A20 mask
-            1,    // HRQ
-            1,    // HRQ pending
-            1,    // async event pending
-            1,    // interrupt raised
-            1,    // interrupt cleared
-            1,    // kill request
-            1,    // processor reset request
-            4,    // timer capacity
-            4,    // timer high-water count
-            4,    // triggered slot
-        ] {
-            len = checked_snapshot_len_add(len, field_len)?;
-        }
+            let mut len = 0u64;
+            for field_len in [
+                4u64, // section version
+                8,    // configured IPS
+                4,    // current countdown
+                4,    // current countdown period
+                8,    // total ticks
+                8,    // last usec clock
+                8,    // usec since last clock
+                1,    // A20 enabled
+                8,    // A20 mask
+                1,    // HRQ
+                1,    // HRQ pending
+                1,    // async event pending
+                1,    // interrupt raised
+                1,    // interrupt cleared
+                1,    // kill request
+                1,    // processor reset request
+                4,    // timer capacity
+                4,    // timer high-water count
+                4,    // triggered slot
+            ] {
+                len = checked_snapshot_len_add(len, field_len)?;
+            }
 
-        let timer_wire_len = checked_snapshot_len_add(TIMER_WIRE_FIXED_LEN, TIMER_OWNER_WIRE_LEN)?;
-        let timer_wire_len =
-            checked_snapshot_len_add(timer_wire_len, snapshot_usize_to_u64(BX_MAX_TIMER_ID_LEN)?)?;
-        len = checked_snapshot_len_add(
-            len,
-            checked_snapshot_len_mul(timer_wire_len, snapshot_usize_to_u64(BX_MAX_TIMERS)?)?,
-        )?;
-        len = checked_snapshot_len_add(len, 4)?; // fired-owner queue count
-        len = checked_snapshot_len_add(
-            len,
-            checked_snapshot_len_mul(FIRED_OWNER_WIRE_LEN, snapshot_usize_to_u64(self.num_fired)?)?,
-        )?;
-        Ok(len)
+            let timer_wire_len =
+                checked_snapshot_len_add(TIMER_WIRE_FIXED_LEN, TIMER_OWNER_WIRE_LEN)?;
+            let timer_wire_len = checked_snapshot_len_add(
+                timer_wire_len,
+                snapshot_usize_to_u64(BX_MAX_TIMER_ID_LEN)?,
+            )?;
+            len = checked_snapshot_len_add(
+                len,
+                checked_snapshot_len_mul(timer_wire_len, snapshot_usize_to_u64(BX_MAX_TIMERS)?)?,
+            )?;
+            len = checked_snapshot_len_add(len, 4)?; // fired-owner queue count
+            len = checked_snapshot_len_add(
+                len,
+                checked_snapshot_len_mul(
+                    FIRED_OWNER_WIRE_LEN,
+                    snapshot_usize_to_u64(self.num_fired)?,
+                )?,
+            )?;
+            Ok(len)
+        })()?;
+        Ok(rusty_box_core::snap::SectionLength::new(len))
     }
 
     /// Stream the complete v3 PC-system state, including all timer ownership
     /// and pending timer-dispatch work.
-    fn save<W: SnapWrite>(&self, writer: &mut W) -> SnapResult<()> {
-        self.validate_snapshot_v3_state()?;
+    fn save<W: SnapWrite>(&self, writer: &mut W) -> SnapResult<(), W::Error> {
+        self.validate_snapshot_v3_state()
+            .map_err(crate::snapshot::SnapError::with_transport)?;
 
         writer.write_u32(SNAPSHOT_SECTION_VERSION)?;
         writer.write_u64(self.ips)?;
@@ -1562,9 +1702,18 @@ impl crate::snapshot::SnapshotSection for BxPcSystemC {
             Some(ResetReason::Software) => 1,
             Some(ResetReason::Hardware) => 2,
         })?;
-        writer.write_u32(snapshot_usize_to_u32(BX_MAX_TIMERS)?)?;
-        writer.write_u32(snapshot_usize_to_u32(self.num_timers)?)?;
-        writer.write_u32(snapshot_usize_to_u32(self.triggered_timer)?)?;
+        writer.write_u32(
+            snapshot_usize_to_u32(BX_MAX_TIMERS)
+                .map_err(crate::snapshot::SnapError::with_transport)?,
+        )?;
+        writer.write_u32(
+            snapshot_usize_to_u32(self.num_timers)
+                .map_err(crate::snapshot::SnapError::with_transport)?,
+        )?;
+        writer.write_u32(
+            snapshot_usize_to_u32(self.triggered_timer)
+                .map_err(crate::snapshot::SnapError::with_transport)?,
+        )?;
 
         for timer in &self.timers {
             writer.write_u8(timer.flags.bits())?;
@@ -1574,7 +1723,10 @@ impl crate::snapshot::SnapshotSection for BxPcSystemC {
             writer.write_bytes(&timer.id)?;
         }
 
-        writer.write_u32(snapshot_usize_to_u32(self.num_fired)?)?;
+        writer.write_u32(
+            snapshot_usize_to_u32(self.num_fired)
+                .map_err(crate::snapshot::SnapError::with_transport)?,
+        )?;
         for (&owner, &count) in self
             .fired_owners
             .iter()
@@ -1593,17 +1745,23 @@ impl crate::snapshot::SnapshotSection for BxPcSystemC {
     /// Callback topology is intentionally not represented here: device codecs
     /// retain their host anchors and validate their saved timer handles through
     /// `validate_timer_handle_owner` after this object has restored.
-    fn restore<R: SnapRead>(&mut self, reader: &mut R) -> SnapResult<()> {
+    fn restore<R: SnapRead>(&mut self, reader: &mut R) -> SnapResult<(), R::Error> {
         let section_version = reader.read_u32()?;
         if section_version != SNAPSHOT_SECTION_VERSION {
-            return Err(snapshot_invalid_data(
-                "unsupported PC-system section version",
+            return Err(SnapError::Rejected(
+                crate::snapshot::PcSnapshotFault::PcSystem(
+                    crate::snapshot::PcSystemSnapshotFault::UnsupportedPCSystemSectionVersion,
+                ),
             ));
         }
 
         let ips = reader.read_u64()?;
         if ips == 0 || ips != self.ips {
-            return Err(snapshot_invalid_data("configured IPS does not match"));
+            return Err(SnapError::Rejected(
+                crate::snapshot::PcSnapshotFault::PcSystem(
+                    crate::snapshot::PcSystemSnapshotFault::ConfiguredIPSDoesNotMatch,
+                ),
+            ));
         }
         let curr_countdown = reader.read_u32()?;
         let curr_countdown_period = reader.read_u32()?;
@@ -1622,28 +1780,51 @@ impl crate::snapshot::SnapshotSection for BxPcSystemC {
             0 => None,
             1 => Some(ResetReason::Software),
             2 => Some(ResetReason::Hardware),
-            _ => return Err(snapshot_invalid_data("processor reset request is invalid")),
+            _ => {
+                return Err(SnapError::Rejected(
+                    crate::snapshot::PcSnapshotFault::PcSystem(
+                        crate::snapshot::PcSystemSnapshotFault::ProcessorResetRequestInvalid,
+                    ),
+                ));
+            }
         };
 
-        let saved_timer_capacity = reader.read_count(BX_MAX_TIMERS)?;
+        let saved_timer_capacity = reader
+            .read_count(rusty_box_core::snap::ItemLimit::new(BX_MAX_TIMERS))?
+            .items();
         if saved_timer_capacity != BX_MAX_TIMERS {
-            return Err(snapshot_invalid_data("timer capacity does not match"));
+            return Err(SnapError::Rejected(
+                crate::snapshot::PcSnapshotFault::PcSystem(
+                    crate::snapshot::PcSystemSnapshotFault::TimerCapacityDoesNotMatch,
+                ),
+            ));
         }
-        let num_timers = reader.read_count(BX_MAX_TIMERS)?;
-        let triggered_timer = reader.read_count(BX_MAX_TIMERS - 1)?;
+        let num_timers = reader
+            .read_count(rusty_box_core::snap::ItemLimit::new(BX_MAX_TIMERS))?
+            .items();
+        let triggered_timer = reader
+            .read_count(rusty_box_core::snap::ItemLimit::new(BX_MAX_TIMERS - 1))?
+            .items();
 
         let mut timers = core::array::from_fn(|_| Timer::default());
         for timer in &mut timers {
             let flags = reader.read_u8()?;
-            timer.flags = TimerFlags::from_bits(flags)
-                .ok_or_else(|| snapshot_invalid_data("timer flags contain unknown bits"))?;
+            timer.flags = TimerFlags::from_bits(flags).ok_or_else(|| {
+                SnapError::Rejected(crate::snapshot::PcSnapshotFault::PcSystem(
+                    crate::snapshot::PcSystemSnapshotFault::TimerFlagsContainUnknownBits,
+                ))
+            })?;
             timer.period = reader.read_u64()?;
             timer.time_to_fire = reader.read_u64()?;
             timer.owner = read_timer_owner(reader)?;
             reader.read_bytes(&mut timer.id)?;
         }
 
-        let num_fired = reader.read_count(BX_MAX_TIMERS.min(bounds::MAX_SNAPSHOT_QUEUE_LEN))?;
+        let num_fired = reader
+            .read_count(rusty_box_core::snap::ItemLimit::new(
+                BX_MAX_TIMERS.min(bounds::MAX_SNAPSHOT_QUEUE_LEN),
+            ))?
+            .items();
         let mut fired_owners = [TimerOwner::NullTimer; BX_MAX_TIMERS];
         let mut fired_owner_counts = [0u32; BX_MAX_TIMERS];
         for (owner, count) in fired_owners
@@ -1668,7 +1849,8 @@ impl crate::snapshot::SnapshotSection for BxPcSystemC {
             num_fired,
             enable_a20,
             a20_mask,
-        )?;
+        )
+        .map_err(crate::snapshot::SnapError::with_transport)?;
 
         self.timers = timers;
         self.num_timers = num_timers;
@@ -1721,19 +1903,30 @@ impl BxPcSystemC {
     ) -> SnapResult<()> {
         timer_owner_wire_parts(expected)?;
         if handle >= self.num_timers {
-            return Err(snapshot_invalid_data(
-                "timer handle is outside the registered range",
+            return Err(SnapError::Rejected(
+                crate::snapshot::PcSnapshotFault::PcSystem(
+                    crate::snapshot::PcSystemSnapshotFault::TimerHandleOutsideRegisteredRange,
+                ),
             ));
         }
-        let timer = self
-            .timers
-            .get(handle)
-            .ok_or_else(|| snapshot_invalid_data("timer handle is out of range"))?;
+        let timer = self.timers.get(handle).ok_or_else(|| {
+            SnapError::Rejected(crate::snapshot::PcSnapshotFault::PcSystem(
+                crate::snapshot::PcSystemSnapshotFault::TimerHandleOutRange,
+            ))
+        })?;
         if !timer.flags.contains(TimerFlags::IN_USE) {
-            return Err(snapshot_invalid_data("timer handle names an unused slot"));
+            return Err(SnapError::Rejected(
+                crate::snapshot::PcSnapshotFault::PcSystem(
+                    crate::snapshot::PcSystemSnapshotFault::TimerHandleNamesUnusedSlot,
+                ),
+            ));
         }
         if timer.owner != expected {
-            return Err(snapshot_invalid_data("timer handle owner does not match"));
+            return Err(SnapError::Rejected(
+                crate::snapshot::PcSnapshotFault::PcSystem(
+                    crate::snapshot::PcSystemSnapshotFault::TimerHandleOwnerDoesNotMatch,
+                ),
+            ));
         }
         Ok(())
     }
@@ -1761,8 +1954,7 @@ impl BxPcSystemC {
 mod tests {
     use super::*;
     #[cfg(feature = "std")]
-    use crate::snapshot::SnapshotSection;
-    use crate::snapshot::{SnapError, SnapshotReader};
+    use crate::snapshot::{SnapError, SnapshotReader, SnapshotSection};
 
     #[test]
     fn test_new_pc_system() {
@@ -2292,7 +2484,7 @@ mod tests {
         let mismatch = restored
             .validate_timer_handle_owner(handle, TimerOwner::CmosOneSecond)
             .unwrap_err();
-        assert!(matches!(mismatch, SnapError::Invalid(_)), "{mismatch:?}");
+        assert!(matches!(mismatch, SnapError::Rejected(_)), "{mismatch:?}");
 
         restored.tickn(40);
         assert!(!restored.has_fired_timers());

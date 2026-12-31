@@ -45,10 +45,11 @@
 //! every run; the configured value stands for a counter some earlier
 //! power-on set, where DDI 0224C's own counter starts from one (§2.2.6).
 
-use rusty_box_core::snap::{SnapError, SnapRead, SnapResult, SnapWrite};
+use rusty_box_core::snap::{SnapError, SnapRead, SnapWrite};
 use rusty_box_core::{VmClock, VmInstant};
 
 use crate::bus::{AccessWidth, RegOffset, read_by_words, write_by_words};
+use crate::snapshot::{ArmSnapshotFault, RtcSnapshotFault, SnapResult};
 
 /// The registers' offsets in the region (DDI 0224C Table 3-1).
 const RTCDR: u64 = 0x000;
@@ -148,7 +149,7 @@ impl Pl031 {
         self.alarm = None;
     }
 
-    pub(crate) fn save<W: SnapWrite>(&self, w: &mut W) -> SnapResult {
+    pub(crate) fn save<W: SnapWrite>(&self, w: &mut W) -> SnapResult<(), W::Error> {
         match self.counting {
             Counting::Stopped { value } => {
                 w.write_u8(0)?;
@@ -166,12 +167,13 @@ impl Pl031 {
             Some(at) => {
                 w.write_u8(1)?;
                 w.write_u64(at.ticks())
+                    .map_err(rusty_box_core::snap::SnapError::from)
             }
-            None => w.write_u8(0),
+            None => w.write_u8(0).map_err(SnapError::from),
         }
     }
 
-    pub(crate) fn restore<R: SnapRead>(&mut self, r: &mut R) -> SnapResult {
+    pub(crate) fn restore<R: SnapRead>(&mut self, r: &mut R) -> SnapResult<(), R::Error> {
         self.counting = match r.read_u8()? {
             0 => Counting::Stopped {
                 value: r.read_u32()?,
@@ -179,7 +181,11 @@ impl Pl031 {
             1 => Counting::Running {
                 offset: r.read_u32()?,
             },
-            _ => return Err(SnapError::Invalid("RTC is neither stopped nor counting")),
+            _ => {
+                return Err(SnapError::Rejected(ArmSnapshotFault::Rtc(
+                    RtcSnapshotFault::RTCNeitherStoppedNorCounting,
+                )));
+            }
         };
         self.mr = r.read_u32()?;
         self.lr = r.read_u32()?;
@@ -188,7 +194,11 @@ impl Pl031 {
         self.alarm = match r.read_u8()? {
             0 => None,
             1 => Some(VmInstant::from_ticks(r.read_u64()?)),
-            _ => return Err(SnapError::Invalid("RTC alarm is neither armed nor idle")),
+            _ => {
+                return Err(SnapError::Rejected(ArmSnapshotFault::Rtc(
+                    RtcSnapshotFault::RTCAlarmNeitherArmedNorIdle,
+                )));
+            }
         };
         Ok(())
     }

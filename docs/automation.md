@@ -99,12 +99,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .disk_file(
             AtaSlot::PRIMARY_MASTER,
             "disk.img",
-            DiskGeometry::new(1024, 16, 63),
+            DiskGeometry::decode(rusty_box::emulator::EncodedChs {
+                cylinders: 1024,
+                heads: 16,
+                sectors_per_track: 63,
+            })?,
         )
         .build()?;
 
     // Nothing has run yet. Give it a budget and it boots.
-    let outcome = machine.step(RunBudget::Instructions(50_000_000))?;
+    let outcome = machine.step(RunBudget::Instructions(rusty_box::emulator::InstructionCount::new(50_000_000)))?;
     println!("Stopped at {:?}", outcome.stop);
     Ok(())
 }
@@ -180,7 +184,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         rounds: usize,
     ) -> Result<bool, rusty_box::Error> {
         for _ in 0..rounds {
-            let outcome = machine.step(RunBudget::Instructions(5_000_000))?;
+            let outcome = machine.step(RunBudget::Instructions(rusty_box::emulator::InstructionCount::new(5_000_000)))?;
             if machine.display().text().is_some_and(|s| s.contains(needle)) {
                 return Ok(true);
             }
@@ -291,7 +295,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             break;
         };
         sent += com1.send(&command[sent..]);
-        let outcome = machine.step(RunBudget::Instructions(1_000_000))?;
+        let outcome = machine.step(RunBudget::Instructions(rusty_box::emulator::InstructionCount::new(1_000_000)))?;
         if sent == command.len() || outcome.is_terminal() {
             break;
         }
@@ -387,7 +391,7 @@ use rusty_box::emulator::{KeyboardInput, Machine, RunBudget, RunOutcome, SerialP
 
 fn log_in<M: Machine>(machine: &mut M) -> Result<bool, M::Error> {
     for _ in 0..200 {
-        let outcome = machine.step(RunBudget::Ticks(5_000_000))?;
+        let outcome = machine.step(RunBudget::Ticks(rusty_box::emulator::VmDuration::from_ticks(5_000_000)))?;
         let console: Vec<u8> = machine
             .serial(0)
             .map(|mut p| p.take_output().collect())
@@ -433,7 +437,7 @@ use rusty_box::emulator::{EmulatorConfig, MachineBuilder, RunBudget, StopReason}
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut machine = MachineBuilder::new(EmulatorConfig::default()).build()?;
     // Instructions, when the caller is counting work.
-    let outcome = machine.step(RunBudget::Instructions(1_000_000))?;
+    let outcome = machine.step(RunBudget::Instructions(rusty_box::emulator::InstructionCount::new(1_000_000)))?;
     println!("retired {:?}", outcome.progress.instructions());
     if outcome.is_terminal() {
         println!("stopped at {:?}", outcome.stop);
@@ -441,7 +445,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     // Guest time, which is the unit a device deadline is in.
-    let outcome = machine.step(RunBudget::Ticks(1_000))?;
+    let outcome = machine.step(RunBudget::Ticks(rusty_box::emulator::VmDuration::from_ticks(1_000)))?;
 
     match outcome.stop {
         StopReason::BudgetExhausted => {} // keep going
@@ -478,7 +482,7 @@ use rusty_box::emulator::{EmulatorConfig, MachineBuilder, RunBudget, StopReason}
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut machine = MachineBuilder::new(EmulatorConfig::default()).build()?;
     machine.set_code_breakpoints(&[CodeBreakpoint::Linear(0xFFFF_FFF0)])?;
-    let outcome = machine.step(RunBudget::Instructions(1_000_000))?;
+    let outcome = machine.step(RunBudget::Instructions(rusty_box::emulator::InstructionCount::new(1_000_000)))?;
     if let StopReason::Breakpoint(hit) = outcome.stop {
         println!("CPU {} stopped at {:#x}", hit.cpu, hit.linear);
         machine.stop_flag().store(false, Ordering::Relaxed);
@@ -500,7 +504,7 @@ use rusty_box::emulator::{EmulatorConfig, MachineBuilder, RunBudget};
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut machine = MachineBuilder::new(EmulatorConfig::default()).build()?;
     if let Some(ticks) = machine.ticks_to_next_timer_deadline() {
-        machine.step(RunBudget::Ticks(ticks))?;
+        machine.step(RunBudget::Ticks(rusty_box::emulator::VmDuration::from_ticks(ticks)))?;
     }
     println!("clock reads {}", machine.ticks());
     Ok(())
@@ -530,7 +534,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             handle.stop();
         }
     });
-    machine.step(RunBudget::Instructions(100_000_000))?;
+    machine.step(RunBudget::Instructions(rusty_box::emulator::InstructionCount::new(100_000_000)))?;
 
     println!("Power state: {:?}", machine.power().state());
     machine.power().reset(ResetReason::Hardware)?;

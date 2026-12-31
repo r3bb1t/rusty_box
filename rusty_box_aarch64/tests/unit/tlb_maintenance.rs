@@ -631,7 +631,7 @@ fn a_restored_tlb_holds_what_it_held() {
     misplaced[saved.entry_at(page(0)) + ENTRY_LEVEL] = 1;
     assert_eq!(
         m.cpu.tlb.restore(&mut &misplaced[..], &context),
-        Err(NOT_WALKED)
+        Err(rusty_box_core::snap::SnapError::Rejected(NOT_WALKED))
     );
 }
 

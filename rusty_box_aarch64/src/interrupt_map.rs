@@ -18,11 +18,11 @@
 
 use core::fmt;
 
-use rusty_box_core::SnapError;
-use rusty_box_core::snap::{SnapRead, SnapResult, SnapWrite};
+use rusty_box_core::snap::{SnapError, SnapRead, SnapWrite};
 
 use crate::devices::gicv2::{MsiFrame, SpiCount};
 use crate::layout::{DeviceLayout, TransportCount};
+use crate::snapshot::{ArmSnapshotFault, InterruptMapSnapshotFault, SnapResult};
 
 /// The PCIe host bridge's interrupt pins, INTA to INTD.
 pub const PCIE_INTX_LINES: u32 = 4;
@@ -380,7 +380,7 @@ impl Wiring {
     /// Save it, for a snapshot's record of how a machine was built: the
     /// devices' SPIs, then the frame's first and count, then how many
     /// transports there are.
-    pub(crate) fn save<W: SnapWrite>(&self, w: &mut W) -> SnapResult {
+    pub(crate) fn save<W: SnapWrite>(&self, w: &mut W) -> SnapResult<(), W::Error> {
         for spi in [
             self.uart,
             self.rtc,
@@ -393,23 +393,27 @@ impl Wiring {
         }
         w.write_u16(self.msi.count.0)?;
         w.write_u8(self.transports.get())
+            .map_err(rusty_box_core::snap::SnapError::from)
     }
 
     /// What [`Wiring::save`] saved, refused when a number is no SPI or no
     /// count. Whether it fits a GIC is not asked: a snapshot's record is
     /// only compared with a machine's own.
-    pub(crate) fn restore<R: SnapRead>(r: &mut R) -> SnapResult<Self> {
-        let mut spi = || {
-            r.read_u16().and_then(|n| {
-                Spi::new(u32::from(n)).ok_or(SnapError::Invalid("wiring SPI out of range"))
-            })
+    pub(crate) fn restore<R: SnapRead>(r: &mut R) -> SnapResult<Self, R::Error> {
+        let mut spi = || -> SnapResult<Spi, R::Error> {
+            let n = r.read_u16()?;
+            Spi::new(u32::from(n)).ok_or(SnapError::Rejected(ArmSnapshotFault::InterruptMap(
+                InterruptMapSnapshotFault::WiringSPIOutRange,
+            )))
         };
         let (uart, rtc, gpio, virtio, pcie_intx) = (spi()?, spi()?, spi()?, spi()?, spi()?);
         let first = spi()?;
-        let count = MsiCount::new(u32::from(r.read_u16()?))
-            .ok_or(SnapError::Invalid("wiring MSI count out of range"))?;
-        let transports = TransportCount::new(r.read_u8()?)
-            .ok_or(SnapError::Invalid("wiring transport count out of range"))?;
+        let count = MsiCount::new(u32::from(r.read_u16()?)).ok_or(SnapError::Rejected(
+            ArmSnapshotFault::InterruptMap(InterruptMapSnapshotFault::WiringMSICountOutRange),
+        ))?;
+        let transports = TransportCount::new(r.read_u8()?).ok_or(SnapError::Rejected(
+            ArmSnapshotFault::InterruptMap(InterruptMapSnapshotFault::WiringTransportCountOutRange),
+        ))?;
         Ok(Self {
             uart,
             rtc,

@@ -319,40 +319,55 @@ impl BxFwCfg {
         self.validate_snapshot_v3_state()?;
 
         let slot_bytes = checked_snapshot_len_mul(
-            u64::try_from(usize::from(self.slot_count))
-                .map_err(|_| invalid_fw_cfg_snapshot("slot count does not fit u64"))?,
+            u64::try_from(usize::from(self.slot_count)).map_err(|_| {
+                SnapError::Rejected(crate::snapshot::PcSnapshotFault::FwCfg(
+                    crate::snapshot::FwCfgSnapshotFault::SlotCountDoesNotFitU64,
+                ))
+            })?,
             6,
         )?;
         let with_slots = checked_snapshot_len_add(38, slot_bytes)?;
         let with_pool = checked_snapshot_len_add(
             with_slots,
-            u64::try_from(self.data_used)
-                .map_err(|_| invalid_fw_cfg_snapshot("data-pool length does not fit u64"))?,
+            u64::try_from(self.data_used).map_err(|_| {
+                SnapError::Rejected(crate::snapshot::PcSnapshotFault::FwCfg(
+                    crate::snapshot::FwCfgSnapshotFault::DataPoolLengthDoesNotFitU64,
+                ))
+            })?,
         )?;
-        checked_snapshot_len_add(
+        Ok(checked_snapshot_len_add(
             with_pool,
-            u64::try_from(FW_CFG_FILE_DIRECTORY_SIZE)
-                .map_err(|_| invalid_fw_cfg_snapshot("file-directory length does not fit u64"))?,
-        )
+            u64::try_from(FW_CFG_FILE_DIRECTORY_SIZE).map_err(|_| {
+                SnapError::Rejected(crate::snapshot::PcSnapshotFault::FwCfg(
+                    crate::snapshot::FwCfgSnapshotFault::FileDirectoryLengthDoesNotFitU64,
+                ))
+            })?,
+        )?)
     }
 
     /// Streams the PLATFORM fw_cfg component body without staging a payload.
     #[cfg(feature = "std")]
-    pub(crate) fn save_snapshot_v3_body<W: SnapWrite>(&self, writer: &mut W) -> SnapResult<()> {
-        self.validate_snapshot_v3_state()?;
+    pub(crate) fn save_snapshot_v3_body<W: SnapWrite>(
+        &self,
+        writer: &mut W,
+    ) -> SnapResult<(), W::Error> {
+        self.validate_snapshot_v3_state()
+            .map_err(crate::snapshot::SnapError::with_transport)?;
 
         writer.write_u32(u32::from(self.slot_count))?;
-        writer.write_u64(
-            u64::try_from(self.data_used)
-                .map_err(|_| invalid_fw_cfg_snapshot("data-pool length does not fit u64"))?,
-        )?;
+        writer.write_u64(u64::try_from(self.data_used).map_err(|_| {
+            SnapError::Rejected(crate::snapshot::PcSnapshotFault::FwCfg(
+                crate::snapshot::FwCfgSnapshotFault::DataPoolLengthDoesNotFitU64,
+            ))
+        })?)?;
         writer.write_u16(self.cur_entry)?;
         writer.write_u32(self.cur_offset)?;
         writer.write_u64(self.dma_addr)?;
-        writer
-            .write_u64(u64::try_from(self.file_dir_len).map_err(|_| {
-                invalid_fw_cfg_snapshot("file-directory length does not fit u64")
-            })?)?;
+        writer.write_u64(u64::try_from(self.file_dir_len).map_err(|_| {
+            SnapError::Rejected(crate::snapshot::PcSnapshotFault::FwCfg(
+                crate::snapshot::FwCfgSnapshotFault::FileDirectoryLengthDoesNotFitU64,
+            ))
+        })?)?;
         writer.write_u32(u32::from(self.file_count))?;
 
         for slot in &self.slots[..usize::from(self.slot_count)] {
@@ -361,7 +376,7 @@ impl BxFwCfg {
             writer.write_u16(slot.len)?;
         }
         writer.write_bytes(&self.data_pool[..self.data_used])?;
-        writer.write_bytes(&self.file_dir)
+        Ok(writer.write_bytes(&self.file_dir)?)
     }
 
     /// Restores the PLATFORM fw_cfg component body.
@@ -374,14 +389,22 @@ impl BxFwCfg {
     pub(crate) fn restore_snapshot_v3_body<R: SnapRead>(
         &mut self,
         reader: &mut R,
-    ) -> SnapResult<()> {
-        let slot_count = reader.read_count(FW_CFG_MAX_ENTRIES)?;
-        let data_used = reader.read_len(FW_CFG_DATA_POOL_SIZE)?;
+    ) -> SnapResult<(), R::Error> {
+        let slot_count = reader
+            .read_count(rusty_box_core::snap::ItemLimit::new(FW_CFG_MAX_ENTRIES))?
+            .items();
+        let data_used = reader.read_len(rusty_box_core::snap::LengthLimit::new(
+            FW_CFG_DATA_POOL_SIZE,
+        ))?;
         let cur_entry = reader.read_u16()?;
         let cur_offset = reader.read_u32()?;
         let dma_addr = reader.read_u64()?;
-        let file_dir_len = reader.read_len(FW_CFG_FILE_DIRECTORY_SIZE)?;
-        let file_count = reader.read_count(FW_CFG_FILE_SLOTS)?;
+        let file_dir_len = reader.read_len(rusty_box_core::snap::LengthLimit::new(
+            FW_CFG_FILE_DIRECTORY_SIZE,
+        ))?;
+        let file_count = reader
+            .read_count(rusty_box_core::snap::ItemLimit::new(FW_CFG_FILE_SLOTS))?
+            .items();
 
         let mut saved_slots = [FwCfgSlot {
             key: 0,
@@ -395,7 +418,8 @@ impl BxFwCfg {
                 len: reader.read_u16()?,
             };
         }
-        validate_fw_cfg_slots(&saved_slots[..slot_count], data_used, cur_entry, cur_offset)?;
+        validate_fw_cfg_slots(&saved_slots[..slot_count], data_used, cur_entry, cur_offset)
+            .map_err(crate::snapshot::SnapError::with_transport)?;
 
         reader.read_bytes(&mut self.data_pool[..data_used])?;
         reader.read_bytes(&mut self.file_dir)?;
@@ -405,7 +429,8 @@ impl BxFwCfg {
             file_count,
             &self.data_pool,
             &self.file_dir,
-        )?;
+        )
+        .map_err(crate::snapshot::SnapError::with_transport)?;
 
         self.slots = [FwCfgSlot {
             key: 0,
@@ -413,15 +438,21 @@ impl BxFwCfg {
             len: 0,
         }; FW_CFG_MAX_ENTRIES];
         self.slots[..slot_count].copy_from_slice(&saved_slots[..slot_count]);
-        self.slot_count = u16::try_from(slot_count)
-            .map_err(|_| invalid_fw_cfg_snapshot("slot count does not fit u16"))?;
+        self.slot_count = u16::try_from(slot_count).map_err(|_| {
+            SnapError::Rejected(crate::snapshot::PcSnapshotFault::FwCfg(
+                crate::snapshot::FwCfgSnapshotFault::SlotCountDoesNotFitU16,
+            ))
+        })?;
         self.data_used = data_used;
         self.cur_entry = cur_entry;
         self.cur_offset = cur_offset;
         self.dma_addr = dma_addr;
         self.file_dir_len = file_dir_len;
-        self.file_count = u16::try_from(file_count)
-            .map_err(|_| invalid_fw_cfg_snapshot("file count does not fit u16"))?;
+        self.file_count = u16::try_from(file_count).map_err(|_| {
+            SnapError::Rejected(crate::snapshot::PcSnapshotFault::FwCfg(
+                crate::snapshot::FwCfgSnapshotFault::FileCountDoesNotFitU16,
+            ))
+        })?;
         Ok(())
     }
 
@@ -434,7 +465,11 @@ impl BxFwCfg {
             || slot_count > bounds::MAX_SNAPSHOT_COUNT
             || file_count > bounds::MAX_SNAPSHOT_COUNT
         {
-            return Err(invalid_fw_cfg_snapshot("fw_cfg count exceeds capacity"));
+            return Err(SnapError::Rejected(
+                crate::snapshot::PcSnapshotFault::FwCfg(
+                    crate::snapshot::FwCfgSnapshotFault::FwCfgCountExceedsCapacity,
+                ),
+            ));
         }
         validate_fw_cfg_slots(
             &self.slots[..slot_count],
@@ -922,10 +957,6 @@ impl BxFwCfg {
         tracing::debug!("fw_cfg: added HPET configuration");
     }
 }
-#[cfg(feature = "std")]
-fn invalid_fw_cfg_snapshot(message: &'static str) -> SnapError {
-    SnapError::Invalid(message)
-}
 
 #[cfg(feature = "std")]
 fn validate_fw_cfg_slots(
@@ -935,40 +966,68 @@ fn validate_fw_cfg_slots(
     cur_offset: u32,
 ) -> SnapResult<()> {
     if data_used > FW_CFG_DATA_POOL_SIZE {
-        return Err(invalid_fw_cfg_snapshot("fw_cfg data pool exceeds capacity"));
+        return Err(SnapError::Rejected(
+            crate::snapshot::PcSnapshotFault::FwCfg(
+                crate::snapshot::FwCfgSnapshotFault::FwCfgDataPoolExceedsCapacity,
+            ),
+        ));
     }
 
     for (index, slot) in slots.iter().enumerate() {
         if slot.key == FW_CFG_INVALID || slot.key & FW_CFG_WRITE_CHANNEL != 0 {
-            return Err(invalid_fw_cfg_snapshot("fw_cfg slot key is invalid"));
+            return Err(SnapError::Rejected(
+                crate::snapshot::PcSnapshotFault::FwCfg(
+                    crate::snapshot::FwCfgSnapshotFault::FwCfgSlotKeyInvalid,
+                ),
+            ));
         }
 
         let start = usize::from(slot.offset);
-        let end = start
-            .checked_add(usize::from(slot.len))
-            .ok_or_else(|| invalid_fw_cfg_snapshot("fw_cfg slot range overflows"))?;
+        let end = start.checked_add(usize::from(slot.len)).ok_or_else(|| {
+            SnapError::Rejected(crate::snapshot::PcSnapshotFault::FwCfg(
+                crate::snapshot::FwCfgSnapshotFault::FwCfgSlotRangeOverflows,
+            ))
+        })?;
         if end > data_used {
-            return Err(invalid_fw_cfg_snapshot("fw_cfg slot exceeds data pool"));
+            return Err(SnapError::Rejected(
+                crate::snapshot::PcSnapshotFault::FwCfg(
+                    crate::snapshot::FwCfgSnapshotFault::FwCfgSlotExceedsDataPool,
+                ),
+            ));
         }
 
         for prior in &slots[..index] {
             if prior.key == slot.key {
-                return Err(invalid_fw_cfg_snapshot("fw_cfg slot key is duplicated"));
+                return Err(SnapError::Rejected(
+                    crate::snapshot::PcSnapshotFault::FwCfg(
+                        crate::snapshot::FwCfgSnapshotFault::FwCfgSlotKeyDuplicated,
+                    ),
+                ));
             }
             let prior_start = usize::from(prior.offset);
             let prior_end = prior_start
                 .checked_add(usize::from(prior.len))
-                .ok_or_else(|| invalid_fw_cfg_snapshot("fw_cfg slot range overflows"))?;
+                .ok_or_else(|| {
+                    SnapError::Rejected(crate::snapshot::PcSnapshotFault::FwCfg(
+                        crate::snapshot::FwCfgSnapshotFault::FwCfgSlotRangeOverflows,
+                    ))
+                })?;
             if start < prior_end && prior_start < end {
-                return Err(invalid_fw_cfg_snapshot("fw_cfg slot ranges overlap"));
+                return Err(SnapError::Rejected(
+                    crate::snapshot::PcSnapshotFault::FwCfg(
+                        crate::snapshot::FwCfgSnapshotFault::FwCfgSlotRangesOverlap,
+                    ),
+                ));
             }
         }
     }
 
     if cur_entry == FW_CFG_INVALID {
         if cur_offset != 0 {
-            return Err(invalid_fw_cfg_snapshot(
-                "fw_cfg invalid selector has a nonzero offset",
+            return Err(SnapError::Rejected(
+                crate::snapshot::PcSnapshotFault::FwCfg(
+                    crate::snapshot::FwCfgSnapshotFault::FwCfgInvalidSelectorNonzeroOffset,
+                ),
             ));
         }
         return Ok(());
@@ -978,10 +1037,16 @@ fn validate_fw_cfg_slots(
     let selected_slot = slots
         .iter()
         .find(|slot| slot.key == cur_entry || slot.key == selected_key)
-        .ok_or_else(|| invalid_fw_cfg_snapshot("fw_cfg current selector has no slot"))?;
+        .ok_or_else(|| {
+            SnapError::Rejected(crate::snapshot::PcSnapshotFault::FwCfg(
+                crate::snapshot::FwCfgSnapshotFault::FwCfgCurrentSelectorNoSlot,
+            ))
+        })?;
     if cur_offset > u32::from(selected_slot.len) {
-        return Err(invalid_fw_cfg_snapshot(
-            "fw_cfg current offset exceeds selected entry",
+        return Err(SnapError::Rejected(
+            crate::snapshot::PcSnapshotFault::FwCfg(
+                crate::snapshot::FwCfgSnapshotFault::FwCfgCurrentOffsetExceedsSelectedEntry,
+            ),
         ));
     }
     Ok(())
@@ -996,121 +1061,177 @@ fn validate_fw_cfg_file_directory(
     directory: &[u8; FW_CFG_FILE_DIRECTORY_SIZE],
 ) -> SnapResult<()> {
     if file_dir_len > FW_CFG_FILE_DIRECTORY_SIZE || file_count > FW_CFG_FILE_SLOTS {
-        return Err(invalid_fw_cfg_snapshot(
-            "fw_cfg file directory exceeds capacity",
+        return Err(SnapError::Rejected(
+            crate::snapshot::PcSnapshotFault::FwCfg(
+                crate::snapshot::FwCfgSnapshotFault::FwCfgFileDirectoryExceedsCapacity,
+            ),
         ));
     }
     let directory_slot = slots
         .iter()
         .find(|slot| slot.key == FW_CFG_FILE_DIR)
-        .ok_or_else(|| invalid_fw_cfg_snapshot("fw_cfg file directory slot is absent"))?;
+        .ok_or_else(|| {
+            SnapError::Rejected(crate::snapshot::PcSnapshotFault::FwCfg(
+                crate::snapshot::FwCfgSnapshotFault::FwCfgFileDirectorySlotAbsent,
+            ))
+        })?;
     if usize::from(directory_slot.len) != file_dir_len {
-        return Err(invalid_fw_cfg_snapshot(
-            "fw_cfg file directory slot length disagrees with metadata",
+        return Err(SnapError::Rejected(
+            crate::snapshot::PcSnapshotFault::FwCfg(
+                crate::snapshot::FwCfgSnapshotFault::FwCfgFileDirectorySlotLengthDisagreesMetadata,
+            ),
         ));
     }
     let directory_start = usize::from(directory_slot.offset);
     let directory_end = directory_start
         .checked_add(usize::from(directory_slot.len))
-        .ok_or_else(|| invalid_fw_cfg_snapshot("fw_cfg file directory slot range overflows"))?;
+        .ok_or_else(|| {
+            SnapError::Rejected(crate::snapshot::PcSnapshotFault::FwCfg(
+                crate::snapshot::FwCfgSnapshotFault::FwCfgFileDirectorySlotRangeOverflows,
+            ))
+        })?;
     let pool_directory = data_pool
         .get(directory_start..directory_end)
-        .ok_or_else(|| invalid_fw_cfg_snapshot("fw_cfg file directory slot exceeds data pool"))?;
+        .ok_or_else(|| {
+            SnapError::Rejected(crate::snapshot::PcSnapshotFault::FwCfg(
+                crate::snapshot::FwCfgSnapshotFault::FwCfgFileDirectorySlotExceedsDataPool,
+            ))
+        })?;
     if pool_directory != &directory[..file_dir_len] {
-        return Err(invalid_fw_cfg_snapshot(
-            "fw_cfg file directory data disagrees with pool",
+        return Err(SnapError::Rejected(
+            crate::snapshot::PcSnapshotFault::FwCfg(
+                crate::snapshot::FwCfgSnapshotFault::FwCfgFileDirectoryDataDisagreesPool,
+            ),
         ));
     }
     if file_dir_len == 0 {
         return if file_count == 0 {
             Ok(())
         } else {
-            Err(invalid_fw_cfg_snapshot(
-                "fw_cfg empty file directory has files",
+            Err(SnapError::Rejected(
+                crate::snapshot::PcSnapshotFault::FwCfg(
+                    crate::snapshot::FwCfgSnapshotFault::FwCfgEmptyFileDirectoryFiles,
+                ),
             ))
         };
     }
 
     let required_len = 4usize
-        .checked_add(
-            file_count
-                .checked_mul(64)
-                .ok_or_else(|| invalid_fw_cfg_snapshot("fw_cfg file count overflows"))?,
-        )
-        .ok_or_else(|| invalid_fw_cfg_snapshot("fw_cfg file directory length overflows"))?;
+        .checked_add(file_count.checked_mul(64).ok_or_else(|| {
+            SnapError::Rejected(crate::snapshot::PcSnapshotFault::FwCfg(
+                crate::snapshot::FwCfgSnapshotFault::FwCfgFileCountOverflows,
+            ))
+        })?)
+        .ok_or_else(|| {
+            SnapError::Rejected(crate::snapshot::PcSnapshotFault::FwCfg(
+                crate::snapshot::FwCfgSnapshotFault::FwCfgFileDirectoryLengthOverflows,
+            ))
+        })?;
     if file_dir_len < required_len {
-        return Err(invalid_fw_cfg_snapshot(
-            "fw_cfg file directory is shorter than its entries",
+        return Err(SnapError::Rejected(
+            crate::snapshot::PcSnapshotFault::FwCfg(
+                crate::snapshot::FwCfgSnapshotFault::FwCfgFileDirectoryShorterEntries,
+            ),
         ));
     }
 
-    let header = directory
-        .get(0..4)
-        .ok_or_else(|| invalid_fw_cfg_snapshot("fw_cfg file directory header is missing"))?;
+    let header = directory.get(0..4).ok_or_else(|| {
+        SnapError::Rejected(crate::snapshot::PcSnapshotFault::FwCfg(
+            crate::snapshot::FwCfgSnapshotFault::FwCfgFileDirectoryHeaderMissing,
+        ))
+    })?;
     let mut encoded_count = [0u8; 4];
     encoded_count.copy_from_slice(header);
-    if usize::try_from(u32::from_be_bytes(encoded_count))
-        .map_err(|_| invalid_fw_cfg_snapshot("fw_cfg file count does not fit usize"))?
-        != file_count
+    if usize::try_from(u32::from_be_bytes(encoded_count)).map_err(|_| {
+        SnapError::Rejected(crate::snapshot::PcSnapshotFault::FwCfg(
+            crate::snapshot::FwCfgSnapshotFault::FwCfgFileCountDoesNotFitUsize,
+        ))
+    })? != file_count
     {
-        return Err(invalid_fw_cfg_snapshot(
-            "fw_cfg file directory count disagrees with metadata",
+        return Err(SnapError::Rejected(
+            crate::snapshot::PcSnapshotFault::FwCfg(
+                crate::snapshot::FwCfgSnapshotFault::FwCfgFileDirectoryCountDisagreesMetadata,
+            ),
         ));
     }
 
     for index in 0..file_count {
         let entry_start = 4usize
-            .checked_add(
-                index
-                    .checked_mul(64)
-                    .ok_or_else(|| invalid_fw_cfg_snapshot("fw_cfg file index overflows"))?,
-            )
-            .ok_or_else(|| invalid_fw_cfg_snapshot("fw_cfg file entry offset overflows"))?;
-        let entry_end = entry_start
-            .checked_add(64)
-            .ok_or_else(|| invalid_fw_cfg_snapshot("fw_cfg file entry range overflows"))?;
-        let entry = directory
-            .get(entry_start..entry_end)
-            .ok_or_else(|| invalid_fw_cfg_snapshot("fw_cfg file entry exceeds directory"))?;
+            .checked_add(index.checked_mul(64).ok_or_else(|| {
+                SnapError::Rejected(crate::snapshot::PcSnapshotFault::FwCfg(
+                    crate::snapshot::FwCfgSnapshotFault::FwCfgFileIndexOverflows,
+                ))
+            })?)
+            .ok_or_else(|| {
+                SnapError::Rejected(crate::snapshot::PcSnapshotFault::FwCfg(
+                    crate::snapshot::FwCfgSnapshotFault::FwCfgFileEntryOffsetOverflows,
+                ))
+            })?;
+        let entry_end = entry_start.checked_add(64).ok_or_else(|| {
+            SnapError::Rejected(crate::snapshot::PcSnapshotFault::FwCfg(
+                crate::snapshot::FwCfgSnapshotFault::FwCfgFileEntryRangeOverflows,
+            ))
+        })?;
+        let entry = directory.get(entry_start..entry_end).ok_or_else(|| {
+            SnapError::Rejected(crate::snapshot::PcSnapshotFault::FwCfg(
+                crate::snapshot::FwCfgSnapshotFault::FwCfgFileEntryExceedsDirectory,
+            ))
+        })?;
 
         let mut size_bytes = [0u8; 4];
-        size_bytes.copy_from_slice(
-            entry
-                .get(0..4)
-                .ok_or_else(|| invalid_fw_cfg_snapshot("fw_cfg file size is missing"))?,
-        );
+        size_bytes.copy_from_slice(entry.get(0..4).ok_or_else(|| {
+            SnapError::Rejected(crate::snapshot::PcSnapshotFault::FwCfg(
+                crate::snapshot::FwCfgSnapshotFault::FwCfgFileSizeMissing,
+            ))
+        })?);
         let mut select_bytes = [0u8; 2];
-        select_bytes.copy_from_slice(
-            entry
-                .get(4..6)
-                .ok_or_else(|| invalid_fw_cfg_snapshot("fw_cfg file selector is missing"))?,
-        );
+        select_bytes.copy_from_slice(entry.get(4..6).ok_or_else(|| {
+            SnapError::Rejected(crate::snapshot::PcSnapshotFault::FwCfg(
+                crate::snapshot::FwCfgSnapshotFault::FwCfgFileSelectorMissing,
+            ))
+        })?);
         let selected_key = u16::from_be_bytes(select_bytes);
         let expected_key = u16::try_from(
             usize::from(FW_CFG_FILE_FIRST)
                 .checked_add(index)
-                .ok_or_else(|| invalid_fw_cfg_snapshot("fw_cfg file selector overflows"))?,
+                .ok_or_else(|| {
+                    SnapError::Rejected(crate::snapshot::PcSnapshotFault::FwCfg(
+                        crate::snapshot::FwCfgSnapshotFault::FwCfgFileSelectorOverflows,
+                    ))
+                })?,
         )
-        .map_err(|_| invalid_fw_cfg_snapshot("fw_cfg file selector does not fit u16"))?;
+        .map_err(|_| {
+            SnapError::Rejected(crate::snapshot::PcSnapshotFault::FwCfg(
+                crate::snapshot::FwCfgSnapshotFault::FwCfgFileSelectorDoesNotFitU16,
+            ))
+        })?;
         if selected_key != expected_key {
-            return Err(invalid_fw_cfg_snapshot(
-                "fw_cfg file selector is out of order",
+            return Err(SnapError::Rejected(
+                crate::snapshot::PcSnapshotFault::FwCfg(
+                    crate::snapshot::FwCfgSnapshotFault::FwCfgFileSelectorOutOrder,
+                ),
             ));
         }
         let file_slot = slots
             .iter()
             .find(|slot| slot.key == selected_key)
-            .ok_or_else(|| invalid_fw_cfg_snapshot("fw_cfg file entry slot is absent"))?;
+            .ok_or_else(|| {
+                SnapError::Rejected(crate::snapshot::PcSnapshotFault::FwCfg(
+                    crate::snapshot::FwCfgSnapshotFault::FwCfgFileEntrySlotAbsent,
+                ))
+            })?;
         if u32::from(file_slot.len) != u32::from_be_bytes(size_bytes) {
-            return Err(invalid_fw_cfg_snapshot(
-                "fw_cfg file size disagrees with its slot",
+            return Err(SnapError::Rejected(
+                crate::snapshot::PcSnapshotFault::FwCfg(
+                    crate::snapshot::FwCfgSnapshotFault::FwCfgFileSizeDisagreesSlot,
+                ),
             ));
         }
     }
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "std"))]
 mod tests {
     use crate::config::A20Mask;
     const SELECTOR_WRITE_BYTES: u8 = 2;
@@ -1272,7 +1393,7 @@ mod tests {
         let mut reader = SnapshotReader::new(malformed.as_slice(), malformed_len).unwrap();
         let error = restored.restore_snapshot_v3_body(&mut reader).unwrap_err();
         assert!(
-            matches!(error, SnapError::Invalid(_)),
+            matches!(error, SnapError::Rejected(_)),
             "a rejected device state names what was wrong: {error:?}"
         );
     }

@@ -7,7 +7,7 @@
 use std::vec;
 use std::vec::Vec;
 
-use rusty_box_core::snap::{SnapResult, SnapWrite};
+use rusty_box_core::snap::{SnapWrite, StreamResult};
 
 use super::queue::GuestRam;
 use super::{Device, Transport, Vdev};
@@ -412,7 +412,7 @@ impl Driver {
     pub fn restore_refusal(
         device: Device,
         saved: &[u8],
-    ) -> Option<rusty_box_core::snap::SnapError> {
+    ) -> Option<rusty_box_core::snap::SnapError<crate::snapshot::ArmSnapshotFault>> {
         let mut transport = Transport::new(31, device);
         let mut r: &[u8] = saved;
         transport.restore(&mut r).err()
@@ -440,7 +440,9 @@ impl Driver {
 struct Bytes(Vec<u8>);
 
 impl SnapWrite for Bytes {
-    fn write_bytes(&mut self, bytes: &[u8]) -> SnapResult {
+    type Error = core::convert::Infallible;
+
+    fn write_bytes(&mut self, bytes: &[u8]) -> StreamResult<Self::Error> {
         self.0.extend_from_slice(bytes);
         Ok(())
     }
