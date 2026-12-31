@@ -2,14 +2,16 @@
 
 use std::convert::Infallible;
 use std::fs::{File, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
 use std::ops::Range;
 use std::path::Path;
-use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::mpsc::{self, Receiver};
+use std::process::Command;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
+#[path = "support/qmp.rs"]
+mod qmp;
+
+use qmp::{Qmp, SnapshotOperation, debug_marker};
 use rusty_box::config::BxPhyAddress;
 use rusty_box::cpu::builder::BxCpuBuilder;
 use rusty_box::cpu::instrumentation::CpuSetupMode;
@@ -644,141 +646,13 @@ fn bios() -> Vec<u8> {
     bios
 }
 
-struct Qmp {
-    child: Child,
-    input: ChildStdin,
-    output: Receiver<String>,
-}
-
-impl Qmp {
-    fn launch(directory: &Path) -> Self {
-        let binary =
-            std::env::var_os("QEMU_SYSTEM_X86_64").unwrap_or_else(|| "qemu-system-x86_64".into());
-        let mut command = Command::new(binary);
-        if let Some(data) = std::env::var_os("QEMU_BIOS_DIR") {
-            command.arg("-L").arg(data);
-        }
-        let mut child = command
-            .current_dir(directory)
-            .args([
-                "-machine",
-                "pc-i440fx-11.2",
-                "-cpu",
-                "qemu64",
-                "-accel",
-                "tcg",
-                "-smp",
-                "1",
-                "-m",
-                "64M",
-                "-rtc",
-                "base=2024-01-02T03:04:05,clock=vm",
-                "-nodefaults",
-                "-display",
-                "none",
-                "-bios",
-                "bios.bin",
-                "-S",
-                "-blockdev",
-                "driver=file,node-name=storage,filename=pc.qcow2",
-                "-blockdev",
-                "driver=qcow2,node-name=carrier,file=storage",
-                "-device",
-                "ide-hd,drive=carrier,bus=ide.0",
-                "-debugcon",
-                "file:debug",
-                "-qmp",
-                "stdio",
-            ])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let input = child.stdin.take().unwrap();
-        let pipe = child.stdout.take().unwrap();
-        let (sender, output) = mpsc::channel();
-        thread::spawn(move || {
-            for line in BufReader::new(pipe).lines().map_while(Result::ok) {
-                if sender.send(line).is_err() {
-                    break;
-                }
-            }
-        });
-        let mut qmp = Self {
-            child,
-            input,
-            output,
-        };
-        let greeting = qmp.line();
-        assert!(greeting.contains("\"QMP\""), "{greeting}");
-        qmp.command(r#"{"execute":"qmp_capabilities"}"#);
-        qmp
-    }
-
-    fn line(&self) -> String {
-        self.output.recv_timeout(Duration::from_secs(10)).unwrap()
-    }
-
-    fn command(&mut self, command: &str) -> String {
-        writeln!(self.input, "{command}").unwrap();
-        loop {
-            let line = self.line();
-            assert!(!line.contains("\"error\""), "{command}: {line}");
-            if line.contains("\"return\"") {
-                return line;
-            }
-        }
-    }
-
-    fn wait_job(&mut self) {
-        for _ in 0..100 {
-            let jobs = self.command(r#"{"execute":"query-jobs"}"#);
-            if jobs.contains("\"concluded\"") {
-                assert!(jobs.contains("\"checkpoint\""), "{jobs}");
-                self.command(r#"{"execute":"job-dismiss","arguments":{"id":"checkpoint"}}"#);
-                return;
-            }
-            thread::sleep(Duration::from_millis(20));
-        }
-        panic!("QEMU snapshot job did not conclude");
-    }
-
-    fn powerdown(&mut self) {
-        writeln!(self.input, r#"{{"execute":"system_powerdown"}}"#).unwrap();
-        let mut reply = false;
-        let mut event = false;
-        while !reply || !event {
-            let line = self.line();
-            assert!(!line.contains("\"error\""), "{line}");
-            reply |= line.contains("\"return\"");
-            event |= line.contains("\"POWERDOWN\"");
-        }
-    }
-
-    fn quit(mut self) {
-        self.command(r#"{"execute":"quit"}"#);
-        assert!(self.child.wait().unwrap().success());
-    }
-}
-
-impl Drop for Qmp {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-fn debug_marker(directory: &Path, expected: &[u8]) {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        let output = std::fs::read(directory.join("debug")).unwrap();
-        if !output.is_empty() {
-            assert_eq!(output, expected);
-            return;
-        }
-        assert!(Instant::now() < deadline, "no guest marker {expected:?}");
-        thread::sleep(Duration::from_millis(20));
-    }
+fn launch_processor_qemu(directory: &Path) -> Qmp {
+    Qmp::launch(
+        directory,
+        "pc.qcow2",
+        64,
+        &["-rtc", "base=2024-01-02T03:04:05,clock=vm"],
+    )
 }
 
 #[test]
@@ -824,7 +698,7 @@ fn qemu64_cpuid_matches_guest_execution() {
     )
     .unwrap();
     std::fs::write(original.path().join("bios.bin"), &firmware).unwrap();
-    let mut qmp = Qmp::launch(original.path());
+    let mut qmp = launch_processor_qemu(original.path());
     qmp.command(r#"{"execute":"cont"}"#);
     debug_marker(original.path(), b"P");
     qmp.command(r#"{"execute":"stop"}"#);
@@ -960,13 +834,12 @@ fn qemu_pc_processor_round_trip_and_resume() {
     ata_disk_fixture(&original_disk, disk_capacity);
     std::fs::write(original.path().join("bios.bin"), &firmware).unwrap();
 
-    let mut qmp = Qmp::launch(original.path());
+    let mut qmp = launch_processor_qemu(original.path());
     qmp.command(r#"{"execute":"cont"}"#);
     debug_marker(original.path(), b"K");
     qmp.powerdown();
     qmp.command(r#"{"execute":"stop"}"#);
-    qmp.command(r#"{"execute":"snapshot-save","arguments":{"job-id":"checkpoint","tag":"checkpoint","vmstate":"carrier","devices":["carrier"]}}"#);
-    qmp.wait_job();
+    qmp.snapshot(SnapshotOperation::Save);
     qmp.quit();
 
     let snapshot_name = SnapshotName::new(SNAPSHOT).unwrap();
@@ -1577,9 +1450,8 @@ fn qemu_pc_processor_round_trip_and_resume() {
         .unwrap();
     assert!(check.status.success(), "{check:?}");
 
-    let mut qmp = Qmp::launch(resumed.path());
-    qmp.command(r#"{"execute":"snapshot-load","arguments":{"job-id":"checkpoint","tag":"checkpoint","vmstate":"carrier","devices":["carrier"]}}"#);
-    qmp.wait_job();
+    let mut qmp = launch_processor_qemu(resumed.path());
+    qmp.snapshot(SnapshotOperation::Load);
     qmp.command(r#"{"execute":"pmemsave","arguments":{"val":4275044592,"size":8,"filename":"hpet-counter.bin"}}"#);
     qmp.command(r#"{"execute":"pmemsave","arguments":{"val":4275044616,"size":8,"filename":"hpet-compare.bin"}}"#);
     assert_eq!(

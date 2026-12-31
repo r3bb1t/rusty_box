@@ -434,6 +434,7 @@ impl HostedCheckpoint {
         let mut staged = tempfile::NamedTempFile::new_in(parent)?;
         copy_sparse(&member.file, staged.as_file_mut())?;
         verify_generation(staged.as_file(), member.generation, slot, scratch)?;
+        staged.as_file().sync_all()?;
         if !directory.matches(parent)? {
             return Err(HostedCheckpointError::DirectoryChanged);
         }

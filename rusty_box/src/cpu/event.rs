@@ -724,9 +724,9 @@ impl<T: crate::cpu::instrumentation::Instrumentation> ExecCtx<'_, T> {
     /// the fabric's counted acknowledge and the spurious-vector handling can
     /// never drift between them.
     pub(crate) fn acknowledge_external_interrupt(&mut self) -> AcknowledgedInterrupt {
-        let pic_has_priority = self.lapic.uses_qemu_profile()
-            && self.lapic.lint0_admits_ext_int()
-            && self.legacy_intr_asserted();
+        let qemu = self.lapic.uses_qemu_profile();
+        let pic_admitted = self.lapic.lint0_admits_pic_inta();
+        let pic_has_priority = qemu && pic_admitted && self.legacy_intr_asserted();
         if self.lapic.intr && !pic_has_priority {
             // Clear event before acknowledge — acknowledge_int() calls
             // service_local_apic() which may re-signal if more IRQs pending.
@@ -754,12 +754,21 @@ impl<T: crate::cpu::instrumentation::Instrumentation> ExecCtx<'_, T> {
         // without the other: the body is entered for a pending *LAPIC* event
         // too, and a local APIC with nothing left to answer falls through to
         // the 8259 with the legacy event never having been raised at all.
-        let legacy_vector = if self.lapic.lint0_admits_ext_int() {
+        #[cfg(feature = "qemu-state")]
+        if pic_has_priority && self.lapic.intr {
+            self.lapic.deliver_qemu_lint0(true);
+            self.sync_lapic_events();
+        }
+        let legacy_vector = if pic_admitted {
             self.acknowledge_legacy_intr()
         } else {
             None
         };
         if let Some(vector) = legacy_vector {
+            if qemu {
+                let asserted = self.legacy_intr_asserted();
+                self.set_legacy_intr_level(asserted);
+            }
             tracing::trace!(
                 "HAE: delivering PIC vector={:#04x} at RIP={:#x} CS={:#06x} mode={:?} IF={}",
                 vector,
@@ -1737,6 +1746,60 @@ mod tests {
             Some(LAPIC_VECTOR)
         );
         assert_eq!(bus.device_manager.irq.acknowledge_count(), 1);
+    }
+
+    #[cfg(feature = "qemu-state")]
+    #[test]
+    fn qemu_pic_delivers_fixed_lint0_with_the_guest_trigger_mode() {
+        use crate::cpu::apic::LvtBits;
+
+        for (trigger, remaining) in [
+            (0, Some(LAPIC_VECTOR)),
+            (LvtBits::TRIGGER_MODE.bits(), None),
+        ] {
+            let mut cpu = qemu_lapic_cpu();
+            let mut bus = TestBus::new();
+            cpu.lapic.write_aligned(LAPIC_SVR_OFFSET, 0x1FF, 0);
+            cpu.eflags.insert(EFlags::IF_);
+            cpu.handle_interrupt_mask_change();
+            bus.device_manager.irq.pic_mut().master.imr = 0;
+            bus.device_manager.irq.raise(KEYBOARD_LINE);
+            assert!(bus.device_manager.irq.int_pin_asserted());
+            cpu.set_legacy_intr_level(true);
+
+            // Unmasking LINT0 re-evaluates the asserted PIC. Acknowledge the
+            // PIC first. Its falling pin withdraws only the level-triggered IRR.
+            cpu.lapic
+                .write_aligned(0x350, trigger | u32::from(LAPIC_VECTOR), 0);
+            cpu.sync_lapic_events();
+            assert_eq!(
+                cpu.lapic.read_aligned(LAPIC_VECTOR_IRR_OFFSET, 0),
+                LAPIC_VECTOR_REG_BIT
+            );
+            assert_eq!(bus.io().pop_deliverable_vector(&mut cpu), Some(IRQ1_VECTOR));
+            assert!(!bus.device_manager.irq.int_pin_asserted());
+            assert_eq!(bus.io().pop_deliverable_vector(&mut cpu), remaining);
+            assert_eq!(bus.device_manager.irq.acknowledge_count(), 1);
+        }
+    }
+
+    #[cfg(feature = "qemu-state")]
+    #[test]
+    fn qemu_pic_delivers_nmi_and_smi_lint0_once_per_assertion() {
+        use crate::cpu::apic::{ApicDeliveryMode, LocalApicCpuEvent};
+
+        let mut cpu = qemu_lapic_cpu();
+        for (mode, event) in [
+            (ApicDeliveryMode::Nmi, LocalApicCpuEvent::Nmi),
+            (ApicDeliveryMode::Smi, LocalApicCpuEvent::Smi),
+        ] {
+            cpu.set_legacy_intr_level(false);
+            cpu.lapic.write_aligned(0x350, (mode as u32) << 8, 0);
+            cpu.set_legacy_intr_level(true);
+            cpu.set_legacy_intr_level(true);
+            assert_eq!(cpu.lapic.take_pending_cpu_event(), Some(event));
+            assert_eq!(cpu.lapic.take_pending_cpu_event(), None);
+        }
     }
 
     /// With BOTH controllers armed, the LAPIC answers the boundary and the

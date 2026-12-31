@@ -197,7 +197,11 @@ impl<T: crate::cpu::Instrumentation> crate::Emulator<T> {
         if self.cpu_count() != 1 {
             return Err(LocalApicRestoreFault::NativeProfile);
         }
-        state.restore_into(self.cpu_mut_at(0))
+        let pic_asserted = self.device_manager.irq().int_pin_asserted();
+        let cpu = self.cpu_mut_at(0);
+        state.restore_into(cpu)?;
+        cpu.lapic.restore_qemu_lint0_level(pic_asserted);
+        Ok(())
     }
 
     /// Capture the sole CPU's QEMU local interrupt controller.

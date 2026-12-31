@@ -34,6 +34,9 @@ const PACKED: u64 = 1 << 34;
 // virtio-blk-device with fua, config-wce, discard and write-zeroes disabled.
 const HOST_FEATURES: u64 = 0x0000_0101_3000_0654;
 const CONFIG_START: u64 = 0x100;
+const SHM_BASE_LOW: u64 = 0x0B8;
+const SHM_BASE_HIGH: u64 = 0x0BC;
+const QUEUE_RESET: u64 = 0x0C0;
 
 type BlockResult<T, E> = Result<T, SnapError<ArmVirtioBlockFault, E>>;
 
@@ -540,9 +543,12 @@ impl QemuVirtioBlock {
     pub fn read(&mut self, offset: RegOffset, width: AccessWidth) -> Result<u64, BusFault> {
         check_access(offset, width)?;
         if offset.get() < CONFIG_START {
-            return Ok(self
-                .transport
-                .read(offset, width, VirtioVendorId::from_ascii(*b"QEMU")));
+            return Ok(match offset.get() {
+                SHM_BASE_LOW | SHM_BASE_HIGH => 0,
+                _ => self
+                    .transport
+                    .read(offset, width, VirtioVendorId::from_ascii(*b"QEMU")),
+            });
         }
         let bytes = width.bytes().min(4) as usize;
         if (offset.get() - CONFIG_START) as usize + bytes > PROFILE_CONFIG_BYTES {
@@ -591,6 +597,8 @@ impl QemuVirtioBlock {
                     let value = match offset.get() {
                         0x014 | 0x024 => u64::from(value != 0),
                         0x030 if value >= WIRE_QUEUES as u64 => return,
+                        // QEMU's MMIO transport leaves QueueReset reserved.
+                        QUEUE_RESET => return,
                         _ => value,
                     };
                     self.transport

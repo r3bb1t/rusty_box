@@ -452,6 +452,9 @@ roundtrip_failure:
     mov w7, #'?'
 2:
     str w7, [x6]
+    tbnz w0, #31, 4f
 3:
     b 3b
+4:
+    hvc #0
 .endif

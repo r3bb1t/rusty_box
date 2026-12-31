@@ -8,20 +8,21 @@ use std::{fs, thread};
 
 use rusty_box_aarch64::board::{FLASH_BANK_SIZE, FLASH1_BASE};
 use rusty_box_aarch64::bus::{BusFault, PhysAddr, PhysBus, RegOffset, Writes};
-use rusty_box_aarch64::cpu::Step;
+use rusty_box_aarch64::cpu::{Reg, Step};
 use rusty_box_aarch64::devices::cfi_flash::{CfiFlash, FlashArray};
 use rusty_box_aarch64::devices::gicv2::GicV2;
 use rusty_box_aarch64::identity::FlashIdentity;
-use rusty_box_aarch64::machine::StopReason;
+use rusty_box_aarch64::machine::{PowerState, StopReason};
 use rusty_box_aarch64::qemu_state::{
-    ArmAuxiliaryRam, ArmFlashRestoreFault, ArmGedFault, ArmGedSection, ArmGicFault, ArmGicSection,
-    ArmPciBusSection, ArmPciFault, ArmPciHostSection, ArmPciRootSection, ArmResumeInputs,
-    ArmRtcFault, ArmRtcSection, ArmUartFault, ArmUartSection, ArmVirtioBlockFault, BlockFeatures,
-    BlockGeometry, BlockProfile, BlockSerial, FirmwareAcpiState, FirmwareCatalog, FlashSection,
-    GedEvent, GicCpuField, GuestRam, QemuArmFlashProfile, QemuArmMemory, QemuArmResumeProfile,
-    QemuRtcClocks, QemuRtcInstant, QemuVirtGed, QemuVirtPci, QemuVirtRtc, QemuVirtUart,
-    QemuVirtioBlock, SplitQueueRestoreFault, inspect_arm_checkpoint_with_ram,
-    inspect_arm_checkpoint_with_ram_records, resume_hosted_arm_checkpoint,
+    ArmAuxiliaryRam, ArmCheckpointExportFault, ArmFlashRestoreFault, ArmGedFault, ArmGedSection,
+    ArmGicFault, ArmGicSection, ArmPciBusSection, ArmPciFault, ArmPciHostSection,
+    ArmPciRootSection, ArmResumeInputs, ArmRtcFault, ArmRtcSection, ArmUartFault, ArmUartSection,
+    ArmVirtioBlockFault, BlockFeatures, BlockGeometry, BlockProfile, BlockSerial,
+    FirmwareAcpiState, FirmwareCatalog, FlashSection, GedEvent, GicCpuField, GuestRam,
+    QemuArmFlashProfile, QemuArmMemory, QemuArmResumeProfile, QemuRtcClocks, QemuRtcInstant,
+    QemuVirtGed, QemuVirtPci, QemuVirtRtc, QemuVirtUart, QemuVirtioBlock, SplitQueueRestoreFault,
+    inspect_arm_checkpoint_with_ram, inspect_arm_checkpoint_with_ram_records,
+    resume_hosted_arm_checkpoint,
 };
 use rusty_box_aarch64::snapshot::QueueCapacity;
 use rusty_box_aarch64::{
@@ -531,7 +532,7 @@ fn roundtrip_bios() -> Vec<u8> {
     let mut rom = bios();
     let branch = GUEST_DONE_PC as usize;
     rom[branch..branch + 4].copy_from_slice(&0x1400_00AF_u32.to_le_bytes());
-    let words: [u32; 59] = [
+    let words: [u32; 61] = [
         0x52800034, 0xB90003B4, 0x52800054, 0xF90007B4, 0x52800034, 0x79003B54, 0xB9006734,
         0x52801FF4, 0x39100354, 0xD50332BF, 0x52800074, 0x79000774, 0xD50332BF, 0xB900533F,
         0x79400795, 0x6B1402BF, 0x54FFFFC1, 0xD50331BF, 0x39500355, 0x350004B5, 0x52804014,
@@ -540,7 +541,7 @@ fn roundtrip_bios() -> Vec<u8> {
         0x52800074, 0x79003B54, 0x52801FF4, 0x39100354, 0xD50332BF, 0x52800094, 0x79000774,
         0xD50332BF, 0xB900533F, 0x79400795, 0x6B1402BF, 0x54FFFFC1, 0xD50331BF, 0x39500355,
         0x350000F5, 0xB9420354, 0x529684D5, 0x6B15029F, 0x54000061, 0x52800FC7, 0x14000002,
-        0x528007E7, 0xB90000C7, 0x14000000,
+        0x528007E7, 0xB90000C7, 0x37F80040, 0x14000000, 0xD4000002,
     ];
     rom.extend(words.into_iter().flat_map(u32::to_le_bytes));
     rom
@@ -795,6 +796,22 @@ fn qemu_arm_snapshot_runs_natively_and_loads_back_into_qemu() {
     let serial = wait_for_serial(&target_dir, b"~");
     assert_eq!(serial, b"~");
     qemu.quit();
+
+    // The test firmware calls PSCI if x0 carries a function ID.
+    native.machine_mut().reg_write(Reg::X0, 0x8400_0002);
+    let outcome = native
+        .machine_mut()
+        .step(RunBudget::Instructions(InstructionCount::new(1024)))
+        .unwrap();
+    assert_eq!(outcome.stop, StopReason::ProcessorOff);
+    let mut output = Vec::new();
+    assert!(matches!(
+        native.write_qemu_checkpoint(&mut output, &mut scratch),
+        Err(ArmCheckpointExportFault::PowerState(
+            PowerState::ProcessorOff
+        ))
+    ));
+    assert!(output.is_empty());
 }
 
 #[test]
@@ -1139,7 +1156,7 @@ fn arm_checkpoint_from_qmp() {
         ),
         Err(ArmVirtioBlockFault::QueueTopology(found)) if found == smaller_queue
     ));
-    let block = inspection
+    let mut block = inspection
         .block
         .restore(
             Disk::memory(disk_generation),
@@ -1147,6 +1164,25 @@ fn arm_checkpoint_from_qmp() {
             profile,
         )
         .unwrap();
+    // The restored queue must survive a write to QEMU's reserved reset
+    // register, even though this transport advertises VIRTIO_F_RING_RESET.
+    const QUEUE_READY: RegOffset = RegOffset::new(0x044);
+    const WORD: AccessWidth = AccessWidth::Word;
+    assert_eq!(block.read(QUEUE_READY, WORD).unwrap(), 1);
+    block
+        .write(&mut GuestRam::new(&mut ram), RegOffset::new(0x0C0), WORD, 1)
+        .unwrap();
+    assert_eq!(block.read(QUEUE_READY, WORD).unwrap(), 1);
+    assert_eq!(
+        block.read(RegOffset::new(0x0B0), WORD).unwrap(),
+        u64::from(u32::MAX),
+    );
+    assert_eq!(
+        block
+            .read(RegOffset::new(0x0B8), AccessWidth::Dword)
+            .unwrap(),
+        0
+    );
     let mut flash_commands = CfiFlash::new(FLASH_BANK_SIZE, FlashIdentity::NONE);
     flash_commands.restore_qemu_commands(flash).unwrap();
     let flash_vars = variables.unwrap();

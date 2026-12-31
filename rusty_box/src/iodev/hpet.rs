@@ -749,18 +749,34 @@ impl BxHpetC {
             match index & 0x1F {
                 HPET_TN_CFG => {
                     let val = Self::fixup_reg(new_val, old_val, HPET_TN_CFG_WRITE_MASK);
+                    let qemu = self.qemu_mode();
+                    let mask = 1u64 << id;
+                    if qemu && Self::deactivating_bit(old_val, val, HPET_TN_TYPE_LEVEL) {
+                        // Lower the old route before changing the trigger mode or FSB routing.
+                        self.isr &= !mask;
+                        if !Self::timer_fsb_route(&self.timers[id]) {
+                            self.update_irq(id, false);
+                        }
+                    }
                     let timer = &mut self.timers[id];
                     timer.config = (timer.config & 0xFFFF_FFFF_0000_0000) | val;
                     if timer.config & HPET_TN_32BIT != 0 {
                         timer.cmp = u64::from(timer.cmp as u32);
                         timer.period = u64::from(timer.period as u32);
                     }
-                    if Self::timer_fsb_route(timer) || (timer.config & HPET_TN_TYPE_LEVEL) == 0 {
-                        self.isr &= !(1u64 << id);
-                    }
-                    if Self::timer_enabled(&self.timers[id]) && self.enabled() {
-                        let latched = self.isr & (1 << id) != 0;
-                        self.update_irq(id, latched);
+                    if qemu {
+                        if Self::activating_bit(old_val, val, HPET_TN_ENABLE)
+                            && self.isr & mask != 0
+                        {
+                            self.update_irq(id, true);
+                        }
+                    } else {
+                        if Self::timer_fsb_route(timer) || timer.config & HPET_TN_TYPE_LEVEL == 0 {
+                            self.isr &= !mask;
+                        }
+                        if Self::timer_enabled(&self.timers[id]) && self.enabled() {
+                            self.update_irq(id, self.isr & mask != 0);
+                        }
                     }
                     if self.enabled() {
                         self.hpet_set_timer(id);
@@ -1007,6 +1023,38 @@ mod tests {
             assert_eq!(&pending.irq_ops[..pending.irq_op_count], expected_irq);
             assert_eq!(hpet.isr, expected_isr);
         }
+    }
+
+    #[cfg(feature = "qemu-state")]
+    #[test]
+    fn qemu_level_status_survives_global_disable_until_trigger_mode_changes() {
+        let mut hpet = enabled_hpet();
+        hpet.use_qemu_11_2_scheduling();
+        hpet.take_pending();
+        hpet.timers[0].config =
+            HPET_TN_TYPE_LEVEL | HPET_TN_ENABLE | (4 << HPET_TN_INT_ROUTE_SHIFT);
+        hpet.update_irq(0, true);
+        let pending = hpet.take_pending();
+        assert_eq!(&pending.irq_ops[..pending.irq_op_count], &[(4, true)]);
+        assert_eq!(hpet.isr, 1);
+
+        let config = HPET_BASE + u64::from(HPET_CFG);
+        hpet.write_aligned(config, 0, true);
+        let pending = hpet.take_pending();
+        assert!(pending.irq_ops[..pending.irq_op_count].contains(&(4, false)));
+        assert_eq!(hpet.isr, 1);
+        hpet.write_aligned(config, HPET_CFG_ENABLE as u32, true);
+        let pending = hpet.take_pending();
+        assert_eq!(&pending.irq_ops[..pending.irq_op_count], &[(4, true)]);
+
+        hpet.write_aligned(
+            HPET_BASE + 0x100 + u64::from(HPET_TN_CFG),
+            7 << HPET_TN_INT_ROUTE_SHIFT,
+            true,
+        );
+        let pending = hpet.take_pending();
+        assert_eq!(&pending.irq_ops[..pending.irq_op_count], &[(4, false)]);
+        assert_eq!(hpet.isr, 0);
     }
 
     #[test]

@@ -162,8 +162,12 @@ fn copy_to_destination(
     };
     let mut temporary =
         tempfile::NamedTempFile::new_in(parent_directory(destination)).map_err(publish_error)?;
-    copy_sparse(source, temporary.as_file_mut()).map_err(publish_error)?;
-    lock(temporary.as_file(), DiskAccess::ReadWrite)?;
+    let file = temporary.as_file_mut();
+    copy_sparse(source, file).map_err(publish_error)?;
+    let permissions = source.metadata().map_err(publish_error)?.permissions();
+    file.set_permissions(permissions).map_err(publish_error)?;
+    file.sync_all().map_err(publish_error)?;
+    lock(file, DiskAccess::ReadWrite)?;
     verify_directory(destination, directory)?;
     temporary.persist_noclobber(destination).map_err(|error| {
         if error.error.kind() == io::ErrorKind::AlreadyExists {
@@ -177,8 +181,7 @@ fn copy_to_destination(
 }
 
 pub(super) fn copy_sparse(mut source: &File, destination: &mut File) -> io::Result<()> {
-    let metadata = source.metadata()?;
-    let length = metadata.len();
+    let length = source.metadata()?.len();
     source.seek(SeekFrom::Start(0))?;
     let mut remaining = length;
     let mut buffer = std::vec![0; 128 * 1024];
@@ -193,9 +196,7 @@ pub(super) fn copy_sparse(mut source: &File, destination: &mut File) -> io::Resu
         }
         remaining -= length as u64;
     }
-    destination.set_len(length)?;
-    destination.set_permissions(metadata.permissions())?;
-    destination.sync_all()
+    destination.set_len(length)
 }
 
 fn remove_disk(

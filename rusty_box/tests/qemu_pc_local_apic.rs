@@ -1,12 +1,12 @@
 #![cfg(all(feature = "qemu-interop", feature = "qemu-state"))]
 
-use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
-use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::mpsc::{self, Receiver};
-use std::time::{Duration, Instant};
 use std::{fs, thread};
 
+#[path = "support/qmp.rs"]
+mod qmp;
+
+use qmp::{CHECKPOINT, Qmp, SnapshotOperation, debug_marker};
 use rusty_box::config::BxPhyAddress;
 use rusty_box::cpu::{CpuSetupMode, X86Reg};
 use rusty_box::emulator::{EmulatorConfig, InstructionCount, MachineBuilder, RunBudget};
@@ -25,8 +25,6 @@ use rusty_box_core::snap::qemu::{
     decode_checkpoint,
 };
 use rusty_box_core::snap::{BoundedReader, ByteCount, SnapError, SnapRead, StreamOffset};
-
-const TIMEOUT: Duration = Duration::from_secs(10);
 
 #[test]
 fn pinned_qemu_local_apic_interrupts_resume_in_native_processor() {
@@ -55,36 +53,16 @@ fn qemu_checkpoint(directory: &Path) -> LocalApicState {
     )
     .unwrap();
     fs::write(directory.join("bios.bin"), bios()).unwrap();
-    let mut qemu = Qmp::launch(directory);
-    qemu.call(r#"{"execute":"cont"}"#);
-    let deadline = Instant::now() + TIMEOUT;
-    loop {
-        if fs::read(directory.join("debug")).unwrap() == b"A" {
-            break;
-        }
-        assert!(Instant::now() < deadline, "QEMU did not enter the ISR");
-        thread::sleep(Duration::from_millis(10));
-    }
-    qemu.call(r#"{"execute":"stop"}"#);
-    qemu.call(
-        r#"{"execute":"snapshot-save","arguments":{"job-id":"anchor","tag":"anchor","vmstate":"carrier","devices":["carrier"]}}"#,
-    );
-    let deadline = Instant::now() + TIMEOUT;
-    loop {
-        let jobs = qemu.call(r#"{"execute":"query-jobs"}"#);
-        if jobs.contains("\"concluded\"") {
-            assert!(jobs.contains("\"anchor\""), "{jobs}");
-            break;
-        }
-        assert!(Instant::now() < deadline, "QEMU checkpoint did not finish");
-        thread::sleep(Duration::from_millis(10));
-    }
-    qemu.call(r#"{"execute":"quit"}"#);
-    qemu.child.wait().unwrap();
+    let mut qemu = Qmp::launch(directory, "apic.qcow2", 16, &[]);
+    qemu.command(r#"{"execute":"cont"}"#);
+    debug_marker(directory, b"A");
+    qemu.command(r#"{"execute":"stop"}"#);
+    qemu.snapshot(SnapshotOperation::Save);
+    qemu.quit();
 
     let mut snapshot = files::open_snapshot_reader(
         &disk,
-        SnapshotKey::Name(SnapshotName::new(b"anchor").unwrap()),
+        SnapshotKey::Name(SnapshotName::new(CHECKPOINT.as_bytes()).unwrap()),
         ViewSize::Saved,
     )
     .unwrap();
@@ -288,102 +266,4 @@ fn native_resume(mut saved: LocalApicState) {
     assert_eq!(captured.body.in_service, [0; 8]);
     assert_eq!(captured.body.interrupt_request, [0; 8]);
     assert_eq!(captured.body.trigger_mode, saved.body.trigger_mode);
-}
-
-struct Qmp {
-    child: Child,
-    input: ChildStdin,
-    replies: Receiver<String>,
-}
-
-impl Qmp {
-    fn launch(directory: &Path) -> Self {
-        let mut command = Command::new(
-            std::env::var_os("QEMU_SYSTEM_X86_64").unwrap_or_else(|| "qemu-system-x86_64".into()),
-        );
-        if let Some(bios) = std::env::var_os("QEMU_BIOS_DIR") {
-            command.arg("-L").arg(bios);
-        }
-        let mut child = command
-            .current_dir(directory)
-            .args([
-                "-machine",
-                "pc-i440fx-11.2",
-                "-cpu",
-                "qemu64",
-                "-accel",
-                "tcg",
-                "-smp",
-                "1",
-                "-m",
-                "16M",
-                "-nodefaults",
-                "-display",
-                "none",
-                "-bios",
-                "bios.bin",
-                "-debugcon",
-                "file:debug",
-                "-blockdev",
-                "driver=file,node-name=storage,filename=apic.qcow2",
-                "-blockdev",
-                "driver=qcow2,node-name=carrier,file=storage",
-                "-device",
-                "ide-hd,drive=carrier,bus=ide.0",
-                "-S",
-                "-qmp",
-                "stdio",
-            ])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let input = child.stdin.take().unwrap();
-        let output = child.stdout.take().unwrap();
-        let (sender, replies) = mpsc::channel();
-        thread::spawn(move || {
-            for line in BufReader::new(output).lines().map_while(Result::ok) {
-                if sender.send(line).is_err() {
-                    break;
-                }
-            }
-        });
-        let mut connection = Self {
-            child,
-            input,
-            replies,
-        };
-        let greeting: String = connection.read().split_ascii_whitespace().collect();
-        assert!(greeting.contains(r#""QMP""#), "{greeting}");
-        for (field, expected) in [("major", "11"), ("minor", "2"), ("micro", "0")] {
-            let (_, rest) = greeting.split_once(&format!(r#""{field}":"#)).unwrap();
-            let end = rest.find([',', '}']).unwrap();
-            assert_eq!(&rest[..end], expected);
-        }
-        connection.call(r#"{"execute":"qmp_capabilities"}"#);
-        connection
-    }
-
-    fn call(&mut self, command: &str) -> String {
-        writeln!(self.input, "{command}").unwrap();
-        self.input.flush().unwrap();
-        loop {
-            let reply = self.read();
-            assert!(!reply.contains("\"error\""), "{command} returned {reply}");
-            if reply.contains("\"return\"") {
-                return reply;
-            }
-        }
-    }
-
-    fn read(&self) -> String {
-        self.replies.recv_timeout(TIMEOUT).unwrap()
-    }
-}
-
-impl Drop for Qmp {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
 }

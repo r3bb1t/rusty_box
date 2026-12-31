@@ -19,6 +19,7 @@ use super::{
     QemuArmBoard, QemuArmMachine, QemuArmMemory, QemuArmResumeProfile, QemuArmRuntimeFault,
 };
 use crate::disk::Disk;
+use crate::machine::PowerState;
 use crate::machine::custom::InvalidDeadline;
 
 pub struct ArmResumeInputs<'a, C> {
@@ -56,6 +57,7 @@ impl<S: core::error::Error + 'static, C: core::error::Error + 'static> core::err
 pub enum ArmCheckpointExportFault<C, W> {
     Clock,
     Inventory,
+    PowerState(PowerState),
     Deadline(InvalidDeadline),
     Machine(QemuArmRuntimeFault<C>),
     Stream(SnapError<EncodeFault<ArmCheckpointFault>, W>),
@@ -75,7 +77,7 @@ impl<C: core::error::Error + 'static, W: core::error::Error + 'static> core::err
             Self::Machine(source) => Some(source),
             Self::Stream(source) => Some(source),
             Self::Deadline(source) => Some(source),
-            Self::Clock | Self::Inventory => None,
+            Self::Clock | Self::Inventory | Self::PowerState(_) => None,
         }
     }
 }
@@ -170,6 +172,10 @@ impl<'a, C: FirmwareCatalog + ArmAuxiliaryRam> ArmResumedCheckpoint<'a, C> {
         target: &mut W,
         scratch: &mut [u8],
     ) -> Result<(), ArmCheckpointExportFault<C::RestoreError, W::Error>> {
+        let power = self.machine.power_state();
+        if power != PowerState::Running {
+            return Err(ArmCheckpointExportFault::PowerState(power));
+        }
         let (blocks, block_count) =
             copy_inventory(&self.layout.blocks).ok_or(ArmCheckpointExportFault::Inventory)?;
         let (sections, section_count) =

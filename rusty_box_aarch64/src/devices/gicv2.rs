@@ -108,13 +108,13 @@ pub(super) const NR_SGIS: usize = 16;
 const IMPLEMENTED_PPIS: u32 = 0xFE00_0000 | (1 << 22) | (1 << 23);
 
 #[derive(Clone, Copy)]
-enum DistributorModel {
+enum GicModel {
     Gic400,
     #[cfg(feature = "qemu-state")]
     Qemu11_2,
 }
 
-impl DistributorModel {
+impl GicModel {
     const fn uses_qemu_rules(self) -> bool {
         match self {
             Self::Gic400 => false,
@@ -307,12 +307,12 @@ impl GicShape {
     /// Whether interrupt `irq` exists: an SGI, a PPI of
     /// [`IMPLEMENTED_PPIS`], or one of the GIC's SPIs.
     pub(super) const fn implemented(self, irq: usize) -> bool {
-        self.implemented_with_ppis(DistributorModel::Gic400, irq)
+        self.implemented_with_ppis(GicModel::Gic400, irq)
     }
 
-    const fn implemented_with_ppis(self, ppis: DistributorModel, irq: usize) -> bool {
+    const fn implemented_with_ppis(self, model: GicModel, irq: usize) -> bool {
         if irq < 32 {
-            irq < NR_SGIS || ppis.mask() & (1 << irq) != 0
+            irq < NR_SGIS || model.mask() & (1 << irq) != 0
         } else {
             irq < self.spis.irq_end()
         }
@@ -324,12 +324,12 @@ impl GicShape {
     /// input line, so none reaches the state of an interrupt that does not
     /// exist.
     pub(super) const fn existing(self, intid: u32) -> Option<usize> {
-        self.existing_with_ppis(DistributorModel::Gic400, intid)
+        self.existing_with_ppis(GicModel::Gic400, intid)
     }
 
-    const fn existing_with_ppis(self, ppis: DistributorModel, intid: u32) -> Option<usize> {
+    const fn existing_with_ppis(self, model: GicModel, intid: u32) -> Option<usize> {
         let i = intid as usize;
-        if self.implemented_with_ppis(ppis, i) {
+        if self.implemented_with_ppis(model, i) {
             Some(i)
         } else {
             None
@@ -339,14 +339,14 @@ impl GicShape {
     /// The interrupts of word `w` of a bank that exist, a bit each
     /// ([`GicShape::implemented`]).
     pub(super) const fn implemented_word(self, w: usize) -> u32 {
-        self.implemented_word_with_ppis(DistributorModel::Gic400, w)
+        self.implemented_word_with_ppis(GicModel::Gic400, w)
     }
 
-    const fn implemented_word_with_ppis(self, ppis: DistributorModel, w: usize) -> u32 {
+    const fn implemented_word_with_ppis(self, model: GicModel, w: usize) -> u32 {
         let mut word = 0;
         let mut k = 0;
         while k < 32 {
-            if self.implemented_with_ppis(ppis, w * 32 + k) {
+            if self.implemented_with_ppis(model, w * 32 + k) {
                 word |= 1 << k;
             }
             k += 1;
@@ -602,7 +602,7 @@ pub struct GicV2 {
     /// The SPIs and priority bits it has, the board's choice, kept across
     /// a reset and a restore.
     shape: GicShape,
-    ppis: DistributorModel,
+    model: GicModel,
     /// The GICv2m frame's SPIs, the board's choice, kept across a reset, a
     /// change of shape and a restore; none until a board gives it some
     /// ([`GicV2::with_msi_frame`]), so `MSI_TYPER` reads zero and every
@@ -707,16 +707,16 @@ impl GicV2 {
         Self::out_of_reset(
             extensions,
             GicShape::DEFAULT,
-            DistributorModel::Gic400,
+            GicModel::Gic400,
             GicNames::NONE,
             None,
         )
     }
 
     #[cfg(feature = "qemu-state")]
-    pub(crate) fn with_qemu_distributor(self) -> Self {
+    pub(crate) fn with_qemu_model(self) -> Self {
         Self {
-            ppis: DistributorModel::Qemu11_2,
+            model: GicModel::Qemu11_2,
             ..self
         }
     }
@@ -761,7 +761,7 @@ impl GicV2 {
     /// another shape can outlive it — its GICv2m frame, chosen for the
     /// shape it had, among it ([`GicV2::with_msi_frame`] gives it one).
     pub fn shaped(self, shape: GicShape) -> Self {
-        Self::out_of_reset(self.extensions(), shape, self.ppis, self.names, None)
+        Self::out_of_reset(self.extensions(), shape, self.model, self.names, None)
     }
 
     /// The SPIs and priority bits this GIC has.
@@ -775,7 +775,7 @@ impl GicV2 {
         *self = Self::out_of_reset(
             self.extensions(),
             self.shape,
-            self.ppis,
+            self.model,
             self.names,
             self.msi,
         );
@@ -807,7 +807,7 @@ impl GicV2 {
     fn out_of_reset(
         extensions: GicExtensions,
         shape: GicShape,
-        ppis: DistributorModel,
+        model: GicModel,
         names: GicNames,
         msi: Option<MsiFrame>,
     ) -> Self {
@@ -844,7 +844,7 @@ impl GicV2 {
             virt,
             names,
             shape,
-            ppis,
+            model,
             msi,
         }
     }
@@ -892,7 +892,7 @@ impl GicV2 {
         let mut restored = Self::out_of_reset(
             GicExtensions::Absent,
             self.shape,
-            self.ppis,
+            self.model,
             self.names,
             self.msi,
         );
@@ -928,7 +928,7 @@ impl GicV2 {
     }
 
     pub(crate) fn save<W: SnapWrite>(&self, w: &mut W) -> SnapResult<(), W::Error> {
-        if self.ppis.uses_qemu_rules() {
+        if self.model.uses_qemu_rules() {
             return Err(SnapError::Rejected(ArmSnapshotFault::GicV2(
                 GicV2SnapshotFault::QemuPpiModel,
             )));
@@ -1041,7 +1041,7 @@ impl GicV2 {
             virt,
             names: self.names,
             shape: self.shape,
-            ppis: self.ppis,
+            model: self.model,
             msi: self.msi,
         };
         restored
@@ -1087,7 +1087,7 @@ impl GicV2 {
             )));
         }
         let absent = |bits: &Bits| {
-            (0..WORDS).any(|w| bits.0[w] & !shape.implemented_word_with_ppis(self.ppis, w) != 0)
+            (0..WORDS).any(|w| bits.0[w] & !shape.implemented_word_with_ppis(self.model, w) != 0)
         };
         if [
             &self.enabled,
@@ -1100,14 +1100,14 @@ impl GicV2 {
         .into_iter()
         .any(absent)
             || (0..MAX_IRQ)
-                .any(|i| !shape.implemented_with_ppis(self.ppis, i) && self.priority[i] != 0)
+                .any(|i| !shape.implemented_with_ppis(self.model, i) && self.priority[i] != 0)
         {
             return Err(SnapError::Rejected(ArmSnapshotFault::GicV2(
                 GicV2SnapshotFault::GICStateInterruptDoesNotExist,
             )));
         }
         // SGIs are always enabled and edge-triggered and have no input line;
-        let fixed_trigger = if self.ppis.uses_qemu_rules() {
+        let fixed_trigger = if self.model.uses_qemu_rules() {
             SGI_BITS
         } else {
             u32::MAX
@@ -1152,7 +1152,7 @@ impl GicV2 {
     /// Drive input line `intid` (a PPI or SPI that exists) to `level`: QEMU
     /// `gic_set_irq` with `gic_set_irq_generic`.
     pub fn set_line(&mut self, intid: u32, level: bool) {
-        let Some(i) = self.shape.existing_with_ppis(self.ppis, intid) else {
+        let Some(i) = self.shape.existing_with_ppis(self.model, intid) else {
             return;
         };
         if i < NR_SGIS || self.level.get(i) == level {
@@ -1260,7 +1260,7 @@ impl GicV2 {
         self.fiq_out = false;
         let all_groups = GICD_CTLR_EN_GRP0 | GICD_CTLR_EN_GRP1;
         let forwarded = self.dist_ctlr & all_groups;
-        if self.ppis.uses_qemu_rules() {
+        if self.model.uses_qemu_rules() {
             // QEMU qualifies the two interfaces before it selects a pending
             // interrupt, then checks the winning interrupt's group.
             if forwarded == 0 || self.cpu_ctlr & all_groups == 0 {
@@ -1435,14 +1435,14 @@ impl GicV2 {
     /// exists in `shape`.
     fn set_each(
         shape: GicShape,
-        ppis: DistributorModel,
+        model: GicModel,
         bits: &mut Bits,
         first: usize,
         v: u8,
         value: bool,
     ) {
         for k in 0..8 {
-            if v & (1 << k) != 0 && shape.implemented_with_ppis(ppis, first + k) {
+            if v & (1 << k) != 0 && shape.implemented_with_ppis(model, first + k) {
                 bits.set(first + k, value);
             }
         }
@@ -1455,7 +1455,7 @@ impl GicV2 {
             0x080..=0x0FF => {
                 if let Some(irq) = Self::bank_irq(off, 0x080) {
                     for k in 0..8 {
-                        if self.shape.implemented_with_ppis(self.ppis, irq + k) {
+                        if self.shape.implemented_with_ppis(self.model, irq + k) {
                             self.group1.set(irq + k, v & (1 << k) != 0);
                         }
                     }
@@ -1465,13 +1465,13 @@ impl GicV2 {
                 if let Some(irq) = Self::bank_irq(off, 0x100) {
                     // SGIs cannot be disabled: any write enables them.
                     let v = if irq < NR_SGIS { 0xFF } else { v };
-                    Self::set_each(self.shape, self.ppis, &mut self.enabled, irq, v, true);
+                    Self::set_each(self.shape, self.model, &mut self.enabled, irq, v, true);
                 }
             }
             0x180..=0x1FF => {
                 if let Some(irq) = Self::bank_irq(off, 0x180) {
                     let v = if irq < NR_SGIS { 0 } else { v };
-                    Self::set_each(self.shape, self.ppis, &mut self.enabled, irq, v, false);
+                    Self::set_each(self.shape, self.model, &mut self.enabled, irq, v, false);
                 }
             }
             0x200..=0x27F => {
@@ -1479,39 +1479,39 @@ impl GicV2 {
                 // GICD_SPENDSGIR.
                 if let Some(irq) = Self::bank_irq(off, 0x200) {
                     let v = if irq < NR_SGIS { 0 } else { v };
-                    Self::set_each(self.shape, self.ppis, &mut self.pending, irq, v, true);
+                    Self::set_each(self.shape, self.model, &mut self.pending, irq, v, true);
                 }
             }
             0x280..=0x2FF => {
                 if let Some(irq) = Self::bank_irq(off, 0x280) {
                     let v = if irq < NR_SGIS { 0 } else { v };
-                    Self::set_each(self.shape, self.ppis, &mut self.pending, irq, v, false);
+                    Self::set_each(self.shape, self.model, &mut self.pending, irq, v, false);
                 }
             }
             0x300..=0x37F => {
                 if let Some(irq) = Self::bank_irq(off, 0x300) {
-                    Self::set_each(self.shape, self.ppis, &mut self.active, irq, v, true);
+                    Self::set_each(self.shape, self.model, &mut self.active, irq, v, true);
                 }
             }
             0x380..=0x3FF => {
                 if let Some(irq) = Self::bank_irq(off, 0x380) {
-                    Self::set_each(self.shape, self.ppis, &mut self.active, irq, v, false);
+                    Self::set_each(self.shape, self.model, &mut self.active, irq, v, false);
                 }
             }
             // QEMU `gic_dist_set_priority`: the unimplemented priority bits
             // and an interrupt that does not exist are WI.
             0x400..=0x7FF => {
                 let irq = (off - 0x400) as usize;
-                if self.shape.implemented_with_ppis(self.ppis, irq) {
+                if self.shape.implemented_with_ppis(self.model, irq) {
                     self.priority[irq] = v & self.shape.priority_bits.mask();
                 }
             }
             // QEMU implements all PPIs with configurable triggers. The
             // GIC-400's PPIs have fixed level triggers. SGIs stay edge-triggered.
-            0xC04..=0xEFF if off >= 0xC08 || self.ppis.uses_qemu_rules() => {
+            0xC04..=0xEFF if off >= 0xC08 || self.model.uses_qemu_rules() => {
                 let first = ((off - 0xC00) * 4) as usize;
                 for k in 0..4 {
-                    if self.shape.implemented_with_ppis(self.ppis, first + k) {
+                    if self.shape.implemented_with_ppis(self.model, first + k) {
                         self.edge.set(first + k, v & (2 << (2 * k)) != 0);
                     }
                 }
@@ -1650,7 +1650,7 @@ impl GicV2 {
         // whose group the CPU interface enables and "of sufficient priority
         // to be signaled", reads as its ID or as 1022 (IHI 0048B Table 4-35,
         // note a).
-        let candidate = if self.ppis.uses_qemu_rules() {
+        let candidate = if self.model.uses_qemu_rules() {
             self.current_pending
         } else {
             self.signalled
@@ -1660,7 +1660,7 @@ impl GicV2 {
             return irq;
         }
         let i = irq as usize;
-        if self.ppis.uses_qemu_rules() && u16::from(self.priority[i]) >= self.running_priority {
+        if self.model.uses_qemu_rules() && u16::from(self.priority[i]) >= self.running_priority {
             return SPURIOUS;
         }
         self.activate(i);
@@ -1680,7 +1680,7 @@ impl GicV2 {
     /// interrupt deactivates. A Group 1 interrupt through `GICC_EOIR` while
     /// `AckCtl` is clear is UNPREDICTABLE, and completes as if it were set.
     fn complete(&mut self, irq: u32, view: CpuView) {
-        let Some(i) = self.shape.existing_with_ppis(self.ppis, irq) else {
+        let Some(i) = self.shape.existing_with_ppis(self.model, irq) else {
             return;
         };
         if self.running_priority == IDLE_PRIORITY {
@@ -1699,7 +1699,7 @@ impl GicV2 {
     /// QEMU `gic_deactivate_irq` (`GICC_DIR`): ignored unless `EOImode` is
     /// set, and for an interrupt that does not exist.
     fn deactivate(&mut self, irq: u32) {
-        match self.shape.existing_with_ppis(self.ppis, irq) {
+        match self.shape.existing_with_ppis(self.model, irq) {
             Some(i) if self.eoi_split() => self.active.set(i, false),
             Some(_) | None => {}
         }
@@ -1711,9 +1711,8 @@ impl GicV2 {
         })
     }
 
-    /// QEMU `gic_cpu_read`, with the Group 1 aliases `GICC_AIAR` (0x20) and
-    /// `GICC_AHPPIR` (0x28) of IHI 0048B Table 4-2, which QEMU reads as zero.
-    /// `GICC_AEOIR` (0x24) is write-only.
+    /// The GIC-400 implements the Group 1 aliases from IHI 0048B Table 4-2.
+    /// QEMU's GIC leaves those addresses reserved.
     fn cpu_read_register(&mut self, off: u64) -> u32 {
         match off {
             0x00 => self.cpu_ctlr,
@@ -1723,8 +1722,8 @@ impl GicV2 {
             0x14 => u32::from(self.running_priority.min(0xFF)),
             0x18 => self.highest_pending_irq(CpuView::Primary),
             0x1C => u32::from(self.abpr),
-            0x20 => self.acknowledge(CpuView::Group1Alias),
-            0x28 => self.highest_pending_irq(CpuView::Group1Alias),
+            0x20 if !self.model.uses_qemu_rules() => self.acknowledge(CpuView::Group1Alias),
+            0x28 if !self.model.uses_qemu_rules() => self.highest_pending_irq(CpuView::Group1Alias),
             0xD0 | 0xD4 | 0xD8 | 0xDC => self.apr[((off - 0xD0) / 4) as usize],
             0xE0 | 0xE4 | 0xE8 | 0xEC => self.nsapr[((off - 0xE0) / 4) as usize],
             0xFC => self.names.gic.cpu_interface.get(),
@@ -1739,8 +1738,6 @@ impl GicV2 {
         self.update();
     }
 
-    /// QEMU `gic_cpu_write`, with the Group 1 alias `GICC_AEOIR` (0x24) of
-    /// IHI 0048B Table 4-2, which QEMU ignores.
     fn cpu_write_register(&mut self, off: u64, v: u32) {
         match off {
             0x00 => self.cpu_ctlr = v & GICC_CTLR_V2_MASK,
@@ -1748,7 +1745,7 @@ impl GicV2 {
             0x08 => self.bpr = (v as u8 & 7).max(self.shape.priority_bits.min_bpr()),
             0x10 => self.complete(v & 0x3FF, CpuView::Primary),
             0x1C => self.abpr = (v as u8 & 7).max(self.shape.priority_bits.min_abpr()),
-            0x24 => self.complete(v & 0x3FF, CpuView::Group1Alias),
+            0x24 if !self.model.uses_qemu_rules() => self.complete(v & 0x3FF, CpuView::Group1Alias),
             // The bits of the preemption levels the priority bits give; the
             // other bits, and the registers past them, are reserved (Table
             // 4-47).
@@ -1847,7 +1844,7 @@ impl GicV2 {
         // `deactivate_lr` gives a PPI's or an SPI's ID; one this GIC does
         // not implement names none of its interrupts.
         if let HwDeactivation(Some(id)) = retired {
-            if let Some(i) = self.shape.existing_with_ppis(self.ppis, id) {
+            if let Some(i) = self.shape.existing_with_ppis(self.model, id) {
                 self.active.set(i, false);
                 self.update();
             }
@@ -2393,7 +2390,7 @@ pub(super) mod tests {
     #[cfg(feature = "qemu-state")]
     #[test]
     fn qemu_ppi_remains_pending_after_the_edge_falls_and_the_gic_is_restored() {
-        let mut g = enabled().with_qemu_distributor();
+        let mut g = enabled().with_qemu_model();
         dist(&mut g, 0xC04, 0xAAAA_AAAA);
         assert_eq!(dist_get(&mut g, 0xC04), 0xAAAA_AAAA);
         const PPI: u32 = 20;
@@ -2406,7 +2403,7 @@ pub(super) mod tests {
 
         let state = g.physical_checkpoint();
         let interrupts = core::array::from_fn::<_, MAX_IRQ, _>(|index| g.physical_interrupt(index));
-        let mut restored = GicV2::new().with_qemu_distributor();
+        let mut restored = GicV2::new().with_qemu_model();
         assert!(
             restored
                 .restore_physical_state(state, interrupts.into_iter())
@@ -2691,6 +2688,27 @@ pub(super) mod tests {
         );
         cpu(&mut g, EOIR, 41);
         assert_eq!(cpu_get(&mut g, RPR), 0xFF);
+    }
+
+    #[cfg(feature = "qemu-state")]
+    #[test]
+    fn qemu_cpu_interface_leaves_group_1_aliases_reserved() {
+        let mut g = enabled().with_qemu_model();
+        dist(&mut g, 0x084, 1 << 8);
+        raise(&mut g, 40, 0x10);
+        assert_eq!(cpu_get(&mut g, HPPIR), 1022);
+        assert_eq!(cpu_get(&mut g, AHPPIR), 0);
+        assert_eq!(cpu_get(&mut g, AIAR), 0);
+        assert_eq!(cpu_get(&mut g, HPPIR), 1022);
+        assert_eq!(dist_get(&mut g, 0x304), 0);
+
+        cpu(&mut g, CTLR, 3 | GICC_CTLR_ACK_CTL);
+        assert_eq!(cpu_get(&mut g, IAR), 40);
+        g.set_line(40, false);
+        cpu(&mut g, AEOIR, 40);
+        assert_eq!(dist_get(&mut g, 0x304), 1 << 8);
+        cpu(&mut g, EOIR, 40);
+        assert_eq!(dist_get(&mut g, 0x304), 0);
     }
 
     #[test]

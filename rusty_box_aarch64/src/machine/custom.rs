@@ -170,6 +170,10 @@ impl<B: MachineBoard, L: Levels, I: Instrumentation> Aarch64Machine<B, L, I> {
         self.cpu.instructions()
     }
 
+    pub const fn power_state(&self) -> PowerState {
+        self.power
+    }
+
     pub fn reg_read(&self, reg: Reg) -> u64 {
         self.cpu.reg(reg)
     }

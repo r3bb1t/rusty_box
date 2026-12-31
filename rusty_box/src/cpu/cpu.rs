@@ -1823,6 +1823,11 @@ impl<T: crate::cpu::instrumentation::Instrumentation> BxCpuC<T> {
     /// bootstrap processor, where it belongs.
     #[inline]
     pub(crate) fn set_legacy_intr_level(&mut self, asserted: bool) {
+        #[cfg(feature = "qemu-state")]
+        if self.lapic.uses_qemu_profile() {
+            self.lapic.update_qemu_lint0(asserted);
+            self.sync_lapic_events();
+        }
         if asserted && self.lapic.lint0_admits_ext_int() {
             self.signal_event(Self::BX_EVENT_PENDING_INTR);
         } else {

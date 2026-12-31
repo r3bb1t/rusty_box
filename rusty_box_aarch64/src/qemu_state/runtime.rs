@@ -5,7 +5,6 @@
 //! machine. Execution uses the ordinary AArch64 custom-board scheduler.
 
 use core::fmt;
-use core::ops::Range;
 
 use rusty_box_core::ring_buffer::RingBuffer;
 use rusty_box_core::snap::ByteCount;
@@ -28,14 +27,14 @@ use crate::board::{
 };
 use crate::bus::{
     AccessWidth, BusFault, CodeEpoch, FetchSource, PhysAddr, PhysBus, RegOffset, Writes, le_value,
-    read_by_words,
 };
 use crate::cpu::{CounterRate, NoEl2, VirtualLines};
 use crate::devices::cfi_flash::{CfiFlash, FlashArray};
 use crate::devices::gicv2::{GicNames, GicShape, GicV2, MsiFrame, PriorityBits, SpiCount};
+use crate::devices::virtio_mmio::{Layout as VirtioLayout, read_empty_transport};
 use crate::identity::{
     FlashDeviceCode, FlashIdentity, FlashManufacturer, GicCpuIidr, GicDistFields, GicDistIidr,
-    GicIdentity, IidrFields, MsiFrameIidr,
+    GicIdentity, IidrFields, MsiFrameIidr, VirtioVendorId,
 };
 use crate::interrupt_map::{MsiCount, Spi};
 use crate::machine::custom::{
@@ -412,7 +411,8 @@ impl<C: FirmwareCatalog> PhysBus for QemuArmBoard<'_, C> {
         width: AccessWidth,
         clock: VmClock,
     ) -> Result<u64, BusFault> {
-        if let Some(range) = ram_range(address, width.bytes(), self.memory.ram.len()) {
+        if let Some(range) = GuestRam::range_in(address.get(), width.bytes(), self.memory.ram.len())
+        {
             return Ok(le_value(&self.memory.ram[range]));
         }
         let (region, offset) = region::<C>(address, width).ok_or(BusFault::Unmapped)?;
@@ -427,7 +427,12 @@ impl<C: FirmwareCatalog> PhysBus for QemuArmBoard<'_, C> {
             Region::Firmware => self.firmware.read(offset, width),
             Region::Ged => self.ged.read(offset, width),
             Region::Block => self.block.read(offset, width),
-            Region::EmptyVirtio => Ok(read_empty_virtio(offset, width)),
+            Region::EmptyVirtio => Ok(read_empty_transport(
+                offset,
+                width,
+                VirtioLayout::Modern,
+                VirtioVendorId::from_ascii(*b"QEMU"),
+            )),
             Region::Pci => Ok(self.pci.read_ecam(offset, width)),
         }
     }
@@ -439,7 +444,8 @@ impl<C: FirmwareCatalog> PhysBus for QemuArmBoard<'_, C> {
         value: u64,
         clock: VmClock,
     ) -> Result<(), BusFault> {
-        if let Some(range) = ram_range(address, width.bytes(), self.memory.ram.len()) {
+        if let Some(range) = GuestRam::range_in(address.get(), width.bytes(), self.memory.ram.len())
+        {
             self.memory.ram[range].copy_from_slice(&value.to_le_bytes()[..width.bytes() as usize]);
             return Ok(());
         }
@@ -479,7 +485,12 @@ impl<C: FirmwareCatalog> PhysBus for QemuArmBoard<'_, C> {
     }
 
     fn fetch_source(&self, address: PhysAddr) -> FetchSource {
-        let in_ram = ram_range(address, AccessWidth::Word.bytes(), self.memory.ram.len()).is_some();
+        let in_ram = GuestRam::range_in(
+            address.get(),
+            AccessWidth::Word.bytes(),
+            self.memory.ram.len(),
+        )
+        .is_some();
         let in_flash = [(FLASH0_BASE, &self.flash[0]), (FLASH1_BASE, &self.flash[1])]
             .into_iter()
             .any(|(base, flash)| {
@@ -601,21 +612,6 @@ fn window(address: PhysAddr, width: AccessWidth, base: u64, len: u64) -> Option<
         .filter(|offset| offset.get() <= last_start)
 }
 
-fn ram_range(address: PhysAddr, count: u64, capacity: usize) -> Option<Range<usize>> {
-    let start = usize::try_from(address.get().checked_sub(RAM_BASE)?).ok()?;
-    let end = start.checked_add(usize::try_from(count).ok()?)?;
-    (end <= capacity).then_some(start..end)
-}
-
-fn read_empty_virtio(offset: RegOffset, width: AccessWidth) -> u64 {
-    read_by_words(offset, width, |offset| match offset.get() {
-        0x00 => 0x7472_6976,
-        0x04 => 2,
-        0x0C => u64::from(u32::from_le_bytes(*b"QEMU")),
-        _ => 0,
-    }) & width.value_mask()
-}
-
 fn rtc_now(clock: VmClock) -> QemuRtcInstant {
     QemuRtcInstant::saturating_from_nanos(clock.nanos())
 }
@@ -687,7 +683,7 @@ fn make_gic<E>() -> Result<GicV2, QemuArmRuntimeFault<E>> {
         msi_frame,
     };
     Ok(GicV2::new()
-        .with_qemu_distributor()
+        .with_qemu_model()
         .shaped(GicShape {
             spis,
             priority_bits: PriorityBits::Eight,
@@ -703,21 +699,23 @@ struct DmaMemory<'a> {
 
 impl FirmwareDmaMemory for DmaMemory<'_> {
     fn read(&mut self, at: PhysAddr, out: &mut [u8]) -> Result<(), BusFault> {
-        let range = ram_range(at, out.len() as u64, self.ram.len()).ok_or(BusFault::Unmapped)?;
+        let range = GuestRam::range_in(at.get(), out.len() as u64, self.ram.len())
+            .ok_or(BusFault::Unmapped)?;
         out.copy_from_slice(&self.ram[range]);
         Ok(())
     }
 
     fn write(&mut self, at: PhysAddr, data: &[u8]) -> Result<(), BusFault> {
         let len = data.len() as u64;
-        let range = ram_range(at, len, self.ram.len()).ok_or(BusFault::Unmapped)?;
+        let range = GuestRam::range_in(at.get(), len, self.ram.len()).ok_or(BusFault::Unmapped)?;
         self.ram[range].copy_from_slice(data);
         self.written.add(at, len);
         Ok(())
     }
 
     fn zero(&mut self, at: PhysAddr, length: ByteCount) -> Result<(), BusFault> {
-        let range = ram_range(at, length.bytes(), self.ram.len()).ok_or(BusFault::Unmapped)?;
+        let range = GuestRam::range_in(at.get(), length.bytes(), self.ram.len())
+            .ok_or(BusFault::Unmapped)?;
         self.ram[range].fill(0);
         self.written.add(at, length.bytes());
         Ok(())

@@ -171,7 +171,11 @@ impl<'a> GuestRam<'a> {
         Self::range_in(addr, len, self.ram.len())
     }
 
-    fn range_in(addr: u64, len: u64, capacity: usize) -> Option<core::ops::Range<usize>> {
+    pub(crate) fn range_in(
+        addr: u64,
+        len: u64,
+        capacity: usize,
+    ) -> Option<core::ops::Range<usize>> {
         let start = usize::try_from(addr.checked_sub(RAM_BASE)?).ok()?;
         let end = start.checked_add(usize::try_from(len).ok()?)?;
         (end <= capacity).then_some(start..end)

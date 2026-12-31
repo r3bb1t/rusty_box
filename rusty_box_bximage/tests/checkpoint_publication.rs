@@ -430,6 +430,13 @@ fn embedded_runtime_state_survives_retry_and_independent_export() {
     let published = store
         .publish_runtime(request, &mut machine, &mut scratch)
         .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let carrier = temp.path().join("set-0000000000000001/disk-0000.qcow2");
+        fs::set_permissions(carrier, fs::Permissions::from_mode(0o444)).unwrap();
+    }
     let mut reopened = store
         .open_runtime_checkpoint(published.id(), &[identity], &mut scratch)
         .unwrap();
@@ -447,6 +454,7 @@ fn embedded_runtime_state_survives_retry_and_independent_export() {
     reopened
         .export_qcow2_member(BOOT, &target, &mut scratch)
         .unwrap();
+    assert!(!fs::metadata(&target).unwrap().permissions().readonly());
     let mut exported = files::open_snapshot_reader(
         &target,
         SnapshotKey::Id(capture().id()),

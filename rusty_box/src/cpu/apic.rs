@@ -714,6 +714,9 @@ pub struct BxLocalApic {
 
     /// Local vector table entries [Timer, Thermal, Perfmon, LINT0, LINT1, Error, CMCI]
     lvt: [LvtBits; LVT_ENTRY_COUNT],
+    /// Last sampled level of the PIC wire to LINT0.
+    #[cfg(feature = "qemu-state")]
+    lint0_asserted: bool,
     /// Initial timer count (reload value for periodic mode)
     timer_initial: u32,
     /// Current timer count
@@ -862,6 +865,8 @@ impl Default for BxLocalApic {
             icr_hi: 0,
             icr_lo: 0,
             lvt: [LvtBits::MASKED; LVT_ENTRY_COUNT], // all masked
+            #[cfg(feature = "qemu-state")]
+            lint0_asserted: false,
             timer_initial: 0,
             timer_current: 0,
             ticks_initial: 0,
@@ -1094,6 +1099,53 @@ impl BxLocalApic {
                 let lvt0 = self.lvt[LocalVectorTableEntry::Lint0 as usize];
                 !lvt0.contains(LvtBits::MASKED) && lvt0.delivery_mode() == ApicDeliveryMode::ExtInt
             }
+        }
+    }
+
+    fn enabled_lint0(&self) -> Option<LvtBits> {
+        let lvt = self.lvt[LocalVectorTableEntry::Lint0 as usize];
+        (self.mode == ApicMode::XapicMode && !lvt.contains(LvtBits::MASKED)).then_some(lvt)
+    }
+
+    /// QEMU TCG consults the PIC first when any LINT0 delivery mode is
+    /// unmasked. The native profile only acknowledges it through ExtINT.
+    pub(crate) fn lint0_admits_pic_inta(&self) -> bool {
+        self.lint0_admits_ext_int() || (self.uses_qemu_profile() && self.enabled_lint0().is_some())
+    }
+
+    #[cfg(feature = "qemu-state")]
+    pub(crate) fn restore_qemu_lint0_level(&mut self, asserted: bool) {
+        self.lint0_asserted = asserted;
+    }
+
+    /// Feed the PIC into QEMU's local vector entry. Scheduler samples of an
+    /// unchanged pin must not reinject an edge that the guest already handled.
+    #[cfg(feature = "qemu-state")]
+    pub(crate) fn update_qemu_lint0(&mut self, asserted: bool) {
+        if self.lint0_asserted == asserted {
+            return;
+        }
+        self.lint0_asserted = asserted;
+        self.deliver_qemu_lint0(asserted);
+    }
+
+    #[cfg(feature = "qemu-state")]
+    pub(crate) fn deliver_qemu_lint0(&mut self, asserted: bool) {
+        let Some(entry) = self.enabled_lint0() else {
+            return;
+        };
+        let level = entry.contains(LvtBits::TRIGGER_MODE);
+        let mode = entry.delivery_mode();
+        if asserted {
+            if matches!(
+                mode,
+                ApicDeliveryMode::Fixed | ApicDeliveryMode::Nmi | ApicDeliveryMode::Smi
+            ) {
+                self.deliver(entry.vector(), mode as u8, u8::from(level));
+            }
+        } else if level && mode == ApicDeliveryMode::Fixed {
+            self.untrigger_irq(entry.vector(), APIC_LEVEL_TRIGGERED);
+            self.service_local_apic();
         }
     }
 
@@ -1695,6 +1747,13 @@ impl BxLocalApic {
         // local delivery through SVR and preserves the programmed LVT.
         if !self.software_enabled && !self.uses_qemu_profile() {
             self.lvt[lvt_entry].insert(LvtBits::MASKED);
+        }
+        #[cfg(feature = "qemu-state")]
+        if lvt_entry == LocalVectorTableEntry::Lint0 as usize
+            && self.uses_qemu_profile()
+            && self.lint0_asserted
+        {
+            self.deliver_qemu_lint0(true);
         }
     }
 
@@ -2567,6 +2626,10 @@ impl BxLocalApic {
         self.icr_hi = 0;
         self.icr_lo = 0;
         self.task_priority = 0;
+        #[cfg(feature = "qemu-state")]
+        {
+            self.lint0_asserted = false;
+        }
 
         for i in 0..8 {
             self.irr[i] = 0;
