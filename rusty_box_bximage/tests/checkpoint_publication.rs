@@ -380,6 +380,90 @@ fn live_capture_retries_after_state_failure_and_keeps_guest_access_modes() {
 }
 
 #[test]
+fn embedded_runtime_state_survives_retry_and_independent_export() {
+    const STATE: &[u8] = b"machine state";
+
+    struct Runtime {
+        carrier: Attachment,
+        fail: bool,
+    }
+
+    impl CaptureRuntimeCheckpoint for Runtime {
+        type Error = io::Error;
+
+        fn capture_checkpoint(
+            &mut self,
+            stage: &mut RuntimeCheckpointStage<'_, '_>,
+        ) -> Result<(), RuntimeCheckpointError<Self::Error>> {
+            stage.stage_snapshot_carrier(|out| {
+                out.write_all(STATE)?;
+                if std::mem::take(&mut self.fail) {
+                    return Err(io::Error::from(io::ErrorKind::WriteZero));
+                }
+                Ok(&mut self.carrier)
+            })?;
+            Ok(())
+        }
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let store = CheckpointStore::open(temp.path()).unwrap();
+    let identity = CheckpointDiskIdentity::new(BOOT, MediaIdentity::from_bytes([1; 32]));
+    let disk = RawDisk::open(SliceStore::new(&[0x38; 512])).unwrap();
+    let mut machine = Runtime {
+        carrier: Attachment::own_read_only(AttachableDisk::new(disk))
+            .with_checkpoint_identity(identity),
+        fail: true,
+    };
+    let request = RuntimeCheckpointRequest {
+        id: SAVED,
+        carrier: BOOT,
+        snapshot: capture(),
+    };
+    let mut scratch = vec![0; 65536];
+    assert!(matches!(
+        store.publish_runtime(request, &mut machine, &mut scratch),
+        Err(RuntimeCheckpointError::Machine(error)) if error.kind() == io::ErrorKind::WriteZero
+    ));
+    assert!(!temp.path().join("stage-0000000000000001").exists());
+    assert!(!temp.path().join("set-0000000000000001").exists());
+    let published = store
+        .publish_runtime(request, &mut machine, &mut scratch)
+        .unwrap();
+    let mut reopened = store
+        .open_runtime_checkpoint(published.id(), &[identity], &mut scratch)
+        .unwrap();
+    let target = temp.path().join("standalone.qcow2");
+    File::create_new(&target)
+        .unwrap()
+        .write_all(b"existing file")
+        .unwrap();
+    assert!(matches!(
+        reopened.export_qcow2_member(BOOT, &target, &mut scratch),
+        Err(HostedCheckpointError::Io(error)) if error.kind() == io::ErrorKind::AlreadyExists
+    ));
+    assert_eq!(fs::read(&target).unwrap(), b"existing file");
+    let target = temp.path().join("exported.qcow2");
+    reopened
+        .export_qcow2_member(BOOT, &target, &mut scratch)
+        .unwrap();
+    let mut exported = files::open_snapshot_reader(
+        &target,
+        SnapshotKey::Id(capture().id()),
+        rusty_box_bximage::qcow2::ViewSize::Saved,
+    )
+    .unwrap();
+    let mut disk = [0; 512];
+    exported.read(GuestOffset::ZERO, &mut disk).unwrap();
+    assert_eq!(disk, [0x38; 512]);
+    let mut state = [0; STATE.len()];
+    exported
+        .read_checkpoint_state(StateOffset::ZERO, &mut state)
+        .unwrap();
+    assert_eq!(&state, STATE);
+}
+
+#[test]
 fn runtime_forks_keep_pristine_bindings_and_isolate_guest_writes() {
     let temp = tempfile::tempdir().unwrap();
     let boot = temp.path().join("boot.raw");
