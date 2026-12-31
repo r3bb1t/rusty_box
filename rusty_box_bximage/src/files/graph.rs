@@ -432,9 +432,22 @@ pub(super) struct ImagePaths(Vec<OpenedPath>);
 struct OpenedPath {
     path: PathBuf,
     handle: File,
+    edge: Option<GraphEdge>,
 }
 
 impl ImagePaths {
+    pub(super) fn root(path: &Path, file: &File) -> io::Result<Self> {
+        Ok(Self(std::vec![OpenedPath {
+            path: path.to_path_buf(),
+            handle: file.try_clone()?,
+            edge: None,
+        }]))
+    }
+
+    pub(super) fn files(&self) -> impl Iterator<Item = (Option<GraphEdge>, &File)> {
+        self.0.iter().map(|binding| (binding.edge, &binding.handle))
+    }
+
     pub(super) fn verify(&self) -> io::Result<()> {
         for binding in &self.0 {
             let current = open_regular(&binding.path, DiskAccess::ReadOnly)?;
@@ -448,23 +461,40 @@ impl ImagePaths {
     }
 }
 
+pub(super) fn resolve_checkpoint(
+    path: &Path,
+    store: FileStore,
+) -> Result<BoundHostedImage, FileImageError> {
+    resolve_with_paths(path, store, DiskAccess::ReadOnly, None)
+}
+
 pub(super) fn resolve_bound(
     path: &Path,
     store: FileStore,
     commit_target: Option<&File>,
 ) -> Result<BoundHostedImage, FileImageError> {
+    resolve_with_paths(path, store, DiskAccess::ReadWrite, commit_target)
+}
+
+fn resolve_with_paths(
+    path: &Path,
+    store: FileStore,
+    access: DiskAccess,
+    commit_target: Option<&File>,
+) -> Result<BoundHostedImage, FileImageError> {
     let mut paths = ImagePaths::default();
     let mut files = ResolvedFiles {
         paths: Some(&mut paths),
+        immutable: access == DiskAccess::ReadOnly,
         ..ResolvedFiles::default()
     };
-    files.register(&store, path, None, DiskAccess::ReadWrite)?;
+    files.register(&store, path, None, access)?;
     let image = resolve_qcow(
         path,
         store,
         ChainDepth(1),
         &mut files,
-        DiskAccess::ReadWrite,
+        access,
         commit_target,
     )?;
     Ok(BoundHostedImage { image, paths })
@@ -541,6 +571,7 @@ struct ResolvedFiles<'a> {
     identities: Vec<FileIdentity>,
     report: Option<&'a mut Vec<HostedGraphFile>>,
     paths: Option<&'a mut ImagePaths>,
+    immutable: bool,
 }
 
 impl ResolvedFiles<'_> {
@@ -560,7 +591,11 @@ impl ResolvedFiles<'_> {
         }
         self.identities.push(id);
         if edge.is_some() {
-            lock(store.file(), access)?;
+            if self.immutable {
+                super::lock_immutable(store.file())?;
+            } else {
+                lock(store.file(), access)?;
+            }
         }
         if let Some(paths) = &mut self.paths {
             let handle = store
@@ -570,6 +605,7 @@ impl ResolvedFiles<'_> {
             paths.0.push(OpenedPath {
                 path: path.to_path_buf(),
                 handle,
+                edge,
             });
         }
         if let Some(report) = &mut self.report {

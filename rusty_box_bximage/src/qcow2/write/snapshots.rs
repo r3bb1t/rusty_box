@@ -52,6 +52,10 @@ impl<'a> SnapshotCapture<'a> {
         self.instructions = instructions;
         self
     }
+
+    pub const fn id(self) -> SnapshotId<'a> {
+        self.id
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]

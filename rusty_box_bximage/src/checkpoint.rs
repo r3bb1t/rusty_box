@@ -5,6 +5,7 @@
 //! generations. Snapshot labels, file paths and equal sizes are insufficient
 //! evidence of a match. Keep the generation leases live until activation.
 
+use crate::attachment::Attachment;
 use crate::disk::ByteCount;
 
 macro_rules! value {
@@ -47,6 +48,8 @@ pub struct DiskBinding {
 }
 
 impl DiskBinding {
+    pub const ENCODED_BYTES: usize = 2 + 32 + 32;
+
     pub const fn new(slot: DiskSlot, medium: MediaIdentity, generation: DiskGeneration) -> Self {
         Self {
             slot,
@@ -65,6 +68,47 @@ impl DiskBinding {
 
     pub const fn generation(self) -> DiskGeneration {
         self.generation
+    }
+
+    pub fn encode(self) -> [u8; Self::ENCODED_BYTES] {
+        let mut bytes = [0; Self::ENCODED_BYTES];
+        bytes[..2].copy_from_slice(&self.slot.index().to_le_bytes());
+        bytes[2..34].copy_from_slice(&self.medium.bytes());
+        bytes[34..].copy_from_slice(&self.generation.bytes());
+        bytes
+    }
+
+    pub fn decode(bytes: [u8; Self::ENCODED_BYTES]) -> Self {
+        let mut medium = [0; 32];
+        medium.copy_from_slice(&bytes[2..34]);
+        let mut generation = [0; 32];
+        generation.copy_from_slice(&bytes[34..]);
+        Self::new(
+            DiskSlot::new(u16::from_le_bytes([bytes[0], bytes[1]])),
+            MediaIdentity::from_bytes(medium),
+            DiskGeneration::from_bytes(generation),
+        )
+    }
+
+    pub fn require_match(self, actual: Self) -> Result<(), CheckpointFault> {
+        if actual.slot != self.slot {
+            return Err(CheckpointFault::UnexpectedDisk { slot: actual.slot });
+        }
+        if actual.medium != self.medium {
+            return Err(CheckpointFault::MediumMismatch {
+                slot: self.slot,
+                expected: self.medium,
+                found: actual.medium,
+            });
+        }
+        if actual.generation != self.generation {
+            return Err(CheckpointFault::GenerationMismatch {
+                slot: self.slot,
+                expected: self.generation,
+                found: actual.generation,
+            });
+        }
+        Ok(())
     }
 }
 
@@ -102,6 +146,18 @@ impl<D> BoundDisk<D> {
 
     pub fn into_disk(self) -> D {
         self.disk
+    }
+
+    pub(crate) fn disk_mut(&mut self) -> &mut D {
+        &mut self.disk
+    }
+}
+
+impl BoundDisk<Attachment> {
+    /// Attach the exact leased generation or a byte-identical writable fork.
+    /// The attachment stops carrying the proof as soon as the fork is written.
+    pub fn into_attachment(self) -> Attachment {
+        self.disk.with_checkpoint_binding(self.binding)
     }
 }
 
@@ -159,6 +215,64 @@ pub enum StateReadError<E> {
     },
 }
 
+pub(crate) fn validate_disk_bindings(
+    required: &[DiskBinding],
+    count: usize,
+    binding: impl Fn(usize) -> DiskBinding,
+) -> Result<(), CheckpointFault> {
+    for (index, entry) in required.iter().enumerate() {
+        for earlier in &required[..index] {
+            if earlier.slot == entry.slot {
+                return Err(CheckpointFault::DuplicateRequiredSlot { slot: entry.slot });
+            }
+            if earlier.medium == entry.medium {
+                return Err(CheckpointFault::AliasedMedium {
+                    first: earlier.slot,
+                    second: entry.slot,
+                    medium: entry.medium,
+                });
+            }
+        }
+    }
+
+    for index in 0..count {
+        let found = binding(index);
+        let slot = found.slot;
+        if (0..index).any(|earlier| binding(earlier).slot == slot) {
+            return Err(CheckpointFault::DuplicateOpenedSlot { slot });
+        }
+        let expected = required
+            .iter()
+            .find(|entry| entry.slot == slot)
+            .ok_or(CheckpointFault::UnexpectedDisk { slot })?;
+        expected.require_match(found)?;
+    }
+
+    for entry in required {
+        if !(0..count).any(|index| binding(index).slot == entry.slot) {
+            return Err(CheckpointFault::MissingDisk { slot: entry.slot });
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_state_role(
+    carrier: Option<DiskSlot>,
+    slot: DiskSlot,
+    length: StateLength,
+) -> Result<(), CheckpointFault> {
+    if carrier == Some(slot) && length.bytes() == 0 {
+        return Err(CheckpointFault::EmptyStateCarrier { slot });
+    }
+    if carrier != Some(slot) && length.bytes() != 0 {
+        return Err(CheckpointFault::UnexpectedState {
+            slot,
+            found: length,
+        });
+    }
+    Ok(())
+}
+
 /// All writable disks have been opened at their required generations.
 ///
 /// Activation requires the token returned by [`Self::prepare`].
@@ -190,69 +304,18 @@ impl<'a, D: ReadCheckpointState> CheckpointSet<'a, D> {
         if !required.iter().any(|entry| entry.slot == carrier) {
             return Err(CheckpointFault::CarrierNotRequired { slot: carrier });
         }
-
-        for (index, entry) in required.iter().enumerate() {
-            for earlier in &required[..index] {
-                if earlier.slot == entry.slot {
-                    return Err(CheckpointFault::DuplicateRequiredSlot { slot: entry.slot });
-                }
-                if earlier.medium == entry.medium {
-                    return Err(CheckpointFault::AliasedMedium {
-                        first: earlier.slot,
-                        second: entry.slot,
-                        medium: entry.medium,
-                    });
-                }
-            }
-        }
+        validate_disk_bindings(required, disks.len(), |index| disks[index].binding())?;
 
         let mut carrier_index = None;
         for (index, disk) in disks.iter().enumerate() {
-            let found = disk.binding();
-            let slot = found.slot;
-            if disks[..index]
-                .iter()
-                .any(|earlier| earlier.binding.slot == slot)
-            {
-                return Err(CheckpointFault::DuplicateOpenedSlot { slot });
-            }
-            let expected = required
-                .iter()
-                .find(|entry| entry.slot == slot)
-                .ok_or(CheckpointFault::UnexpectedDisk { slot })?;
-            if found.medium != expected.medium {
-                return Err(CheckpointFault::MediumMismatch {
-                    slot,
-                    expected: expected.medium,
-                    found: found.medium,
-                });
-            }
-            if found.generation != expected.generation {
-                return Err(CheckpointFault::GenerationMismatch {
-                    slot,
-                    expected: expected.generation,
-                    found: found.generation,
-                });
-            }
+            let slot = disk.binding().slot;
             let length = disk.disk.state_length();
+            validate_state_role(Some(carrier), slot, length)?;
             if slot == carrier {
-                if length.bytes() == 0 {
-                    return Err(CheckpointFault::EmptyStateCarrier { slot });
-                }
                 carrier_index = Some(Carrier { index, length });
-            } else if length.bytes() != 0 {
-                return Err(CheckpointFault::UnexpectedState {
-                    slot,
-                    found: length,
-                });
             }
         }
 
-        for entry in required {
-            if !disks.iter().any(|disk| disk.binding.slot == entry.slot) {
-                return Err(CheckpointFault::MissingDisk { slot: entry.slot });
-            }
-        }
         let carrier = carrier_index.ok_or(CheckpointFault::MissingDisk { slot: carrier })?;
         Ok(Self {
             disks,
@@ -380,6 +443,6 @@ impl<D, M> ActivatedCheckpoint<'_, D, M> {
         self.disks
             .iter_mut()
             .find(|disk| disk.binding.slot == slot)
-            .map(|disk| &mut disk.disk)
+            .map(BoundDisk::disk_mut)
     }
 }

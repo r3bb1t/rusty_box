@@ -35,6 +35,29 @@ impl ReadCheckpointState for MemoryState {
 }
 
 #[test]
+fn writing_a_writable_attachment_invalidates_its_bound_generation() {
+    use rusty_box_bximage::disk::{AttachableDisk, Attachment, GuestOffset};
+    use rusty_box_bximage::raw::RawDisk;
+    use rusty_box_bximage::storage::SliceStoreMut;
+
+    let bytes = Box::leak(Box::new([0; 512]));
+    let disk = RawDisk::open(SliceStoreMut::new(bytes)).unwrap();
+    let attachment = Attachment::borrow_writable(Box::leak(Box::new(AttachableDisk::new(disk))));
+    let boot = binding(BOOT, 1, 4);
+    let mut attachment = BoundDisk::new(boot, attachment).into_attachment();
+    assert_eq!(attachment.checkpoint_binding(), Some(boot));
+    assert!(
+        attachment
+            .write(GuestOffset::from_bytes(512), &[7])
+            .is_err()
+    );
+    assert_eq!(attachment.checkpoint_binding(), Some(boot));
+    attachment.write(GuestOffset::ZERO, &[7]).unwrap();
+    assert_eq!(attachment.checkpoint_binding(), None);
+    assert_eq!(DiskBinding::decode(boot.encode()), boot);
+}
+
+#[test]
 fn all_generations_must_match_before_a_machine_can_prepare() {
     let boot = binding(BOOT, 1, 4);
     let data = binding(DATA, 2, 4);

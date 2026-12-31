@@ -856,7 +856,13 @@ impl MachineProfile {
 
 #[test]
 fn snapshot_vm_state_is_separate_from_disk_bytes() {
-    use rusty_box_bximage::qcow2::{QcowError, SnapshotFault, VmStateOffset};
+    use rusty_box_bximage::checkpoint::{CheckpointFault, DiskSlot, MediaIdentity, StateOffset};
+    use rusty_box_bximage::files::checkpoint::{
+        CheckpointId, CheckpointSource, CheckpointState, CheckpointStore, CheckpointView,
+        HostedCheckpointError, HostedStateError, checkpoint_source_bindings,
+    };
+    use rusty_box_bximage::qcow2::write::SnapshotCapture;
+    use rusty_box_bximage::qcow2::{QcowError, SnapshotFault, SnapshotId, VmStateOffset};
 
     for profile in [MachineProfile::Pc, MachineProfile::Arm] {
         let qemu = Qemu::new();
@@ -880,10 +886,9 @@ fn snapshot_vm_state_is_separate_from_disk_bytes() {
         qmp.finish();
 
         let name = SnapshotKey::Name(SnapshotName::new(b"anchor").unwrap());
-        let carrier = qemu.bytes("vm.qcow2");
-        let peer = qemu.bytes("peer.qcow2");
-        let mut carrier = Image::open(SliceStore::new(&carrier)).unwrap();
-        let mut peer = Image::open(SliceStore::new(&peer)).unwrap();
+        let before = [qemu.bytes("vm.qcow2"), qemu.bytes("peer.qcow2")];
+        let mut carrier = Image::open(SliceStore::new(&before[0])).unwrap();
+        let mut peer = Image::open(SliceStore::new(&before[1])).unwrap();
         let mut view = carrier.snapshot_view(name, ViewSize::Saved).unwrap();
         let mut other = peer.snapshot_view(name, ViewSize::Saved).unwrap();
         let state_length = view.metadata().vm_state_length().bytes();
@@ -911,33 +916,92 @@ fn snapshot_vm_state_is_separate_from_disk_bytes() {
         let mut disk = [0x55; 512];
         view.read(GuestOffset::ZERO, &mut disk).unwrap();
         assert_eq!(disk, [0; 512]);
-        use rusty_box_bximage::checkpoint::{
-            BoundDisk, CheckpointFault, CheckpointSet, DiskBinding, DiskGeneration, DiskSlot,
-            MediaIdentity, StateOffset,
-        };
         let boot_slot = DiskSlot::new(0);
         let peer_slot = DiskSlot::new(1);
-        // The fixture owns and holds the two immutable byte arrays. These
-        // identities identify their exact generations for this test.
-        let boot_binding = DiskBinding::new(
-            boot_slot,
-            MediaIdentity::from_bytes([1; 32]),
-            DiskGeneration::from_bytes([3; 32]),
-        );
-        let peer_binding = DiskBinding::new(
-            peer_slot,
-            MediaIdentity::from_bytes([2; 32]),
-            DiskGeneration::from_bytes([4; 32]),
-        );
-        let expected = [boot_binding, peer_binding];
-        let mut members = [
-            BoundDisk::new(boot_binding, view),
-            BoundDisk::new(peer_binding, other),
+        let boot_path = qemu.0.join("vm.qcow2");
+        let peer_path = qemu.0.join("peer.qcow2");
+        let inputs = [
+            CheckpointSource {
+                slot: boot_slot,
+                medium: MediaIdentity::from_bytes([1; 32]),
+                path: &boot_path,
+                view: CheckpointView::Snapshot(name),
+            },
+            CheckpointSource {
+                slot: peer_slot,
+                medium: MediaIdentity::from_bytes([2; 32]),
+                path: &peer_path,
+                view: CheckpointView::Snapshot(name),
+            },
+        ];
+        let mut scratch = vec![0; 65536];
+        let expected = checkpoint_source_bindings(&inputs, &mut scratch).unwrap();
+        let metadata = view.metadata();
+        let capture = SnapshotCapture::new(
+            SnapshotId::new(b"1").unwrap(),
+            SnapshotName::new(b"anchor").unwrap(),
+            metadata.created(),
+            metadata.vm_clock(),
+        )
+        .with_instructions(metadata.instructions());
+        let managed = Qemu::new();
+        let store = CheckpointStore::open(&managed.0).unwrap();
+        let id = CheckpointId::new(1);
+        assert!(matches!(
+            store.publish(id, &expected, &inputs[..1], capture, CheckpointState::Snapshot(boot_slot), &mut scratch),
+            Err(HostedCheckpointError::Binding(CheckpointFault::MissingDisk { slot })) if slot == peer_slot
+        ));
+        qemu.image(&["create", "-f", "qcow2", "different-peer.qcow2", "8M"]);
+        qemu.io(&[
+            "-f",
+            "qcow2",
+            "-c",
+            "write -P 90 0 512",
+            "different-peer.qcow2",
+        ]);
+        qemu.image(&["snapshot", "-c", "anchor", "different-peer.qcow2"]);
+        let wrong_peer = qemu.0.join("different-peer.qcow2");
+        let wrong_inputs = [
+            inputs[0],
+            CheckpointSource {
+                path: &wrong_peer,
+                ..inputs[1]
+            },
         ];
         assert!(matches!(
-            CheckpointSet::validate(&expected, boot_slot, &mut members[..1]),
-            Err(CheckpointFault::MissingDisk { slot }) if slot == peer_slot
+            store.publish(id, &expected, &wrong_inputs, capture, CheckpointState::Snapshot(boot_slot), &mut scratch),
+            Err(HostedCheckpointError::Binding(CheckpointFault::GenerationMismatch { slot, .. })) if slot == peer_slot
         ));
+        let duplicate = qemu.0.join("duplicate-carrier.qcow2");
+        fs::copy(&boot_path, &duplicate).unwrap();
+        let duplicate_inputs = [
+            inputs[0],
+            CheckpointSource {
+                path: &duplicate,
+                ..inputs[1]
+            },
+        ];
+        let duplicate_bindings =
+            checkpoint_source_bindings(&duplicate_inputs, &mut scratch).unwrap();
+        assert!(matches!(
+            store.publish(id, &duplicate_bindings, &duplicate_inputs, capture, CheckpointState::Snapshot(boot_slot), &mut scratch),
+            Err(HostedCheckpointError::Binding(CheckpointFault::UnexpectedState { slot, .. })) if slot == peer_slot
+        ));
+        assert_eq!([qemu.bytes("vm.qcow2"), qemu.bytes("peer.qcow2")], before);
+        store
+            .publish(
+                id,
+                &expected,
+                &inputs,
+                capture,
+                CheckpointState::Snapshot(boot_slot),
+                &mut scratch,
+            )
+            .unwrap();
+        drop(store);
+        let store = CheckpointStore::open(&managed.0).unwrap();
+        let mut opened = store.open_checkpoint(id, &expected, &mut scratch).unwrap();
+        assert_eq!(opened.state_owner(), Some(boot_slot));
         use rusty_box_core::snap::qemu::configuration::{
             CheckpointPrefix, MachineProfile as VmProfile,
         };
@@ -947,7 +1011,18 @@ fn snapshot_vm_state_is_separate_from_disk_bytes() {
             MachineProfile::Pc => VmProfile::PcI440FxV11_2,
             MachineProfile::Arm => VmProfile::ArmVirtV11_2,
         };
-        let mut checkpoint = CheckpointSet::validate(&expected, boot_slot, &mut members).unwrap();
+        let mut checkpoint = opened.validate().unwrap().unwrap();
+        checkpoint
+            .inspect(|state| {
+                let width = scratch.len();
+                for (index, expected) in saved_state.chunks(width).enumerate() {
+                    let part = &mut scratch[..expected.len()];
+                    state.read(StateOffset::from_bytes((index * width) as u64), part)?;
+                    assert_eq!(part, expected);
+                }
+                Ok::<_, rusty_box_bximage::checkpoint::StateReadError<HostedStateError>>(())
+            })
+            .unwrap();
         let inspection = checkpoint
             .inspect(|state| {
                 let mut source = BoundedReader::new(
@@ -981,89 +1056,35 @@ fn snapshot_vm_state_is_separate_from_disk_bytes() {
                 assert_eq!(state.length().bytes(), state_length);
                 let mut prefix = [0; 8];
                 state.read(StateOffset::ZERO, &mut prefix)?;
-                Ok::<
-                    _,
-                    rusty_box_bximage::checkpoint::StateReadError<
-                        QcowError<SliceError, core::convert::Infallible>,
-                    >,
-                >(prefix)
+                Ok::<_, rusty_box_bximage::checkpoint::StateReadError<HostedStateError>>(prefix)
             })
             .unwrap();
         prepared.activate(|mut ready| {
             assert_eq!(ready.machine_mut(), b"QEVM\0\0\0\x03");
             assert!(ready.disk_mut(peer_slot).is_some());
         });
-        verify_exported_checkpoint(&qemu, profile, name, &saved_state);
+        verify_exported_checkpoint(&managed.0.join("set-0000000000000001"), profile);
         verify_saved_generations_after_writes(&qemu, profile, name, &saved_state);
     }
 }
 
-fn verify_exported_checkpoint(
-    original: &Qemu,
-    profile: MachineProfile,
-    key: SnapshotKey<'_>,
-    expected_state: &[u8],
-) {
-    use rusty_box_bximage::conversion::flatten_qcow2;
+fn verify_exported_checkpoint(managed: &std::path::Path, profile: MachineProfile) {
     use rusty_box_bximage::disk::WriteDisk;
-    use rusty_box_bximage::files::open_snapshot_reader;
-    use rusty_box_bximage::qcow2::write::{CreateOptions, SnapshotCapture, WritableImage};
-    use rusty_box_bximage::qcow2::{ClusterBits, RefcountWidth, SnapshotId, VmStateOffset};
-    use rusty_box_bximage::storage::FileStore;
+    use rusty_box_bximage::files::open_writable_qcow2;
 
     let exported = Qemu::new();
-    let mut scratch = [0; 4096];
-    for (path, role) in [
-        ("vm.qcow2", SavedDiskRole::Carrier),
-        ("peer.qcow2", SavedDiskRole::Participant),
+    for (path, member) in [
+        ("vm.qcow2", "disk-0000.qcow2"),
+        ("peer.qcow2", "disk-0001.qcow2"),
     ] {
-        let mut saved = open_snapshot_reader(&original.0.join(path), key, ViewSize::Saved).unwrap();
-        let metadata = saved.metadata();
-        let capture = SnapshotCapture::new(
-            SnapshotId::new(b"1").unwrap(),
-            SnapshotName::new(b"anchor").unwrap(),
-            metadata.created(),
-            metadata.vm_clock(),
-        );
         let destination = exported.0.join(path);
-        let file = fs::OpenOptions::new()
-            .create_new(true)
-            .read(true)
-            .write(true)
-            .open(&destination)
-            .unwrap();
-        let options = CreateOptions::v3(
-            saved.capacity(),
-            Layout::Standard(ClusterBits::from_encoded(12).unwrap()),
-            RefcountWidth::Sixteen,
-        );
-        let store = flatten_qcow2(&mut saved, FileStore::new(file), options, &mut scratch)
-            .unwrap()
-            .into_store();
-        let mut disk = WritableImage::open(store).unwrap();
-        match role {
-            SavedDiskRole::Carrier => disk
-                .create_snapshot_with_state(capture, &mut saved, &mut scratch)
-                .unwrap(),
-            SavedDiskRole::Participant => disk.create_snapshot(capture).unwrap(),
-        }
+        fs::copy(managed.join(member), &destination).unwrap();
+        let mut disk = open_writable_qcow2(&destination).unwrap();
         disk.write(GuestOffset::ZERO, &[0xA6; 512]).unwrap();
+        disk.flush().unwrap();
         drop(disk);
 
         exported.image(&["check", "-f", "qcow2", path]);
-        let mut saved = open_snapshot_reader(&destination, key, ViewSize::Saved).unwrap();
-        if matches!(role, SavedDiskRole::Carrier) {
-            assert_eq!(
-                saved.metadata().vm_state_length().bytes(),
-                expected_state.len() as u64
-            );
-            for (index, expected) in expected_state.chunks(scratch.len()).enumerate() {
-                let offset = VmStateOffset::from_bytes((index * scratch.len()) as u64);
-                let actual = &mut scratch[..expected.len()];
-                saved.read_vm_state(offset, actual).unwrap();
-                assert_eq!(actual, expected);
-            }
-        }
     }
 
     load_checkpoint_in_qemu(&exported, profile);

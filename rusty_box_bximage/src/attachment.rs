@@ -2,6 +2,7 @@
 
 use core::fmt;
 
+use crate::checkpoint::DiskBinding;
 use crate::disk::{
     AddressFault, ByteCount, GuestCapacity, GuestOffset, GuestRange, ReadDisk, WriteDisk,
 };
@@ -117,7 +118,10 @@ where
 /// A disk lent or moved into a machine. Each constructor names its access
 /// capability. Type erasure is confined to this adapter because PC and Arm
 /// boards have concrete device slots (R8).
-pub struct Attachment(Backend);
+pub struct Attachment {
+    backend: Backend,
+    checkpoint: Option<DiskBinding>,
+}
 
 enum Backend {
     BorrowedRead(&'static mut (dyn ReadDisk<Error = AttachmentError> + Send + Sync)),
@@ -133,14 +137,14 @@ impl Attachment {
     where
         D: ReadDisk<Error = AttachmentError> + Send + Sync,
     {
-        Self(Backend::BorrowedRead(disk))
+        Self::new(Backend::BorrowedRead(disk))
     }
 
     pub fn borrow_writable<D>(disk: &'static mut D) -> Self
     where
         D: WriteDisk<Error = AttachmentError> + Send + Sync,
     {
-        Self(Backend::BorrowedWrite(disk))
+        Self::new(Backend::BorrowedWrite(disk))
     }
 
     #[cfg(feature = "alloc")]
@@ -148,7 +152,7 @@ impl Attachment {
     where
         D: ReadDisk<Error = AttachmentError> + Send + Sync + 'static,
     {
-        Self(Backend::OwnedRead(alloc::boxed::Box::new(disk)))
+        Self::new(Backend::OwnedRead(alloc::boxed::Box::new(disk)))
     }
 
     #[cfg(feature = "alloc")]
@@ -156,11 +160,29 @@ impl Attachment {
     where
         D: WriteDisk<Error = AttachmentError> + Send + Sync + 'static,
     {
-        Self(Backend::OwnedWrite(alloc::boxed::Box::new(disk)))
+        Self::new(Backend::OwnedWrite(alloc::boxed::Box::new(disk)))
+    }
+
+    const fn new(backend: Backend) -> Self {
+        Self {
+            backend,
+            checkpoint: None,
+        }
+    }
+
+    pub(crate) fn with_checkpoint_binding(mut self, binding: DiskBinding) -> Self {
+        self.checkpoint = Some(binding);
+        self
+    }
+
+    /// Proof for the bytes at attachment time. Any nonempty guest write may
+    /// invalidate it, even when the backend reports an I/O failure.
+    pub const fn checkpoint_binding(&self) -> Option<DiskBinding> {
+        self.checkpoint
     }
 
     pub const fn access(&self) -> DiskAccess {
-        match &self.0 {
+        match &self.backend {
             Backend::BorrowedRead(_) => DiskAccess::ReadOnly,
             Backend::BorrowedWrite(_) => DiskAccess::ReadWrite,
             #[cfg(feature = "alloc")]
@@ -172,7 +194,10 @@ impl Attachment {
 
     pub fn write(&mut self, at: GuestOffset, data: &[u8]) -> Result<(), AttachmentError> {
         GuestRange::checked(at, ByteCount::of(data), self.capacity())?;
-        match &mut self.0 {
+        if self.access() == DiskAccess::ReadWrite && !data.is_empty() {
+            self.checkpoint = None;
+        }
+        match &mut self.backend {
             Backend::BorrowedWrite(disk) => disk.write(at, data),
             #[cfg(feature = "alloc")]
             Backend::OwnedWrite(disk) => disk.write(at, data),
@@ -187,7 +212,7 @@ impl Attachment {
     }
 
     pub fn flush(&mut self) -> Result<(), AttachmentError> {
-        match &mut self.0 {
+        match &mut self.backend {
             Backend::BorrowedWrite(disk) => disk.flush(),
             #[cfg(feature = "alloc")]
             Backend::OwnedWrite(disk) => disk.flush(),
@@ -202,7 +227,7 @@ impl ReadDisk for Attachment {
     type Error = AttachmentError;
 
     fn capacity(&self) -> GuestCapacity {
-        match &self.0 {
+        match &self.backend {
             Backend::BorrowedRead(disk) => disk.capacity(),
             Backend::BorrowedWrite(disk) => disk.capacity(),
             #[cfg(feature = "alloc")]
@@ -214,7 +239,7 @@ impl ReadDisk for Attachment {
 
     fn read(&mut self, at: GuestOffset, out: &mut [u8]) -> Result<(), Self::Error> {
         GuestRange::checked(at, ByteCount::of(out), self.capacity())?;
-        match &mut self.0 {
+        match &mut self.backend {
             Backend::BorrowedRead(disk) => disk.read(at, out),
             Backend::BorrowedWrite(disk) => disk.read(at, out),
             #[cfg(feature = "alloc")]

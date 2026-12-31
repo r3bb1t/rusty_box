@@ -3,10 +3,10 @@
 use std::convert::Infallible;
 
 use rusty_box_core::snap::qemu::ram::{
-    RamBlockName, RamCursor, RamFault, RamPageOffset, RamPageSize, RamRecord,
+    RamBlock, RamBlockName, RamCursor, RamFault, RamPage, RamPageOffset, RamPageSize, RamRecord,
 };
 use rusty_box_core::snap::qemu::*;
-use rusty_box_core::snap::{SnapError, SnapWrite, StreamError, StreamResult};
+use rusty_box_core::snap::{ByteCount, SnapError, SnapRead, SnapWrite, StreamError, StreamResult};
 
 struct Buffer(Vec<u8>);
 
@@ -50,6 +50,46 @@ fn reads_and_writes_v3_section_framing() {
         .unwrap();
     MigrationRecord::End.write(&mut target).unwrap();
     assert_eq!(target.0, stream);
+}
+
+#[test]
+fn subsection_lookahead_leaves_siblings_and_footer_in_the_stream() {
+    let bytes = b"\x05\x09cpu/outer\0\0\0\x01\x05\x0ecpu/outer/deep\0\0\0\x02\x7e\0\0\0\x01";
+    let mut source = SectionReader::new(&bytes[..]);
+    let outer = source.read_subsection(b"cpu").unwrap().unwrap();
+    assert_eq!(outer.name().as_bytes(), b"cpu/outer");
+    assert_eq!(outer.version().wire(), 1);
+    assert!(source.read_subsection(b"cpu/sibling").unwrap().is_none());
+    let subsection = source.read_subsection(b"cpu/outer").unwrap().unwrap();
+    assert_eq!(subsection.name().as_bytes(), b"cpu/outer/deep");
+    assert_eq!(subsection.version().wire(), 2);
+    assert!(source.read_subsection(b"cpu").unwrap().is_none());
+    SectionFooters::Present
+        .read(&mut source, MigrationSectionId::from_wire(1))
+        .unwrap();
+}
+
+#[test]
+fn writes_an_explicit_device_and_subsection_header() {
+    let id = MigrationSectionId::from_wire(55);
+    let section = DeviceSection::new(
+        id,
+        b"cpu",
+        MigrationInstanceId::from_wire(0),
+        MigrationSectionVersion::from_wire(22),
+    )
+    .unwrap();
+    let subsection =
+        DeviceSubsection::new(b"cpu/vfp", MigrationSectionVersion::from_wire(3)).unwrap();
+    let mut bytes = Buffer(Vec::new());
+    MigrationRecord::Full(section).write(&mut bytes).unwrap();
+    subsection.write(&mut bytes).unwrap();
+    let mut input = SectionReader::new(bytes.0.as_slice());
+    assert_eq!(
+        MigrationRecord::read(&mut input).unwrap(),
+        MigrationRecord::Full(section)
+    );
+    assert_eq!(input.read_subsection(b"cpu").unwrap(), Some(subsection));
 }
 
 #[test]
@@ -274,4 +314,175 @@ fn arm_requires_the_target_page_subsection_for_four_kib_ram_records() {
     wire.extend_from_slice(ram);
     let parsed = CheckpointPrefix::read(&mut wire.as_slice(), machine).unwrap();
     assert_eq!(parsed.page_bits().bits(), 12);
+}
+
+#[derive(Default)]
+struct StagedCheckpoint {
+    primary_pages: Vec<u8>,
+    device_values: Vec<u16>,
+    finished: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum StagingFault {
+    UnknownDevice,
+    MissingDevice,
+}
+
+impl CheckpointSink for StagedCheckpoint {
+    type Fault = StagingFault;
+
+    fn ram_block(&mut self, _: RamBlock) -> Result<(), Self::Fault> {
+        Ok(())
+    }
+
+    fn ram_page(&mut self, page: RamPage<'_>) -> Result<(), Self::Fault> {
+        assert_eq!(page.name().as_bytes(), b"pc.ram");
+        self.primary_pages.extend_from_slice(page.data());
+        Ok(())
+    }
+
+    fn complete_section<R: SnapRead>(
+        &mut self,
+        section: &DeviceSection,
+        source: &mut SectionReader<R>,
+    ) -> Result<(), SnapError<Self::Fault, R::Error>> {
+        if section.name().as_bytes() != b"test-device" {
+            return Err(SnapError::Rejected(StagingFault::UnknownDevice));
+        }
+        self.device_values.push(source.read_be_u16()?);
+        Ok(())
+    }
+
+    fn finish(&mut self, _: &CheckpointInventory<'_>) -> Result<(), Self::Fault> {
+        if self.device_values.is_empty() {
+            return Err(StagingFault::MissingDevice);
+        }
+        self.finished = true;
+        Ok(())
+    }
+}
+
+fn staged_fixture() -> Buffer {
+    let mut buffer = Buffer(b"QEVM\0\0\0\x03\x07\0\0\0\x0epc-i440fx-11.2".to_vec());
+    let id = MigrationSectionId::from_wire(1);
+    let section = DeviceSection::new(
+        id,
+        b"ram",
+        MigrationInstanceId::from_wire(0),
+        MigrationSectionVersion::from_wire(4),
+    )
+    .unwrap();
+    MigrationRecord::Start(section).write(&mut buffer).unwrap();
+    buffer.0.extend_from_slice(&0x1004_u64.to_be_bytes());
+    buffer.0.extend_from_slice(b"\x06pc.ram");
+    buffer.0.extend_from_slice(&4096_u64.to_be_bytes());
+    buffer.0.extend_from_slice(&0x10_u64.to_be_bytes());
+    SectionFooters::Present.write(&mut buffer, id).unwrap();
+    MigrationRecord::Finish(id).write(&mut buffer).unwrap();
+    buffer.0.extend_from_slice(&8_u64.to_be_bytes());
+    buffer.0.extend_from_slice(b"\x06pc.ram");
+    buffer.0.extend_from_slice(&[0x68; 4096]);
+    buffer.0.extend_from_slice(&0x10_u64.to_be_bytes());
+    SectionFooters::Present.write(&mut buffer, id).unwrap();
+    buffer
+}
+
+fn write_test_device(buffer: &mut Buffer, id: u32, name: &[u8]) {
+    let id = MigrationSectionId::from_wire(id);
+    let section = DeviceSection::new(
+        id,
+        name,
+        MigrationInstanceId::from_wire(0),
+        MigrationSectionVersion::from_wire(1),
+    )
+    .unwrap();
+    MigrationRecord::Full(section).write(buffer).unwrap();
+    buffer.0.extend_from_slice(&0x1932_u16.to_be_bytes());
+    SectionFooters::Present.write(buffer, id).unwrap();
+}
+
+#[test]
+fn decoder_stages_ram_and_versioned_devices_through_eof() {
+    use rusty_box_core::snap::qemu::configuration::MachineProfile;
+
+    let mut buffer = staged_fixture();
+    write_test_device(&mut buffer, 2, b"test-device");
+    MigrationRecord::End.write(&mut buffer).unwrap();
+    MigrationRecord::Description(DescriptionLength::from_wire(2))
+        .write(&mut buffer)
+        .unwrap();
+    buffer.0.extend_from_slice(b"{}");
+    let mut scratch = [0; 4096];
+    let mut inventory = [None; 2];
+    let mut sink = StagedCheckpoint::default();
+    let decoded = decode_checkpoint(
+        buffer.0.as_slice(),
+        DecodeOptions::new(MachineProfile::PcI440FxV11_2)
+            .with_description_limit(ByteCount::new(1024))
+            .with_required_end(),
+        &mut scratch,
+        &mut inventory,
+        &mut sink,
+    )
+    .unwrap();
+    assert_eq!(decoded.primary_ram().length().bytes(), 4096);
+    assert_eq!(
+        decoded.sections()[0].unwrap().name().as_bytes(),
+        b"test-device"
+    );
+    assert_eq!(sink.primary_pages, [0x68; 4096]);
+    assert_eq!(sink.device_values, [0x1932]);
+    assert!(sink.finished);
+
+    buffer.0.push(0x55);
+    let mut sink = StagedCheckpoint::default();
+    assert!(matches!(
+        decode_checkpoint(
+            buffer.0.as_slice(),
+            DecodeOptions::new(MachineProfile::PcI440FxV11_2)
+                .with_description_limit(ByteCount::new(1024))
+                .with_required_end(),
+            &mut scratch,
+            &mut inventory,
+            &mut sink,
+        ),
+        Err(SnapError::Rejected(DecodeFault::TrailingBytes { .. }))
+    ));
+    assert!(!sink.finished);
+}
+
+#[test]
+fn incomplete_checkpoints_never_finish_the_staged_machine() {
+    use rusty_box_core::snap::qemu::configuration::MachineProfile;
+
+    let mut scratch = [0; 4096];
+    let mut inventory = [None; 2];
+    let mut sink = StagedCheckpoint::default();
+    let options = DecodeOptions::new(MachineProfile::PcI440FxV11_2);
+    let mut buffer = staged_fixture();
+    write_test_device(&mut buffer, 2, b"test-device");
+    write_test_device(&mut buffer, 2, b"different-device");
+    assert!(matches!(
+        decode_checkpoint(buffer.0.as_slice(), options, &mut scratch, &mut inventory, &mut sink),
+        Err(SnapError::Rejected(DecodeFault::DuplicateSectionId { section })) if section.wire() == 2
+    ));
+    assert_eq!(sink.device_values, [0x1932]);
+    assert!(!sink.finished);
+
+    let mut buffer = staged_fixture();
+    write_test_device(&mut buffer, 2, b"unknown");
+    assert!(matches!(
+        decode_checkpoint(
+            buffer.0.as_slice(),
+            options,
+            &mut scratch,
+            &mut inventory,
+            &mut sink
+        ),
+        Err(SnapError::Rejected(DecodeFault::Destination(
+            StagingFault::UnknownDevice
+        )))
+    ));
+    assert!(!sink.finished);
 }

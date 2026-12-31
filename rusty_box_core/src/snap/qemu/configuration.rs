@@ -2,16 +2,16 @@
 //! The configuration records identify the machine class and target page size.
 //! CPU model, device configuration and their state require device decoders.
 
+use core::convert::Infallible;
 use core::fmt;
 
 use super::ram::{RamBlock, RamCursor, RamFault, RamPageSize, RamRecord};
 use super::{
     DeviceSection, EncodedMarker, FramingFault, MigrationRecord, MigrationSectionId,
-    MigrationSectionVersion, MigrationVersion, SectionFooters, SectionName, be32,
+    MigrationSectionVersion, MigrationVersion, SUBSECTION, SectionFooters, SectionName, be32,
 };
 use crate::snap::{ByteCount, SnapError, SnapRead};
 
-const SUBSECTION: u8 = 5;
 const MAX_MACHINE_NAME: usize = 64;
 const TARGET_PAGE_BITS: &[u8] = b"configuration/target-page-bits";
 const RAM_VERSION: MigrationSectionVersion = MigrationSectionVersion::from_wire(4);
@@ -142,6 +142,11 @@ pub struct CheckpointPrefix {
     ram_section: DeviceSection,
 }
 
+pub(super) enum RamLoadFault<F> {
+    Checkpoint(CheckpointFault),
+    Destination(F),
+}
+
 impl CheckpointPrefix {
     pub fn read<R: SnapRead>(
         source: &mut R,
@@ -251,6 +256,10 @@ impl CheckpointPrefix {
         self.page_bits
     }
 
+    pub const fn ram_section(self) -> DeviceSection {
+        self.ram_section
+    }
+
     /// Validate RAM framing, block names and page ranges through the first
     /// complete device header.
     /// A returned inspection identifies an unsupported body at the cursor.
@@ -260,79 +269,14 @@ impl CheckpointPrefix {
         source: &mut R,
         scratch: &mut [u8],
     ) -> Result<CheckpointInspection, SnapError<CheckpointFault, R::Error>> {
-        let mut cursor = RamCursor::new(RamPageSize::Kib4);
-        let primary_name = self.profile.primary_ram_name();
-        let mut primary_ram = None;
-        loop {
-            let record = cursor.next(source, scratch).map_err(|error| {
+        let primary_ram = self
+            .read_ram(source, scratch, |_| Ok::<(), Infallible>(()))
+            .map_err(|error| {
                 error.map_fault(|fault| match fault {
-                    RamFault::DuplicateBlock { name } if name.as_bytes() == primary_name => {
-                        CheckpointFault::DuplicatePrimaryRam
-                    }
-                    _ => CheckpointFault::Ram(fault),
+                    RamLoadFault::Checkpoint(fault) => fault,
+                    RamLoadFault::Destination(impossible) => match impossible {},
                 })
             })?;
-            match record {
-                RamRecord::Block(block) if block.name().as_bytes() == primary_name => {
-                    primary_ram = Some(block);
-                }
-                RamRecord::Block(_) => {}
-                RamRecord::Page(_) => {
-                    return Err(SnapError::Rejected(CheckpointFault::RamStartContainsPage));
-                }
-                RamRecord::End => break,
-            }
-        }
-        let primary_ram =
-            primary_ram.ok_or(SnapError::Rejected(CheckpointFault::MissingPrimaryRam))?;
-        let ram_id = self.ram_section.id();
-        SectionFooters::Present
-            .read(source, ram_id)
-            .map_err(|error| error.map_fault(CheckpointFault::Framing))?;
-        loop {
-            let record = MigrationRecord::read(source)
-                .map_err(|error| error.map_fault(CheckpointFault::Framing))?;
-            let id = match record {
-                MigrationRecord::Part(id) | MigrationRecord::Finish(id) => id,
-                MigrationRecord::Full(section) => {
-                    return Err(SnapError::Rejected(
-                        CheckpointFault::UnsupportedCompleteSection { section },
-                    ));
-                }
-                record => {
-                    return Err(SnapError::Rejected(CheckpointFault::UnexpectedRamRecord {
-                        record,
-                    }));
-                }
-            };
-            if id != ram_id {
-                return Err(SnapError::Rejected(CheckpointFault::RamSectionId {
-                    expected: ram_id,
-                    found: id,
-                }));
-            }
-            loop {
-                match cursor
-                    .next(source, scratch)
-                    .map_err(|error| error.map_fault(CheckpointFault::Ram))?
-                {
-                    RamRecord::Block(_) => {
-                        return Err(SnapError::Rejected(
-                            CheckpointFault::RamContinuationContainsBlock,
-                        ));
-                    }
-                    RamRecord::Page(_) => {}
-                    RamRecord::End => break,
-                }
-            }
-            SectionFooters::Present
-                .read(source, id)
-                .map_err(|error| error.map_fault(CheckpointFault::Framing))?;
-            if matches!(record, MigrationRecord::Finish(_)) {
-                break;
-            }
-        }
-
         let record = MigrationRecord::read(source)
             .map_err(|error| error.map_fault(CheckpointFault::Framing))?;
         let MigrationRecord::Full(first_unsupported) = record else {
@@ -345,6 +289,92 @@ impl CheckpointPrefix {
             primary_ram,
             first_unsupported,
         })
+    }
+
+    pub(super) fn read_ram<R, F, Observe>(
+        self,
+        source: &mut R,
+        scratch: &mut [u8],
+        mut observe: Observe,
+    ) -> Result<RamBlock, SnapError<RamLoadFault<F>, R::Error>>
+    where
+        R: SnapRead,
+        Observe: for<'a> FnMut(RamRecord<'a>) -> Result<(), F>,
+    {
+        let framing = |error: SnapError<FramingFault, R::Error>| {
+            error.map_fault(|fault| RamLoadFault::Checkpoint(CheckpointFault::Framing(fault)))
+        };
+        let reject = |fault| SnapError::Rejected(RamLoadFault::Checkpoint(fault));
+        let destination = |fault| SnapError::Rejected(RamLoadFault::Destination(fault));
+        let mut cursor = RamCursor::new(RamPageSize::Kib4);
+        let primary_name = self.profile.primary_ram_name();
+        let mut primary_ram = None;
+        loop {
+            let record = cursor.next(source, scratch).map_err(|error| {
+                error.map_fault(|fault| {
+                    RamLoadFault::Checkpoint(match fault {
+                        RamFault::DuplicateBlock { name } if name.as_bytes() == primary_name => {
+                            CheckpointFault::DuplicatePrimaryRam
+                        }
+                        _ => CheckpointFault::Ram(fault),
+                    })
+                })
+            })?;
+            match record {
+                RamRecord::Block(block) => {
+                    if block.name().as_bytes() == primary_name {
+                        primary_ram = Some(block);
+                    }
+                    observe(record).map_err(&destination)?;
+                }
+                RamRecord::Page(_) => {
+                    return Err(reject(CheckpointFault::RamStartContainsPage));
+                }
+                RamRecord::End => break,
+            }
+        }
+        let primary_ram = primary_ram.ok_or_else(|| reject(CheckpointFault::MissingPrimaryRam))?;
+        let ram_id = self.ram_section.id();
+        SectionFooters::Present
+            .read(source, ram_id)
+            .map_err(framing)?;
+        loop {
+            let record = MigrationRecord::read(source).map_err(framing)?;
+            let id = match record {
+                MigrationRecord::Part(id) | MigrationRecord::Finish(id) => id,
+                MigrationRecord::Full(section) => {
+                    return Err(reject(CheckpointFault::UnsupportedCompleteSection {
+                        section,
+                    }));
+                }
+                record => {
+                    return Err(reject(CheckpointFault::UnexpectedRamRecord { record }));
+                }
+            };
+            if id != ram_id {
+                return Err(reject(CheckpointFault::RamSectionId {
+                    expected: ram_id,
+                    found: id,
+                }));
+            }
+            loop {
+                match cursor.next(source, scratch).map_err(|error| {
+                    error.map_fault(|fault| RamLoadFault::Checkpoint(CheckpointFault::Ram(fault)))
+                })? {
+                    RamRecord::Block(_) => {
+                        return Err(reject(CheckpointFault::RamContinuationContainsBlock));
+                    }
+                    record @ RamRecord::Page(_) => observe(record).map_err(&destination)?,
+                    RamRecord::End => break,
+                }
+            }
+            SectionFooters::Present.read(source, id).map_err(framing)?;
+            if matches!(record, MigrationRecord::Finish(_)) {
+                break;
+            }
+        }
+
+        Ok(primary_ram)
     }
 }
 

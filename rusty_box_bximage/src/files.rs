@@ -17,6 +17,7 @@ use crate::qcow2::{
     SnapshotId, SnapshotKey, SnapshotName, ViewSize, VmStateOffset,
 };
 
+pub mod checkpoint;
 mod conversion;
 pub use conversion::{
     FileConversionSourceFault, FileConvertError, FileRebaseError, convert_file,
@@ -797,6 +798,46 @@ impl WriteDisk for QcowWriter {
 
 fn lock(file: &File, access: DiskAccess) -> Result<(), FileImageError> {
     lock_file(file, access).map_err(|source| FileImageError::Lock { access, source })
+}
+
+fn lock_immutable(file: &File) -> Result<(), FileImageError> {
+    lock(file, DiskAccess::ReadOnly)?;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    lock_immutable_qemu(file).map_err(|source| FileImageError::Lock {
+        access: DiskAccess::ReadOnly,
+        source,
+    })?;
+    Ok(())
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn lock_immutable_qemu(file: &File) -> io::Result<()> {
+    use nix::fcntl::{FcntlArg, fcntl};
+    use nix::libc::{F_RDLCK, F_UNLCK, F_WRLCK, SEEK_SET, flock};
+
+    // Block WRITE, WRITE_UNCHANGED and RESIZE while sharing consistent reads.
+    // These are the contiguous permissions at offsets 1 through 3 in QEMU's
+    // file-posix permission and unshared-permission ranges.
+    let request = flock {
+        l_type: F_RDLCK as _,
+        l_whence: SEEK_SET as _,
+        l_start: 201,
+        l_len: 3,
+        l_pid: 0,
+    };
+    fcntl(file, FcntlArg::F_OFD_SETLK(&request))
+        .map_err(|errno| io::Error::from_raw_os_error(errno as i32))?;
+    let mut conflict = flock {
+        l_start: 101,
+        l_type: F_WRLCK as _,
+        ..request
+    };
+    fcntl(file, FcntlArg::F_OFD_GETLK(&mut conflict))
+        .map_err(|errno| io::Error::from_raw_os_error(errno as i32))?;
+    if conflict.l_type != F_UNLCK as _ {
+        return Err(io::Error::from(io::ErrorKind::WouldBlock));
+    }
+    Ok(())
 }
 
 /// QEMU file-posix uses byte ranges rooted at 100 and 200 for permissions

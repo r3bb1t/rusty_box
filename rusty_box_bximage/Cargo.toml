@@ -16,7 +16,7 @@ path = "src/lib.rs"
 [features]
 default = []
 alloc = ["dep:ruzstd", "miniz_oxide/with-alloc"]
-std = ["alloc", "dep:nix", "dep:same-file", "dep:tempfile"]
+std = ["alloc", "dep:nix", "dep:same-file", "dep:sha2", "dep:tempfile"]
 zstd-encoder = ["std", "dep:zstd-safe"]
 luks = ["dep:aes", "dep:pbkdf2", "dep:sha2", "dep:subtle", "dep:xts-mode", "dep:zeroize"]
 qemu-interop = ["std", "zstd-encoder"]

@@ -1,11 +1,18 @@
 //! QEMU migration v3 framing, based on QEMU 11.2.0 migration/savevm.h
 //! and savevm.c. Device bodies require a matching machine profile.
 
-use super::{SnapError, SnapRead, SnapWrite, StreamResult};
+use super::{ByteCount, SnapError, SnapRead, SnapWrite, StreamResult};
 pub mod configuration;
+mod decode;
 pub mod ram;
+mod reader;
 
 use core::fmt;
+
+pub use decode::{
+    CheckpointInventory, CheckpointSink, DecodeFault, DecodeOptions, decode_checkpoint,
+};
+pub use reader::{DeviceSubsection, SectionReader};
 
 const MAGIC: [u8; 4] = *b"QEVM";
 const END: u8 = 0;
@@ -13,6 +20,7 @@ const START: u8 = 1;
 const PART: u8 = 2;
 const FINISH: u8 = 3;
 const FULL: u8 = 4;
+const SUBSECTION: u8 = 5;
 const DESCRIPTION: u8 = 6;
 const CONFIGURATION: u8 = 7;
 const COMMAND: u8 = 8;
@@ -66,6 +74,15 @@ pub enum FramingFault {
     },
     NameContainsNul {
         section: MigrationSectionId,
+    },
+    SectionNameTooLong {
+        section: MigrationSectionId,
+        length: ByteCount,
+    },
+    EmptySubsectionName,
+    SubsectionNameContainsNul,
+    SubsectionNameTooLong {
+        length: ByteCount,
     },
     UnexpectedFooter {
         found: EncodedMarker,
@@ -133,6 +150,15 @@ pub struct SectionName {
 }
 
 impl SectionName {
+    fn from_checked(bytes: &[u8]) -> Self {
+        let mut name = Self {
+            bytes: [0; u8::MAX as usize],
+            len: bytes.len() as u8,
+        };
+        name.bytes[..bytes.len()].copy_from_slice(bytes);
+        name
+    }
+
     pub fn as_bytes(&self) -> &[u8] {
         &self.bytes[..usize::from(self.len)]
     }
@@ -149,6 +175,32 @@ pub struct DeviceSection {
 }
 
 impl DeviceSection {
+    pub fn new(
+        id: MigrationSectionId,
+        name: &[u8],
+        instance: MigrationInstanceId,
+        version: MigrationSectionVersion,
+    ) -> Result<Self, FramingFault> {
+        if name.is_empty() {
+            return Err(FramingFault::MissingSectionName { section: id });
+        }
+        if name.len() > u8::MAX as usize {
+            return Err(FramingFault::SectionNameTooLong {
+                section: id,
+                length: ByteCount::new(name.len() as u64),
+            });
+        }
+        if name.contains(&0) {
+            return Err(FramingFault::NameContainsNul { section: id });
+        }
+        Ok(Self {
+            id,
+            name: SectionName::from_checked(name),
+            instance,
+            version,
+        })
+    }
+
     pub const fn id(&self) -> MigrationSectionId {
         self.id
     }

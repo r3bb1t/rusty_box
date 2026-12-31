@@ -1,0 +1,467 @@
+#![cfg(all(feature = "std", any(unix, windows)))]
+
+use std::fs::{self, File};
+use std::io;
+use std::path::Path;
+use std::process::Command;
+
+use rusty_box_bximage::checkpoint::{
+    CheckpointFault, DiskSlot, MediaIdentity, ReadCheckpointState, StateLength, StateOffset,
+};
+use rusty_box_bximage::disk::{DiskAccess, GuestCapacity, GuestOffset, ReadDisk, WriteDisk};
+use rusty_box_bximage::files::checkpoint::{
+    CheckpointId, CheckpointSource, CheckpointState, CheckpointStore, CheckpointView,
+    HostedCheckpointError, checkpoint_source_bindings,
+};
+use rusty_box_bximage::files::{self, DiskFormat, ImageSelection};
+use rusty_box_bximage::qcow2::write::{
+    self, BackingFile, BackingFormat, CreateOptions, SnapshotCapture,
+};
+use rusty_box_bximage::qcow2::{
+    SnapshotId, SnapshotKey, SnapshotName, SnapshotTime, SubsecondNanos, UnixSeconds, VmClockNanos,
+};
+use rusty_box_bximage::storage::FileStore;
+
+const BOOT: DiskSlot = DiskSlot::new(0);
+const DATA: DiskSlot = DiskSlot::new(1);
+const SAVED: CheckpointId = CheckpointId::new(1);
+const INTERRUPTED: CheckpointId = CheckpointId::new(2);
+
+fn input(path: &Path, slot: DiskSlot, format: DiskFormat) -> CheckpointSource<'_> {
+    CheckpointSource {
+        slot,
+        medium: MediaIdentity::from_bytes([slot.index() as u8; 32]),
+        path,
+        view: CheckpointView::Active(ImageSelection::Explicit(format)),
+    }
+}
+
+fn capture() -> SnapshotCapture<'static> {
+    SnapshotCapture::new(
+        SnapshotId::new(b"1").unwrap(),
+        SnapshotName::new(b"anchor").unwrap(),
+        SnapshotTime::new(UnixSeconds::new(17), SubsecondNanos::new(42).unwrap()),
+        VmClockNanos::new(123),
+    )
+}
+
+#[test]
+fn disk_only_set_checks_all_generations_and_detaches_backing_chain() {
+    let temp = tempfile::tempdir().unwrap();
+    let overlay = temp.path().join("overlay.qcow2");
+    let backing = temp.path().join("base.raw");
+    let peer = temp.path().join("data.raw");
+    let store_dir = temp.path().join("checkpoints");
+    fs::create_dir(&store_dir).unwrap();
+    fs::write(&backing, [0x11; 1024]).unwrap();
+    fs::write(&peer, [0x22; 1024]).unwrap();
+    write::create_backed(
+        FileStore::new(File::create_new(&overlay).unwrap()),
+        CreateOptions::new(GuestCapacity::from_bytes(1024).unwrap()),
+        BackingFile::new(b"base.raw", BackingFormat::Raw).unwrap(),
+    )
+    .unwrap();
+    let mut disk = files::open_writable_qcow2(&overlay).unwrap();
+    disk.create_snapshot(capture()).unwrap();
+    disk.write(GuestOffset::ZERO, &[0x33; 512]).unwrap();
+    disk.flush().unwrap();
+    drop(disk);
+
+    let mut scratch = vec![0; 65536];
+    let mut boot = input(&overlay, BOOT, DiskFormat::Qcow2);
+    boot.view = CheckpointView::Snapshot(SnapshotKey::Id(capture().id()));
+    let inputs = [boot, input(&peer, DATA, DiskFormat::Raw)];
+    let aliased = [
+        boot,
+        CheckpointSource {
+            path: &overlay,
+            ..inputs[1]
+        },
+    ];
+    assert!(matches!(
+        checkpoint_source_bindings(&aliased, &mut scratch),
+        Err(HostedCheckpointError::AliasedFiles { first, second }) if first == BOOT && second == DATA
+    ));
+    let expected = checkpoint_source_bindings(&inputs, &mut scratch).unwrap();
+    let original_overlay = fs::read(&overlay).unwrap();
+    let original_peer = fs::read(&peer).unwrap();
+    let store = CheckpointStore::open(&store_dir).unwrap();
+
+    assert!(matches!(
+        store.publish(SAVED, &expected, &inputs[..1], capture(), CheckpointState::DiskOnly, &mut scratch),
+        Err(HostedCheckpointError::Binding(CheckpointFault::MissingDisk { slot })) if slot == DATA
+    ));
+    let replacement = temp.path().join("replacement.raw");
+    let previous = temp.path().join("original.raw");
+    fs::write(&replacement, [0x44; 1024]).unwrap();
+    fs::rename(&backing, &previous).unwrap();
+    fs::rename(&replacement, &backing).unwrap();
+    assert!(matches!(
+        store.publish(SAVED, &expected, &inputs, capture(), CheckpointState::DiskOnly, &mut scratch),
+        Err(HostedCheckpointError::Binding(CheckpointFault::GenerationMismatch { slot, .. })) if slot == BOOT
+    ));
+    assert_eq!(fs::read(&overlay).unwrap(), original_overlay);
+    assert_eq!(fs::read(&peer).unwrap(), original_peer);
+    fs::remove_file(&backing).unwrap();
+    fs::rename(&previous, &backing).unwrap();
+
+    store
+        .publish(
+            SAVED,
+            &expected,
+            &inputs,
+            capture(),
+            CheckpointState::DiskOnly,
+            &mut scratch,
+        )
+        .unwrap();
+    drop(store);
+    fs::remove_file(backing).unwrap();
+    assert_eq!(fs::read(&overlay).unwrap(), original_overlay);
+    assert_eq!(fs::read(&peer).unwrap(), original_peer);
+    let store = CheckpointStore::open(&store_dir).unwrap();
+    let mut checkpoint = store
+        .open_checkpoint(SAVED, &expected, &mut scratch)
+        .unwrap();
+    assert_eq!(checkpoint.state_owner(), None);
+    assert!(checkpoint.validate().unwrap().is_none());
+    for member in checkpoint.into_disks() {
+        let expected = if member.binding().slot() == BOOT {
+            0x11
+        } else {
+            0x22
+        };
+        let mut disk = member.into_disk();
+        let mut data = [0; 1024];
+        disk.read(GuestOffset::ZERO, &mut data).unwrap();
+        assert_eq!(data, [expected; 1024]);
+    }
+}
+
+struct Bytes(&'static [u8]);
+
+impl ReadCheckpointState for Bytes {
+    type Error = io::Error;
+
+    fn state_length(&self) -> StateLength {
+        StateLength::from_bytes(self.0.len() as u64)
+    }
+
+    fn read_checkpoint_state(&mut self, offset: StateOffset, out: &mut [u8]) -> io::Result<()> {
+        let start = usize::try_from(offset.bytes()).unwrap();
+        out.copy_from_slice(&self.0[start..start + out.len()]);
+        Ok(())
+    }
+}
+
+#[test]
+fn source_change_during_publication_refuses_the_whole_transaction() {
+    struct InPlaceChange<'a>(&'a Path);
+
+    impl ReadCheckpointState for InPlaceChange<'_> {
+        type Error = io::Error;
+
+        fn state_length(&self) -> StateLength {
+            // This writer ignores QEMU's advisory file lease and preserves the inode.
+            fs::write(self.0, [0x99; 512]).unwrap();
+            StateLength::from_bytes(1)
+        }
+
+        fn read_checkpoint_state(&mut self, _: StateOffset, out: &mut [u8]) -> io::Result<()> {
+            out.fill(0x55);
+            Ok(())
+        }
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let raw = temp.path().join("disk.raw");
+    fs::write(&raw, [0x15; 512]).unwrap();
+    let source = [input(&raw, BOOT, DiskFormat::Raw)];
+    let mut scratch = vec![0; 65536];
+    let expected = checkpoint_source_bindings(&source, &mut scratch).unwrap();
+    let store = CheckpointStore::open(temp.path()).unwrap();
+    let failure = store.publish(
+        SAVED,
+        &expected,
+        &source,
+        capture(),
+        CheckpointState::Separate {
+            carrier: BOOT,
+            stream: &mut InPlaceChange(&raw),
+        },
+        &mut scratch,
+    );
+    assert!(matches!(
+        failure,
+        Err(HostedCheckpointError::Binding(
+            CheckpointFault::GenerationMismatch { slot: BOOT, .. }
+        ))
+    ));
+    assert!(!temp.path().join("set-0000000000000001").exists());
+    assert!(!temp.path().join("stage-0000000000000001").exists());
+}
+
+#[test]
+fn separate_state_and_disk_content_are_checked_on_open() {
+    let temp = tempfile::tempdir().unwrap();
+    let raw = temp.path().join("disk.raw");
+    fs::write(&raw, [0x15; 512]).unwrap();
+    let source = [input(&raw, BOOT, DiskFormat::Raw)];
+    let mut scratch = vec![0; 65536];
+    let expected = checkpoint_source_bindings(&source, &mut scratch).unwrap();
+    let store = CheckpointStore::open(temp.path()).unwrap();
+    let mut state = Bytes(b"native state");
+    store
+        .publish(
+            SAVED,
+            &expected,
+            &source,
+            capture(),
+            CheckpointState::Separate {
+                carrier: BOOT,
+                stream: &mut state,
+            },
+            &mut scratch,
+        )
+        .unwrap();
+    let directory = temp.path().join("set-0000000000000001");
+    let disk = directory.join("disk-0000.qcow2");
+    assert_eq!(
+        files::list_snapshots(&disk).unwrap()[0]
+            .metadata()
+            .vm_state_length()
+            .bytes(),
+        0
+    );
+    let mut checkpoint = store
+        .open_checkpoint(SAVED, &expected, &mut scratch)
+        .unwrap();
+    assert_eq!(checkpoint.state_owner(), Some(BOOT));
+    let mut validated = checkpoint.validate().unwrap().unwrap();
+    validated
+        .inspect(|state| {
+            let mut actual = [0; 12];
+            state.read(StateOffset::ZERO, &mut actual)?;
+            assert_eq!(&actual, b"native state");
+            Ok::<_, rusty_box_bximage::checkpoint::StateReadError<_>>(())
+        })
+        .unwrap();
+    drop(checkpoint);
+
+    let moved_disk = directory.join("moved.qcow2");
+    fs::rename(&disk, &moved_disk).unwrap();
+    assert!(matches!(
+        store.open_checkpoint(SAVED, &expected, &mut scratch),
+        Err(HostedCheckpointError::Binding(CheckpointFault::MissingDisk { slot })) if slot == BOOT
+    ));
+    fs::rename(moved_disk, &disk).unwrap();
+    fs::write(directory.join("state"), b"altered data").unwrap();
+    assert!(matches!(
+        store.open_checkpoint(SAVED, &expected, &mut scratch),
+        Err(HostedCheckpointError::StateChanged)
+    ));
+    let mut altered = fs::read(&disk).unwrap();
+    *altered.last_mut().unwrap() ^= 1;
+    fs::write(&disk, altered).unwrap();
+    assert!(matches!(
+        store.open_checkpoint(SAVED, &expected, &mut scratch),
+        Err(HostedCheckpointError::Binding(CheckpointFault::GenerationMismatch { slot, .. })) if slot == BOOT
+    ));
+    let path = directory.join("manifest");
+    let mut manifest = fs::read(&path).unwrap();
+    manifest[8..10].copy_from_slice(&2u16.to_le_bytes());
+    fs::write(path, manifest).unwrap();
+    assert!(matches!(
+        store.open_checkpoint(SAVED, &expected, &mut scratch),
+        Err(HostedCheckpointError::ManifestVersion { version: 2 })
+    ));
+}
+
+#[test]
+fn runtime_forks_keep_pristine_bindings_and_isolate_guest_writes() {
+    let temp = tempfile::tempdir().unwrap();
+    let boot = temp.path().join("boot.raw");
+    let data = temp.path().join("data.raw");
+    let directory = temp.path().join("store");
+    let runtime = temp.path().join("runtime");
+    fs::create_dir(&directory).unwrap();
+    fs::create_dir(&runtime).unwrap();
+    fs::write(&boot, [0x11; 1024]).unwrap();
+    fs::write(&data, [0x22; 1024]).unwrap();
+    let inputs = [
+        input(&boot, BOOT, DiskFormat::Raw),
+        input(&data, DATA, DiskFormat::Raw),
+    ];
+    let mut scratch = vec![0; 65536];
+    let bindings = checkpoint_source_bindings(&inputs, &mut scratch).unwrap();
+    let store = CheckpointStore::open(&directory).unwrap();
+    let mut state = Bytes(b"native state");
+    store
+        .publish(
+            SAVED,
+            &bindings,
+            &inputs,
+            capture(),
+            CheckpointState::Separate {
+                carrier: BOOT,
+                stream: &mut state,
+            },
+            &mut scratch,
+        )
+        .unwrap();
+    drop(store);
+
+    let store = CheckpointStore::open(&directory).unwrap();
+    let mut checkpoint = store
+        .open_checkpoint(SAVED, &bindings, &mut scratch)
+        .unwrap();
+    let forks = checkpoint.fork_for_runtime(&runtime, &mut scratch).unwrap();
+    assert_eq!(forks.len(), 2);
+    for (fork, original) in forks.into_iter().zip(&bindings) {
+        assert_eq!(fork.binding(), *original);
+        let mut disk = fork.into_attachment();
+        assert_eq!(disk.access(), DiskAccess::ReadWrite);
+        assert_eq!(disk.checkpoint_binding(), Some(*original));
+        let old = if original.slot() == BOOT { 0x11 } else { 0x22 };
+        let mut contents = [0; 1024];
+        disk.read(GuestOffset::ZERO, &mut contents).unwrap();
+        assert_eq!(contents, [old; 1024]);
+        disk.write(GuestOffset::from_bytes(512), &[0xA6; 512])
+            .unwrap();
+        disk.flush().unwrap();
+        assert!(disk.checkpoint_binding().is_none());
+        disk.read(GuestOffset::ZERO, &mut contents).unwrap();
+        assert_eq!(&contents[..512], &[old; 512]);
+        assert_eq!(&contents[512..], &[0xA6; 512]);
+    }
+    drop(checkpoint);
+    drop(store);
+
+    let store = CheckpointStore::open(&directory).unwrap();
+    #[cfg(unix)]
+    {
+        // Simulate an external writer that bypasses the advisory image lease.
+        let mut checkpoint = store
+            .open_checkpoint(SAVED, &bindings, &mut scratch)
+            .unwrap();
+        let peer = directory.join("set-0000000000000001/disk-0001.qcow2");
+        let before = fs::read(&peer).unwrap();
+        let mut altered = before.clone();
+        *altered.last_mut().unwrap() ^= 1;
+        fs::write(&peer, altered).unwrap();
+        assert!(matches!(
+            checkpoint.fork_for_runtime(&runtime, &mut scratch),
+            Err(HostedCheckpointError::Binding(CheckpointFault::GenerationMismatch { slot, .. })) if slot == DATA
+        ));
+        assert_eq!(fs::read_dir(&runtime).unwrap().count(), 0);
+        drop(checkpoint);
+        fs::write(peer, before).unwrap();
+    }
+
+    let checkpoint = store
+        .open_checkpoint(SAVED, &bindings, &mut scratch)
+        .unwrap();
+    for (index, member) in checkpoint.into_disks().into_iter().enumerate() {
+        assert_eq!(member.binding(), bindings[index]);
+        let mut disk = member.into_disk();
+        let mut bytes = [0; 1024];
+        disk.read(GuestOffset::ZERO, &mut bytes).unwrap();
+        assert_eq!(bytes, [if index == 0 { 0x11 } else { 0x22 }; 1024]);
+    }
+    assert_eq!(fs::read(boot).unwrap(), [0x11; 1024]);
+    assert_eq!(fs::read(data).unwrap(), [0x22; 1024]);
+}
+
+struct Interrupt<'a>(&'a Path);
+
+impl ReadCheckpointState for Interrupt<'_> {
+    type Error = io::Error;
+
+    fn state_length(&self) -> StateLength {
+        StateLength::from_bytes(1)
+    }
+
+    fn read_checkpoint_state(&mut self, _: StateOffset, _: &mut [u8]) -> io::Result<()> {
+        assert!(self.0.join("disk-0000.qcow2").is_file());
+        assert!(!self.0.join("manifest").exists());
+        std::process::exit(86);
+    }
+}
+
+#[test]
+fn interrupted_transaction_recovers_on_reopen() {
+    const CHILD: &str = "RB_TEST_INTERRUPTED_CHECKPOINT_STORE";
+    if let Some(root) = std::env::var_os(CHILD) {
+        let root = Path::new(&root);
+        let disk = root.join("live.raw");
+        let source = [input(&disk, BOOT, DiskFormat::Raw)];
+        let mut scratch = vec![0; 65536];
+        let bindings = checkpoint_source_bindings(&source, &mut scratch).unwrap();
+        let store = CheckpointStore::open(root).unwrap();
+        let pending = root.join("stage-0000000000000002");
+        let mut interrupt = Interrupt(&pending);
+        store
+            .publish(
+                INTERRUPTED,
+                &bindings,
+                &source,
+                capture(),
+                CheckpointState::Separate {
+                    carrier: BOOT,
+                    stream: &mut interrupt,
+                },
+                &mut scratch,
+            )
+            .unwrap();
+        panic!("the child did not interrupt publication");
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let disk = temp.path().join("live.raw");
+    fs::write(&disk, [0x11; 512]).unwrap();
+    let source = [input(&disk, BOOT, DiskFormat::Raw)];
+    let mut scratch = vec![0; 65536];
+    let bindings = checkpoint_source_bindings(&source, &mut scratch).unwrap();
+    let store = CheckpointStore::open(temp.path()).unwrap();
+    store
+        .publish(
+            SAVED,
+            &bindings,
+            &source,
+            capture(),
+            CheckpointState::DiskOnly,
+            &mut scratch,
+        )
+        .unwrap();
+    assert!(CheckpointStore::open(temp.path()).is_err());
+    drop(store);
+
+    let status = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "interrupted_transaction_recovers_on_reopen"])
+        .env(CHILD, temp.path())
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(86));
+    let pending = temp.path().join("stage-0000000000000002");
+    assert!(pending.is_dir());
+    let damaged = temp.path().join("set-0000000000000003");
+    fs::create_dir(&damaged).unwrap();
+    fs::write(damaged.join("disk-0000.qcow2"), b"salvageable").unwrap();
+    let store = CheckpointStore::open(temp.path()).unwrap();
+    assert!(!pending.exists());
+    assert_eq!(
+        fs::read(damaged.join("disk-0000.qcow2")).unwrap(),
+        b"salvageable"
+    );
+    assert!(
+        store
+            .open_checkpoint(SAVED, &bindings, &mut scratch)
+            .is_ok()
+    );
+    assert!(
+        store
+            .open_checkpoint(INTERRUPTED, &bindings, &mut scratch)
+            .is_err()
+    );
+    assert_eq!(fs::read(disk).unwrap(), [0x11; 512]);
+}
