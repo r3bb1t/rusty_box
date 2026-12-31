@@ -89,6 +89,7 @@ pub struct I440FxState {
     unused_smm: u8,
 }
 
+#[derive(Debug, PartialEq, Eq)]
 pub(super) struct ConventionalPciState {
     pub(super) config: [u8; 256],
     pub(super) interrupts: [bool; 4],

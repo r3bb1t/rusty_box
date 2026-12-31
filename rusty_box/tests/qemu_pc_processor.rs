@@ -18,10 +18,13 @@ use rusty_box::emulator::{
     AtaSlot, DiskGeometry, EmulatorConfig, EncodedChs, InstructionCount, MachineBuilder,
     MemorySize, RunBudget,
 };
+use rusty_box::iodev::IoPort;
+use rusty_box::iodev::acpi::{PmControl, PmEnable};
 use rusty_box::memory::flat::FlatMemory;
 use rusty_box::qemu_state::{
-    DmaController, IdeBusError, IdeChannel, IdeFault, IdeRecovery, IdeUnit, PcCheckpointSections,
-    PcStateFault, PcStateResult, RegisterImageFault, RtcClockInstant, VapicMode, qemu64_cpu_model,
+    DmaController, I2cSelection, IdeBusError, IdeChannel, IdeFault, IdeRecovery, IdeUnit,
+    PcCheckpointSections, PcStateFault, PcStateResult, PmSubsection, RegisterImageFault,
+    RtcClockInstant, VapicMode, qemu64_cpu_model,
 };
 use rusty_box_bximage::checkpoint::{ReadCheckpointState, StateLength, StateOffset};
 use rusty_box_bximage::disk::{DiskAccess, GuestCapacity, GuestOffset};
@@ -36,6 +39,7 @@ use rusty_box_core::snap::qemu::{
     DeviceSubsection, MigrationSectionVersion, SectionReader, decode_checkpoint,
 };
 use rusty_box_core::snap::{SnapError, SnapRead, StreamOffset, StreamResult};
+use rusty_box_devices::pci::PciDeviceNumber;
 
 const SNAPSHOT: &[u8] = b"checkpoint";
 const CPU_VALUE: u64 = 0x0BAD_CAEE;
@@ -72,6 +76,35 @@ const ATA_START: &[u8] = &[
 ];
 
 const ATA_READ_NEXT: &[u8] = &[0xBA, 0xF0, 0x01, 0xED, 0x26, 0xA3, 0x02, 0x41];
+
+const PM_START: &[u8] = &[
+    0xBA, 0xF8, 0x0C, 0x66, 0xB8, 0x40, 0x0B, 0x00, 0x80, 0x66, 0xEF, // select PMBA
+    0xBA, 0xFC, 0x0C, 0x66, 0xB8, 0x01, 0xB4, 0x00, 0x00, 0x66, 0xEF, // map PM at 0xb400
+    0xBA, 0xF8, 0x0C, 0x66, 0xB8, 0x80, 0x0B, 0x00, 0x80, 0x66, 0xEF, // select PM enable
+    0xBA, 0xFC, 0x0C, 0xB0, 0x01, 0xEE, // enable PM ports
+    0xBA, 0xF8, 0x0C, 0x66, 0xB8, 0x90, 0x0B, 0x00, 0x80, 0x66, 0xEF, // select SMBBA
+    0xBA, 0xFC, 0x0C, 0x66, 0xB8, 0x41, 0xB5, 0x00, 0x00, 0x66, 0xEF, // map SMBus at 0xb540
+    0xBA, 0xF8, 0x0C, 0x66, 0xB8, 0xD0, 0x0B, 0x00, 0x80, 0x66, 0xEF, // select SMB enable
+    0xBA, 0xFE, 0x0C, 0xB0, 0x09, 0xEE, // enable SMB ports
+    0xBA, 0x00, 0xB4, 0xB8, 0x01, 0x00, 0xEF, // clear timer status and set next threshold
+    0xBA, 0x02, 0xB4, 0xB8, 0x00, 0x05, 0xEF, // enable power button and RTC events
+    0xB0, 0xF1, 0xE6, 0xB2, 0xB0, 0x5C, 0xE6, 0xB3, // ACPI enable and APM status
+    0xBA, 0xE2, 0xAF, 0xB0, 0x40, 0xEE, 0x42, 0xB0, 0x80, 0xEE, // enable GPE bits
+    0xBA, 0x43, 0xB5, 0xB0, 0x37, 0xEE, // SMB command
+    0x42, 0xB0, 0xA1, 0xEE, // SMB target address and read direction
+    0x42, 0xB0, 0x39, 0xEE, 0x42, 0xB0, 0x45, 0xEE, // SMB data0 and data1
+    0x42, 0xB0, 0x87, 0xEE, 0xB0, 0xBA, 0xEE, // write two block bytes
+    0xBA, 0x42, 0xB5, 0xB0, 0x48, 0xEE, // defer SMB byte-data read until status is read
+];
+
+const PM_READBACK: &[u8] = &[
+    0xBA, 0x02, 0xB4, 0xED, 0x26, 0xA3, 0x20, 0x41, // PM enable
+    0xBA, 0x04, 0xB4, 0xED, 0x26, 0xA3, 0x22, 0x41, // PM control
+    0xE4, 0xB3, 0x26, 0xA2, 0x24, 0x41, // APM status
+    0xBA, 0x43, 0xB5, 0xEC, 0x26, 0xA2, 0x25, 0x41, // SMB command
+    0xBA, 0x40, 0xB5, 0xEC, 0x26, 0xA2, 0x26, 0x41, // SMB status before deferred command
+    0xEC, 0x26, 0xA2, 0x27, 0x41, // SMB status after deferred command
+];
 
 fn ata_sector() -> [u8; 512] {
     let mut sector = [0x37; 512];
@@ -131,6 +164,7 @@ fn native_ata_readback(capacity: GuestCapacity) -> [u8; 12] {
 fn bios() -> Vec<u8> {
     // Load nondefault registers, x87 and chipset state. Print K, then wait
     // for a changed EBX and check the I/O registers before reporting resume.
+    #[rustfmt::skip]
     const CODE: &[u8] = &[
         0xFA, // cli
         0x30, 0xC0, 0xE6, 0x0C, // xor al, al; clear primary DMA flip-flop
@@ -173,19 +207,21 @@ fn bios() -> Vec<u8> {
         0x75, 0xD9, // jne cmp ebx
         0xBA, 0x11, 0x05, // mov dx, 0x511
         0xEC, 0x3C, b'M', // in al, dx; cmp al, 'M'
-        0x75, 0x1E, // jne halt
+        0x75, 0x1E + PM_READBACK.len() as u8, // jne halt
         0xE4, 0x0F, 0x3C, 0xBF, // in al, 0x0f; cmp al, 0xbf
-        0x75, 0x18, // jne halt
+        0x75, 0x18 + PM_READBACK.len() as u8, // jne halt
         0xE4, 0xDE, 0x3C, 0x6F, // in al, 0xde; cmp al, 0x6f
-        0x75, 0x12, // jne halt
+        0x75, 0x12 + PM_READBACK.len() as u8, // jne halt
         0xE4, 0x71, 0x3C, 0xA5, // in al, 0x71; cmp al, 0xa5
-        0x75, 0x0C, // jne halt
+        0x75, 0x0C + PM_READBACK.len() as u8, // jne halt
     ];
     let mut bios = vec![0; 65536];
     let mut guest = Vec::new();
     guest.extend_from_slice(ATA_START);
+    guest.extend_from_slice(PM_START);
     guest.extend_from_slice(CODE);
     guest.extend_from_slice(ATA_READ_NEXT);
+    guest.extend_from_slice(PM_READBACK);
     guest.extend_from_slice(&[0xB0, b'R', 0xE6, 0xE9, 0xF4, 0xEB, 0xFD]);
     bios[..guest.len()].copy_from_slice(&guest);
     bios[0xFFF0..0xFFF5].copy_from_slice(&[0xEA, 0, 0, 0, 0xF0]);
@@ -453,7 +489,7 @@ impl CheckpointSink for Probe {
 }
 
 fn decode(bytes: &[u8], probe: &mut Probe) -> DecodeFault<PcStateFault> {
-    let mut sections = [None; 14];
+    let mut sections = [None; 16];
     let result = decode_checkpoint(
         bytes,
         DecodeOptions::new(MachineProfile::PcI440FxV11_2),
@@ -523,10 +559,10 @@ fn qemu_pc_processor_round_trip_and_resume() {
     else {
         panic!("unexpected checkpoint refusal");
     };
-    assert_eq!(section.name().as_bytes(), b"i2c_bus");
+    assert_eq!(section.name().as_bytes(), b"0000:00:01.0/PIIX3");
     assert_eq!(section.instance().wire(), 0);
-    assert_eq!(section.version().wire(), 1);
-    assert_eq!(probe.bodies.len(), 13);
+    assert_eq!(section.version().wire(), 3);
+    assert_eq!(probe.bodies.len(), 15);
     let apic = probe.decoded.local_apic.unwrap();
     let timers = probe.decoded.timers.unwrap();
     let common = probe.decoded.cpu_common.unwrap();
@@ -541,13 +577,15 @@ fn qemu_pc_processor_round_trip_and_resume() {
     let mut dma_secondary = dma_secondary.unwrap();
     let mut rtc = probe.decoded.rtc.unwrap();
     let mut ide = probe.decoded.ide.unwrap();
+    let i2c = probe.decoded.i2c.unwrap();
+    let mut pm = probe.decoded.pm.unwrap();
 
     assert_eq!(apic.body.base, 0xFEE0_0900);
     assert_eq!(apic.body.timer_expiry, -1);
     assert!(timers.virtual_clock_offset > 0);
     assert_eq!(common.halted, 0);
     assert!(matches!(
-        cpu.body.instruction_pointer - ATA_START.len() as u64,
+        cpu.body.instruction_pointer - (ATA_START.len() + PM_START.len()) as u64,
         0x8E | 0x95
     ));
     assert_eq!(cpu.body.general[0], 0x1122_004B);
@@ -563,7 +601,7 @@ fn qemu_pc_processor_round_trip_and_resume() {
     assert!(cpu.body.floating_point.st(1).is_none());
     assert_eq!(
         cpu.x87_environment.as_ref().unwrap().instruction_pointer,
-        0x73 + ATA_START.len() as u64
+        0x73 + (ATA_START.len() + PM_START.len()) as u64
     );
     assert_eq!(cpu.poll_control, Some(0));
     assert_eq!(vapic.mode, VapicMode::Inactive);
@@ -643,6 +681,40 @@ fn qemu_pc_processor_round_trip_and_resume() {
     let saved_buffer = pio.buffer_position().bytes() as usize;
     assert_eq!(&bytes[saved_buffer..saved_buffer + 512], &ata_sector());
 
+    assert_eq!(i2c.selection(), I2cSelection::Idle);
+    assert_eq!(&pm.config()[..4], &[0x86, 0x80, 0x13, 0x71]);
+    assert_eq!(pm.interrupts(), [false; 4]);
+    assert_eq!(pm.pm_io_base(), Some(IoPort::new(0xB400)));
+    assert_eq!(pm.smbus_io_base(), Some(IoPort::new(0xB540)));
+    assert_eq!(pm.registers.enable, PmEnable::PWRBTN_EN | PmEnable::RTC_EN);
+    assert_eq!(pm.registers.control, PmControl::SCI_EN);
+    assert_eq!((pm.apm.control, pm.apm.status), (0xF1, 0x5C));
+    assert_eq!(pm.timer.deadline(), None);
+    assert!(pm.timer.overflow_threshold.ticks() > 0);
+    assert_eq!((pm.gpe.status, pm.gpe.enable), (0, 0x8040));
+    assert_eq!(pm.pci_hotplug.bus_selector.get(), 0);
+    assert_eq!(pm.pci_hotplug.events.len(), 256);
+    assert_eq!(pm.pci_hotplug.events[0].inserted.bits(), 0);
+    assert!(
+        !pm.pci_hotplug.events[0]
+            .eject_requested
+            .contains(PciDeviceNumber::ZERO)
+    );
+    assert_eq!(pm.pci_hotplug.acpi_index.get(), 0);
+    assert_eq!(pm.memory_hotplug_selector.get(), 0);
+    assert_eq!(pm.cpu_hotplug.selector.get(), 0);
+    assert!(!pm.cpu_hotplug.inserting());
+    assert!(!pm.cpu_hotplug.removing());
+    assert_eq!(pm.smbus.target_address().get(), 0x50);
+    assert!(pm.smbus.is_read());
+    assert_eq!(pm.smbus.command, 0x37);
+    assert_eq!((pm.smbus.data0, pm.smbus.data1), (0x39, 0x45));
+    assert_eq!(pm.smbus.index.get(), 2);
+    assert_eq!(&pm.smbus.data[..2], &[0x87, 0xBA]);
+    assert_eq!(pm.smbus.status, 1);
+    assert!(pm.smbus.start_on_status_read());
+    assert!(!pm.smbus.reading_i2c_block());
+
     let restored_page = probe.marker_page.as_ref().unwrap();
     assert_eq!(&restored_page[..4], &NONCE.to_le_bytes());
     assert_eq!(&restored_page[4..12], &[0; 8]);
@@ -715,7 +787,7 @@ fn qemu_pc_processor_round_trip_and_resume() {
     assert_eq!(&native_marker[4..6], &1_u16.to_le_bytes());
     assert_eq!(&native_marker[8..], &NONCE.to_le_bytes());
 
-    let mut reencoded: [Vec<u8>; 13] = core::array::from_fn(|_| Vec::new());
+    let mut reencoded: [Vec<u8>; 15] = core::array::from_fn(|_| Vec::new());
     apic.write_body(&mut reencoded[0]).unwrap();
     timers.write_body(&mut reencoded[1]).unwrap();
     common.write_body(&mut reencoded[2]).unwrap();
@@ -735,6 +807,8 @@ fn qemu_pc_processor_round_trip_and_resume() {
     };
     ide.write_body(&mut reencoded[12], |at, out| read_pio(&bytes, at, out))
         .unwrap();
+    i2c.write_body(&mut reencoded[13]).unwrap();
+    pm.write_body(&mut reencoded[14]).unwrap();
     for (body, span) in reencoded.iter().zip(&probe.bodies) {
         assert_eq!(body, &bytes[span.clone()]);
     }
@@ -765,7 +839,7 @@ fn qemu_pc_processor_round_trip_and_resume() {
     assert!(matches!(
         decode(&with_reinjection, &mut extra_probe),
         DecodeFault::Destination(PcStateFault::UnsupportedSection { section })
-            if section.name().as_bytes() == b"i2c_bus"
+            if section.name().as_bytes() == b"0000:00:01.0/PIIX3"
     ));
     let extra_rtc = extra_probe.decoded.rtc.unwrap();
     assert_eq!(extra_rtc.irq_reinject_on_ack_count(), Some(7));
@@ -782,6 +856,59 @@ fn qemu_pc_processor_round_trip_and_resume() {
                 && expected.wire() == 3));
     assert!(invalid.decoded.ide.is_none());
     bytes[version_byte] = 3;
+
+    let pm_span = probe.bodies[14].clone();
+    let version_byte = pm_span.start - 1;
+    bytes[version_byte] = 4;
+    let mut invalid = Probe::default();
+    assert!(matches!(decode(&bytes, &mut invalid),
+        DecodeFault::Destination(PcStateFault::SectionVersion { section, expected })
+            if section.name().as_bytes() == b"0000:00:01.3/piix4_pm" && section.version().wire() == 4
+                && expected.wire() == 3));
+    assert!(invalid.decoded.pm.is_none());
+    bytes[version_byte] = 3;
+
+    // The timer follows conventional PCI, PM1/APM, and SMBus. The all-ones
+    // word is unarmed, while any other value must be signed nonnegative.
+    let timer_start = pm_span.start + 276 + 8 + 48;
+    let deadline = timer_start..timer_start + 8;
+    assert_eq!(&bytes[deadline.clone()], &(-1_i64).to_be_bytes());
+    bytes[deadline.clone()].copy_from_slice(&i64::MIN.to_be_bytes());
+    let mut invalid = Probe::default();
+    assert!(matches!(
+        decode(&bytes, &mut invalid),
+        DecodeFault::Destination(PcStateFault::PmTimerDeadline { found: i64::MIN })
+    ));
+    assert!(invalid.decoded.pm.is_none());
+
+    bytes[deadline.clone()].copy_from_slice(&i64::MAX.to_be_bytes());
+    let mut armed = Probe::default();
+    assert!(matches!(
+        decode(&bytes, &mut armed),
+        DecodeFault::Destination(PcStateFault::UnsupportedSection { section })
+            if section.name().as_bytes() == b"0000:00:01.0/PIIX3"
+    ));
+    let armed_timer = armed.decoded.pm.unwrap().timer;
+    assert_eq!(
+        armed_timer.deadline().unwrap().nanoseconds(),
+        i64::MAX as u64
+    );
+    bytes[deadline].copy_from_slice(&(-1_i64).to_be_bytes());
+
+    let cpu_hotplug = b"piix4_pm/cpuhp";
+    let subsection = pm_span.start
+        + bytes[pm_span.clone()]
+            .windows(cpu_hotplug.len())
+            .position(|window| window == cpu_hotplug)
+            .unwrap()
+        - 2;
+    let mut missing = bytes.clone();
+    missing.drain(subsection..pm_span.end);
+    let mut invalid = Probe::default();
+    assert!(matches!(
+        decode(&missing, &mut invalid),
+        DecodeFault::Destination(PcStateFault::MissingPmSubsection(PmSubsection::CpuHotplug))
+    ));
 
     // QEMU serializes the whole 256-sector I/O buffer and its four guard
     // bytes before the signed cursor. A negative cursor cannot name data.
@@ -905,6 +1032,11 @@ fn qemu_pc_processor_round_trip_and_resume() {
     reencoded[12].clear();
     ide.write_body(&mut reencoded[12], |at, out| read_pio(&bytes, at, out))
         .unwrap();
+    pm.registers.enable = PmEnable::RTC_EN;
+    pm.apm.status = 0x6A;
+    pm.smbus.command = 0x2D;
+    reencoded[14].clear();
+    pm.write_body(&mut reencoded[14]).unwrap();
     for (body, span) in reencoded.iter().zip(probe.bodies) {
         bytes[span].copy_from_slice(body);
     }
@@ -912,7 +1044,7 @@ fn qemu_pc_processor_round_trip_and_resume() {
     assert!(matches!(
         decode(&bytes, &mut held_reset),
         DecodeFault::Destination(PcStateFault::UnsupportedSection { section })
-            if section.name().as_bytes() == b"i2c_bus"
+            if section.name().as_bytes() == b"0000:00:01.0/PIIX3"
     ));
     let held_ide = held_reset.decoded.ide.unwrap();
     assert_eq!(held_ide.bus[1].control, 0x05);
@@ -959,6 +1091,7 @@ fn qemu_pc_processor_round_trip_and_resume() {
     qmp.command(
         r#"{"execute":"pmemsave","arguments":{"val":16640,"size":4,"filename":"ata.bin"}}"#,
     );
+    qmp.command(r#"{"execute":"pmemsave","arguments":{"val":16672,"size":8,"filename":"pm.bin"}}"#);
     qmp.quit();
     assert_eq!(
         std::fs::read(resumed.path().join("continued.bin")).unwrap(),
@@ -967,4 +1100,6 @@ fn qemu_pc_processor_round_trip_and_resume() {
     let ata_result = std::fs::read(resumed.path().join("ata.bin")).unwrap();
     assert_eq!(&ata_result[..2], &ATA_FIRST.to_le_bytes());
     assert_eq!(&ata_result[2..], &ATA_REPLACEMENT.to_le_bytes());
+    let pm_result = std::fs::read(resumed.path().join("pm.bin")).unwrap();
+    assert_eq!(pm_result, [0, 4, 1, 0, 0x6A, 0x2D, 1, 2]);
 }

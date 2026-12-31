@@ -11,6 +11,7 @@ mod cpu;
 mod dma;
 mod ide;
 mod platform;
+mod pm;
 mod registers;
 mod rtc;
 
@@ -32,6 +33,12 @@ pub use ide::{
     IdeTrayState, IdeUnit, PiixIdeState,
 };
 pub use platform::{ApicSipi, CpuCommonState, LocalApicBody, LocalApicState, TimerState};
+pub use pm::{
+    AcpiCpuHotplug, AcpiCpuSelector, AcpiGpeState, AcpiMemorySlotSelector, AcpiPciBusSelector,
+    AcpiPciHotplug, AcpiPciIndex, AcpiPciSlotEvents, AcpiPciSlotMask, AcpiPmRegisters, AcpiPmTicks,
+    AcpiPmTimer, ApmState, I2cAddress, I2cBusState, I2cSelection, PiixPmState, PmSmbusState,
+    PmSubsection, QemuVirtualClockDeadline, SmbusBlockIndex,
+};
 pub use registers::{RegisterImageFault, SegmentName};
 pub use rtc::{RtcClockInstant, RtcClockProjection, RtcInterpolationFault, RtcState, RtcTimer};
 use rusty_box_core::snap::qemu::ram::{RamBlock, RamPage};
@@ -111,6 +118,10 @@ pub enum PcStateFault {
         found: i64,
     },
     Ide(IdeFault),
+    MissingPmSubsection(PmSubsection),
+    PmTimerDeadline {
+        found: i64,
+    },
 }
 
 impl fmt::Display for PcStateFault {
@@ -147,6 +158,8 @@ pub struct PcCheckpointSections {
     pub dma: [Option<DmaState>; 2],
     pub rtc: Option<RtcState>,
     pub ide: Option<PiixIdeState>,
+    pub i2c: Option<I2cBusState>,
+    pub pm: Option<PiixPmState>,
 }
 
 impl PcCheckpointSections {
@@ -223,6 +236,14 @@ impl PcCheckpointSections {
             b"0000:00:01.1/ide" => {
                 check_section(section, 3, self.ide.is_some())?;
                 self.ide = Some(PiixIdeState::read(source)?);
+            }
+            b"i2c_bus" => {
+                check_section(section, 1, self.i2c.is_some())?;
+                self.i2c = Some(I2cBusState::read(source)?);
+            }
+            b"0000:00:01.3/piix4_pm" => {
+                check_section(section, 3, self.pm.is_some())?;
+                self.pm = Some(PiixPmState::read(source)?);
             }
             _ => {
                 return Err(SnapError::Rejected(PcStateFault::UnsupportedSection {

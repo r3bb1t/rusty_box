@@ -1601,7 +1601,12 @@ fn interrupted_version_upgrade_preserves_guest_and_snapshot_bytes() {
     let timestamp = SnapshotTime::new(UnixSeconds::new(0), SubsecondNanos::new(0).unwrap());
     image.write(GuestOffset::ZERO, &[0xA7; 512]).unwrap();
     image
-        .create_snapshot(SnapshotCapture::new(id, name, timestamp, VmClockNanos::new(0)))
+        .create_snapshot(SnapshotCapture::new(
+            id,
+            name,
+            timestamp,
+            VmClockNanos::new(0),
+        ))
         .unwrap();
     image.write(GuestOffset::ZERO, &[0x52; 512]).unwrap();
 
@@ -1631,7 +1636,9 @@ fn interrupted_version_upgrade_preserves_guest_and_snapshot_bytes() {
         let mut sector = [0; 512];
         image.read(GuestOffset::ZERO, &mut sector).unwrap();
         assert_eq!(sector, [0x52; 512]);
-        let mut saved = image.snapshot_view(SnapshotKey::Id(id), ViewSize::Saved).unwrap();
+        let mut saved = image
+            .snapshot_view(SnapshotKey::Id(id), ViewSize::Saved)
+            .unwrap();
         saved.read(GuestOffset::ZERO, &mut sector).unwrap();
         assert_eq!(sector, [0xA7; 512]);
 
