@@ -42,6 +42,16 @@ fn validate_bridge_snapshot_identity(
     }
     Ok(())
 }
+
+#[cfg(feature = "std")]
+pub(super) fn check_native_pci_snapshot<E>(qemu_config: bool) -> SnapResult<(), E> {
+    if qemu_config {
+        return Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Pci(
+            crate::snapshot::PciSnapshotFault::QemuProfile,
+        )));
+    }
+    Ok(())
+}
 /// PCI configuration space size (256 bytes per device/function)
 const PCI_CONF_SIZE: usize = 256;
 
@@ -91,6 +101,8 @@ pub struct BxPciBridge {
     /// DRAM detection state (bitmask of changed DRBA registers)
     /// Bochs: dram_detect (pci.h)
     dram_detect: u8,
+    #[cfg(feature = "qemu-state")]
+    qemu_config: bool,
 }
 
 impl Default for BxPciBridge {
@@ -107,6 +119,8 @@ impl BxPciBridge {
             pci_conf: [0; PCI_CONF_SIZE],
             drba: [0; 8],
             dram_detect: 0,
+            #[cfg(feature = "qemu-state")]
+            qemu_config: false,
         };
         bridge.init_pci_conf();
         bridge
@@ -175,6 +189,11 @@ impl BxPciBridge {
     /// Reset the host bridge.
     /// Bochs: bx_pci_bridge_c::reset() (pci.cc) — i440FX path
     pub fn reset(&mut self) {
+        #[cfg(feature = "qemu-state")]
+        if self.qemu_config {
+            reset_qemu_type0_header(&mut self.pci_conf);
+            return;
+        }
         // Command register (pci.cc)
         self.pci_conf[0x04] = 0x06;
         self.pci_conf[0x05] = 0x00;
@@ -225,6 +244,14 @@ impl PciDevice for BxPciBridge {
     /// Returns which deferred memory-subsystem updates the caller must apply
     /// (PAM registers changed and/or the SMRAM control register was written).
     fn pci_write(&mut self, offset: ConfigOffset, value: ConfigValue) -> PciBridgeWriteEffects {
+        #[cfg(feature = "qemu-state")]
+        if self.qemu_config {
+            let range = write_qemu_type0_config(&mut self.pci_conf, offset, value);
+            return PciBridgeWriteEffects {
+                pam_changed: range.start < 0x60 && range.end > 0x59,
+                smram_changed: range.contains(&0x72),
+            };
+        }
         let address = offset.get();
         let io_len = value.width().bytes();
         let value = value.bits();
@@ -341,6 +368,25 @@ impl PciDevice for BxPciBridge {
 }
 
 impl BxPciBridge {
+    pub(crate) const fn uses_qemu_config(&self) -> bool {
+        #[cfg(feature = "qemu-state")]
+        {
+            self.qemu_config
+        }
+        #[cfg(not(feature = "qemu-state"))]
+        {
+            false
+        }
+    }
+
+    #[cfg(feature = "qemu-state")]
+    pub(crate) fn install_qemu_config(&mut self, config: &[u8; PCI_CONF_SIZE]) {
+        self.pci_conf = *config;
+        self.drba.copy_from_slice(&config[0x60..0x68]);
+        self.dram_detect = 0;
+        self.qemu_config = true;
+    }
+
     /// Apply the SMRAM control register (0x72) to the memory subsystem.
     /// Bochs: bx_pci_bridge_c::smram_control() (pci.cc) — the
     /// mem->enable_smram()/disable_smram() half of that function. Idempotent:
@@ -348,6 +394,17 @@ impl BxPciBridge {
     /// safe to ask any number of times from the shared machine-boundary drain.
     pub fn smram_effect(&self) -> ChipsetEffect {
         let v = self.pci_conf[0x72];
+        #[cfg(feature = "qemu-state")]
+        if self.qemu_config {
+            // D_OPEN exposes RAM outside SMM. G_SMRAME provides the SMM alias.
+            let dopen = v & 0x40 != 0;
+            let smm_alias = v & 0x08 != 0;
+            return ChipsetEffect::Smram(if dopen || smm_alias {
+                SmramControl::Enable { dopen, dcls: false }
+            } else {
+                SmramControl::Disable
+            });
+        }
         if (v & 0x08) == 0 {
             // SMRAME=0: the window is closed (Bochs pci.cc smram_control).
             return ChipsetEffect::Smram(SmramControl::Disable);
@@ -378,20 +435,25 @@ impl BxPciBridge {
     /// to ask any number of times from the shared machine-boundary drain.
     pub fn shadow_ram_effect(&self) -> ChipsetEffect {
         let mut areas = [[false; 2]; PAM_AREAS];
-        let pam59 = self.pci_conf[0x59];
-        areas[12][0] = (pam59 >> 4) & 0x1 != 0;
-        areas[12][1] = (pam59 >> 5) & 0x1 != 0;
+        areas[12] = self.pam_access(self.pci_conf[0x59] >> 4);
 
         for reg_idx in 0x5Au8..=0x5F {
             let pam_val = self.pci_conf[reg_idx as usize];
             let base_area = ((reg_idx - 0x5A) as usize) << 1;
-            areas[base_area][0] = pam_val & 0x1 != 0;
-            areas[base_area][1] = (pam_val >> 1) & 0x1 != 0;
-            areas[base_area + 1][0] = (pam_val >> 4) & 0x1 != 0;
-            areas[base_area + 1][1] = (pam_val >> 5) & 0x1 != 0;
+            areas[base_area] = self.pam_access(pam_val);
+            areas[base_area + 1] = self.pam_access(pam_val >> 4);
         }
 
         ChipsetEffect::ShadowRam(areas)
+    }
+
+    fn pam_access(&self, attributes: u8) -> [bool; 2] {
+        let mode = attributes & 3;
+        // QEMU's mode 2 uses an unrestricted RAM alias.
+        [
+            mode & 1 != 0 || (self.uses_qemu_config() && mode == 2),
+            mode & 2 != 0,
+        ]
     }
 
     /// SMRAM control register handler.
@@ -424,6 +486,7 @@ impl BxPciBridge {
     /// payload. The enclosing PCI codec owns the section-version prefix.
     #[cfg(feature = "std")]
     pub(crate) fn snapshot_v3_body_len(&self) -> SnapResult<u64> {
+        check_native_pci_snapshot(self.uses_qemu_config())?;
         let config_len = u64::try_from(PCI_CONF_SIZE).map_err(|_| {
             SnapError::Rejected(crate::snapshot::PcSnapshotFault::Pci(
                 crate::snapshot::PciSnapshotFault::I440FXConfigSizeDoesNotFitU64,
@@ -451,6 +514,7 @@ impl BxPciBridge {
         &self,
         writer: &mut W,
     ) -> SnapResult<(), W::Error> {
+        check_native_pci_snapshot(self.uses_qemu_config())?;
         writer.write_bytes(&self.pci_conf)?;
         writer.write_bytes(&self.drba)?;
         Ok(writer.write_u8(self.dram_detect)?)
@@ -466,6 +530,7 @@ impl BxPciBridge {
         &mut self,
         reader: &mut R,
     ) -> SnapResult<(), R::Error> {
+        check_native_pci_snapshot(self.uses_qemu_config())?;
         let mut pci_conf = [0u8; PCI_CONF_SIZE];
         let mut drba = [0u8; 8];
         reader.read_bytes(&mut pci_conf)?;
@@ -498,11 +563,76 @@ impl BxPciBridge {
     }
 }
 
+/// PCI masks shared by the QEMU i440FX and PIIX3 Type 0 headers. Neither device
+/// registers BARs or a PCI capability that adds writable header bytes.
+#[cfg(feature = "qemu-state")]
+pub(super) fn write_qemu_type0_config(
+    config: &mut [u8; PCI_CONF_SIZE],
+    offset: ConfigOffset,
+    value: ConfigValue,
+) -> core::ops::Range<usize> {
+    let start = usize::from(offset.get());
+    let end = (start + usize::from(value.width().bytes())).min(config.len());
+    let bytes = value.bits().to_le_bytes();
+    for (index, written) in (start..end).zip(bytes) {
+        let writable = match index {
+            0x04 => 0x07,
+            0x05 => 0x05,
+            0x0C | 0x3C | 0x40..=0xFF => 0xFF,
+            _ => 0,
+        };
+        let clear = if index == 0x07 { written & 0xF9 } else { 0 };
+        config[index] = ((config[index] & !writable) | (written & writable)) & !clear;
+    }
+    start..end
+}
+
+#[cfg(feature = "qemu-state")]
+pub(super) fn reset_qemu_type0_header(config: &mut [u8; PCI_CONF_SIZE]) {
+    config[0x04] &= !0x07;
+    config[0x05] &= !0x05;
+    config[0x07] &= !0xF9;
+    config[0x0C] = 0;
+    config[0x3C] = 0;
+}
+
 // ─── Tests ───────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "qemu-state")]
+    #[test]
+    fn qemu_host_bridge_keeps_its_header_and_programs_the_pam_aliases() {
+        let mut bridge = BxPciBridge::new();
+        let mut config = bridge.pci_conf;
+        config[0x08] = 2;
+        bridge.install_qemu_config(&config);
+
+        bridge.pci_write(ConfigOffset::new(0x04), ConfigValue::Word(u16::MAX));
+        bridge.pci_write(ConfigOffset::new(0x08), ConfigValue::Dword(u32::MAX));
+        assert_eq!(&bridge.pci_conf[0x04..0x06], &[7, 5]);
+        assert_eq!(&bridge.pci_conf[0x08..0x0C], &[2, 0, 0, 6]);
+
+        let effects = bridge.pci_write(ConfigOffset::new(0x59), ConfigValue::Word(0x3120));
+        assert!(effects.pam_changed);
+        let ChipsetEffect::ShadowRam(areas) = bridge.shadow_ram_effect() else {
+            panic!("expected PAM routing");
+        };
+        assert_eq!(&areas[..3], &[[true, false], [true, true], [false, false]]);
+        assert_eq!(areas[12], [true, true]);
+
+        let effects = bridge.pci_write(ConfigOffset::new(0x72), ConfigValue::Byte(0x6A));
+        assert!(effects.smram_changed);
+        assert_eq!(
+            bridge.smram_effect(),
+            ChipsetEffect::Smram(SmramControl::Enable {
+                dopen: true,
+                dcls: false,
+            })
+        );
+    }
 
     #[test]
     fn test_pci_bridge_new() {

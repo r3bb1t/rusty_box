@@ -260,6 +260,12 @@ const MOUSE_ID_WHEEL: u8 = 0x03;
 // ---- Output Port Bits (port 0xD1 write) ----
 const OUT_PORT_A20_GATE: u8 = 0x02;
 const OUT_PORT_CPU_RESET: u8 = 0x01;
+#[cfg(feature = "qemu-state")]
+const OUT_PORT_BUFFER_FLAGS: u8 = 0x30;
+#[cfg(feature = "qemu-state")]
+const CCB_DISABLE_KBD: u8 = 0x10;
+#[cfg(feature = "qemu-state")]
+const CCB_DISABLE_AUX: u8 = 0x20;
 
 // ---- Periodic return bitmask ----
 const KBD_IRQ_BIT_KBD: u8 = 0x01;
@@ -588,6 +594,17 @@ pub struct BxKeyboardC {
     /// field compiled only into this crate's own test build is invisible to
     /// it. Surfaced through `Emulator::keyboard_serial_ticks`.
     pub(crate) serial_fires_seen: u64,
+    #[cfg(feature = "qemu-state")]
+    qemu_idle: Option<QemuIdleKeyboard>,
+}
+
+#[cfg(feature = "qemu-state")]
+#[derive(Debug)]
+struct QemuIdleKeyboard {
+    keyboard: crate::qemu_state::Ps2KeyboardState,
+    mouse: crate::qemu_state::Ps2MouseState,
+    controller: crate::qemu_state::PckbdState,
+    native_activity: bool,
 }
 
 impl Default for BxKeyboardC {
@@ -671,6 +688,111 @@ impl BxKeyboardC {
             scancode_escaped: false,
             reset_requested: None,
             serial_fires_seen: 0,
+            #[cfg(feature = "qemu-state")]
+            qemu_idle: None,
+        }
+    }
+
+    #[cfg(feature = "qemu-state")]
+    pub(crate) fn restore_qemu_idle(
+        &mut self,
+        keyboard: &crate::qemu_state::Ps2KeyboardState,
+        mouse: &crate::qemu_state::Ps2MouseState,
+        controller: &crate::qemu_state::PckbdState,
+    ) -> Result<(), crate::qemu_state::PcInputRestoreFault> {
+        use crate::qemu_state::PcInputRestoreFault;
+
+        if keyboard.common.count != 0
+            || keyboard.common.write_cmd != -1
+            || keyboard.command_reply_write_index.is_some()
+            || keyboard.need_high_bit == Some(true)
+            || !matches!(keyboard.scan_enabled, 0 | 1)
+            || !matches!(keyboard.translate, 0 | 1)
+            || !matches!(keyboard.scancode_set, 1..=3)
+            || !matches!(keyboard.led_state.unwrap_or(0), 0..=7)
+        {
+            return Err(PcInputRestoreFault::KeyboardActive);
+        }
+        if mouse.common.count != 0
+            || mouse.common.write_cmd != -1
+            || mouse.status != 0
+            || mouse.resolution > 3
+            || mouse.wrap != 0
+            || mouse.mouse_type != 0
+            || mouse.detect_state != 0
+            || (mouse.dx, mouse.dy, mouse.dz, mouse.buttons) != (0, 0, 0, 0)
+        {
+            return Err(PcInputRestoreFault::MouseActive);
+        }
+        let outport = controller.effective_output_port();
+        if controller.write_cmd != 0
+            || controller.pending != 0
+            || controller.status & 0x63 != 0
+            || controller
+                .extended
+                .is_some_and(|ext| ext.migration_flags != 0)
+            || keyboard.translate != i32::from((controller.mode >> 6) & 1)
+            || outport & !0x02 != 0xCD
+        {
+            return Err(PcInputRestoreFault::ControllerActive);
+        }
+
+        let mut restored = Self::new();
+        restored.timer_handle = self.timer_handle;
+        restored.kbd_controller.pare = controller.status & 0x80 != 0;
+        restored.kbd_controller.keyl = controller.status & 0x10 != 0;
+        restored.kbd_controller.c_d = controller.status & 0x08 != 0;
+        restored.kbd_controller.sysf = controller.status & 0x04 != 0;
+        restored.kbd_controller.kbd_clock_enabled = controller.mode & CCB_DISABLE_KBD == 0;
+        restored.kbd_controller.aux_clock_enabled = controller.mode & CCB_DISABLE_AUX == 0;
+        restored.kbd_controller.allow_irq1 = controller.mode & 0x01 != 0;
+        restored.kbd_controller.allow_irq12 = controller.mode & 0x02 != 0;
+        restored.kbd_controller.scancodes_translate = keyboard.translate != 0;
+        restored.kbd_controller.current_scancodes_set = (keyboard.scancode_set - 1) as u8;
+        restored.kbd_controller.kbd_output_buffer =
+            controller.extended.map_or(0, |ext| ext.output_data);
+        restored.kbd_internal_buffer.scanning_enabled = keyboard.scan_enabled != 0;
+        restored.kbd_internal_buffer.led_status = keyboard.led_state.unwrap_or(0) as u8;
+        restored.mouse.mode = MOUSE_MODE_STREAM;
+        restored.mouse.sample_rate = mouse.sample_rate;
+        restored.mouse.resolution_cpmm = 1 << mouse.resolution;
+        restored.a20_enabled = outport & 0x02 != 0;
+        restored.qemu_idle = Some(QemuIdleKeyboard {
+            keyboard: keyboard.clone(),
+            mouse: mouse.clone(),
+            controller: *controller,
+            native_activity: false,
+        });
+        *self = restored;
+        Ok(())
+    }
+
+    #[cfg(feature = "qemu-state")]
+    pub(crate) fn capture_qemu_idle(
+        &self,
+    ) -> Result<
+        (
+            &crate::qemu_state::Ps2KeyboardState,
+            &crate::qemu_state::Ps2MouseState,
+            &crate::qemu_state::PckbdState,
+        ),
+        crate::qemu_state::PcInputRestoreFault,
+    > {
+        use crate::qemu_state::PcInputRestoreFault;
+
+        let Some(idle) = &self.qemu_idle else {
+            return Err(PcInputRestoreFault::InactiveProfile);
+        };
+        if idle.native_activity {
+            return Err(PcInputRestoreFault::NativeInputActivity);
+        }
+        Ok((&idle.keyboard, &idle.mouse, &idle.controller))
+    }
+
+    #[cfg(feature = "qemu-state")]
+    fn note_qemu_profile_activity(&mut self) {
+        if let Some(idle) = &mut self.qemu_idle {
+            idle.native_activity = true;
         }
     }
 
@@ -682,6 +804,8 @@ impl BxKeyboardC {
 
     /// Reset the keyboard controller (matches Bochs keyboard.cc reset())
     pub fn reset(&mut self) {
+        #[cfg(feature = "qemu-state")]
+        self.note_qemu_profile_activity();
         self.kbd_internal_buffer.led_status = 0;
     }
 
@@ -744,6 +868,16 @@ impl BxKeyboardC {
     /// Port 0x60 read — keyboard.cc
     fn read_port_60(&mut self) -> u32 {
         self.diag_port60_read_count += 1;
+        #[cfg(feature = "qemu-state")]
+        if self.kbd_controller.outb {
+            if let Some(outport) = self
+                .qemu_idle
+                .as_mut()
+                .and_then(|idle| idle.controller.output_port.as_mut())
+            {
+                *outport &= !OUT_PORT_BUFFER_FLAGS;
+            }
+        }
         if self.kbd_controller.outb && self.kbd_controller.auxb {
             // Mouse byte available
             let val = self.kbd_controller.aux_output_buffer;
@@ -852,6 +986,8 @@ impl BxKeyboardC {
 
     /// Port 0x60 write — keyboard.cc
     fn write_port_60(&mut self, value: u8) {
+        #[cfg(feature = "qemu-state")]
+        self.note_qemu_profile_activity();
         tracing::trace!("Keyboard: Write port 0x60 = {:#04x}", value);
 
         if self.kbd_controller.expecting_port60h != 0 {
@@ -866,6 +1002,10 @@ impl BxKeyboardC {
             match self.kbd_controller.last_comm {
                 CTRL_CMD_WRITE_CCB => {
                     // Write command byte (CCB) — keyboard.cc
+                    #[cfg(feature = "qemu-state")]
+                    if let Some(idle) = &mut self.qemu_idle {
+                        idle.controller.mode = value;
+                    }
                     let scan_convert = (value >> 6) & 0x01 != 0;
                     let disable_aux = (value >> 5) & 0x01 != 0;
                     let disable_keyboard = (value >> 4) & 0x01 != 0;
@@ -900,8 +1040,11 @@ impl BxKeyboardC {
                     // controller's stale mirror cannot suppress a transition
                     // made by port 92h.
                     tracing::trace!("Keyboard: Write output port {:#04x}", value);
-                    self.a20_enabled = (value & OUT_PORT_A20_GATE) != 0;
-                    self.a20_change_pending = true;
+                    self.request_a20(value & OUT_PORT_A20_GATE != 0);
+                    #[cfg(feature = "qemu-state")]
+                    if let Some(idle) = &mut self.qemu_idle {
+                        idle.controller.output_port = Some(value);
+                    }
                     tracing::trace!("Keyboard: A20 gate = {} via output port", self.a20_enabled);
                     if (value & OUT_PORT_CPU_RESET) == 0 {
                         self.reset_requested = Some(crate::cpu::ResetReason::Software);
@@ -910,6 +1053,10 @@ impl BxKeyboardC {
                 CTRL_CMD_WRITE_TO_MOUSE => {
                     // Write to mouse — keyboard.cc
                     self.kbd_ctrl_to_mouse(value);
+                    #[cfg(feature = "qemu-state")]
+                    if self.qemu_idle.is_some() {
+                        self.set_aux_clock_enable(true);
+                    }
                 }
                 CTRL_CMD_WRITE_MOUSE_OUTBUF => {
                     // Write mouse output buffer — keyboard.cc
@@ -940,6 +1087,8 @@ impl BxKeyboardC {
 
     /// Port 0x64 write — keyboard.cc
     fn write_port_64(&mut self, value: u8) {
+        #[cfg(feature = "qemu-state")]
+        self.note_qemu_profile_activity();
         tracing::trace!("Keyboard: Write command 0x64 = {:#04x}", value);
 
         // Command byte written to port 64h
@@ -961,6 +1110,12 @@ impl BxKeyboardC {
                     | ((self.kbd_controller.sysf as u8) << 2)
                     | ((self.kbd_controller.allow_irq12 as u8) << 1)
                     | (self.kbd_controller.allow_irq1 as u8);
+                // QEMU stores the CCB separately from the self-test status.
+                #[cfg(feature = "qemu-state")]
+                let command_byte = self
+                    .qemu_idle
+                    .as_ref()
+                    .map_or(command_byte, |idle| idle.controller.mode);
                 self.controller_enq(command_byte, 0);
             }
             CTRL_CMD_WRITE_CCB => {
@@ -1050,6 +1205,10 @@ impl BxKeyboardC {
                     | ((self.kbd_controller.irq1_requested as u8) << 4)
                     | ((self.a20_enabled as u8) << 1)
                     | OUT_PORT_CPU_RESET;
+                #[cfg(feature = "qemu-state")]
+                let output_port_val = self.qemu_idle.as_ref().map_or(output_port_val, |idle| {
+                    idle.controller.effective_output_port()
+                });
                 self.controller_enq(output_port_val, 0);
             }
             CTRL_CMD_WRITE_OUTPUT_PORT => {
@@ -1070,14 +1229,12 @@ impl BxKeyboardC {
             }
             CTRL_CMD_DISABLE_A20 => {
                 // Disable A20 Address Line — keyboard.cc
-                self.a20_enabled = false;
-                self.a20_change_pending = true;
+                self.request_a20(false);
                 tracing::trace!("Keyboard: A20 disabled via 0xDD");
             }
             CTRL_CMD_ENABLE_A20 => {
                 // Enable A20 Address Line — keyboard.cc
-                self.a20_enabled = true;
-                self.a20_change_pending = true;
+                self.request_a20(true);
                 tracing::trace!("Keyboard: A20 enabled via 0xDF");
             }
             CTRL_CMD_SYSTEM_RESET => {
@@ -1194,6 +1351,8 @@ impl BxKeyboardC {
             return false;
         }
 
+        #[cfg(feature = "qemu-state")]
+        self.note_qemu_profile_activity();
         let tail = (self.kbd_internal_buffer.head + self.kbd_internal_buffer.num_elements)
             % BX_KBD_ELEMENTS;
         self.kbd_internal_buffer.buffer[tail] = scancode;
@@ -1912,6 +2071,11 @@ impl BxKeyboardC {
     // =========================================================================
 
     fn set_kbd_clock_enable(&mut self, enable: bool) {
+        #[cfg(feature = "qemu-state")]
+        if let Some(idle) = &mut self.qemu_idle {
+            idle.controller.mode = (idle.controller.mode & !CCB_DISABLE_KBD)
+                | if enable { 0 } else { CCB_DISABLE_KBD };
+        }
         if !enable {
             self.kbd_controller.kbd_clock_enabled = false;
         } else {
@@ -1924,6 +2088,11 @@ impl BxKeyboardC {
     }
 
     fn set_aux_clock_enable(&mut self, enable: bool) {
+        #[cfg(feature = "qemu-state")]
+        if let Some(idle) = &mut self.qemu_idle {
+            idle.controller.mode = (idle.controller.mode & !CCB_DISABLE_AUX)
+                | if enable { 0 } else { CCB_DISABLE_AUX };
+        }
         if !enable {
             self.kbd_controller.aux_clock_enabled = false;
         } else {
@@ -1932,6 +2101,17 @@ impl BxKeyboardC {
             if !prev && !self.kbd_controller.outb {
                 self.activate_timer();
             }
+        }
+    }
+
+    fn request_a20(&mut self, enabled: bool) {
+        self.a20_enabled = enabled;
+        self.a20_change_pending = true;
+        #[cfg(feature = "qemu-state")]
+        if let Some(idle) = &mut self.qemu_idle {
+            let outport = idle.controller.effective_output_port();
+            idle.controller.output_port =
+                Some((outport & !OUT_PORT_A20_GATE) | (u8::from(enabled) << 1));
         }
     }
 
@@ -2113,6 +2293,8 @@ impl BxKeyboardC {
             // Set 2 → Set 1 translation (Bochs keyboard.cc)
             if scancode == 0xF0 {
                 // 0xF0 = Set 2 break prefix: set escaped flag, don't enqueue
+                #[cfg(feature = "qemu-state")]
+                self.note_qemu_profile_activity();
                 self.scancode_escaped = true;
                 true
             } else {
@@ -2424,6 +2606,10 @@ impl crate::snapshot::SnapshotSection for BxKeyboardC {
         self.kbd_initialized = restored.kbd_initialized;
         self.scancode_escaped = restored.scancode_escaped;
         self.reset_requested = restored.reset_requested;
+        #[cfg(feature = "qemu-state")]
+        {
+            self.qemu_idle = None;
+        }
         Ok(restore)
     }
 }

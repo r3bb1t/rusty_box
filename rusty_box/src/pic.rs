@@ -234,6 +234,10 @@ pub struct Pic8259State {
     pub(crate) rotate_on_autoeoi: bool,
     /// Edge/level trigger mode bitmap (0=edge, 1=level per IRQ line)
     pub(crate) edge_level: u8,
+    #[cfg(feature = "qemu-state")]
+    pub(crate) qemu_level_triggered: bool,
+    #[cfg(feature = "qemu-state")]
+    pub(crate) qemu_single_mode: bool,
 }
 
 /// PIC initialization sequence state (Bochs `bx_pic_t::init`)
@@ -269,13 +273,17 @@ impl Default for Pic8259State {
             polled: false,
             rotate_on_autoeoi: false,
             edge_level: 0,
+            #[cfg(feature = "qemu-state")]
+            qemu_level_triggered: false,
+            #[cfg(feature = "qemu-state")]
+            qemu_single_mode: false,
         }
     }
 }
 
 impl Pic8259State {
     #[cfg(feature = "qemu-state")]
-    fn pending_qemu_irq(&self) -> Option<u8> {
+    pub(crate) fn pending_qemu_irq(&self) -> Option<u8> {
         let requests = self.irr & !self.imr;
         let mut in_service = self.isr;
         if self.special_mask {
@@ -298,7 +306,7 @@ impl Pic8259State {
     }
 
     #[cfg(feature = "qemu-state")]
-    fn service_qemu(&mut self) -> PicServiceAction {
+    fn service_qemu(&mut self, update_cascade: bool) -> PicServiceAction {
         let pending = self.pending_qemu_irq();
         if let Some(irq) = pending {
             self.irq = irq;
@@ -307,16 +315,25 @@ impl Pic8259State {
         match (self.master, was_asserted, self.int_pin) {
             (true, false, true) => PicServiceAction::RaiseIntr,
             (true, true, false) => PicServiceAction::ClearIntr,
+            // A slave update drives IRQ2 even if INT did not change. The
+            // master may have cleared its input latch during initialization.
             (false, false, true) => PicServiceAction::RaiseCascade,
             (false, true, false) => PicServiceAction::LowerCascade,
+            (false, _, true) if update_cascade => PicServiceAction::RaiseCascade,
+            (false, _, false) if update_cascade => PicServiceAction::LowerCascade,
             _ => PicServiceAction::None,
         }
     }
 
     #[cfg(feature = "qemu-state")]
+    fn qemu_is_level(&self, irq: u8) -> bool {
+        self.qemu_level_triggered || self.edge_level & (1 << irq) != 0
+    }
+
+    #[cfg(feature = "qemu-state")]
     fn acknowledge_qemu_irq(&mut self, irq: u8) {
         let bit = 1 << irq;
-        if self.edge_level & bit == 0 {
+        if !self.qemu_is_level(irq) {
             self.irr &= !bit;
         }
         if !self.auto_eoi {
@@ -330,7 +347,7 @@ impl Pic8259State {
     ///
     /// Scans ISR from highest priority (lowest_priority + 1) wrapping around,
     /// clears the first set bit found.
-    fn clear_highest_interrupt(&mut self) {
+    fn clear_highest_interrupt(&mut self) -> Option<u8> {
         let mut highest_priority = self.lowest_priority + 1;
         if highest_priority > 7 {
             highest_priority = 0;
@@ -340,14 +357,14 @@ impl Pic8259State {
         loop {
             if (self.isr & (1 << irq)) != 0 {
                 self.isr &= !(1 << irq);
-                break;
+                return Some(irq);
             }
             irq += 1;
             if irq > 7 {
                 irq = 0;
             }
             if irq == highest_priority {
-                break;
+                return None;
             }
         }
     }
@@ -430,11 +447,19 @@ impl Pic8259State {
     }
 }
 
+#[cfg(feature = "qemu-state")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PicProfile {
+    Native,
+    QemuInputs,
+    Qemu,
+}
+
 /// Dual 8259 PIC Controller — Master + Slave (Bochs `bx_pic_c`)
 #[derive(Debug)]
 pub struct BxPicC {
     #[cfg(feature = "qemu-state")]
-    qemu_inputs: bool,
+    profile: PicProfile,
     pub(crate) trace: crate::vec_diag::Counts<256>,
     /// Master PIC state (ports 0x20-0x21)
     pub(crate) master: Pic8259State,
@@ -473,7 +498,7 @@ impl BxPicC {
 
         Self {
             #[cfg(feature = "qemu-state")]
-            qemu_inputs: false,
+            profile: PicProfile::Native,
             trace: Default::default(),
             master,
             slave,
@@ -515,6 +540,23 @@ impl BxPicC {
     /// values. Leaving them stale gave wrong first reads of 0x20/0xA0 and a
     /// misplaced IRQ vector base after reboot.
     pub fn reset(&mut self) {
+        #[cfg(feature = "qemu-state")]
+        if self.uses_qemu_profile() {
+            let was_asserted = self.master.int_pin;
+            self.master = Pic8259State {
+                master: true,
+                imr: 0,
+                ..Pic8259State::default()
+            };
+            self.slave = Pic8259State {
+                imr: 0,
+                ..Pic8259State::default()
+            };
+            self.irq_pending = false;
+            self.irq_cleared = was_asserted;
+            return;
+        }
+
         // Master (Bochs pic.cc reset(): master_pic.*)
         self.master.master = true;
         self.master.interrupt_offset = 0x08; // IRQ0 = INT 0x08
@@ -564,15 +606,15 @@ impl BxPicC {
     /// For slave: cascade via `raise_irq(2)` / `lower_irq(2)` on the master.
     fn service_pic_dispatch(&mut self, is_master: bool) {
         #[cfg(feature = "qemu-state")]
-        let qemu = self.qemu_inputs;
+        let profile = self.profile;
         let chip = if is_master {
             &mut self.master
         } else {
             &mut self.slave
         };
         #[cfg(feature = "qemu-state")]
-        let action = if qemu {
-            chip.service_qemu()
+        let action = if profile != PicProfile::Native {
+            chip.service_qemu(profile == PicProfile::Qemu)
         } else {
             chip.service()
         };
@@ -608,9 +650,27 @@ impl BxPicC {
     /// Takes `&mut self` because poll mode read triggers an interrupt acknowledge
     /// which modifies PIC state (Bochs pic.cc).
     pub fn read(&mut self, port: IoPort, io_len: u8) -> u32 {
+        #[cfg(feature = "qemu-state")]
+        if self.uses_qemu_profile() {
+            let master = match port {
+                PIC_MASTER_CMD | PIC_MASTER_DATA => true,
+                PIC_SLAVE_CMD | PIC_SLAVE_DATA => false,
+                _ => return 0xFF,
+            };
+            let chip = self.chip_mut(master);
+            if core::mem::take(&mut chip.polled) {
+                if let Some(irq) = chip.pending_qemu_irq() {
+                    chip.acknowledge_qemu_irq(irq);
+                    self.service_pic_dispatch(master);
+                    return u32::from(0x80 | irq);
+                }
+                return 0;
+            }
+        }
+
         // Poll mode: read triggers interrupt acknowledge (Bochs pic.cc)
         if (port == PIC_MASTER_CMD || port == PIC_MASTER_DATA) && self.master.polled {
-            self.master.clear_highest_interrupt();
+            let _ = self.master.clear_highest_interrupt();
             self.master.polled = false;
             self.service_pic_dispatch(true);
             // Bochs pic.cc: io_len==1 returns irq, io_len==2 returns (irq<<8)|irq
@@ -618,7 +678,7 @@ impl BxPicC {
             return if io_len == 1 { irq } else { (irq << 8) | irq };
         }
         if (port == PIC_SLAVE_CMD || port == PIC_SLAVE_DATA) && self.slave.polled {
-            self.slave.clear_highest_interrupt();
+            let _ = self.slave.clear_highest_interrupt();
             self.slave.polled = false;
             self.service_pic_dispatch(false);
             // Bochs pic.cc: io_len==1 returns irq, io_len==2 returns (irq<<8)|irq
@@ -689,6 +749,12 @@ impl BxPicC {
     /// 010: (invalid/NOP)
     /// ```
     fn write_cmd(&mut self, value: u8, is_master: bool) {
+        #[cfg(feature = "qemu-state")]
+        if self.uses_qemu_profile() {
+            self.write_qemu_cmd(value, is_master);
+            return;
+        }
+
         if (value & 0x10) != 0 {
             // ICW1 — Initialization Command Word 1 (Bochs pic.cc)
             tracing::trace!(
@@ -766,6 +832,70 @@ impl BxPicC {
         }
     }
 
+    #[cfg(feature = "qemu-state")]
+    fn chip_mut(&mut self, master: bool) -> &mut Pic8259State {
+        if master {
+            &mut self.master
+        } else {
+            &mut self.slave
+        }
+    }
+
+    #[cfg(feature = "qemu-state")]
+    fn write_qemu_cmd(&mut self, value: u8, master: bool) {
+        let chip = self.chip_mut(master);
+        if value & 0x10 != 0 {
+            *chip = Pic8259State {
+                master,
+                imr: 0,
+                irr: chip.irr & chip.edge_level,
+                int_pin: chip.int_pin,
+                edge_level: chip.edge_level,
+                init: PicInitState {
+                    in_init: true,
+                    requires_4: value & 1 != 0,
+                    byte_expected: 2,
+                },
+                qemu_single_mode: value & 2 != 0,
+                qemu_level_triggered: value & 8 != 0,
+                ..Pic8259State::default()
+            };
+        } else if value & 8 != 0 {
+            chip.polled |= value & 4 != 0;
+            if value & 2 != 0 {
+                chip.read_reg_select = value & 1 != 0;
+            }
+            if value & 0x40 != 0 {
+                chip.special_mask = value & 0x20 != 0;
+            }
+            return;
+        } else {
+            let irq = value & 7;
+            match value >> 5 {
+                0 | 4 => {
+                    chip.rotate_on_autoeoi = value & 0x80 != 0;
+                    return;
+                }
+                command @ (1 | 5) => {
+                    let Some(irq) = chip.clear_highest_interrupt() else {
+                        return;
+                    };
+                    if command == 5 {
+                        chip.lowest_priority = irq;
+                    }
+                }
+                3 => chip.isr &= !(1 << irq),
+                6 => chip.lowest_priority = irq,
+                7 => {
+                    chip.lowest_priority = irq;
+                    chip.isr &= !(1 << irq);
+                }
+                _ => return,
+            }
+        }
+        self.service_pic_dispatch(master);
+    }
+
     /// Handle OCW2 commands — EOI and priority rotation (Bochs pic.cc)
     ///
     /// Uses full-value matching like Bochs, not bit-field extraction.
@@ -790,7 +920,7 @@ impl BxPicC {
                     } else {
                         &mut self.slave
                     };
-                    pic.clear_highest_interrupt();
+                    let _ = pic.clear_highest_interrupt();
                     if value == 0xA0 {
                         // Rotate: increment lowest_priority (wraps at 7)
                         pic.lowest_priority += 1;
@@ -882,6 +1012,8 @@ impl BxPicC {
 
     /// Handle ICW2/3/4 during initialization sequence (Bochs pic.cc)
     fn write_icw(&mut self, value: u8, is_master: bool) {
+        #[cfg(feature = "qemu-state")]
+        let qemu = self.uses_qemu_profile();
         let pic = if is_master {
             &mut self.master
         } else {
@@ -897,6 +1029,16 @@ impl BxPicC {
                     value,
                     pic.interrupt_offset
                 );
+                #[cfg(feature = "qemu-state")]
+                if qemu && pic.qemu_single_mode {
+                    if pic.init.requires_4 {
+                        pic.init.byte_expected = 4;
+                    } else {
+                        pic.init.in_init = false;
+                        pic.init.byte_expected = 0;
+                    }
+                    return;
+                }
                 pic.init.byte_expected = 3;
             }
             3 => {
@@ -906,16 +1048,25 @@ impl BxPicC {
                     pic.init.byte_expected = 4;
                 } else {
                     pic.init.in_init = false;
+                    #[cfg(feature = "qemu-state")]
+                    if qemu {
+                        pic.init.byte_expected = 0;
+                    }
                 }
             }
             4 => {
                 // ICW4 — Mode configuration
                 tracing::trace!("PIC: ICW4 = {:#04x}", value);
                 pic.auto_eoi = (value & 0x02) != 0;
-                pic.buffered_mode = (value & 0x04) != 0;
-                pic.master_slave = (value & 0x08) != 0;
                 pic.sfnm = (value & 0x10) != 0;
                 pic.init.in_init = false;
+                #[cfg(feature = "qemu-state")]
+                if qemu {
+                    pic.init.byte_expected = 0;
+                    return;
+                }
+                pic.buffered_mode = (value & 0x04) != 0;
+                pic.master_slave = (value & 0x08) != 0;
             }
             _ => {}
         }
@@ -1010,19 +1161,16 @@ impl BxPicC {
     /// Convenience wrapper used by devices that track IRQ state as a bool.
     pub(crate) fn set_irq_level(&mut self, irq_no: u8, level: bool) -> IoApicEdge {
         #[cfg(feature = "qemu-state")]
-        if self.qemu_inputs && irq_no < 16 {
+        if self.uses_qemu_inputs() && irq_no < 16 {
             let master = irq_no < 8;
-            let chip = if master {
-                &mut self.master
-            } else {
-                &mut self.slave
-            };
+            let chip = self.chip_mut(master);
             let irq = usize::from(irq_no & 7);
             let bit = 1 << irq;
             let previous = core::mem::replace(&mut chip.irq_in[irq], u8::from(level)) != 0;
-            if level && (!previous || chip.edge_level & bit != 0) {
+            let level_triggered = chip.qemu_is_level(irq_no & 7);
+            if level && (!previous || level_triggered) {
                 chip.irr |= bit;
-            } else if !level && chip.edge_level & bit != 0 {
+            } else if !level && level_triggered {
                 chip.irr &= !bit;
             }
             self.service_pic_dispatch(master);
@@ -1041,13 +1189,25 @@ impl BxPicC {
 
     #[cfg(feature = "qemu-state")]
     pub(crate) fn use_qemu_inputs(&mut self) {
-        self.qemu_inputs = true;
+        if self.profile == PicProfile::Native {
+            self.profile = PicProfile::QemuInputs;
+        }
+    }
+
+    #[cfg(feature = "qemu-state")]
+    pub(crate) fn use_qemu_profile(&mut self) {
+        self.profile = PicProfile::Qemu;
+    }
+
+    #[cfg(feature = "qemu-state")]
+    pub(crate) fn uses_qemu_profile(&self) -> bool {
+        self.profile == PicProfile::Qemu
     }
 
     pub(crate) const fn uses_qemu_inputs(&self) -> bool {
         #[cfg(feature = "qemu-state")]
         {
-            self.qemu_inputs
+            !matches!(self.profile, PicProfile::Native)
         }
         #[cfg(not(feature = "qemu-state"))]
         {
@@ -1093,7 +1253,7 @@ impl BxPicC {
     /// - Re-service after acknowledge
     pub fn iac(&mut self) -> u8 {
         #[cfg(feature = "qemu-state")]
-        if self.qemu_inputs {
+        if self.uses_qemu_inputs() {
             let Some(irq) = self.master.pending_qemu_irq() else {
                 return self.master.interrupt_offset + 7;
             };
@@ -1213,6 +1373,13 @@ impl crate::snapshot::SnapshotSection for BxPicC {
         rusty_box_core::snap::SectionTag::new(crate::snapshot::SEC_PIC);
 
     fn snapshot_len(&self) -> crate::snapshot::SnapResult<rusty_box_core::snap::SectionLength> {
+        if self.uses_qemu_inputs() {
+            return Err(crate::snapshot::SnapError::Rejected(
+                crate::snapshot::PcSnapshotFault::Pic(
+                    crate::snapshot::PicSnapshotFault::QemuProfile,
+                ),
+            ));
+        }
         // Fixed body, then the v3 forwarding-queue length — always zero now
         // that the fabric forwards inside the raising call, and kept only so
         // the section layout does not move under existing images.
@@ -1263,6 +1430,13 @@ impl crate::snapshot::SnapshotSection for BxPicC {
         &mut self,
         reader: &mut R,
     ) -> crate::snapshot::SnapResult<DeferredIoApicEdges, R::Error> {
+        if self.uses_qemu_inputs() {
+            return Err(crate::snapshot::SnapError::Rejected(
+                crate::snapshot::PcSnapshotFault::Pic(
+                    crate::snapshot::PicSnapshotFault::QemuProfile,
+                ),
+            ));
+        }
         if reader.read_u32()? != crate::snapshot::SNAPSHOT_SECTION_VERSION {
             return Err(crate::snapshot::SnapError::Rejected(
                 crate::snapshot::PcSnapshotFault::Pic(
@@ -1437,7 +1611,7 @@ mod tests {
         let mut state = Pic8259State::default();
         state.isr = 0b0000_1010; // IRQ1 and IRQ3 in service
         state.lowest_priority = 7; // Priority order: 0,1,2,3,4,5,6,7
-        state.clear_highest_interrupt();
+        assert_eq!(state.clear_highest_interrupt(), Some(1));
         // Should clear IRQ1 (highest priority in service)
         assert_eq!(state.isr, 0b0000_1000); // Only IRQ3 remains
     }

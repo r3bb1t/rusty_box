@@ -2656,7 +2656,11 @@ fn dma_write_to_cached_code_page_invalidates_icache() {
             dma.s[0].chan[2].current_address = 0x1008;
             dma.s[0].chan[2].current_count = 1;
             dma.s[0].chan[2].mode.transfer_type = 1;
-            dma.raise_hlda(&mut emu.memory);
+            dma.raise_hlda(
+                &mut emu.memory,
+                #[cfg(feature = "qemu-state")]
+                None,
+            );
 
             for _ in 0..50 {
                 emu.run_cpu_batch(4096).unwrap();

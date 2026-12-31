@@ -972,6 +972,37 @@ impl<T: crate::cpu::instrumentation::Instrumentation, E: SliceEngine<T>> Emulato
                 LapicSnapshotFault::QemuProfile,
             )));
         }
+        #[cfg(feature = "qemu-state")]
+        {
+            if self.device_manager.irq.pic().uses_qemu_inputs() {
+                return Err(SnapError::Rejected(PcSnapshotFault::Pic(
+                    PicSnapshotFault::QemuProfile,
+                )));
+            }
+            if self.capture_qemu_fdc().is_some() {
+                return Err(SnapError::Rejected(PcSnapshotFault::FloppyQemuProfile));
+            }
+            if self.device_manager.cmos.uses_qemu_timing() {
+                return Err(SnapError::Rejected(PcSnapshotFault::Cmos(
+                    CmosSnapshotFault::QemuClockAnchorUnsupported,
+                )));
+            }
+            if self.device_manager.dma.uses_qemu_profile() {
+                return Err(SnapError::Rejected(PcSnapshotFault::Dma(
+                    DmaSnapshotFault::QemuProfile,
+                )));
+            }
+            if self.device_manager.port92.uses_qemu_outport() {
+                return Err(SnapError::Rejected(PcSnapshotFault::InputQemuProfile));
+            }
+            if self.device_manager.pci_bridge.uses_qemu_config()
+                || self.device_manager.pci2isa.uses_qemu_config()
+            {
+                return Err(SnapError::Rejected(PcSnapshotFault::Pci(
+                    PciSnapshotFault::QemuProfile,
+                )));
+            }
+        }
         if !self.cpu().mmio.is_empty() {
             return Err(SnapError::Rejected(PcSnapshotFault::HostMappingsPresent));
         }

@@ -124,6 +124,8 @@ pub mod acpi_tables;
 pub mod cmos;
 pub mod devices;
 pub use crate::dma;
+#[cfg(feature = "qemu-state")]
+pub mod floppy;
 pub mod fw_cfg;
 pub mod harddrv;
 #[cfg(feature = "std")]
@@ -308,6 +310,9 @@ impl DevSlot {
     pub const CMOS: Self = Self(3);
     /// 8237 DMA controller.
     pub const DMA: Self = Self(4);
+    /// Primary ISA floppy controller.
+    #[cfg(feature = "qemu-state")]
+    pub const FLOPPY: Self = Self(15);
     /// QEMU fw_cfg firmware configuration device.
     pub const FW_CFG: Self = Self(12);
     /// High Precision Event Timer. Memory-mapped only.
@@ -389,6 +394,8 @@ impl DevSlot {
             Self::PIT => "8254 PIT",
             Self::CMOS => "CMOS/RTC",
             Self::DMA => "8237 DMA",
+            #[cfg(feature = "qemu-state")]
+            Self::FLOPPY => "82078 floppy controller",
             Self::KEYBOARD => "8042 keyboard controller",
             Self::IDE => "ATA/ATAPI",
             Self::SERIAL => "16550 UART",
@@ -625,10 +632,20 @@ impl BxDevicesC {
         self.pic_intr_level.take()
     }
 
+    #[cfg(feature = "qemu-state")]
+    pub(crate) fn pic_intr_level_pending(&self) -> bool {
+        self.pic_intr_level.is_some()
+    }
+
     /// Drain the final desired HRQ level observed during I/O dispatch.
     #[inline]
     pub(crate) fn take_hrq_level(&mut self) -> Option<bool> {
         self.hrq_level.take()
+    }
+
+    #[cfg(feature = "qemu-state")]
+    pub(crate) fn hrq_level_pending(&self) -> bool {
+        self.hrq_level.is_some()
     }
 
     /// Drain the scheduler-boundary request raised by I/O dispatch.
@@ -731,6 +748,12 @@ impl BxDevicesC {
     ) {
         self.register_io_read_handler(slot, port, name, mask);
         self.register_io_write_handler(slot, port, name, mask);
+    }
+
+    #[cfg(feature = "qemu-state")]
+    pub(crate) fn port_is_mapped(&self, port: IoPort) -> bool {
+        let index = usize::from(port.get());
+        !self.read_handlers[index].slot.is_none() || !self.write_handlers[index].slot.is_none()
     }
 
     /// Unregister the read and write handlers for a port, restoring the
@@ -870,6 +893,10 @@ impl BxDevicesC {
                 }
                 if !routed {
                     Self::dispatch_write(dm, slot, port, value, io_len, mem);
+                }
+                #[cfg(feature = "qemu-state")]
+                if slot == DevSlot::FLOPPY {
+                    dm.sync_floppy_dma();
                 }
                 dm.apply_dispatch_effects();
                 // The IDE controller arms its own seek and bus-master

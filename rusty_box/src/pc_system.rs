@@ -159,6 +159,9 @@ pub enum TimerOwner {
     /// VGA vertical retrace — Bochs vgacore.cc "vga vertical timer". Latches the
     /// CRTC start address for the frame and re-anchors the 0x3DA retrace phase.
     VgaVertical,
+    /// Result deadline for an ISA floppy command.
+    #[cfg(feature = "qemu-state")]
+    Floppy,
 }
 
 /// Individual timer structure
@@ -271,6 +274,10 @@ fn timer_owner_wire_parts(owner: TimerOwner) -> SnapResult<(u8, u32)> {
         TimerOwner::CmosUip => fixed(TIMER_OWNER_CMOS_UIP),
         TimerOwner::AcpiPmOverflow => fixed(TIMER_OWNER_ACPI_PM_OVERFLOW),
         TimerOwner::VgaVertical => fixed(TIMER_OWNER_VGA_VERTICAL),
+        #[cfg(feature = "qemu-state")]
+        TimerOwner::Floppy => Err(SnapError::Rejected(
+            crate::snapshot::PcSnapshotFault::FloppyQemuProfile,
+        )),
         TimerOwner::SerialFifo(port) => {
             if port >= crate::iodev::BX_FIXED_SERIAL_TIMER_OWNERS {
                 return Err(SnapError::Rejected(

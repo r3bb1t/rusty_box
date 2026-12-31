@@ -62,6 +62,8 @@ pub(crate) enum PioTarget<'a> {
     Cmos(&'a mut BxCmosC),
     Pit(&'a mut BxPitC),
     Keyboard(&'a mut BxKeyboardC),
+    #[cfg(feature = "qemu-state")]
+    Floppy(&'a mut super::floppy::FloppyController),
     Vga(&'a mut VgaCard<StdVga>),
 }
 
@@ -73,6 +75,8 @@ impl PioDevice for PioTarget<'_> {
             Self::Cmos(device) => device.pio_read(port, len, ctx),
             Self::Pit(device) => device.pio_read(port, len, ctx),
             Self::Keyboard(device) => device.pio_read(port, len, ctx),
+            #[cfg(feature = "qemu-state")]
+            Self::Floppy(device) => device.pio_read(port, len, ctx),
             Self::Vga(device) => device.pio_read(port, len, ctx),
         }
     }
@@ -84,6 +88,8 @@ impl PioDevice for PioTarget<'_> {
             Self::Cmos(device) => device.pio_write(port, value, len, ctx),
             Self::Pit(device) => device.pio_write(port, value, len, ctx),
             Self::Keyboard(device) => device.pio_write(port, value, len, ctx),
+            #[cfg(feature = "qemu-state")]
+            Self::Floppy(device) => device.pio_write(port, value, len, ctx),
             Self::Vga(device) => device.pio_write(port, value, len, ctx),
         }
     }
@@ -219,16 +225,20 @@ impl PciConfigAddress {
         self.0
     }
 
-    fn target(self, lane: ConfigDataLane) -> Option<PciConfigTarget> {
+    fn target(self, lane: ConfigDataLane, qemu_config: bool) -> Option<PciConfigTarget> {
         let enabled = self.0 & 0x8000_0000 != 0;
         let bus = (self.0 >> 16) as u8;
         if !enabled || bus != 0 {
             return None;
         }
-        let register = (self.0 & 0xFC) as u8;
+        let register = if qemu_config {
+            self.0 as u8
+        } else {
+            (self.0 & 0xFC) as u8
+        };
         Some(PciConfigTarget {
             device: DevFn::from_register((self.0 >> 8) as u8),
-            offset: ConfigOffset::new(register + lane.0),
+            offset: ConfigOffset::new(register | lane.0),
         })
     }
 }
@@ -435,6 +445,8 @@ pub struct DeviceManager {
     pub(crate) cmos: BxCmosC,
     /// 8237 DMA Controller
     pub(crate) dma: BxDmaC,
+    #[cfg(feature = "qemu-state")]
+    pub(crate) floppy: super::floppy::FloppyController,
     /// 8042 Keyboard Controller
     pub(crate) keyboard: BxKeyboardC,
     /// High Precision Event Timer (Bochs iodev/hpet.cc)
@@ -500,9 +512,30 @@ impl Default for DeviceManager {
 }
 
 impl DeviceManager {
+    #[cfg(feature = "qemu-state")]
+    const QEMU_CHIPSET_MAPPING_WORK: PendingPlatformWork = PendingPlatformWork::PAM
+        .union(PendingPlatformWork::SMRAM)
+        .union(PendingPlatformWork::BIOS_WRITE);
+
+    #[cfg(feature = "qemu-state")]
+    pub(crate) fn stage_qemu_chipset_mapping(&mut self) {
+        self.pending.insert(Self::QEMU_CHIPSET_MAPPING_WORK);
+    }
+
+    #[cfg(feature = "qemu-state")]
+    pub(crate) fn qemu_chipset_mapping_pending(&self) -> bool {
+        self.pending
+            .intersects(Self::QEMU_CHIPSET_MAPPING_WORK | PendingPlatformWork::IOAPIC_ENABLE)
+            || self.bios_1meg_access_pending.is_some()
+    }
+
     /// Fixed PC wiring plus currently selected guest-programmable sources.
     /// Reserve fixed routes even when their controller is idle or masked.
     pub(crate) fn claims_isa_irq(&self, line: rusty_box_devices::api::IrqLine, pci: bool) -> bool {
+        #[cfg(feature = "qemu-state")]
+        if line == super::floppy::IRQ && self.floppy.timer_handle.is_some() {
+            return true;
+        }
         // PIT, keyboard, UARTs, RTC, ACPI SCI, mouse and both IDE channels.
         matches!(line.0, 0 | 1 | 3 | 4 | 8 | 9 | 12 | 14 | 15)
             || self.irq.line_level(line)
@@ -532,6 +565,27 @@ impl DeviceManager {
     #[inline]
     pub fn irq_mut(&mut self) -> &mut IrqFabric {
         &mut self.irq
+    }
+
+    pub(crate) fn acknowledge_dma(&mut self, memory: &mut BxMemC) {
+        #[cfg(feature = "qemu-state")]
+        let floppy_irq = self.floppy.irq();
+        self.dma.raise_hlda(
+            memory,
+            #[cfg(feature = "qemu-state")]
+            (self.floppy.timer_handle.is_some()).then_some(&mut self.floppy),
+        );
+        #[cfg(feature = "qemu-state")]
+        if self.floppy.timer_handle.is_some() {
+            self.sync_floppy_dma();
+            self.floppy.publish_irq(floppy_irq, &mut self.irq);
+        }
+    }
+
+    #[cfg(feature = "qemu-state")]
+    pub(crate) fn sync_floppy_dma(&mut self) {
+        self.dma
+            .set_drq(super::floppy::DMA_CHANNEL, self.floppy.dma_requested());
     }
 
     /// Whether any I/O-produced machine effect must be applied before the
@@ -593,6 +647,8 @@ impl DeviceManager {
             pit: BxPitC::new(),
             cmos: BxCmosC::new(),
             dma: BxDmaC::new(),
+            #[cfg(feature = "qemu-state")]
+            floppy: super::floppy::FloppyController::new(),
             keyboard: BxKeyboardC::new(),
             hpet: super::hpet::BxHpetC::new(),
             ide: super::ide::IdeSubsystem::new(),
@@ -712,6 +768,10 @@ impl DeviceManager {
         // rearm_device_timers_after_hardware_reset to apply once reset finishes.
         self.cmos_reset_timer_sync = Some(self.cmos.reset());
         self.dma.reset();
+        #[cfg(feature = "qemu-state")]
+        if self.floppy.timer_handle.is_some() {
+            self.floppy.reset();
+        }
         self.keyboard.reset();
         self.ide.drives.reset();
         self.vga.reset();
@@ -1033,7 +1093,10 @@ impl DeviceManager {
             PciHostPort::ConfigAddress => self.pci_conf_addr.bus_bits(),
             // Config data register (0xCFC-0xCFF)
             PciHostPort::ConfigData(lane) => {
-                let Some(target) = self.pci_conf_addr.target(lane) else {
+                let Some(target) = self
+                    .pci_conf_addr
+                    .target(lane, self.pci_bridge.uses_qemu_config())
+                else {
                     return u32::MAX;
                 };
                 self.pci_device_read(target.device, ConfigAccess::new(target.offset, width))
@@ -1716,6 +1779,8 @@ impl DeviceManager {
             ref mut pit,
             ref mut cmos,
             ref mut keyboard,
+            #[cfg(feature = "qemu-state")]
+            ref mut floppy,
             ref mut acpi,
             ref mut serial,
             ref mut vga,
@@ -1756,6 +1821,14 @@ impl DeviceManager {
             // The 8042's timer is continuous and registered by the machine, so
             // the device never arms it itself and its context carries none.
             DevSlot::KEYBOARD => PioTarget::Keyboard(keyboard),
+            #[cfg(feature = "qemu-state")]
+            DevSlot::FLOPPY => {
+                handles.set(
+                    super::floppy::FloppyController::RESULT_TIMER_LOCAL,
+                    floppy.timer_handle,
+                );
+                PioTarget::Floppy(floppy)
+            }
             // The VGA's vertical-retrace timer is likewise machine-owned and
             // re-armed at the scheduler boundary from the CRTC timing, so a
             // port write never arms it from in here.
@@ -1843,10 +1916,15 @@ impl DeviceManager {
         let io_len = width.bytes();
         match self.decode_pci_port(port) {
             PciHostPort::ConfigAddress => {
-                self.pci_conf_addr = PciConfigAddress::from_bus(value);
+                if !self.pci_bridge.uses_qemu_config() || io_len == 4 {
+                    self.pci_conf_addr = PciConfigAddress::from_bus(value);
+                }
             }
             PciHostPort::ConfigData(lane) => {
-                let Some(target) = self.pci_conf_addr.target(lane) else {
+                let Some(target) = self
+                    .pci_conf_addr
+                    .target(lane, self.pci_bridge.uses_qemu_config())
+                else {
                     return;
                 };
                 let write = ConfigWrite {
@@ -1859,7 +1937,11 @@ impl DeviceManager {
                 // device's pci_write exactly once, for every devfunc.
                 match target.device {
                     BxPciBridge::DEVFUNC => {
-                        let effects = pci_config_write(&mut self.pci_bridge, write);
+                        let effects = if self.pci_bridge.uses_qemu_config() {
+                            Some(self.pci_bridge.pci_write(write.offset, write.value))
+                        } else {
+                            pci_config_write(&mut self.pci_bridge, write)
+                        };
                         if let Some(effects) = effects {
                             if effects.pam_changed {
                                 self.pending.insert(PendingPlatformWork::PAM);
@@ -1870,7 +1952,11 @@ impl DeviceManager {
                         }
                     }
                     BxPiix3::DEVFUNC => {
-                        let effects = pci_config_write(&mut self.pci2isa, write);
+                        let effects = if self.pci2isa.uses_qemu_config() {
+                            Some(self.pci2isa.pci_write(write.offset, write.value))
+                        } else {
+                            pci_config_write(&mut self.pci2isa, write)
+                        };
                         if let Some(effects) = effects {
                             if effects.bios_write_changed {
                                 self.pending.insert(PendingPlatformWork::BIOS_WRITE);
@@ -2001,6 +2087,8 @@ pub struct SystemControlPort {
     pub(crate) a20_change_pending: bool,
     /// Reset request type from port 92h bit 0 (Bochs treats it as software reset).
     pub reset_request: Option<ResetReason>,
+    #[cfg(feature = "qemu-state")]
+    qemu_outport: bool,
 }
 
 impl SystemControlPort {
@@ -2011,13 +2099,40 @@ impl SystemControlPort {
             a20_gate: true, // A20 enabled by default on modern systems
             a20_change_pending: false,
             reset_request: None,
+            #[cfg(feature = "qemu-state")]
+            qemu_outport: false,
         }
+    }
+
+    pub(crate) fn hardware_reset(&mut self) {
+        #[cfg(feature = "qemu-state")]
+        if self.qemu_outport {
+            self.restore_qemu_outport(self.value & !1, true);
+            return;
+        }
+        *self = Self::new();
+    }
+
+    #[cfg(feature = "qemu-state")]
+    pub(crate) fn restore_qemu_outport(&mut self, value: u8, effective_a20: bool) {
+        self.value = value;
+        self.a20_gate = effective_a20;
+        self.a20_change_pending = false;
+        self.reset_request = None;
+        self.qemu_outport = true;
+    }
+
+    #[cfg(feature = "qemu-state")]
+    pub(crate) const fn uses_qemu_outport(&self) -> bool {
+        self.qemu_outport
     }
 
     /// Queue a port 92h A20/reset request for the central machine boundary.
     /// Callers observe latched work through `a20_change_pending` and
     /// `reset_request` (also aggregated by `has_pending_machine_boundary`).
     pub fn write(&mut self, value: u8) {
+        #[cfg(feature = "qemu-state")]
+        let reset_rising = self.value & 1 == 0 && value & 1 != 0;
         self.value = value;
         // Bochs pc_system.cc bx_pc_system_c::set_enable_a20 fires
         // MemoryMappingChanged() only "If there has been a transition"; a
@@ -2029,6 +2144,13 @@ impl SystemControlPort {
             self.a20_gate = new_gate;
             self.a20_change_pending = true;
         }
+        #[cfg(feature = "qemu-state")]
+        if self.qemu_outport {
+            if reset_rising {
+                self.reset_request = Some(ResetReason::Hardware);
+            }
+            return;
+        }
         self.reset_request = if (value & 0x01) != 0 {
             Some(ResetReason::Software)
         } else {
@@ -2039,6 +2161,10 @@ impl SystemControlPort {
     /// Read current port 92h value
     /// Bochs devices.cc: return(BX_GET_ENABLE_A20() << 1)
     pub fn read(&self) -> u8 {
+        #[cfg(feature = "qemu-state")]
+        if self.qemu_outport {
+            return self.value;
+        }
         // Bit 1 = A20 gate state, Bit 0 = 0 (reset trigger write-only)
         if self.a20_gate { 0x02 } else { 0x00 }
     }
@@ -2164,6 +2290,10 @@ impl SystemControlPort {
         self.a20_gate = a20_gate;
         self.a20_change_pending = a20_change_pending;
         self.reset_request = reset_request;
+        #[cfg(feature = "qemu-state")]
+        {
+            self.qemu_outport = false;
+        }
         Ok(())
     }
 

@@ -30,8 +30,30 @@
 //! - 0x70: CMOS address register (write-only on most machines; reads return 0xFF)
 //! - 0x71: CMOS data register
 
+#[cfg(feature = "qemu-state")]
+use rusty_box_devices::api::{DeviceCtx, IrqLine};
+
 use super::IoPort;
 use crate::pc_system::Repeat;
+#[cfg(feature = "qemu-state")]
+use crate::qemu_state::{QemuRtcRuntime, RTC_NANOS_PER_SECOND, RtcState};
+
+#[cfg(feature = "qemu-state")]
+mod rtc_bits {
+    pub(super) const RTC_UIP: u8 = 0x80;
+    pub(super) const RTC_SET: u8 = 0x80;
+    pub(super) const RTC_IRQF: u8 = 0x80;
+    pub(super) const RTC_PIE: u8 = 0x40;
+    pub(super) const RTC_AIE: u8 = 0x20;
+    pub(super) const RTC_UIE: u8 = 0x10;
+    pub(super) const RTC_PF: u8 = 0x40;
+    pub(super) const RTC_AF: u8 = 0x20;
+    pub(super) const RTC_UF: u8 = 0x10;
+    pub(super) const RTC_INTERRUPT_FLAGS: u8 = RTC_PF | RTC_AF | RTC_UF;
+}
+#[cfg(feature = "qemu-state")]
+use rtc_bits::*;
+
 #[cfg(feature = "std")]
 use crate::snapshot::{
     SNAPSHOT_SECTION_VERSION, SnapError, SnapRead, SnapResult, SnapWrite, bounds,
@@ -350,6 +372,8 @@ pub struct BxCmosC {
     cmos_ext_mem_addr: u8,
     /// A captured input. Reinitialization never samples a clock.
     time0: crate::RtcEpoch,
+    #[cfg(feature = "qemu-state")]
+    qemu_rtc: Option<QemuRtcRuntime>,
 }
 
 /// Capture the traditional PC local calendar once before construction.
@@ -456,6 +480,8 @@ impl BxCmosC {
             irq8_lower_pending: false,
             cmos_ext_mem_addr: 0x80,
             time0: crate::RtcEpoch::default(),
+            #[cfg(feature = "qemu-state")]
+            qemu_rtc: None,
         };
         cmos.init_defaults();
         cmos
@@ -519,6 +545,10 @@ impl BxCmosC {
     /// Initialize the CMOS/RTC.
     pub fn init(&mut self) {
         tracing::debug!("CMOS: Initializing CMOS/RTC");
+        #[cfg(feature = "qemu-state")]
+        {
+            self.qemu_rtc = None;
+        }
         self.init_defaults();
     }
 
@@ -544,6 +574,25 @@ impl BxCmosC {
 
     /// Reset the CMOS/RTC and report the owner transitions to apply.
     pub fn reset(&mut self) -> CmosTimerSync {
+        #[cfg(feature = "qemu-state")]
+        if let Some(clock) = &mut self.qemu_rtc {
+            // QEMU's reset recalculates the update timer in its current clock
+            // domain. The callback has the current wheel reading.
+            clock.update = None;
+            if self.ram[REG_SHUTDOWN as usize] != 0xFE {
+                self.ram[REG_SHUTDOWN as usize] = 0;
+            }
+            self.ram[REG_STAT_B as usize] &= !(RTC_PIE | RTC_AIE | 0x08);
+            self.ram[REG_STAT_C as usize] &= !(RTC_IRQF | RTC_INTERRUPT_FLAGS);
+            self.irq_enabled = true;
+            self.irq8_pending = false;
+            self.irq8_lower_pending = false;
+            return CmosTimerSync {
+                periodic: CmosTimerAction::Unchanged,
+                one_second: CmosTimerAction::Deactivate,
+                uip: CmosTimerAction::Restart(0),
+            };
+        }
         self.address = 0;
         // Bochs cmos.cc reset(): s.irq_enabled = 1. A hardware reset
         // re-enables the RTC IRQ even if HPET legacy mode had cleared the gate.
@@ -686,9 +735,7 @@ impl BxCmosC {
         }
     }
 
-    fn calendar_seconds(&self, seconds: i128) -> i64 {
-        let is_binary = (self.ram[REG_STAT_B as usize] & 0x04) != 0;
-
+    fn calendar_epoch_range(is_binary: bool) -> (i128, i128) {
         // Bochs cmos.cc update_clock: clamp timeval into the representable
         // range before decoding it, wrapping like a simple overflow — years
         // 0000..=9999 in BCD mode, 0000..=25599 in binary mode. Wide
@@ -696,16 +743,28 @@ impl BxCmosC {
         const MINTVALSET: i128 = -62_167_219_200; // year 0000-01-01
         const MAXTVALSET_BCD: i128 = 253_402_300_799; // year 9999-12-31 23:59:59
         const MAXTVALSET_BIN: i128 = 745_690_751_999; // year 25599-12-31 23:59:59
-        let maxtvalset = if is_binary {
+        let last = if is_binary {
             MAXTVALSET_BIN
         } else {
             MAXTVALSET_BCD
         };
-        if (MINTVALSET..=maxtvalset).contains(&seconds) {
+        (MINTVALSET, last)
+    }
+
+    #[cfg(feature = "qemu-state")]
+    pub(crate) fn calendar_epoch_fits(seconds: i64, binary: bool) -> bool {
+        let (first, last) = Self::calendar_epoch_range(binary);
+        (first..=last).contains(&i128::from(seconds))
+    }
+
+    fn calendar_seconds(&self, seconds: i128) -> i64 {
+        let is_binary = (self.ram[REG_STAT_B as usize] & 0x04) != 0;
+        let (first, last) = Self::calendar_epoch_range(is_binary);
+        if (first..=last).contains(&seconds) {
             return seconds as i64;
         }
-        let width = maxtvalset - MINTVALSET + 1;
-        (MINTVALSET + (seconds - MINTVALSET).rem_euclid(width)) as i64
+        let width = last - first + 1;
+        (first + (seconds - first).rem_euclid(width)) as i64
     }
 
     /// Update CMOS date/time registers from internal timeval
@@ -763,6 +822,10 @@ impl BxCmosC {
 
         // Bochs cmos.cc update_clock: some BIOSes also use reg 0x37 for the
         // century byte (critical for WinXP per Bochs comment) — mirror it.
+        #[cfg(feature = "qemu-state")]
+        if self.uses_qemu_timing() {
+            return;
+        }
         self.ram[REG_IBM_PS2_CENTURY_BYTE as usize] = self.ram[REG_CENTURY as usize];
     }
 
@@ -1317,6 +1380,12 @@ impl crate::snapshot::SnapshotSection for BxCmosC {
     /// Stream every mutable RTC register and timer-owner reference.  Live
     /// port registrations and host resources are intentionally not encoded.
     fn save<W: SnapWrite>(&self, writer: &mut W) -> SnapResult<(), W::Error> {
+        #[cfg(feature = "qemu-state")]
+        if self.uses_qemu_timing() {
+            return Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Cmos(
+                crate::snapshot::CmosSnapshotFault::QemuClockAnchorUnsupported,
+            )));
+        }
         validate_cmos_snapshot(
             &self.ram,
             self.address,
@@ -1388,6 +1457,10 @@ impl crate::snapshot::SnapshotSection for BxCmosC {
         self.irq8_pending = irq8_pending;
         self.irq8_lower_pending = irq8_lower_pending;
         self.cmos_ext_mem_addr = cmos_ext_mem_addr;
+        #[cfg(feature = "qemu-state")]
+        {
+            self.qemu_rtc = None;
+        }
         Ok(())
     }
 }
@@ -1530,6 +1603,405 @@ fn cmos_periodic_interval_usec(stat_a: u8) -> SnapResult<u32> {
 
 // ─── Device-API conversion ───────────────────────────────────────────────────
 
+#[cfg(feature = "qemu-state")]
+impl BxCmosC {
+    const RTC_HZ: u128 = 32_768;
+    const UIP_NS: u64 = 8 * RTC_NANOS_PER_SECOND / Self::RTC_HZ as u64;
+
+    pub(crate) const fn uses_qemu_timing(&self) -> bool {
+        self.qemu_rtc.is_some()
+    }
+
+    pub(crate) fn install_qemu_rtc(&mut self, saved: &RtcState, clock: QemuRtcRuntime) {
+        self.ram[..128].copy_from_slice(saved.registers());
+        self.address = saved.selected_register();
+        self.timeval = clock.epoch_seconds();
+        self.timeval_change = false;
+        self.irq8_pending = false;
+        self.irq8_lower_pending = false;
+        self.qemu_rtc = Some(clock);
+    }
+
+    fn qemu_rtc_running(&self) -> bool {
+        self.ram[REG_STAT_B as usize] & RTC_SET == 0 && self.ram[REG_STAT_A as usize] & 0x70 <= 0x20
+    }
+
+    fn qemu_refresh_calendar(&mut self, clock: QemuRtcRuntime, now_ns: u64) {
+        if self.ram[REG_STAT_B as usize] & RTC_SET == 0 {
+            self.timeval = clock.calendar_at(now_ns).0;
+            self.update_clock();
+        }
+    }
+
+    fn qemu_period_cycles(&self) -> u32 {
+        match self.ram[REG_STAT_A as usize] & 0x0F {
+            0 => 0,
+            code @ 1..=2 => 1 << (code + 6),
+            code => 1 << (code - 1),
+        }
+    }
+
+    fn arm_qemu_rtc_timer(
+        local: u16,
+        deadline: Option<u64>,
+        clock: QemuRtcRuntime,
+        ctx: &mut DeviceCtx<'_>,
+    ) {
+        let key = Self::timer_key(local);
+        let now = ctx.clock.now();
+        match deadline.and_then(|ns| clock.deadline_tick(ns, now)) {
+            Some(tick) => ctx.timers.arm_oneshot_ticks(key, tick - now.ticks()),
+            None => ctx.timers.cancel(key),
+        }
+    }
+
+    fn qemu_schedule_periodic(
+        &mut self,
+        clock: &mut QemuRtcRuntime,
+        when_ns: u64,
+        old_period: u32,
+        ctx: &mut DeviceCtx<'_>,
+    ) {
+        let period = u128::from(self.qemu_period_cycles());
+        let nanoseconds = u128::from(RTC_NANOS_PER_SECOND);
+        let pie = self.ram[REG_STAT_B as usize] & RTC_PIE != 0;
+        let pf = self.ram[REG_STAT_C as usize] & RTC_PF != 0;
+        if period == 0 || (!pie && pf) {
+            clock.periodic = None;
+        } else {
+            let oscillator_cycles = |ns| u128::from(ns) * Self::RTC_HZ / nanoseconds;
+            let current = oscillator_cycles(when_ns);
+            let carried = if old_period != 0 {
+                (current + u128::from(old_period))
+                    .saturating_sub(oscillator_cycles(clock.next_periodic_time))
+                    .min(period)
+            } else {
+                0
+            };
+            let next = (current + period - carried) * nanoseconds / Self::RTC_HZ + 1;
+            clock.periodic = u64::try_from(next).ok();
+            if let Some(next) = clock.periodic {
+                clock.next_periodic_time = next;
+            }
+        }
+        Self::arm_qemu_rtc_timer(Self::PERIODIC_TIMER_LOCAL, clock.periodic, *clock, ctx);
+    }
+
+    /// Delay in seconds according to QEMU's alarm matching, which uses the
+    /// current sampling mode and allows each alarm field to be a wildcard.
+    fn qemu_next_alarm(&self) -> u64 {
+        let mode = self.ram[REG_STAT_B as usize];
+        let binary = mode & 0x04 != 0;
+        let current_hour = self.ram[REG_HOUR as usize];
+        let decode = |value| {
+            if value & 0xC0 == 0xC0 {
+                -1
+            } else {
+                i32::from(bcd_to_bin(value, binary))
+            }
+        };
+        let hours = |hour| {
+            if mode & 0x02 != 0 {
+                hour
+            } else {
+                hour % 12 + if current_hour & 0x80 != 0 { 12 } else { 0 }
+            }
+        };
+
+        let now_second = decode(self.ram[REG_SEC as usize]);
+        let now_minute = decode(self.ram[REG_MIN as usize]);
+        let now_hour = hours(i32::from(decode(current_hour) as u8));
+        let mut second = decode(self.ram[REG_SEC_ALARM as usize]);
+        let mut minute = decode(self.ram[REG_MIN_ALARM as usize]);
+        let mut hour = decode(self.ram[REG_HOUR_ALARM as usize]);
+        if hour != -1 {
+            hour = hours(hour);
+        }
+
+        if hour == -1 {
+            hour = now_hour;
+            if minute == -1 {
+                minute = now_minute;
+                if second == -1 {
+                    second = now_second + 1;
+                } else if now_second > second {
+                    minute += 1;
+                }
+            } else if minute == now_minute {
+                if second == -1 {
+                    second = now_second + 1;
+                } else if now_second > second {
+                    hour += 1;
+                }
+                if second == 60 {
+                    second = 0;
+                    hour += 1;
+                }
+            } else if now_minute > minute {
+                hour += 1;
+            }
+        } else if hour == now_hour {
+            if minute == -1 {
+                minute = now_minute;
+                if second == -1 {
+                    second = now_second + 1;
+                } else if now_second > second {
+                    minute += 1;
+                }
+                if second == 60 {
+                    second = 0;
+                    minute += 1;
+                }
+                minute %= 60;
+            } else if minute == now_minute {
+                if second == -1 {
+                    second = now_second + 1;
+                }
+                second %= 60;
+            }
+        }
+
+        minute = minute.max(0);
+        second = second.max(0);
+        if second == 60 {
+            second = 0;
+            minute += 1;
+        }
+        if minute == 60 {
+            minute = 0;
+            hour += 1;
+        }
+        let difference =
+            ((hour % 24 - now_hour) * 60 + minute - now_minute) * 60 + second - now_second;
+        // Guest-written values outside the RTC's calendar can exceed a full
+        // negative day. Keep such an alarm within the next day's schedule.
+        let delay = if difference <= 0 {
+            difference + 86_400
+        } else {
+            difference
+        };
+        delay.max(1) as u64
+    }
+
+    fn qemu_schedule_update(
+        &mut self,
+        clock: &mut QemuRtcRuntime,
+        now_ns: u64,
+        ctx: &mut DeviceCtx<'_>,
+    ) {
+        let stat_a = self.ram[REG_STAT_A as usize];
+        let stat_b = self.ram[REG_STAT_B as usize];
+        let stat_c = self.ram[REG_STAT_C as usize];
+        if stat_a & 0x60 == 0x60 {
+            clock.update = None;
+        } else {
+            self.qemu_refresh_calendar(*clock, now_ns);
+            let subsecond = clock.calendar_at(now_ns).1;
+            let next_second = now_ns.saturating_add(RTC_NANOS_PER_SECOND - subsecond);
+            let alarm =
+                next_second.saturating_add((self.qemu_next_alarm() - 1) * RTC_NANOS_PER_SECOND);
+            clock.alarm = Some(alarm);
+            clock.update = if stat_a & RTC_UIP != 0 || stat_c & RTC_UF == 0 {
+                Some(next_second)
+            } else if stat_b & RTC_SET != 0 || stat_c & RTC_AF != 0 {
+                None
+            } else {
+                Some(alarm)
+            };
+        }
+        Self::arm_qemu_rtc_timer(Self::UIP_TIMER_LOCAL, clock.update, *clock, ctx);
+    }
+
+    fn qemu_read(
+        &mut self,
+        port: IoPort,
+        clock: &mut QemuRtcRuntime,
+        ctx: &mut DeviceCtx<'_>,
+    ) -> u32 {
+        if port != CMOS_DATA {
+            return 0xFF;
+        }
+        if self.address == REG_IBM_PS2_CENTURY_BYTE {
+            self.address = REG_CENTURY;
+        }
+        let now = clock.now_ns(ctx.clock);
+        let addr = usize::from(self.address);
+        let value = match self.address {
+            REG_STAT_A if self.qemu_rtc_running() => {
+                if clock
+                    .update
+                    .is_some_and(|due| now >= due.saturating_sub(Self::UIP_NS))
+                {
+                    self.ram[addr] |= RTC_UIP;
+                }
+                let phase = clock.calendar_at(now).1;
+                let uip = if phase >= RTC_NANOS_PER_SECOND - Self::UIP_NS {
+                    RTC_UIP
+                } else {
+                    0
+                };
+                self.ram[addr] | uip
+            }
+            REG_STAT_C => {
+                let value = self.ram[addr];
+                self.ram[addr] = 0;
+                if self.irq_enabled {
+                    ctx.irq.lower(IrqLine(8));
+                }
+                if value & (RTC_UF | RTC_AF) != 0 {
+                    self.qemu_schedule_update(clock, now, ctx);
+                }
+                if value & RTC_PF != 0 && self.ram[REG_STAT_B as usize] & RTC_PIE == 0 {
+                    self.qemu_schedule_periodic(clock, now, 0, ctx);
+                }
+                value
+            }
+            REG_SEC | REG_MIN | REG_HOUR | REG_WEEK_DAY | REG_MONTH_DAY | REG_MONTH | REG_YEAR
+            | REG_CENTURY => {
+                if self.qemu_rtc_running() {
+                    self.qemu_refresh_calendar(*clock, now);
+                }
+                self.ram[addr]
+            }
+            _ => self.ram[addr],
+        };
+        u32::from(value)
+    }
+
+    fn qemu_write(
+        &mut self,
+        port: IoPort,
+        mut value: u8,
+        clock: &mut QemuRtcRuntime,
+        ctx: &mut DeviceCtx<'_>,
+    ) {
+        if port == CMOS_ADDR {
+            self.address = value & 0x7F;
+            return;
+        }
+        if port != CMOS_DATA {
+            return;
+        }
+        if self.address == REG_IBM_PS2_CENTURY_BYTE {
+            self.address = REG_CENTURY;
+        }
+        let now = clock.now_ns(ctx.clock);
+        let addr = usize::from(self.address);
+        match self.address {
+            REG_SEC_ALARM | REG_MIN_ALARM | REG_HOUR_ALARM => {
+                self.ram[addr] = value;
+                self.qemu_schedule_update(clock, now, ctx);
+            }
+            REG_SEC | REG_MIN | REG_HOUR | REG_WEEK_DAY | REG_MONTH_DAY | REG_MONTH | REG_YEAR
+            | REG_CENTURY => {
+                self.ram[addr] = value;
+                if self.qemu_rtc_running() {
+                    self.update_timeval();
+                    clock.set_calendar(now, self.timeval, clock.calendar_at(now).1);
+                    self.qemu_schedule_update(clock, now, ctx);
+                }
+            }
+            REG_STAT_A => {
+                let old = self.ram[addr];
+                let old_period = self.qemu_period_cycles();
+                if value & 0x60 == 0x60 {
+                    if self.qemu_rtc_running() {
+                        self.qemu_refresh_calendar(*clock, now);
+                    }
+                    self.ram[addr] &= !RTC_UIP;
+                } else if old & 0x60 == 0x60 && value & 0x70 <= 0x20 {
+                    if self.ram[REG_STAT_B as usize] & RTC_SET == 0 {
+                        self.update_timeval();
+                        clock.set_calendar(now, self.timeval, RTC_NANOS_PER_SECOND / 2);
+                    }
+                    self.ram[addr] &= !RTC_UIP;
+                }
+                self.ram[addr] = (value & !RTC_UIP) | (self.ram[addr] & RTC_UIP);
+                if (old ^ value) & 0x0F != 0 {
+                    self.qemu_schedule_periodic(clock, now, old_period, ctx);
+                }
+                self.qemu_schedule_update(clock, now, ctx);
+            }
+            REG_STAT_B => {
+                let old = self.ram[addr];
+                if value & RTC_SET != 0 {
+                    if self.qemu_rtc_running() {
+                        self.qemu_refresh_calendar(*clock, now);
+                    }
+                    self.ram[REG_STAT_A as usize] &= !RTC_UIP;
+                    value &= !RTC_UIE;
+                } else if old & RTC_SET != 0 && self.ram[REG_STAT_A as usize] & 0x70 <= 0x20 {
+                    self.update_timeval();
+                    clock.set_calendar(now, self.timeval, clock.calendar_at(now).1);
+                }
+                let status = &mut self.ram[REG_STAT_C as usize];
+                let irq = (*status & value & RTC_INTERRUPT_FLAGS) != 0;
+                *status = (*status & !RTC_IRQF) | if irq { RTC_IRQF } else { 0 };
+                if self.irq_enabled {
+                    ctx.irq.set_level(IrqLine(8), irq);
+                }
+                self.ram[addr] = value;
+                if (old ^ value) & RTC_PIE != 0 {
+                    self.qemu_schedule_periodic(clock, now, self.qemu_period_cycles(), ctx);
+                }
+                self.qemu_schedule_update(clock, now, ctx);
+            }
+            REG_STAT_C | REG_STAT_D => {}
+            _ => self.ram[addr] = value,
+        }
+    }
+
+    fn qemu_timer_fired(
+        &mut self,
+        local: u16,
+        clock: &mut QemuRtcRuntime,
+        ctx: &mut DeviceCtx<'_>,
+    ) {
+        let now = clock.now_ns(ctx.clock);
+        match local {
+            Self::PERIODIC_TIMER_LOCAL => {
+                if clock.periodic.is_some_and(|due| now >= due) {
+                    self.ram[REG_STAT_C as usize] |= RTC_PF;
+                    self.qemu_schedule_periodic(clock, clock.next_periodic_time, 0, ctx);
+                    if self.ram[REG_STAT_B as usize] & RTC_PIE != 0 {
+                        self.ram[REG_STAT_C as usize] |= RTC_IRQF;
+                        if self.irq_enabled {
+                            ctx.irq.raise(IrqLine(8));
+                        }
+                    }
+                } else {
+                    Self::arm_qemu_rtc_timer(local, clock.periodic, *clock, ctx);
+                }
+            }
+            Self::UIP_TIMER_LOCAL => {
+                if clock.update.is_some_and(|due| now < due) {
+                    Self::arm_qemu_rtc_timer(local, clock.update, *clock, ctx);
+                    return;
+                }
+                if clock.update.is_some() && self.ram[REG_STAT_A as usize] & 0x60 != 0x60 {
+                    self.qemu_refresh_calendar(*clock, now);
+                    self.ram[REG_STAT_A as usize] &= !RTC_UIP;
+                    let mut flags = RTC_UF;
+                    if clock.alarm.is_some_and(|alarm| now >= alarm) {
+                        flags |= RTC_AF;
+                    }
+                    let status = &mut self.ram[REG_STAT_C as usize];
+                    let new = flags & !*status;
+                    *status |= flags;
+                    if new & self.ram[REG_STAT_B as usize] != 0 {
+                        self.ram[REG_STAT_C as usize] |= RTC_IRQF;
+                        if self.irq_enabled {
+                            ctx.irq.raise(IrqLine(8));
+                        }
+                    }
+                }
+                self.qemu_schedule_update(clock, now, ctx);
+            }
+            _ => {}
+        }
+    }
+}
+
 impl rusty_box_devices::api::PioDevice for BxCmosC {
     fn pio_read(
         &mut self,
@@ -1537,6 +2009,12 @@ impl rusty_box_devices::api::PioDevice for BxCmosC {
         len: rusty_box_devices::api::IoLen,
         ctx: &mut rusty_box_devices::api::DeviceCtx<'_>,
     ) -> u32 {
+        #[cfg(feature = "qemu-state")]
+        if let Some(mut clock) = self.qemu_rtc {
+            let value = self.qemu_read(port, &mut clock, ctx);
+            self.qemu_rtc = Some(clock);
+            return value;
+        }
         let value = self.read(port, len.bytes());
         self.drain_irq8(ctx);
         value
@@ -1549,6 +2027,12 @@ impl rusty_box_devices::api::PioDevice for BxCmosC {
         len: rusty_box_devices::api::IoLen,
         ctx: &mut rusty_box_devices::api::DeviceCtx<'_>,
     ) {
+        #[cfg(feature = "qemu-state")]
+        if let Some(mut clock) = self.qemu_rtc {
+            self.qemu_write(port, value as u8, &mut clock, ctx);
+            self.qemu_rtc = Some(clock);
+            return;
+        }
         let sync = self.write(port, value, len.bytes());
         Self::apply_timer_sync(ctx, sync);
         self.drain_irq8(ctx);
@@ -1562,6 +2046,12 @@ impl rusty_box_devices::api::TimedDevice for BxCmosC {
         fires: u32,
         ctx: &mut rusty_box_devices::api::DeviceCtx<'_>,
     ) {
+        #[cfg(feature = "qemu-state")]
+        if let Some(mut clock) = self.qemu_rtc {
+            self.qemu_timer_fired(local, &mut clock, ctx);
+            self.qemu_rtc = Some(clock);
+            return;
+        }
         match local {
             Self::PERIODIC_TIMER_LOCAL => {
                 for _ in 0..fires {

@@ -41,6 +41,8 @@ pub enum PcSnapshotFault {
     Devices(DevicesSnapshotFault),
     Dma(DmaSnapshotFault),
     FwCfg(FwCfgSnapshotFault),
+    FloppyQemuProfile,
+    InputQemuProfile,
     Hpet(HpetSnapshotFault),
     IoApic(IoApicSnapshotFault),
     IoBus(IoBusSnapshotFault),
@@ -125,6 +127,12 @@ impl fmt::Display for PcSnapshotFault {
             Self::Devices(source) => source.fmt(f),
             Self::Dma(source) => source.fmt(f),
             Self::FwCfg(source) => source.fmt(f),
+            Self::FloppyQemuProfile => {
+                f.write_str("QEMU floppy state requires the QEMU checkpoint format")
+            }
+            Self::InputQemuProfile => {
+                f.write_str("QEMU keyboard and port 92 state require the QEMU checkpoint format")
+            }
             Self::Hpet(source) => source.fmt(f),
             Self::IoApic(source) => source.fmt(f),
             Self::IoBus(source) => source.fmt(f),
@@ -156,6 +164,8 @@ impl core::error::Error for PcSnapshotFault {
             | Self::DiskAccessMismatch { .. }
             | Self::IrqMismatch(_)
             | Self::LiveMappingChanged
+            | Self::FloppyQemuProfile
+            | Self::InputQemuProfile
             | Self::PicTriggerMismatch
             | Self::SlowdownOwnerMismatch => None,
             Self::Acpi(source) => Some(source),
@@ -467,6 +477,7 @@ pub enum CmosSnapshotFault {
     RAMExceedsBound,
     TimerCountDoesNotFitU64,
     UnsupportedCMOSSectionVersion,
+    QemuClockAnchorUnsupported,
     TimerHandleDoesNotFitU64,
     TimerHandleDoesNotFitUsize,
     AddressOutRange,
@@ -488,6 +499,9 @@ impl core::fmt::Display for CmosSnapshotFault {
             Self::RAMExceedsBound => f.write_str("CMOS RAM exceeds snapshot bound"),
             Self::TimerCountDoesNotFitU64 => f.write_str("CMOS timer count does not fit u64"),
             Self::UnsupportedCMOSSectionVersion => f.write_str("unsupported CMOS section version"),
+            Self::QemuClockAnchorUnsupported => {
+                f.write_str("native CMOS snapshots cannot encode the QEMU RTC clock anchor")
+            }
             Self::TimerHandleDoesNotFitU64 => f.write_str("CMOS timer handle does not fit u64"),
             Self::TimerHandleDoesNotFitUsize => f.write_str("CMOS timer handle does not fit usize"),
             Self::AddressOutRange => f.write_str("CMOS address is out of range"),
@@ -906,6 +920,7 @@ impl core::error::Error for DevicesSnapshotFault {}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DmaSnapshotFault {
+    QemuProfile,
     ChannelOwnershipMismatch,
     CascadeOwnershipMismatch,
     UnsupportedDMASectionVersion,
@@ -917,6 +932,7 @@ pub enum DmaSnapshotFault {
 impl core::fmt::Display for DmaSnapshotFault {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
+            Self::QemuProfile => f.write_str("QEMU DMA state requires the QEMU checkpoint format"),
             Self::ChannelOwnershipMismatch => {
                 f.write_str("DMA snapshot channel ownership does not match live handlers")
             }
@@ -1653,6 +1669,7 @@ impl core::error::Error for PcSystemSnapshotFault {}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PciSnapshotFault {
+    QemuProfile,
     I440FXPCIIdentityDoesNotMatchLiveConfiguration,
     I440FXConfigSizeDoesNotFitU64,
     I440FXDRBASizeDoesNotFitU64,
@@ -1663,6 +1680,9 @@ pub enum PciSnapshotFault {
 impl core::fmt::Display for PciSnapshotFault {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
+            Self::QemuProfile => {
+                f.write_str("QEMU PCI chipset state requires the QEMU checkpoint format")
+            }
             Self::I440FXPCIIdentityDoesNotMatchLiveConfiguration => {
                 f.write_str("snapshot i440FX PCI identity does not match live configuration")
             }
@@ -1820,6 +1840,7 @@ impl core::error::Error for PciIsaSnapshotFault {}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PicSnapshotFault {
+    QemuProfile,
     UnsupportedPICSectionVersion,
     ChipTopologyDoesNotMatch,
     StateMalformed,
@@ -1829,6 +1850,7 @@ pub enum PicSnapshotFault {
 impl core::fmt::Display for PicSnapshotFault {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
+            Self::QemuProfile => f.write_str("QEMU 8259 state requires the QEMU checkpoint format"),
             Self::UnsupportedPICSectionVersion => {
                 f.write_str("unsupported PIC snapshot section version")
             }

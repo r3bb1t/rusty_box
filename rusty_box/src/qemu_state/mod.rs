@@ -9,9 +9,12 @@ mod wire;
 mod chipset;
 mod cpu;
 mod dma;
+mod fdc;
 mod hpet;
 mod ide;
 mod ioapic;
+mod pc_input;
+mod pc_platform;
 mod pic;
 mod pit;
 mod platform;
@@ -22,15 +25,16 @@ mod rtc;
 use core::fmt;
 
 pub use chipset::{
-    FwCfgAcpiMemory, FwCfgState, I440FxState, PciBusState, PciHostState, Piix3State, VapicHandlers,
-    VapicMode, VapicRomState, VapicState,
+    FwCfgAcpiMemory, FwCfgState, I440FxState, PciBusState, PciChipsetRestoreFault, PciChipsetState,
+    PciHostState, Piix3State, VapicHandlers, VapicMode, VapicRomState, VapicState,
 };
 pub use cpu::{
     ControlState, ExtendedState, FloatingPointState, InterruptState, MachineCheckState, MtrrPair,
     MtrrState, ParavirtualClock, SegmentCache, SegmentState, SvmState, SystemCallState, X86CpuBody,
     X86CpuState, X87Environment, X87Register,
 };
-pub use dma::{DmaChannelState, DmaController, DmaState};
+pub use dma::{DmaChannelState, DmaController, DmaRestoreFault, DmaState};
+pub use fdc::{FdcDirection, FdcDriveState, FdcFault, FdcPhase, FdcResultTimer, FdcState};
 pub use hpet::{HpetComparatorState, HpetRestoreFault, HpetState, HpetTicks};
 pub use ide::{
     IdeBusError, IdeBusState, IdeChannel, IdeChs, IdeDmaProgress, IdeDmaState, IdeDriveState,
@@ -38,7 +42,12 @@ pub use ide::{
     IdeTaskFile, IdeTransferEnd, IdeTrayState, IdeUnit, PiixIdeState,
 };
 pub use ioapic::{IoApicRestoreFault, IoApicState};
-pub use pic::{PicController, PicState};
+pub use pc_input::{
+    PcInputRestoreFault, PcInputState, PckbdExtendedState, PckbdState, Port92State, Ps2CommonState,
+    Ps2KeyboardState, Ps2MouseState,
+};
+pub use pc_platform::{AcpiBuildState, GlobalStateRecord, VmMouseFault, VmMouseState};
+pub use pic::{PicController, PicRestoreFault, PicState};
 pub(crate) use pit::QemuPitRuntime;
 pub use pit::{PcSpeakerState, PitChannelState, PitFault, PitInstant, PitRestoreFault, PitState};
 pub use platform::{
@@ -52,13 +61,26 @@ pub use pm::{
     PmSubsection, QemuVirtualClockDeadline, SmbusBlockIndex,
 };
 pub use registers::{RegisterImageFault, SegmentName};
-pub use rtc::{RtcClockInstant, RtcClockProjection, RtcInterpolationFault, RtcState, RtcTimer};
+pub(crate) use rtc::{QemuRtcRuntime, RTC_NANOS_PER_SECOND};
+pub use rtc::{
+    RtcClockInstant, RtcClockProjection, RtcInterpolationFault, RtcRestoreFault, RtcState, RtcTimer,
+};
+use rusty_box_core::snap::qemu::configuration::MachineProfile;
+use rusty_box_core::snap::qemu::global_state::GlobalStateFault;
 use rusty_box_core::snap::qemu::ram::{RamBlock, RamPage};
 use rusty_box_core::snap::qemu::{
-    CheckpointInventory, CheckpointSink, DeviceSection, DeviceSubsection, FramingFault,
-    MigrationSectionVersion, SectionReader,
+    CheckpointInventory, CheckpointSink, DecodeOptions, DeviceSection, DeviceSubsection,
+    FramingFault, MigrationSectionVersion, SectionReader,
 };
-use rusty_box_core::snap::{SnapError, SnapRead, SnapWrite};
+use rusty_box_core::snap::{ByteCount, SnapError, SnapRead, SnapWrite};
+
+/// Decode a complete stock i440FX checkpoint stream, including its optional
+/// QEMU VM description. The input must be bounded to the saved VMState bytes.
+pub const fn pc_checkpoint_decode_options() -> DecodeOptions {
+    DecodeOptions::new(MachineProfile::PcI440FxV11_2)
+        .with_optional_description_limit(ByteCount::new(16 << 20))
+        .with_required_end()
+}
 
 /// Select the CPUID and ISA reference model for the single `qemu64`
 /// processor exposed by QEMU 11.2 TCG on `pc-i440fx-11.2`. Complete PC
@@ -72,6 +94,7 @@ pub const fn qemu64_cpu_model() -> crate::cpu::CpuModel {
 pub enum PcStateFault {
     Framing(FramingFault),
     UnqualifiedMachine,
+    MissingRequiredSection(PcRequiredSection),
     UnsupportedSection {
         section: DeviceSection,
     },
@@ -122,6 +145,9 @@ pub enum PcStateFault {
         controller: DmaController,
         found: u8,
     },
+    Fdc(FdcFault),
+    VmMouse(VmMouseFault),
+    GlobalState(GlobalStateFault),
     RtcIndex {
         found: u8,
     },
@@ -158,6 +184,7 @@ impl core::error::Error for PcStateFault {
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
             Self::Framing(fault) => Some(fault),
+            Self::GlobalState(fault) => Some(fault),
             _ => None,
         }
     }
@@ -165,8 +192,17 @@ impl core::error::Error for PcStateFault {
 
 pub type PcStateResult<T, E = core::convert::Infallible> = Result<T, SnapError<PcStateFault, E>>;
 
-/// Decoded full records for the early PC snapshot sections. A caller can
-/// inspect the records collected so far when a later device body is refused.
+/// Mandatory records for an inspected single-CPU QEMU PC stream.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PcRequiredSection {
+    Cpu,
+    CpuCommon,
+    LocalApic,
+    Timer,
+}
+
+/// Decoded records for inspecting a QEMU PC checkpoint. Inspection leaves
+/// RAM staging and device installation to the caller.
 #[derive(Debug, Default)]
 pub struct PcCheckpointSections {
     pub local_apic: Option<LocalApicState>,
@@ -180,6 +216,7 @@ pub struct PcCheckpointSections {
     pub fw_cfg: Option<FwCfgState>,
     /// Eight-bit and sixteen-bit ISA controllers, in stream instance order.
     pub dma: [Option<DmaState>; 2],
+    pub fdc: Option<FdcState>,
     pub rtc: Option<RtcState>,
     pub ide: Option<PiixIdeState>,
     pub i2c: Option<I2cBusState>,
@@ -190,6 +227,13 @@ pub struct PcCheckpointSections {
     pub hpet: Option<HpetState>,
     pub pit: Option<PitState>,
     pub pc_speaker: Option<PcSpeakerState>,
+    pub ps2_keyboard: Option<Ps2KeyboardState>,
+    pub ps2_mouse: Option<Ps2MouseState>,
+    pub pckbd: Option<PckbdState>,
+    pub port92: Option<Port92State>,
+    pub vmmouse: Option<VmMouseState>,
+    pub acpi_build: Option<AcpiBuildState>,
+    pub global_state: Option<GlobalStateRecord>,
 }
 
 impl PcCheckpointSections {
@@ -259,6 +303,10 @@ impl PcCheckpointSections {
                 check_version(section, 1, slot.is_some())?;
                 *slot = Some(DmaState::read(source, controller)?);
             }
+            b"fdc" => {
+                check_section(section, 2, self.fdc.is_some())?;
+                self.fdc = Some(FdcState::read(source)?);
+            }
             b"mc146818rtc" => {
                 check_section(section, 3, self.rtc.is_some())?;
                 self.rtc = Some(RtcState::read(source)?);
@@ -308,6 +356,34 @@ impl PcCheckpointSections {
                 check_section(section, 1, self.pc_speaker.is_some())?;
                 self.pc_speaker = Some(PcSpeakerState::read(source)?);
             }
+            b"ps2kbd" => {
+                check_section(section, 3, self.ps2_keyboard.is_some())?;
+                self.ps2_keyboard = Some(Ps2KeyboardState::read(source)?);
+            }
+            b"ps2mouse" => {
+                check_section(section, 2, self.ps2_mouse.is_some())?;
+                self.ps2_mouse = Some(Ps2MouseState::read(source)?);
+            }
+            b"pckbd" => {
+                check_section(section, 3, self.pckbd.is_some())?;
+                self.pckbd = Some(PckbdState::read(source)?);
+            }
+            b"port92" => {
+                check_section(section, 1, self.port92.is_some())?;
+                self.port92 = Some(Port92State::read(source)?);
+            }
+            b"vmmouse" => {
+                check_section(section, 0, self.vmmouse.is_some())?;
+                self.vmmouse = Some(VmMouseState::read(source)?);
+            }
+            b"acpi_build" => {
+                check_section(section, 1, self.acpi_build.is_some())?;
+                self.acpi_build = Some(AcpiBuildState::read(source)?);
+            }
+            b"globalstate" => {
+                check_section(section, 1, self.global_state.is_some())?;
+                self.global_state = Some(GlobalStateRecord::read(section, source)?);
+            }
             _ => {
                 return Err(SnapError::Rejected(PcStateFault::UnsupportedSection {
                     section: *section,
@@ -338,7 +414,17 @@ impl CheckpointSink for PcCheckpointSections {
     }
 
     fn finish(&mut self, _inventory: &CheckpointInventory<'_>) -> Result<(), Self::Fault> {
-        Err(PcStateFault::UnqualifiedMachine)
+        for (present, section) in [
+            (self.cpu.is_some(), PcRequiredSection::Cpu),
+            (self.cpu_common.is_some(), PcRequiredSection::CpuCommon),
+            (self.local_apic.is_some(), PcRequiredSection::LocalApic),
+            (self.timers.is_some(), PcRequiredSection::Timer),
+        ] {
+            if !present {
+                return Err(PcStateFault::MissingRequiredSection(section));
+            }
+        }
+        Ok(())
     }
 }
 

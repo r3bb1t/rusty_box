@@ -1,6 +1,6 @@
 //! Inspection and hosted restoration of QEMU checkpoints.
 
-use rusty_box::qemu_state::{PcCheckpointSections, PcStateFault};
+use rusty_box::qemu_state::{PcCheckpointSections, PcStateFault, pc_checkpoint_decode_options};
 use rusty_box_aarch64::qemu_state::{ArmCheckpointFault, ArmCheckpointInspection};
 pub use rusty_box_aarch64::qemu_state::{
     ArmResumeInputs, ArmResumedCheckpoint, HostedArmCaptureFault, HostedArmResumeFault,
@@ -13,7 +13,7 @@ use rusty_box_bximage::checkpoint::{
 use rusty_box_core::snap::qemu::configuration::{CheckpointFault, CheckpointPrefix};
 pub use rusty_box_core::snap::qemu::configuration::{CheckpointInspection, MachineProfile};
 use rusty_box_core::snap::qemu::{
-    CheckpointInventory, DecodeFault, DecodeOptions, DeviceSection, decode_checkpoint,
+    CheckpointInventory, DecodeFault, DeviceSection, decode_checkpoint,
 };
 use rusty_box_core::snap::{BoundedReader, ByteCount, SnapError, StreamOffset};
 
@@ -53,7 +53,7 @@ pub fn inspect_pc_checkpoint<'a, D: ReadCheckpointState>(
         );
         decode_checkpoint(
             reader,
-            DecodeOptions::new(MachineProfile::PcI440FxV11_2),
+            pc_checkpoint_decode_options(),
             scratch,
             sections,
             state,

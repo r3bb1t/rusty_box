@@ -475,12 +475,21 @@ impl BxMemC {
     /// Copy RAM through the checked, block-resident backing store. This bypasses
     /// device handlers just like Bochs's physical DMA RAM path.
     pub(crate) fn read_ram(&mut self, addr: BxPhyAddress, out: &mut [u8]) -> Result<usize> {
+        self.read_ram_with_mask(addr, out, self.a20_mask())
+    }
+
+    fn read_ram_with_mask(
+        &mut self,
+        addr: BxPhyAddress,
+        out: &mut [u8],
+        mask: A20Mask,
+    ) -> Result<usize> {
         let mut copied = 0usize;
         while copied < out.len() {
             let logical = addr
                 .checked_add(u64::try_from(copied)?)
                 .ok_or(MemoryError::Internal("RAM read address overflow"))?;
-            let a20 = self.a20_addr(logical);
+            let a20 = mask.apply(logical);
             if memory_rusty_box::bx_is_pci_hole_addr(a20) {
                 break;
             }
@@ -520,12 +529,21 @@ impl BxMemC {
     /// Copy RAM through the checked, block-resident backing store and stamp
     /// precisely the A20-adjusted guest bytes actually committed.
     pub(crate) fn write_ram(&mut self, addr: BxPhyAddress, data: &[u8]) -> Result<usize> {
+        self.write_ram_with_mask(addr, data, self.a20_mask())
+    }
+
+    fn write_ram_with_mask(
+        &mut self,
+        addr: BxPhyAddress,
+        data: &[u8],
+        mask: A20Mask,
+    ) -> Result<usize> {
         let mut copied = 0usize;
         while copied < data.len() {
             let logical = addr
                 .checked_add(u64::try_from(copied)?)
                 .ok_or(MemoryError::Internal("RAM write address overflow"))?;
-            let a20 = self.a20_addr(logical);
+            let a20 = mask.apply(logical);
             if memory_rusty_box::bx_is_pci_hole_addr(a20) {
                 break;
             }
@@ -561,6 +579,54 @@ impl BxMemC {
             copied += chunk;
         }
         Ok(copied)
+    }
+
+    /// Validate a QEMU ISA DMA transfer against the system RAM mapping. The
+    /// legacy VGA, SMRAM and ROM/shadow window needs chipset-specific routing.
+    #[cfg(feature = "qemu-state")]
+    pub(crate) fn check_qemu_dma_ram(&self, addr: BxPhyAddress, len: usize) -> Result<()> {
+        if len == 0 {
+            return Ok(());
+        }
+        let end = addr
+            .checked_add(u64::try_from(len)?)
+            .ok_or(MemoryError::RamImageOutOfRange)?;
+        let in_legacy_window =
+            addr < BxPhyAddress::new(0x10_0000) && end > BxPhyAddress::new(0xA_0000);
+        if in_legacy_window
+            || memory_rusty_box::bx_guest_ram_span(
+                addr,
+                len,
+                self.inherited_memory_stub.guest_len(),
+            )
+            .is_none()
+            || self
+                .mmio
+                .regions()
+                .any(|region| addr <= region.end && region.begin < end)
+        {
+            return Err(MemoryError::RamImageOutOfRange.into());
+        }
+        Ok(())
+    }
+
+    /// QEMU's ISA DMA accesses system memory with CPU A20 gating bypassed.
+    #[cfg(feature = "qemu-state")]
+    pub(crate) fn read_qemu_dma_ram(&mut self, addr: BxPhyAddress, out: &mut [u8]) -> Result<()> {
+        self.check_qemu_dma_ram(addr, out.len())?;
+        if self.read_ram_with_mask(addr, out, A20Mask::OPEN)? != out.len() {
+            return Err(MemoryError::Internal("short ISA DMA RAM read").into());
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "qemu-state")]
+    pub(crate) fn write_qemu_dma_ram(&mut self, addr: BxPhyAddress, data: &[u8]) -> Result<()> {
+        self.check_qemu_dma_ram(addr, data.len())?;
+        if self.write_ram_with_mask(addr, data, A20Mask::OPEN)? != data.len() {
+            return Err(MemoryError::Internal("short ISA DMA RAM write").into());
+        }
+        Ok(())
     }
 
     /// Commit one already routed DMA fragment. Resolve the whole resident
@@ -971,6 +1037,39 @@ mod phase1_tests {
         );
         assert_eq!(low, [3, 4]);
         assert_eq!(high, [1, 2]);
+    }
+
+    #[cfg(feature = "qemu-state")]
+    #[test]
+    fn qemu_isa_dma_bypasses_cpu_a20_and_refuses_mixed_ram_spans() {
+        use super::mmio_map::MmioToken;
+
+        let mut mem = swapped_memory();
+        mem.set_a20_mask(A20Mask::CLOSED);
+        let high = BxPhyAddress::new(MIB as u64);
+        mem.write_qemu_dma_ram(high, &[1, 2, 3, 4]).unwrap();
+        let mut bytes = [0; 4];
+        mem.read_qemu_dma_ram(high, &mut bytes).unwrap();
+        assert_eq!(bytes, [1, 2, 3, 4]);
+        mem.read_ram(high, &mut bytes).unwrap();
+        assert_eq!(bytes, [0; 4]);
+        assert_eq!(mem.a20_mask(), A20Mask::CLOSED);
+
+        mem.mmio.map(MmioToken(1), high + 2, high + 3).unwrap();
+        assert!(mem.read_qemu_dma_ram(high, &mut bytes).is_err());
+        assert!(mem.write_qemu_dma_ram(high, &[9; 4]).is_err());
+        assert_eq!(bytes, [0; 4]);
+        mem.read_qemu_dma_ram(high, &mut bytes[..2]).unwrap();
+        assert_eq!(&bytes[..2], &[1, 2]);
+
+        assert!(
+            mem.write_qemu_dma_ram(BxPhyAddress::new(0x9_FFFF), &[9; 2])
+                .is_err()
+        );
+        assert!(
+            mem.write_qemu_dma_ram(BxPhyAddress::new((4 * MIB - 1) as u64), &[9; 2])
+                .is_err()
+        );
     }
 
     #[test]

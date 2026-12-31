@@ -3,6 +3,9 @@ use rusty_box_core::snap::{SnapError, SnapRead, SnapWrite, StreamResult};
 
 use super::wire::Wire;
 use super::{PcStateFault, PcStateResult, check_subsection, read_subsection, write_subsection};
+use crate::cpu::Instrumentation;
+use crate::emulator::{Emulator, SliceEngine};
+use crate::iodev::devices::PciConfigAddress;
 
 wire_state! {
     #[derive(Debug, PartialEq, Eq)]
@@ -297,6 +300,171 @@ impl PciBusState {
     }
 }
 
+/// Companion VMState records for the i440FX root bus and PIIX3 ISA bridge.
+#[derive(Debug, PartialEq, Eq)]
+pub struct PciChipsetState {
+    pub i440fx: I440FxState,
+    pub pci_host: PciHostState,
+    pub pci_bus: PciBusState,
+    pub piix3: Piix3State,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum PciChipsetRestoreFault {
+    #[error("the QEMU chipset requires an enabled PCI root bus")]
+    PciDisabled,
+    #[error("the QEMU chipset requires the fixed I/O APIC mapping")]
+    IoApicMapping,
+    #[error("the QEMU chipset profile is inactive")]
+    InactiveProfile,
+    #[error("the chipset has pending mapping, reset, or trigger-mode work")]
+    PendingBoundary,
+    #[error("the destination has tracked PCI interrupt activity")]
+    ActiveNativePciIrq,
+    #[error("i440FX configuration byte {offset:#x} has unsupported value {found:#x}")]
+    I440FxConfig { offset: u8, found: u8 },
+    #[error("PIIX3 configuration byte {offset:#x} has unsupported value {found:#x}")]
+    Piix3Config { offset: u8, found: u8 },
+    #[error("the reserved i440FX SMM wire byte is {0:#x}")]
+    ReservedSmm(u8),
+    #[error("i440FX INTx pin {0} is asserted")]
+    I440FxInterrupt(u8),
+    #[error("PIIX3 INTx pin {0} is asserted")]
+    Piix3Interrupt(u8),
+    #[error("PCI bus PIRQ {pin} has unsupported source count {count}")]
+    PciBusInterrupt { pin: u8, count: i32 },
+    #[error("PIIX3 PIRQ {0} has a high legacy interrupt copy")]
+    LegacyPirqInterrupt(u8),
+    #[error("PIIX3 reset-control value {0:#x} is unsupported")]
+    ResetControl(u8),
+}
+
+fn validate_qemu_chipset(
+    i440fx: &I440FxState,
+    pci_bus: &PciBusState,
+    piix3: &Piix3State,
+) -> Result<(), PciChipsetRestoreFault> {
+    for (offset, expected) in [(0x08, 2), (0x09, 0), (0x0A, 0), (0x0B, 6), (0x0E, 0)] {
+        let found = i440fx.config[usize::from(offset)];
+        if found != expected {
+            return Err(PciChipsetRestoreFault::I440FxConfig { offset, found });
+        }
+    }
+    for (offset, expected) in [(0x08, 0), (0x09, 0), (0x0A, 1), (0x0B, 6), (0x0E, 0x80)] {
+        let found = piix3.config()[usize::from(offset)];
+        if found != expected {
+            return Err(PciChipsetRestoreFault::Piix3Config { offset, found });
+        }
+    }
+    if i440fx.unused_smm != 0 {
+        return Err(PciChipsetRestoreFault::ReservedSmm(i440fx.unused_smm));
+    }
+    if let Some(pin) = i440fx.interrupts.iter().position(|&level| level) {
+        return Err(PciChipsetRestoreFault::I440FxInterrupt(pin as u8));
+    }
+    if let Some(pin) = piix3.interrupts().iter().position(|&level| level) {
+        return Err(PciChipsetRestoreFault::Piix3Interrupt(pin as u8));
+    }
+    for (pin, &count) in pci_bus.interrupt_counts.iter().enumerate() {
+        if count != 0 {
+            return Err(PciChipsetRestoreFault::PciBusInterrupt {
+                pin: pin as u8,
+                count,
+            });
+        }
+    }
+    if let Some(pin) = piix3.legacy_pirq_levels.iter().position(|&level| level) {
+        return Err(PciChipsetRestoreFault::LegacyPirqInterrupt(pin as u8));
+    }
+    let reset_control = piix3.reset_control.unwrap_or(0);
+    if reset_control & !2 != 0 {
+        return Err(PciChipsetRestoreFault::ResetControl(reset_control));
+    }
+    Ok(())
+}
+
+impl<T: Instrumentation, E: SliceEngine<T>> Emulator<T, E> {
+    /// Validate and install the stock root PCI registers. Call
+    /// `service_scheduler_boundary(0)` to commit PAM, SMRAM and ROM mapping
+    /// changes before running the guest or capturing the chipset.
+    ///
+    /// PCI interrupt source counts must be zero on this profile. The PIC
+    /// ELCR and its input state are installed separately by the PIC restore.
+    pub fn restore_qemu_chipset(
+        &mut self,
+        i440fx: &I440FxState,
+        pci_host: &PciHostState,
+        pci_bus: &PciBusState,
+        piix3: &Piix3State,
+    ) -> Result<(), PciChipsetRestoreFault> {
+        validate_qemu_chipset(i440fx, pci_bus, piix3)?;
+        self.check_qemu_chipset_boundary()?;
+        let manager = &mut self.device_manager;
+        manager.pci_bridge.install_qemu_config(i440fx.config());
+        manager
+            .pci2isa
+            .install_qemu_config(piix3.config(), piix3.reset_control.unwrap_or(0));
+        manager.pci_conf_addr = PciConfigAddress::from_bus(pci_host.config_address);
+        manager.stage_qemu_chipset_mapping();
+        Ok(())
+    }
+
+    /// Capture the current QEMU PCI registers at a committed boundary.
+    pub fn capture_qemu_chipset(&self) -> Result<PciChipsetState, PciChipsetRestoreFault> {
+        self.check_qemu_chipset_boundary()?;
+        let manager = &self.device_manager;
+        if !manager.pci_bridge.uses_qemu_config() || !manager.pci2isa.uses_qemu_config() {
+            return Err(PciChipsetRestoreFault::InactiveProfile);
+        }
+        let state = PciChipsetState {
+            i440fx: I440FxState {
+                config: manager.pci_bridge.pci_conf,
+                interrupts: [false; 4],
+                unused_smm: 0,
+            },
+            pci_host: PciHostState {
+                config_address: manager.pci_conf_addr.bus_bits(),
+            },
+            pci_bus: PciBusState {
+                interrupt_counts: [0; 4],
+            },
+            piix3: Piix3State {
+                pci: ConventionalPciState {
+                    config: manager.pci2isa.pci_conf,
+                    interrupts: [false; 4],
+                },
+                legacy_pirq_levels: [false; 4],
+                reset_control: (manager.pci2isa.pci_reset != 0)
+                    .then_some(manager.pci2isa.pci_reset),
+            },
+        };
+        validate_qemu_chipset(&state.i440fx, &state.pci_bus, &state.piix3)?;
+        Ok(state)
+    }
+
+    fn check_qemu_chipset_boundary(&self) -> Result<(), PciChipsetRestoreFault> {
+        if !self.devices.is_pci_enabled() {
+            return Err(PciChipsetRestoreFault::PciDisabled);
+        }
+        let manager = &self.device_manager;
+        let ioapic = manager.irq.ioapic();
+        if !ioapic.is_enabled() || ioapic.base_address() != 0xFEC0_0000 {
+            return Err(PciChipsetRestoreFault::IoApicMapping);
+        }
+        if manager.qemu_chipset_mapping_pending()
+            || manager.pci2isa.elcr1_changed
+            || manager.pci2isa.elcr2_changed
+            || self.reset_is_pending()
+        {
+            return Err(PciChipsetRestoreFault::PendingBoundary);
+        }
+        if manager.pci2isa.has_pci_irq_activity() {
+            return Err(PciChipsetRestoreFault::ActiveNativePciIrq);
+        }
+        Ok(())
+    }
+}
+
 const FW_CFG_DMA: &[u8] = b"fw_cfg/dma";
 const FW_CFG_ACPI_MEMORY: &[u8] = b"fw_cfg/acpi_mr";
 
@@ -363,5 +531,49 @@ impl FwCfgState {
             write_subsection(target, FW_CFG_ACPI_MEMORY, 1, memory)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stock_chipset_validation_refuses_unknown_pci_interrupt_sources() {
+        let mut i440fx_config = [0; 256];
+        i440fx_config[..12].copy_from_slice(&[0x86, 0x80, 0x37, 0x12, 3, 1, 0, 0, 2, 0, 0, 6]);
+        let i440fx = I440FxState {
+            config: i440fx_config,
+            interrupts: [false; 4],
+            unused_smm: 0,
+        };
+        let mut piix3_config = [0; 256];
+        piix3_config[..12].copy_from_slice(&[0x86, 0x80, 0, 0x70, 3, 1, 0, 2, 0, 0, 1, 6]);
+        piix3_config[0x0E] = 0x80;
+        piix3_config[0x60..=0x63].copy_from_slice(&[10, 10, 11, 11]);
+        let mut piix3 = Piix3State {
+            pci: ConventionalPciState {
+                config: piix3_config,
+                interrupts: [false; 4],
+            },
+            legacy_pirq_levels: [false; 4],
+            reset_control: Some(2),
+        };
+        let mut pci_bus = PciBusState {
+            interrupt_counts: [0; 4],
+        };
+        assert_eq!(validate_qemu_chipset(&i440fx, &pci_bus, &piix3), Ok(()));
+
+        pci_bus.interrupt_counts[2] = 1;
+        assert_eq!(
+            validate_qemu_chipset(&i440fx, &pci_bus, &piix3),
+            Err(PciChipsetRestoreFault::PciBusInterrupt { pin: 2, count: 1 })
+        );
+        pci_bus.interrupt_counts[2] = 0;
+        piix3.legacy_pirq_levels[2] = true;
+        assert_eq!(
+            validate_qemu_chipset(&i440fx, &pci_bus, &piix3),
+            Err(PciChipsetRestoreFault::LegacyPirqInterrupt(2))
+        );
     }
 }

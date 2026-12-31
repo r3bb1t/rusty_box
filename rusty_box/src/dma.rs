@@ -28,6 +28,8 @@
 use crate::config::BxPhyAddress;
 use crate::iodev::IoPort;
 use crate::memory::BxMemC;
+#[cfg(feature = "qemu-state")]
+use crate::qemu_state::{DmaRestoreFault, DmaState};
 #[cfg(feature = "std")]
 use crate::snapshot::{
     SNAPSHOT_SECTION_VERSION, SnapError, SnapRead, SnapResult, SnapWrite, checked_snapshot_len_add,
@@ -176,6 +178,8 @@ pub struct BxDmaC {
     /// and cannot reach `BxPcSystemC` directly. Drained after I/O dispatch,
     /// after `raise_hlda`, and at the scheduler boundary.
     hrq_request: Option<bool>,
+    #[cfg(feature = "qemu-state")]
+    qemu_registers: Option<[DmaState; 2]>,
     // DMA physical transfers borrow the checked block-aware memory path at
     // the CPU event boundary. No guest-wide host pointer is retained.
 }
@@ -201,6 +205,8 @@ impl BxDmaC {
                 DmaHandlers::default(),
             ],
             hrq_request: None,
+            #[cfg(feature = "qemu-state")]
+            qemu_registers: None,
         }
     }
 
@@ -257,6 +263,15 @@ impl BxDmaC {
 
     /// Reset the DMA controllers (Bochs dma.cc)
     pub fn reset(&mut self) {
+        #[cfg(feature = "qemu-state")]
+        if let Some(registers) = &mut self.qemu_registers {
+            for (registers, native) in registers.iter_mut().zip(&mut self.s) {
+                Self::clear_qemu_controller(registers, native);
+                native.drq = [false; 4];
+            }
+            self.hrq_request = Some(false);
+            return;
+        }
         self.reset_controller(0);
         self.reset_controller(1);
         self.hrq_request = None;
@@ -283,6 +298,9 @@ impl BxDmaC {
         dma_write: DmaWrite8Handler,
         name: &str,
     ) -> bool {
+        if self.uses_qemu_profile() {
+            return false;
+        }
         if channel > 3 {
             tracing::error!("registerDMA8Channel: invalid channel number({})", channel);
             return false;
@@ -306,6 +324,9 @@ impl BxDmaC {
         dma_write: DmaWrite16Handler,
         name: &str,
     ) -> bool {
+        if self.uses_qemu_profile() {
+            return false;
+        }
         if !(4..=7).contains(&channel) {
             tracing::error!("registerDMA16Channel: invalid channel number({})", channel);
             return false;
@@ -336,6 +357,16 @@ impl BxDmaC {
         self.tc
     }
 
+    #[cfg(feature = "qemu-state")]
+    pub(crate) fn floppy_channel_available(&self) -> bool {
+        !self.s[0].chan[crate::iodev::floppy::DMA_CHANNEL].used
+    }
+
+    #[cfg(feature = "qemu-state")]
+    pub(crate) fn reserve_floppy_channel(&mut self) {
+        self.s[0].chan[crate::iodev::floppy::DMA_CHANNEL].used = true;
+    }
+
     // -----------------------------------------------------------------------
     // DMA control logic (Bochs dma.cc)
     // -----------------------------------------------------------------------
@@ -348,6 +379,20 @@ impl BxDmaC {
         }
         let ma_sl = if channel > 3 { 1 } else { 0 };
         let ch = channel & 0x03;
+        #[cfg(feature = "qemu-state")]
+        if self.uses_qemu_profile() {
+            let chip = &mut self.s[ma_sl];
+            if core::mem::replace(&mut chip.drq[ch], val) != val {
+                let bit = 1 << (ch + 4);
+                if val {
+                    chip.status_reg |= bit;
+                } else {
+                    chip.status_reg &= !bit;
+                }
+                self.update_qemu_hrq();
+            }
+            return;
+        }
         self.s[ma_sl].drq[ch] = val;
 
         if !self.s[ma_sl].chan[ch].used {
@@ -440,7 +485,16 @@ impl BxDmaC {
     ///
     /// The caller supplies the machine's memory borrow, so every hold
     /// acknowledge has somewhere to move bytes.
-    pub(crate) fn raise_hlda(&mut self, mem: &mut BxMemC) {
+    pub(crate) fn raise_hlda(
+        &mut self,
+        mem: &mut BxMemC,
+        #[cfg(feature = "qemu-state")] floppy: Option<&mut crate::iodev::floppy::FloppyController>,
+    ) {
+        #[cfg(feature = "qemu-state")]
+        if self.uses_qemu_profile() {
+            self.raise_qemu_hlda(mem, floppy);
+            return;
+        }
         let mut ma_sl: usize = 0;
 
         self.hlda = true;
@@ -473,6 +527,9 @@ impl BxDmaC {
             return;
         }
 
+        #[cfg(feature = "qemu-state")]
+        let floppy = floppy.filter(|_| ma_sl == 0 && channel == crate::iodev::floppy::DMA_CHANNEL);
+
         // Compute physical address (Bochs dma.cc)
         let phy_addr: u32 = ((self.s[ma_sl].chan[channel].page_reg as u32) << 16)
             | ((self.s[ma_sl].chan[channel].current_address as u32) << (ma_sl as u32));
@@ -495,91 +552,133 @@ impl BxDmaC {
             maxlen = 1 << (ma_sl as u16);
         }
 
+        #[cfg(feature = "qemu-state")]
+        if floppy.is_some() && maxlen == 0 {
+            maxlen = BX_DMA_BUFFER_SIZE as u16;
+            self.tc = false;
+        }
+
         let mut buffer = [0xFFu8; BX_DMA_BUFFER_SIZE];
         let len: u16;
 
         let transfer_type = self.s[ma_sl].chan[channel].mode.transfer_type;
 
-        match transfer_type {
-            1 => {
-                // Write: DMA controlled transfer of bytes from I/O to Memory
-                // (Bochs dma.cc)
-                if ma_sl == 0 {
-                    if let Some(handler) = self.handlers[channel].dma_write8 {
-                        len = handler(&mut buffer, maxlen);
-                    } else {
-                        tracing::error!("DMA: no dmaWrite handler for channel {}", channel);
-                        return;
-                    }
-                } else {
-                    if let Some(handler) = self.handlers[channel].dma_write16 {
-                        let word_buf = Self::buffer_as_word_slice_mut(&mut buffer);
-                        len = handler(word_buf, maxlen / 2);
-                    } else {
-                        tracing::error!("DMA: no dmaWrite handler for channel {}", channel);
-                        return;
-                    }
-                }
+        #[cfg(feature = "qemu-state")]
+        let floppy_len = floppy.map(|floppy| {
+            use crate::iodev::floppy::DmaTransfer;
 
-                // Short writes intentionally commit only the guest-RAM prefix.
-                // `write_ram` emits the matching SMC stamps for that prefix.
-                if let Err(error) = mem.write_ram(
-                    BxPhyAddress::new(u64::from(phy_addr)),
-                    &buffer[..len as usize],
-                ) {
-                    tracing::error!("DMA: physical write at {phy_addr:#x} failed: {error:?}");
+            let address = BxPhyAddress::new(u64::from(phy_addr));
+            let bytes = &mut buffer[..usize::from(maxlen)];
+            match transfer_type {
+                0 => floppy.dma_transfer(bytes, self.tc, DmaTransfer::ToMemory),
+                1 => {
+                    let moved = floppy.dma_transfer(bytes, self.tc, DmaTransfer::ToMemory);
+                    if let Err(error) = mem.write_ram(address, &bytes[..moved]) {
+                        tracing::error!("floppy DMA write at {phy_addr:#x} failed: {error:?}");
+                    }
+                    moved
                 }
+                2 => {
+                    if let Err(error) = mem.read_ram(address, bytes) {
+                        tracing::error!("floppy DMA read at {phy_addr:#x} failed: {error:?}");
+                    }
+                    floppy.dma_transfer(bytes, self.tc, DmaTransfer::FromMemory)
+                }
+                _ => floppy.fail_dma(),
             }
-            2 => {
-                // Read: DMA controlled transfer of bytes from Memory to I/O
-                // (Bochs dma.cc)
+        });
+        #[cfg(not(feature = "qemu-state"))]
+        let floppy_len: Option<usize> = None;
 
-                // Preserve the 0xff fill for an unavailable guest-RAM tail.
-                if let Err(error) = mem.read_ram(
-                    BxPhyAddress::new(u64::from(phy_addr)),
-                    &mut buffer[..maxlen as usize],
-                ) {
-                    tracing::error!("DMA: physical read at {phy_addr:#x} failed: {error:?}");
-                }
-
-                if ma_sl == 0 {
-                    if let Some(handler) = self.handlers[channel].dma_read8 {
-                        len = handler(&buffer, maxlen);
-                    } else {
-                        len = maxlen;
-                    }
-                } else {
-                    if let Some(handler) = self.handlers[channel].dma_read16 {
-                        let word_buf = Self::buffer_as_word_slice(&buffer);
-                        len = handler(word_buf, maxlen / 2);
-                    } else {
-                        len = maxlen;
-                    }
-                }
-            }
-            0 => {
-                // Verify transfer (Bochs dma.cc)
-                if ma_sl == 0 {
-                    if let Some(handler) = self.handlers[channel].dma_write8 {
-                        len = handler(&mut buffer, 1);
-                    } else {
-                        tracing::error!("DMA: no dmaWrite handler for channel {}", channel);
-                        return;
-                    }
-                } else {
-                    if let Some(handler) = self.handlers[channel].dma_write16 {
-                        let word_buf = Self::buffer_as_word_slice_mut(&mut buffer);
-                        len = handler(word_buf, 1);
-                    } else {
-                        tracing::error!("DMA: no dmaWrite handler for channel {}", channel);
-                        return;
-                    }
-                }
-            }
-            _ => {
-                // transfer_type 3 is undefined (Bochs dma.cc)
-                tracing::error!("DMA: hlda: transfer_type 3 is undefined");
+        if let Some(moved) = floppy_len {
+            if moved == 0 {
+                self.hlda = false;
+                self.tc = false;
                 return;
+            }
+            len = moved as u16;
+        } else {
+            match transfer_type {
+                1 => {
+                    // Write: DMA controlled transfer of bytes from I/O to Memory
+                    // (Bochs dma.cc)
+                    if ma_sl == 0 {
+                        if let Some(handler) = self.handlers[channel].dma_write8 {
+                            len = handler(&mut buffer, maxlen);
+                        } else {
+                            tracing::error!("DMA: no dmaWrite handler for channel {}", channel);
+                            return;
+                        }
+                    } else {
+                        if let Some(handler) = self.handlers[channel].dma_write16 {
+                            let word_buf = Self::buffer_as_word_slice_mut(&mut buffer);
+                            len = handler(word_buf, maxlen / 2);
+                        } else {
+                            tracing::error!("DMA: no dmaWrite handler for channel {}", channel);
+                            return;
+                        }
+                    }
+
+                    // Short writes intentionally commit only the guest-RAM prefix.
+                    // `write_ram` emits the matching SMC stamps for that prefix.
+                    if let Err(error) = mem.write_ram(
+                        BxPhyAddress::new(u64::from(phy_addr)),
+                        &buffer[..len as usize],
+                    ) {
+                        tracing::error!("DMA: physical write at {phy_addr:#x} failed: {error:?}");
+                    }
+                }
+                2 => {
+                    // Read: DMA controlled transfer of bytes from Memory to I/O
+                    // (Bochs dma.cc)
+
+                    // Preserve the 0xff fill for an unavailable guest-RAM tail.
+                    if let Err(error) = mem.read_ram(
+                        BxPhyAddress::new(u64::from(phy_addr)),
+                        &mut buffer[..maxlen as usize],
+                    ) {
+                        tracing::error!("DMA: physical read at {phy_addr:#x} failed: {error:?}");
+                    }
+
+                    if ma_sl == 0 {
+                        if let Some(handler) = self.handlers[channel].dma_read8 {
+                            len = handler(&buffer, maxlen);
+                        } else {
+                            len = maxlen;
+                        }
+                    } else {
+                        if let Some(handler) = self.handlers[channel].dma_read16 {
+                            let word_buf = Self::buffer_as_word_slice(&buffer);
+                            len = handler(word_buf, maxlen / 2);
+                        } else {
+                            len = maxlen;
+                        }
+                    }
+                }
+                0 => {
+                    // Verify transfer (Bochs dma.cc)
+                    if ma_sl == 0 {
+                        if let Some(handler) = self.handlers[channel].dma_write8 {
+                            len = handler(&mut buffer, 1);
+                        } else {
+                            tracing::error!("DMA: no dmaWrite handler for channel {}", channel);
+                            return;
+                        }
+                    } else {
+                        if let Some(handler) = self.handlers[channel].dma_write16 {
+                            let word_buf = Self::buffer_as_word_slice_mut(&mut buffer);
+                            len = handler(word_buf, 1);
+                        } else {
+                            tracing::error!("DMA: no dmaWrite handler for channel {}", channel);
+                            return;
+                        }
+                    }
+                }
+                _ => {
+                    // transfer_type 3 is undefined (Bochs dma.cc)
+                    tracing::error!("DMA: hlda: transfer_type 3 is undefined");
+                    return;
+                }
             }
         }
 
@@ -626,6 +725,11 @@ impl BxDmaC {
                 self.s[1].dack[0] = false;
             }
         }
+        if floppy_len.is_some() {
+            self.hlda = false;
+            self.s[ma_sl].dack[channel] = false;
+            self.s[1].dack[0] = false;
+        }
     }
 
     /// Reinterpret a byte DMA buffer as 16-bit words for DMA2 handlers.
@@ -652,6 +756,19 @@ impl BxDmaC {
 
     /// Read from DMA I/O port (Bochs dma.cc)
     pub fn read(&mut self, port: IoPort, _io_len: u8) -> u32 {
+        #[cfg(feature = "qemu-state")]
+        if let Some(registers) = &mut self.qemu_registers {
+            let mut value = 0;
+            for offset in 0.._io_len.min(4) {
+                let byte = Self::qemu_read_byte(
+                    registers,
+                    &mut self.s,
+                    port.get().wrapping_add(offset.into()),
+                );
+                value |= u32::from(byte) << (offset * 8);
+            }
+            return value;
+        }
         let address = port.get();
         let ma_sl: usize = if address >= 0xC0 { 1 } else { 0 };
 
@@ -736,6 +853,22 @@ impl BxDmaC {
 
     /// Write to DMA I/O port (Bochs dma.cc)
     pub fn write(&mut self, port: IoPort, value: u32, io_len: u8) {
+        #[cfg(feature = "qemu-state")]
+        if let Some(registers) = &mut self.qemu_registers {
+            let mut reevaluate_hold = false;
+            for offset in 0..io_len.min(4) {
+                reevaluate_hold |= Self::qemu_write_byte(
+                    registers,
+                    &mut self.s,
+                    port.get().wrapping_add(offset.into()),
+                    (value >> (offset * 8)) as u8,
+                );
+            }
+            if reevaluate_hold {
+                self.update_qemu_hrq();
+            }
+            return;
+        }
         let address = port.get();
         // Handle multi-byte writes (Bochs dma.cc write). The 0x0B word write
         // (master mode/mask via a 16-bit OUT) splits into two byte writes, the
@@ -910,6 +1043,312 @@ impl BxDmaC {
     }
 }
 
+impl BxDmaC {
+    pub(crate) const fn uses_qemu_profile(&self) -> bool {
+        #[cfg(feature = "qemu-state")]
+        {
+            self.qemu_registers.is_some()
+        }
+        #[cfg(not(feature = "qemu-state"))]
+        {
+            false
+        }
+    }
+}
+
+#[cfg(feature = "qemu-state")]
+impl BxDmaC {
+    pub(crate) fn install_qemu(&mut self, registers: [DmaState; 2]) -> Result<(), DmaRestoreFault> {
+        self.check_qemu_handlers()?;
+        if self.hlda
+            || self.tc
+            || self.hrq_request == Some(true)
+            || self.s.iter().any(|chip| chip.drq.contains(&true))
+        {
+            return Err(DmaRestoreFault::PendingHold);
+        }
+        self.qemu_registers = Some(registers);
+        self.hrq_request = None;
+        for chip in &mut self.s {
+            chip.status_reg = 0;
+            chip.dack = [false; 4];
+        }
+        Ok(())
+    }
+
+    pub(crate) fn capture_qemu(&self) -> Result<[DmaState; 2], DmaRestoreFault> {
+        let registers = self
+            .qemu_registers
+            .as_ref()
+            .ok_or(DmaRestoreFault::InactiveProfile)?;
+        self.check_qemu_handlers()?;
+        if self.hrq_request.is_some()
+            || self.hlda
+            || self.tc
+            || self.s.iter().any(|chip| chip.drq.contains(&true))
+        {
+            return Err(DmaRestoreFault::PendingHold);
+        }
+        for (chip, registers) in self.s.iter().zip(registers) {
+            if chip.status_reg != 0 {
+                return Err(DmaRestoreFault::Status {
+                    controller: registers.controller,
+                    status: chip.status_reg,
+                });
+            }
+        }
+        Ok(registers.clone())
+    }
+
+    fn check_qemu_handlers(&self) -> Result<(), DmaRestoreFault> {
+        for (channel, handler) in self.handlers.iter().enumerate() {
+            if self.s[0].chan[channel].used && handler.dma_read8.is_some() {
+                return Err(DmaRestoreFault::NativeHandler(channel as u8));
+            }
+            if self.s[1].chan[channel].used && handler.dma_read16.is_some() {
+                return Err(DmaRestoreFault::NativeHandler(channel as u8 + 4));
+            }
+        }
+        Ok(())
+    }
+
+    fn clear_qemu_controller(registers: &mut DmaState, native: &mut Dma8237) {
+        registers.command = 0;
+        registers.mask = u8::MAX;
+        registers.next_access_high = false;
+        native.status_reg = 0;
+    }
+
+    fn qemu_register(port: u16) -> Option<(usize, usize)> {
+        match port {
+            0x00..=0x0F => Some((0, usize::from(port))),
+            0xC0..=0xDF => Some((1, usize::from((port - 0xC0) >> 1))),
+            _ => None,
+        }
+    }
+
+    fn qemu_page(port: u16) -> Option<(usize, usize)> {
+        let offset = usize::from(port & 7);
+        ((0x80..=0x8F).contains(&port) && matches!(offset, 1 | 2 | 3 | 7)).then(|| {
+            (
+                usize::from((port >> 3) & 1),
+                usize::from(CHANNEL_INDEX[offset - 1]),
+            )
+        })
+    }
+
+    fn qemu_read_byte(registers: &mut [DmaState; 2], native: &mut [Dma8237; 2], port: u16) -> u8 {
+        if let Some((chip, channel)) = Self::qemu_page(port) {
+            return registers[chip].channels[channel].page;
+        }
+        let Some((chip, reg)) = Self::qemu_register(port) else {
+            return 0xFF;
+        };
+        let registers = &mut registers[chip];
+        match reg {
+            0..=7 => {
+                let channel = &registers.channels[reg >> 1];
+                let shift = registers.controller.address_shift();
+                let value = if reg & 1 != 0 {
+                    (i32::from(channel.base_count) << shift) - channel.transferred_bytes
+                } else if channel.mode & 0x20 != 0 {
+                    channel.initial_byte_address - channel.transferred_bytes
+                } else {
+                    channel.initial_byte_address + channel.transferred_bytes
+                };
+                let byte_shift = shift + if registers.next_access_high { 8 } else { 0 };
+                registers.next_access_high = !registers.next_access_high;
+                (value >> byte_shift) as u8
+            }
+            8 => {
+                let status = native[chip].status_reg;
+                native[chip].status_reg &= 0xF0;
+                status
+            }
+            15 => registers.mask,
+            _ => 0,
+        }
+    }
+
+    fn qemu_write_byte(
+        registers: &mut [DmaState; 2],
+        native: &mut [Dma8237; 2],
+        port: u16,
+        value: u8,
+    ) -> bool {
+        if let Some((chip, channel)) = Self::qemu_page(port) {
+            registers[chip].channels[channel].page = value;
+            return false;
+        }
+        let Some((chip, reg)) = Self::qemu_register(port) else {
+            return false;
+        };
+        let registers = &mut registers[chip];
+        let selected = usize::from(value & 3);
+        let bit = 1 << selected;
+        let set = value & 4 != 0;
+        match reg {
+            0..=7 => {
+                let channel = &mut registers.channels[reg >> 1];
+                let base = if reg & 1 == 0 {
+                    &mut channel.base_address
+                } else {
+                    &mut channel.base_count
+                };
+                if registers.next_access_high {
+                    *base = (*base & 0xFF) | (u16::from(value) << 8);
+                    channel.initial_byte_address =
+                        i32::from(channel.base_address) << registers.controller.address_shift();
+                    channel.transferred_bytes = 0;
+                } else {
+                    *base = (*base & 0xFF00) | u16::from(value);
+                }
+                registers.next_access_high = !registers.next_access_high;
+            }
+            8 if value & !4 == 0 => registers.command = value,
+            9 => {
+                let status = &mut native[chip].status_reg;
+                *status &= !(bit | (bit << 4));
+                if set {
+                    *status |= bit << 4;
+                }
+            }
+            10 => {
+                if set {
+                    registers.mask |= bit;
+                } else {
+                    registers.mask &= !bit;
+                }
+            }
+            11 => registers.channels[selected].mode = value,
+            12 => registers.next_access_high = false,
+            13 => Self::clear_qemu_controller(registers, &mut native[chip]),
+            14 => registers.mask = 0,
+            15 => registers.mask = value,
+            _ => return false,
+        }
+        matches!(reg, 8..=10 | 13..=15)
+    }
+
+    fn qemu_floppy_requested(&self) -> bool {
+        use crate::iodev::floppy::DMA_CHANNEL;
+
+        // The pinned PC routes its floppy directly to channel 2. Unconnected
+        // channels still report software requests in the status registers.
+        let registers = &self.qemu_registers.as_ref().expect("active QEMU ISA DMA")[0];
+        registers.command & 4 == 0
+            && registers.mask & (1 << DMA_CHANNEL) == 0
+            && self.s[0].status_reg & (1 << (DMA_CHANNEL + 4)) != 0
+            && self.s[0].drq[DMA_CHANNEL]
+    }
+
+    fn update_qemu_hrq(&mut self) {
+        self.hrq_request = Some(self.qemu_floppy_requested());
+    }
+
+    fn raise_qemu_hlda(
+        &mut self,
+        mem: &mut BxMemC,
+        floppy: Option<&mut crate::iodev::floppy::FloppyController>,
+    ) {
+        use crate::iodev::floppy::{DMA_CHANNEL, DmaTransfer};
+
+        self.hrq_request = Some(false);
+        let Some(floppy) = floppy.filter(|device| device.dma_requested()) else {
+            return;
+        };
+        if !self.qemu_floppy_requested() {
+            return;
+        }
+        let registers = &mut self.qemu_registers.as_mut().expect("active QEMU ISA DMA")[0];
+        let channel = &mut registers.channels[DMA_CHANNEL];
+        let count = u32::from(channel.base_count) + 1;
+        let range = floppy.dma_range();
+        let end = range.end.min(count);
+        let base = (u64::from(channel.high_page & 0x7F) << 24)
+            | (u64::from(channel.page) << 16)
+            | (channel.initial_byte_address as u64);
+        let verify = channel.mode & 0x0C == 0;
+        let decrement = channel.mode & 0x20 != 0;
+        let direction = floppy.dma_direction();
+        let start = if decrement {
+            base.checked_sub(u64::from(end))
+        } else {
+            base.checked_add(u64::from(range.start))
+        };
+        let len = end.saturating_sub(range.start) as usize;
+        if len == 0
+            || (!verify
+                && start.is_none_or(|start| {
+                    mem.check_qemu_dma_ram(BxPhyAddress::new(start), len)
+                        .is_err()
+                }))
+        {
+            channel.transferred_bytes = 0;
+            floppy.fail_dma();
+            return;
+        }
+
+        let mut buffer = [0; BX_DMA_BUFFER_SIZE];
+        let mut position = range.start;
+        while position < end && floppy.dma_requested() {
+            let sector_remaining = BX_DMA_BUFFER_SIZE - position as usize % BX_DMA_BUFFER_SIZE;
+            let len = ((end - position) as usize).min(sector_remaining);
+            let terminal = position + len as u32 == end;
+            let bytes = &mut buffer[..len];
+            let address = if decrement {
+                base.wrapping_sub(u64::from(position) + len as u64)
+            } else {
+                base + u64::from(position)
+            };
+            if direction == DmaTransfer::FromMemory {
+                if verify {
+                    bytes.fill(0);
+                } else {
+                    if mem
+                        .read_qemu_dma_ram(BxPhyAddress::new(address), bytes)
+                        .is_err()
+                    {
+                        floppy.fail_dma();
+                        break;
+                    }
+                    if decrement {
+                        // QEMU's decrement read copies the second half of the
+                        // block to the first in reverse order.
+                        for index in 0..len / 2 {
+                            bytes[index] = bytes[len - index - 1];
+                        }
+                    }
+                }
+            }
+            let moved = floppy.dma_transfer(bytes, terminal, direction);
+            if direction == DmaTransfer::ToMemory && !verify && moved != 0 {
+                let address = if decrement {
+                    address.wrapping_add((len - moved) as u64)
+                } else {
+                    address
+                };
+                if mem
+                    .write_qemu_dma_ram(BxPhyAddress::new(address), &bytes[..moved])
+                    .is_err()
+                {
+                    floppy.fail_dma();
+                    break;
+                }
+            }
+            if moved == 0 {
+                break;
+            }
+            position += moved as u32;
+        }
+        let moved = position - range.start;
+        channel.transferred_bytes = moved as i32;
+        if moved == count {
+            self.s[0].status_reg |= 1 << DMA_CHANNEL;
+        }
+    }
+}
+
 #[cfg(feature = "std")]
 impl crate::snapshot::SnapshotSection for BxDmaC {
     type Fault = crate::snapshot::PcSnapshotFault;
@@ -919,6 +1358,11 @@ impl crate::snapshot::SnapshotSection for BxDmaC {
         rusty_box_core::snap::SectionTag::new(crate::snapshot::SEC_DMA);
 
     fn snapshot_len(&self) -> SnapResult<rusty_box_core::snap::SectionLength> {
+        if self.uses_qemu_profile() {
+            return Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Dma(
+                crate::snapshot::DmaSnapshotFault::QemuProfile,
+            )));
+        }
         let len = (|| -> SnapResult<u64> {
             for controller in &self.s {
                 validate_dma_controller(controller)?;
@@ -953,6 +1397,11 @@ impl crate::snapshot::SnapshotSection for BxDmaC {
     }
 
     fn restore<R: SnapRead>(&mut self, reader: &mut R) -> SnapResult<(), R::Error> {
+        if self.uses_qemu_profile() {
+            return Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Dma(
+                crate::snapshot::DmaSnapshotFault::QemuProfile,
+            )));
+        }
         if reader.read_u32()? != SNAPSHOT_SECTION_VERSION {
             return Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Dma(
                 crate::snapshot::DmaSnapshotFault::UnsupportedDMASectionVersion,
@@ -1380,7 +1829,11 @@ mod tests {
         dma.s[0].chan[2].mode.transfer_type = 1;
         dma.set_drq(2, true);
 
-        dma.raise_hlda(&mut memory);
+        dma.raise_hlda(
+            &mut memory,
+            #[cfg(feature = "qemu-state")]
+            None,
+        );
 
         let mut received = [0; 4];
         assert_eq!(

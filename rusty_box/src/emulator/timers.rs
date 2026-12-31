@@ -323,9 +323,14 @@ impl<'a, T: Instrumentation, E: SliceEngine<T>> Emulator<T, E> {
 
     pub(super) fn rearm_device_timers_after_hardware_reset(&mut self) {
         let current_ticks = self.pc_system.time_ticks();
+        #[cfg(feature = "qemu-state")]
+        if let Some(handle) = self.device_manager.floppy.timer_handle {
+            if let Err(error) = self.pc_system.deactivate_timer(handle) {
+                tracing::error!("failed to cancel floppy result timer: {error:?}");
+            }
+        }
         for owner in [
             DeviceTimerOwner::Pit,
-            DeviceTimerOwner::CmosPeriodic,
             DeviceTimerOwner::CmosOneSecond,
             DeviceTimerOwner::CmosUip,
             DeviceTimerOwner::AcpiPmOverflow,
@@ -333,6 +338,13 @@ impl<'a, T: Instrumentation, E: SliceEngine<T>> Emulator<T, E> {
             DeviceTimerOwner::PciIdeCh1,
         ] {
             self.devices.request_timer(owner, TimerRequest::Deactivate);
+        }
+        let keep_cmos_periodic = false;
+        #[cfg(feature = "qemu-state")]
+        let keep_cmos_periodic = keep_cmos_periodic || self.device_manager.cmos.uses_qemu_timing();
+        if !keep_cmos_periodic {
+            self.devices
+                .request_timer(DeviceTimerOwner::CmosPeriodic, TimerRequest::Deactivate);
         }
         // The UARTs' own timers are not touched: Bochs `bx_pc_system_c::Reset`
         // disarms no timer and `bx_serial_c::reset` is empty, so a character
@@ -458,6 +470,15 @@ impl<'a, T: Instrumentation, E: SliceEngine<T>> Emulator<T, E> {
                         self.device_manager.hpet.set_now(clock);
                         self.device_manager.hpet.timer_fired(index);
                         self.drain_hpet_pending();
+                    }
+                }
+                #[cfg(feature = "qemu-state")]
+                TimerOwner::Floppy => {
+                    let manager = &mut self.device_manager;
+                    if let Some(handle) = manager.floppy.timer_handle {
+                        if !self.pc_system.timer_is_active(handle) {
+                            manager.floppy.result_timer_fired(&mut manager.irq);
+                        }
                     }
                 }
                 TimerOwner::Keyboard => {
@@ -796,7 +817,10 @@ impl<'a, T: Instrumentation, E: SliceEngine<T>> Emulator<T, E> {
         }
         if let Some(enabled) = pending.cmos_irq_gate {
             self.device_manager.cmos.enable_irq(enabled);
-            if qemu_legacy {
+            let qemu_rtc = qemu_legacy;
+            #[cfg(feature = "qemu-state")]
+            let qemu_rtc = qemu_rtc || self.device_manager.cmos.uses_qemu_timing();
+            if qemu_rtc {
                 let level = enabled && self.device_manager.cmos.irq_source_asserted();
                 self.device_manager
                     .irq

@@ -414,6 +414,7 @@ pub enum DeviceKind {
     Cmos,
     Pit,
     Keyboard,
+    Floppy,
     /// The ATA/ATAPI drives and the PIIX bus-master engine share one kind:
     /// they are one controller in hardware, and ids 0-3 are the per-drive seek
     /// timers with 4-5 the two bus-master channels.

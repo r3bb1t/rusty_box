@@ -21,7 +21,7 @@ use crate::cpu::{BxCpuC, CpuidFreq, ResetReason, Result as CpuResult};
 #[cfg(feature = "alloc")]
 use crate::gui::BxGui;
 use crate::iodev::BxDevicesC;
-use crate::iodev::devices::{DeviceManager, SystemControlPort};
+use crate::iodev::devices::DeviceManager;
 use crate::memory::{BxMemC, BxMemoryStubC};
 use crate::params::BxParams;
 use crate::pc_system::BxPcSystemC;
@@ -1773,7 +1773,7 @@ impl<'a, T: Instrumentation, E: SliceEngine<T>> Emulator<T, E> {
         // and synchronize only the A20 mirrors; software reset must leave all
         // unrelated controller/device state intact.
         if matches!(reset_type, ResetReason::Hardware) {
-            self.device_manager.port92 = SystemControlPort::new();
+            self.device_manager.port92.hardware_reset();
         } else {
             self.device_manager.port92.reset_request = None;
         }

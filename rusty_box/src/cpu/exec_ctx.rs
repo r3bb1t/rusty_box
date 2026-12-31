@@ -359,7 +359,7 @@ impl<'a, T: Instrumentation> ExecCtx<'a, T> {
         } = &mut self.hardware
         {
             if let ExecutionMemory::Pc(memory) = &mut self.memory {
-                device_manager.dma.raise_hlda(memory);
+                device_manager.acknowledge_dma(memory);
             }
             if let Some(level) = device_manager.dma.take_hrq_request() {
                 pc_system.set_hrq(level);

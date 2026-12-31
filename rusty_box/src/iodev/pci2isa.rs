@@ -21,6 +21,10 @@ use rusty_box_devices::pci::{
 
 use super::pci::PciIntPin;
 #[cfg(feature = "std")]
+use super::pci::check_native_pci_snapshot;
+#[cfg(feature = "qemu-state")]
+use super::pci::{reset_qemu_type0_header, write_qemu_type0_config};
+#[cfg(feature = "std")]
 use crate::snapshot::{
     SnapError, SnapRead, SnapResult, SnapWrite, bounds, checked_snapshot_len_add,
     checked_snapshot_len_mul,
@@ -133,6 +137,10 @@ pub struct BxPiix3 {
     pub elcr2_changed: bool,
     /// Flag: reset requested — emulator should handle CPU reset
     pub reset_request: Option<ResetReason>,
+    #[cfg(feature = "qemu-state")]
+    qemu_config: bool,
+    #[cfg(feature = "qemu-state")]
+    qemu_irq_activity: bool,
 }
 
 impl Default for BxPiix3 {
@@ -142,6 +150,30 @@ impl Default for BxPiix3 {
 }
 
 impl BxPiix3 {
+    pub(crate) const fn uses_qemu_config(&self) -> bool {
+        #[cfg(feature = "qemu-state")]
+        {
+            self.qemu_config
+        }
+        #[cfg(not(feature = "qemu-state"))]
+        {
+            false
+        }
+    }
+
+    #[cfg(feature = "qemu-state")]
+    pub(crate) fn install_qemu_config(&mut self, config: &[u8; PCI_CONF_SIZE], reset_control: u8) {
+        self.pci_conf = *config;
+        self.pci_reset = reset_control;
+        self.qemu_config = true;
+        self.qemu_irq_activity = false;
+    }
+
+    #[cfg(feature = "qemu-state")]
+    pub(crate) fn has_pci_irq_activity(&self) -> bool {
+        self.qemu_irq_activity || self.irq_level.iter().flatten().any(|&level| level != 0)
+    }
+
     pub(crate) fn routes_irq(&self, line: u8) -> bool {
         usize::from(line) < 16
             && (self.pci_conf[0x60..0x64].contains(&line)
@@ -166,6 +198,10 @@ impl BxPiix3 {
             elcr1_changed: false,
             elcr2_changed: false,
             reset_request: None,
+            #[cfg(feature = "qemu-state")]
+            qemu_config: false,
+            #[cfg(feature = "qemu-state")]
+            qemu_irq_activity: false,
         };
         bridge.init_pci_conf();
         bridge
@@ -243,6 +279,11 @@ impl BxPiix3 {
 
         // Clear IRQ levels
         self.irq_level = [[0; 16]; 4];
+        #[cfg(feature = "qemu-state")]
+        if self.qemu_config {
+            reset_qemu_type0_header(&mut self.pci_conf);
+            self.qemu_irq_activity = false;
+        }
     }
 
     // ─── I/O Port Read Handler ───────────────────────────────────────────
@@ -298,6 +339,15 @@ impl BxPiix3 {
             // CPU reset register (pci2isa.cc)
             PCI_RESET_PORT => {
                 tracing::debug!("CPU reset register write: {:#04x}", value);
+                #[cfg(feature = "qemu-state")]
+                if self.qemu_config {
+                    if value & 0x04 != 0 {
+                        self.reset_request = Some(ResetReason::Hardware);
+                    } else {
+                        self.pci_reset = (value as u8) & 0x02;
+                    }
+                    return;
+                }
                 self.pci_reset = (value as u8) & 0x02;
                 if (value as u8) & 0x04 != 0 {
                     if self.pci_reset != 0 {
@@ -329,6 +379,11 @@ impl rusty_box_devices::pci::PciDevice for BxPiix3 {
     /// Returns which deferred memory-subsystem updates the caller must apply
     /// (the XBCS register changed a bit affecting BIOS-ROM write-enable).
     fn pci_write(&mut self, offset: ConfigOffset, value: ConfigValue) -> Piix3WriteEffects {
+        #[cfg(feature = "qemu-state")]
+        if self.qemu_config {
+            write_qemu_type0_config(&mut self.pci_conf, offset, value);
+            return Piix3WriteEffects::default();
+        }
         let address = offset.get();
         let io_len = value.width().bytes();
         let value = value.bits();
@@ -435,6 +490,14 @@ impl BxPiix3 {
     /// `pci_conf[0x4E]`, so it is safe to call any number of times from the
     /// shared machine-boundary drain.
     pub fn bios_rom_effect(&self) -> ChipsetEffect {
+        #[cfg(feature = "qemu-state")]
+        if self.qemu_config {
+            return ChipsetEffect::BiosRom {
+                write_enabled: false,
+                lower: false,
+                extended: false,
+            };
+        }
         let v = self.pci_conf[0x4E];
         ChipsetEffect::BiosRom {
             write_enabled: (v & 0x04) != 0,
@@ -451,6 +514,13 @@ impl BxPiix3 {
     /// machine-boundary drain. The machine applies it and reports whether the
     /// MMIO mapping actually moved, so it can invalidate the affected pages.
     pub fn ioapic_enable_effect(&self) -> ChipsetEffect {
+        #[cfg(feature = "qemu-state")]
+        if self.qemu_config {
+            return ChipsetEffect::IoApicEnable {
+                enabled: true,
+                base_offset: 0,
+            };
+        }
         ChipsetEffect::IoApicEnable {
             enabled: (self.pci_conf[0x4F] & 0x01) != 0,
             base_offset: ((self.pci_conf[0x80] as u16) & 0x3F) << 10,
@@ -475,9 +545,17 @@ impl BxPiix3 {
         }
         let line = pin as u8;
 
+        #[cfg(feature = "qemu-state")]
+        if self.qemu_config && level == PciInterruptLevel::Asserted {
+            // The wire counter can include an INTx source with its route disabled.
+            self.qemu_irq_activity = true;
+        }
+
         // Compute PIRQ index from device slot and interrupt line
         // Bochs pci2isa.cc (i440FX path)
-        let pirq = if device == 1 {
+        let pirq = if self.uses_qemu_config() {
+            (device + line - 2) & 3
+        } else if device == 1 {
             (line - 1) & 3
         } else if device < 7 {
             ((device - 1) + line - 1) & 3 // slot + line - 1 (slot = device - 1 for simple mapping)
@@ -488,7 +566,7 @@ impl BxPiix3 {
         let irq = self.pci_conf[0x60 + pirq as usize];
 
         // Check if IRQ is valid and routable
-        if irq < 16 && ((1u16 << irq) & VALID_PCI_IRQ_MASK) != 0 {
+        if irq < 16 && (self.uses_qemu_config() || (1u16 << irq) & VALID_PCI_IRQ_MASK != 0) {
             if level == PciInterruptLevel::Asserted {
                 // Check if no other device was asserting this IRQ through any PIRQ
                 let was_asserted = self.irq_level[0][irq as usize] != 0
@@ -541,6 +619,7 @@ impl BxPiix3 {
     /// PCI payload. The enclosing PCI codec owns the section-version prefix.
     #[cfg(feature = "std")]
     pub(crate) fn snapshot_v3_body_len(&self) -> SnapResult<u64> {
+        check_native_pci_snapshot(self.uses_qemu_config())?;
         let config_len = u64::try_from(PCI_CONF_SIZE).map_err(|_| {
             SnapError::Rejected(crate::snapshot::PcSnapshotFault::PciIsa(
                 crate::snapshot::PciIsaSnapshotFault::PIIX3ConfigSizeDoesNotFitU64,
@@ -568,6 +647,7 @@ impl BxPiix3 {
         &self,
         writer: &mut W,
     ) -> SnapResult<(), W::Error> {
+        check_native_pci_snapshot(self.uses_qemu_config())?;
         writer.write_u8(self.devfunc.encoded())?;
         writer.write_bytes(&self.pci_conf)?;
         writer.write_u8(self.elcr1)?;
@@ -597,6 +677,7 @@ impl BxPiix3 {
         &mut self,
         reader: &mut R,
     ) -> SnapResult<(), R::Error> {
+        check_native_pci_snapshot(self.uses_qemu_config())?;
         let devfunc = DevFn::from_register(reader.read_u8()?);
         let mut pci_conf = [0u8; PCI_CONF_SIZE];
         reader.read_bytes(&mut pci_conf)?;
@@ -688,6 +769,29 @@ mod tests {
     use rusty_box_devices::pci::PciDevice;
 
     use super::*;
+
+    #[cfg(feature = "qemu-state")]
+    #[test]
+    fn qemu_piix3_config_writes_leave_the_fixed_ioapic_in_place() {
+        let mut bridge = BxPiix3::new();
+        let config = bridge.pci_conf;
+        bridge.install_qemu_config(&config, 2);
+        assert_eq!(
+            bridge.pci_write(ConfigOffset::new(0x4E), ConfigValue::Word(0x8304)),
+            Piix3WriteEffects::default()
+        );
+        assert_eq!(&bridge.pci_conf[0x4E..=0x4F], &[4, 0x83]);
+        assert_eq!(
+            bridge.ioapic_enable_effect(),
+            ChipsetEffect::IoApicEnable {
+                enabled: true,
+                base_offset: 0
+            }
+        );
+        bridge.write(PCI_RESET_PORT, 4, 1);
+        assert_eq!(bridge.read(PCI_RESET_PORT), 2);
+        assert_eq!(bridge.reset_request, Some(ResetReason::Hardware));
+    }
 
     #[test]
     fn test_piix3_new() {
