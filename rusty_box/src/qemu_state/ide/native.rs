@@ -5,20 +5,21 @@ use rusty_box_core::snap::{SnapError, StreamOffset, StreamResult};
 use rusty_box_devices::api::IrqLine;
 
 use super::{
-    ConventionalPciState, DMA_COMPAT_RETRY_BITS, DiskDmaDirection, IdeBusState, IdeChannel,
-    IdeDmaState, IdeDriveState, IdeMediaEvents, IdeRecovery, IdeRetryRange, IdeTaskFile,
-    IdeTransferEnd, IdeTrayState, IdeUnit, PiixIdeState,
+    ConventionalPciState, DMA_COMPAT_RETRY_BITS, DiskDmaDirection, IdeBusError, IdeBusState,
+    IdeChannel, IdeDmaProgress, IdeDmaState, IdeDriveState, IdeMediaEvents, IdePioSource,
+    IdePioState, IdeRecovery, IdeRetryRange, IdeTaskFile, IdeTransferEnd, IdeTrayState, IdeUnit,
+    PiixIdeState,
 };
 use crate::cpu::Instrumentation;
 use crate::emulator::Emulator;
 use crate::iodev::IoPort;
 use crate::iodev::harddrv::{
-    ATA_CMD_IDENTIFY, ATA_CMD_PACKET, ATA_CMD_READ_MULTIPLE, ATA_CMD_READ_SECTORS,
-    ATA_CMD_READ_SECTORS_EXT, ATA_CMD_WRITE_MULTIPLE, ATA_CMD_WRITE_SECTORS,
+    ATA_CMD_IDENTIFY, ATA_CMD_IDENTIFY_PACKET, ATA_CMD_PACKET, ATA_CMD_READ_MULTIPLE,
+    ATA_CMD_READ_SECTORS, ATA_CMD_READ_SECTORS_EXT, ATA_CMD_WRITE_MULTIPLE, ATA_CMD_WRITE_SECTORS,
     ATA_CMD_WRITE_SECTORS_EXT, AtaDrive, AtaError, AtaHob, AtaStatus, CONTROLLER_BUFFER_SIZE,
     DeviceType, MAX_MULTIPLE_SECTORS, PACKET_SIZE, QemuOpticalState, SECTOR_SIZE,
 };
-use crate::iodev::pci_ide::BxPciIde;
+use crate::iodev::pci_ide::{BmDmaChannel, BxPciIde};
 use crate::iodev::qemu_atapi::{AtapiBlockLayout, AtapiPhase, AtapiReadCommand, QemuAtapiReply};
 use crate::iodev::qemu_dma::AtaDmaCommand;
 use crate::pc_system::Repeat;
@@ -26,6 +27,13 @@ use crate::qemu_state::PicState;
 
 const CHANNELS: [IdeChannel; 2] = [IdeChannel::Primary, IdeChannel::Secondary];
 const UNITS: [IdeUnit; 2] = [IdeUnit::Master, IdeUnit::Slave];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CaptureTransfers {
+    Idle,
+    #[cfg(feature = "alloc")]
+    Pending,
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum IdeCaptureFault {
@@ -137,6 +145,22 @@ impl<T: Instrumentation> Emulator<T> {
         &self,
         source: &PiixIdeState,
     ) -> Result<PiixIdeState, IdeCaptureFault> {
+        self.capture_ide(source, CaptureTransfers::Idle)
+    }
+
+    #[cfg(feature = "alloc")]
+    pub(crate) fn capture_qemu_ide(
+        &self,
+        source: &PiixIdeState,
+    ) -> Result<PiixIdeState, IdeCaptureFault> {
+        self.capture_ide(source, CaptureTransfers::Pending)
+    }
+
+    fn capture_ide(
+        &self,
+        source: &PiixIdeState,
+        transfers: CaptureTransfers,
+    ) -> Result<PiixIdeState, IdeCaptureFault> {
         let controller = &self.device_manager.ide;
         let drives = &controller.drives;
         let pci = &controller.bus_master;
@@ -156,7 +180,6 @@ impl<T: Instrumentation> Emulator<T> {
                 .flatten()
                 .copied()
                 .flatten()
-                .chain(pci.bmdma.iter().filter_map(|channel| channel.timer_index))
                 .any(|index| self.pc_system.is_timer_active(index))
         {
             return Err(IdeCaptureFault::PendingTimers);
@@ -164,21 +187,8 @@ impl<T: Instrumentation> Emulator<T> {
         for channel in CHANNELS {
             let i = channel as usize;
             let bus = &drives.channels[i];
-            let engine = &pci.bmdma[i];
             if bus.selected_drive().controller.control & 4 != 0 {
                 return Err(IdeCaptureFault::SoftwareReset(channel));
-            }
-            if engine.status & 1 != 0 || engine.data_ready {
-                return Err(IdeCaptureFault::BusMaster(channel));
-            }
-            let selected = IdeUnit::from_retry(bus.drive_select);
-            for unit in UNITS {
-                let ata = &bus.drives[unit as usize].controller;
-                if ata.status.intersects(AtaStatus::DRQ | AtaStatus::BSY)
-                    || (unit == selected && bus.qemu_atapi_reply.is_some())
-                {
-                    return Err(IdeCaptureFault::Transfer { channel, unit });
-                }
             }
         }
 
@@ -207,21 +217,68 @@ impl<T: Instrumentation> Emulator<T> {
                 current: None,
             }
         });
-        let drives = core::array::from_fn(|i| {
+        let captured = core::array::from_fn(|i| {
             core::array::from_fn(|j| {
-                capture_idle_drive(
+                capture_task_file(
                     &drives.channels[i].drives[j],
                     bus[i].selected_drive,
                     &source.drives[i][j],
                 )
             })
         });
-        Ok(PiixIdeState {
+        let mut captured = PiixIdeState {
             pci: pci_state,
             bus,
             dma,
-            drives,
-        })
+            drives: captured,
+        };
+        for channel in CHANNELS {
+            let i = channel as usize;
+            let native_bus = &drives.channels[i];
+            let selected = captured.bus[i].selected_drive;
+            let engine = &pci.bmdma[i];
+            let timer_armed = engine
+                .timer_index
+                .is_some_and(|handle| self.pc_system.is_timer_active(handle));
+            let active = engine.status & 1 != 0;
+            if timer_armed && (transfers == CaptureTransfers::Idle || !active || !engine.data_ready)
+            {
+                return Err(IdeCaptureFault::PendingTimers);
+            }
+            if (active || engine.data_ready)
+                && (transfers == CaptureTransfers::Idle
+                    || !capture_dma_wait(
+                        engine,
+                        native_bus.selected_drive(),
+                        &mut captured.bus[i],
+                        &mut captured.dma[i],
+                        &mut captured.drives[i][selected as usize],
+                    ))
+            {
+                return Err(IdeCaptureFault::BusMaster(channel));
+            }
+            for unit in UNITS {
+                if unit == selected && engine.data_ready {
+                    continue;
+                }
+                let j = unit as usize;
+                let disk = &native_bus.drives[j];
+                let task = &disk.controller;
+                if !task.status.intersects(AtaStatus::DRQ | AtaStatus::BSY)
+                    && !(unit == selected && native_bus.qemu_atapi_reply.is_some())
+                {
+                    continue;
+                }
+                let record = &mut captured.drives[i][j];
+                if transfers == CaptureTransfers::Idle
+                    || unit != selected
+                    || !capture_buffered_pio(disk, native_bus.qemu_atapi_reply.as_ref(), record)
+                {
+                    return Err(IdeCaptureFault::Transfer { channel, unit });
+                }
+            }
+        }
+        Ok(captured)
     }
 
     /// Activate the saved PIIX IDE task files, bus-master channels, and ATA
@@ -291,7 +348,12 @@ impl<T: Instrumentation> Emulator<T> {
                 || dma.status() & !0x67 != 0
                 || (dma.status() & 1 != 0 && dma.command & 1 == 0)
                 || dma.descriptor_table_address().get() & 3 != 0
-                || dma.current.is_some()
+                || dma.current.as_ref().is_some_and(|progress| {
+                    progress.next_descriptor != dma.descriptor_table
+                        || progress.last_descriptor != 0
+                        || progress.current_address != 0
+                        || progress.bytes_remaining != 0
+                })
             {
                 return Err(SnapError::Rejected(IdeRestoreFault::BusMaster(channel)));
             }
@@ -301,7 +363,7 @@ impl<T: Instrumentation> Emulator<T> {
                 let drive = &saved.drives[i][unit];
                 let fault = || SnapError::Rejected(IdeRestoreFault::Recovery { channel, request });
                 if request.is_atapi_dma() {
-                    if dma.status() & 1 != 0 || request.unit != bus.selected_drive {
+                    if request.unit != bus.selected_drive {
                         return Err(fault());
                     }
                     optical_dma[i] = Some(
@@ -456,7 +518,135 @@ impl<T: Instrumentation> Emulator<T> {
     }
 }
 
-fn capture_idle_drive(disk: &AtaDrive, selected: IdeUnit, source: &IdeDriveState) -> IdeDriveState {
+fn capture_dma_wait(
+    engine: &BmDmaChannel,
+    disk: &AtaDrive,
+    bus: &mut IdeBusState,
+    dma: &mut IdeDmaState,
+    saved: &mut IdeDriveState,
+) -> bool {
+    let active = engine.status & 1 != 0;
+    if engine.buffer_top != 0
+        || engine.buffer_idx != 0
+        || (active && engine.prd_current != engine.dtpr)
+    {
+        return false;
+    }
+    if !engine.data_ready {
+        // START was written before the ATA command. The PRD cursor is live
+        // even though the engine has not fetched an entry.
+        dma.current = Some(IdeDmaProgress {
+            next_descriptor: engine.prd_current,
+            last_descriptor: 0,
+            current_address: 0,
+            bytes_remaining: 0,
+        });
+        return true;
+    }
+    let task = &disk.controller;
+    if disk.device_type == DeviceType::Cdrom && task.current_command == ATA_CMD_PACKET {
+        let Some(pio) = capture_atapi_dma_read(disk) else {
+            return false;
+        };
+        let retry = IdeRetryRange {
+            sector: 0,
+            sector_count: 0,
+            unit: bus.selected_drive as u8,
+        };
+        record_dma_retry(bus, dma, 0x20, retry); // IDE_RETRY_ATAPI
+        saved.pio = Some(pio);
+        return true;
+    }
+    let Some(command) = AtaDmaCommand::from_opcode(task.current_command) else {
+        return false;
+    };
+    let first = Lba::new(disk.current_lba());
+    let count = SectorCount::new(u64::from(task.num_sectors));
+    if disk.device_type != DeviceType::Disk
+        || !task.lba_mode
+        || task.lba48 != command.extended()
+        || !task.status.intersects(AtaStatus::DRQ | AtaStatus::BSY)
+        || !command.covers(first, count, SectorCount::new(disk.geometry.total_sectors))
+    {
+        return false;
+    }
+    let flags = if command.reads_disk() {
+        0x28 // IDE_RETRY_DMA | IDE_RETRY_READ
+    } else {
+        0x08 // IDE_RETRY_DMA
+    };
+    let retry = IdeRetryRange {
+        sector: first.index() as i64,
+        sector_count: task.num_sectors,
+        unit: bus.selected_drive as u8,
+    };
+    record_dma_retry(bus, dma, flags, retry);
+    saved.task.sector_count = task.num_sectors;
+    true
+}
+
+fn record_dma_retry(
+    bus: &mut IdeBusState,
+    dma: &mut IdeDmaState,
+    flags: i32,
+    retry: IdeRetryRange,
+) {
+    bus.error = Some(IdeBusError {
+        flags,
+        retry: Some(retry),
+    });
+    dma.compatibility_retry = retry;
+    dma.compatibility_status |= flags as u8;
+}
+
+fn capture_atapi_dma_read(disk: &AtaDrive) -> Option<IdePioState> {
+    let task = &disk.controller;
+    let command = AtapiReadCommand::from_opcode(disk.atapi.command)?;
+    let first = disk.cdrom.next_lba;
+    let blocks = u32::try_from(disk.cdrom.remaining_blocks).ok()?;
+    let bytes = u32::try_from(task.buffer_size).ok()?.checked_mul(blocks)?;
+    if !task.packet_dma
+        || task.features & 3 != 1
+        || !AtapiPhase::Packet.matches(task.sector_count)
+        || !task.status.contains(AtaStatus::BSY | AtaStatus::DRQ)
+        || !disk.has_optical_medium()
+        || disk.qemu_optical.tray_open
+        || blocks == 0
+        || u64::from(first) + u64::from(blocks) > u64::from(disk.cdrom.max_lba) + 1
+        || i32::try_from(bytes).ok()? != disk.atapi.total_bytes_remaining
+    {
+        return None;
+    }
+    let mut packet = [0; PACKET_SIZE];
+    packet[0] = command as u8;
+    packet[2..6].copy_from_slice(&first.to_be_bytes());
+    let user_data = AtapiBlockLayout::UserData as usize;
+    let raw = AtapiBlockLayout::Raw as usize;
+    match (command, task.buffer_size) {
+        (AtapiReadCommand::Read10, size) if size == user_data => {
+            packet[7..9].copy_from_slice(&u16::try_from(blocks).ok()?.to_be_bytes());
+        }
+        (AtapiReadCommand::Read12, size) if size == user_data => {
+            packet[6..10].copy_from_slice(&blocks.to_be_bytes());
+        }
+        (AtapiReadCommand::ReadCd, size) if blocks <= 0xFF_FFFF => {
+            packet[6..9].copy_from_slice(&blocks.to_be_bytes()[1..]);
+            packet[9] = match size {
+                size if size == user_data => 0x10,
+                size if size == raw => 0xF8,
+                _ => return None,
+            };
+        }
+        _ => return None,
+    }
+    let mut pio = live_pio(IdeTransferEnd::AtapiCommand, PACKET_SIZE, 0, 0);
+    // QEMU reinstalls this callback by restarting the read command from its CDB.
+    pio.buffer = IdePioSource::OpticalReadPacket(packet);
+    pio.packet_transfer_size = disk.atapi.total_bytes_remaining;
+    Some(pio)
+}
+
+fn capture_task_file(disk: &AtaDrive, selected: IdeUnit, source: &IdeDriveState) -> IdeDriveState {
     let task = &disk.controller;
     let [cylinder_low, cylinder_high] = task.cylinder_no.to_le_bytes();
     let identify = match disk.device_type {
@@ -511,6 +701,121 @@ fn capture_idle_drive(disk: &AtaDrive, selected: IdeUnit, source: &IdeDriveState
         reset_reverts: None,
         tray,
         media_events,
+    }
+}
+
+fn capture_buffered_pio(
+    disk: &AtaDrive,
+    optical_reply: Option<&QemuAtapiReply>,
+    saved: &mut IdeDriveState,
+) -> bool {
+    let task = &disk.controller;
+    if !task.status.contains(AtaStatus::DRQ) || task.status.contains(AtaStatus::BSY) {
+        return false;
+    }
+    if let Some(reply) = optical_reply {
+        let length = reply.pending_bytes().len();
+        let cylinder = u16::from_le_bytes([saved.task.cylinder_low, saved.task.cylinder_high]);
+        if disk.device_type != DeviceType::Cdrom
+            || length == 0
+            || length > usize::from(cylinder)
+            || saved.task.feature & 1 != 0
+            || !AtapiPhase::DataIn.matches(task.sector_count)
+        {
+            return false;
+        }
+        saved.pio = Some(live_pio(IdeTransferEnd::AtapiReply, 0, length, 0));
+        return true;
+    }
+    if task.buffer_index >= task.buffer_size || task.buffer_size > task.buffer.len() {
+        return false;
+    }
+    if disk.device_type == DeviceType::Cdrom
+        && task.current_command == ATA_CMD_PACKET
+        && AtapiPhase::DataIn.matches(task.sector_count)
+    {
+        return capture_native_atapi_reply(disk, saved);
+    }
+    let (callback, requested) = match (disk.device_type, task.current_command) {
+        (DeviceType::Disk, ATA_CMD_IDENTIFY) | (DeviceType::Cdrom, ATA_CMD_IDENTIFY_PACKET) => {
+            (IdeTransferEnd::Stop, 0)
+        }
+        (DeviceType::Cdrom, ATA_CMD_PACKET) => (IdeTransferEnd::AtapiCommand, 0),
+        (DeviceType::Disk, ATA_CMD_READ_SECTORS | 0x21 | ATA_CMD_READ_SECTORS_EXT) => {
+            (IdeTransferEnd::SectorRead, 1)
+        }
+        (DeviceType::Disk, ATA_CMD_WRITE_SECTORS | ATA_CMD_WRITE_SECTORS_EXT) => {
+            (IdeTransferEnd::SectorWrite, 1)
+        }
+        (DeviceType::Disk, ATA_CMD_READ_MULTIPLE | 0x29) => {
+            (IdeTransferEnd::SectorRead, task.multiple_sectors)
+        }
+        (DeviceType::Disk, ATA_CMD_WRITE_MULTIPLE | 0x39) => {
+            (IdeTransferEnd::SectorWrite, task.multiple_sectors)
+        }
+        _ => return false,
+    };
+    if matches!(
+        callback,
+        IdeTransferEnd::SectorRead | IdeTransferEnd::SectorWrite
+    ) {
+        // QEMU stores the expanded nsector field, including 256 and 65536.
+        saved.task.sector_count = task.num_sectors;
+    }
+    let pio = live_pio(
+        callback,
+        task.buffer_index,
+        task.buffer_size - task.buffer_index,
+        requested,
+    );
+    let packet = callback == IdeTransferEnd::AtapiCommand;
+    if packet && prepare_atapi_packet(saved, &pio, true).is_none() {
+        return false;
+    }
+    saved.pio = Some(pio);
+    packet || prepare_transfer(disk, saved, true).is_some()
+}
+
+fn capture_native_atapi_reply(disk: &AtaDrive, saved: &mut IdeDriveState) -> bool {
+    let task = &disk.controller;
+    let Ok(unread) = usize::try_from(i64::from(disk.atapi.drq_bytes) - i64::from(task.drq_index))
+    else {
+        return false;
+    };
+    if task.packet_dma
+        || task.features & 1 != 0
+        || disk.atapi.total_bytes_remaining != disk.atapi.drq_bytes
+        || unread == 0
+        || !unread.is_multiple_of(2)
+        || unread > task.buffer_size - task.buffer_index
+        || unread > usize::from(task.cylinder_no)
+    {
+        return false;
+    }
+    saved.pio = Some(live_pio(
+        IdeTransferEnd::AtapiReply,
+        task.buffer_index,
+        unread,
+        0,
+    ));
+    true
+}
+
+fn live_pio(
+    callback: IdeTransferEnd,
+    offset: usize,
+    remaining: usize,
+    requested: u8,
+) -> IdePioState {
+    IdePioState {
+        // The live encoder reads from this drive's buffer, whose origin is zero.
+        buffer: IdePioSource::External(StreamOffset::new(0)),
+        offset: offset as u32,
+        remaining: remaining as u32,
+        requested_sectors: i32::from(requested),
+        callback,
+        elementary_transfer_size: 0,
+        packet_transfer_size: 0,
     }
 }
 
@@ -792,7 +1097,11 @@ fn prepare_transfer(
         return Some(PioContinuation {
             offset,
             end,
-            command: ATA_CMD_IDENTIFY,
+            command: if disk.device_type == DeviceType::Cdrom {
+                ATA_CMD_IDENTIFY_PACKET
+            } else {
+                ATA_CMD_IDENTIFY
+            },
             next_sector: None,
             buffer: [0; CONTROLLER_BUFFER_SIZE],
         });
@@ -979,7 +1288,7 @@ mod tests {
                 media_changed: 0,
             },
             pio: Some(IdePioState {
-                buffer: StreamOffset::new(0),
+                buffer: IdePioSource::External(StreamOffset::new(0)),
                 offset: 2,
                 remaining: (2 * SECTOR_SIZE - 2) as u32,
                 requested_sectors: 2,

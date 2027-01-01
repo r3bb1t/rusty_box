@@ -33,7 +33,7 @@ impl AtaDmaCommand {
         matches!(self, Self::ReadExt | Self::WriteExt)
     }
 
-    const fn reads_disk(self) -> bool {
+    pub(crate) const fn reads_disk(self) -> bool {
         matches!(self, Self::Read | Self::ReadExt)
     }
 

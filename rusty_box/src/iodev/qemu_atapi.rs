@@ -70,6 +70,10 @@ impl QemuAtapiReply {
         &mut self.bytes[..self.length]
     }
 
+    pub(crate) fn pending_bytes(&self) -> &[u8] {
+        &self.bytes[self.cursor..self.length]
+    }
+
     pub(super) fn read(&mut self, out: &mut [u8], element: usize) -> usize {
         let count = (self.length - self.cursor).min(out.len());
         let count = count - count % element;

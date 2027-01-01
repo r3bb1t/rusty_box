@@ -34,7 +34,7 @@ use crate::Emulator;
 use crate::config::{A20Mask, BxPhyAddress};
 use crate::cpu::arch_state::ArchStateError;
 use crate::emulator::{AtaSlot, DiskGeometry, EmulatorConfig, Ips, MachineBuilder, MemorySize};
-use crate::iodev::floppy::{FloppyClockInstant, FloppyFault};
+use crate::iodev::floppy::{FloppyClockInstant, FloppyDrive, FloppyFault};
 use crate::memory::memory_rusty_box::BX_PCI_HOLE_START;
 
 const PAGE_BYTES: usize = RamPageSize::Kib4.bytes();
@@ -68,9 +68,13 @@ impl PcIdeGeometry {
         checkpoint: &CheckpointSet<'_, D>,
     ) -> Result<(), PcResumeFault<D::Error>> {
         for binding in checkpoint.disk_bindings() {
-            let slot = ata_slot(binding.slot())?;
-            if self.geometry(slot).is_none() {
-                return Err(PcResumeFault::MissingGeometry { slot });
+            let found = binding.slot();
+            if let Some(slot) = AtaSlot::from_checkpoint_slot(found) {
+                if self.geometry(slot).is_none() {
+                    return Err(PcResumeFault::MissingGeometry { slot });
+                }
+            } else if FloppyDrive::from_checkpoint_slot(found).is_none() {
+                return Err(PcResumeFault::DiskSlot { found });
             }
         }
         for slot in AtaSlot::ALL {
@@ -93,7 +97,10 @@ impl From<DiskGeometry> for PcIdeGeometry {
 }
 
 /// The source BIOS, memory and ATA geometry for a headless i440FX PC.
-/// The checkpoint restores the RAM contents and checks the BIOS byte for byte.
+/// The checkpoint restores RAM and checks the BIOS byte for byte. Supply
+/// mounted 1440 KiB floppy media as verified checkpoint peers in the slots
+/// identified by [`FloppyDrive::checkpoint_slot`]. Use the same drive layout
+/// and access mode when loading the saved set in QEMU.
 pub struct PcResumeInputs<'a> {
     pub bios: &'a [u8],
     pub memory: MemorySize,
@@ -180,7 +187,7 @@ pub enum PcLoadFault {
 pub enum PcResumeFault<E> {
     #[error(transparent)]
     Disk(#[from] CheckpointFault),
-    #[error("checkpoint disk slot {found:?} has no corresponding PC IDE socket")]
+    #[error("checkpoint disk slot {found:?} has no corresponding IDE or floppy socket")]
     DiskSlot { found: DiskSlot },
     #[error("missing geometry for checkpoint disk at {slot:?}")]
     MissingGeometry { slot: AtaSlot },
@@ -263,8 +270,9 @@ pub fn resume_pc_checkpoint<D: ReadCheckpointState>(
 }
 
 /// Restore a headless `pc-i440fx-11.2` checkpoint with one `qemu64` TCG
-/// processor, a VM-clock RTC, and up to four IDE hard disks. Supply each
-/// verified attachment or byte-identical runtime fork in any order.
+/// processor, a VM-clock RTC, up to four IDE hard disks, and optional floppy
+/// checkpoint peers. Supply each verified attachment or byte-identical runtime
+/// fork in any order.
 pub fn resume_pc_checkpoint_with_disks<D: ReadCheckpointState>(
     checkpoint: CheckpointSet<'_, D>,
     disks: impl IntoIterator<Item = BoundDisk<Attachment>>,
@@ -275,7 +283,7 @@ pub fn resume_pc_checkpoint_with_disks<D: ReadCheckpointState>(
         .map(PcResumedCheckpoint::into_machine)
 }
 
-/// Resume verified IDE attachments and retain the information needed to export to QEMU.
+/// Resume verified disk attachments and retain the information needed to export to QEMU.
 pub fn resume_pc_checkpoint_for_export<D: ReadCheckpointState>(
     mut checkpoint: CheckpointSet<'_, D>,
     disks: impl IntoIterator<Item = BoundDisk<Attachment>>,
@@ -288,26 +296,39 @@ pub fn resume_pc_checkpoint_for_export<D: ReadCheckpointState>(
     prepared.activate(checkpoint, disks)
 }
 
-fn ata_slot<E>(found: DiskSlot) -> Result<AtaSlot, PcResumeFault<E>> {
-    AtaSlot::from_checkpoint_slot(found).ok_or(PcResumeFault::DiskSlot { found })
+#[derive(Default)]
+struct RuntimeDisks {
+    ide: [Option<BoundDisk<Attachment>>; AtaSlot::ALL.len()],
+    floppy: [Option<BoundDisk<Attachment>>; FloppyDrive::ALL.len()],
 }
-
-type RuntimeIdeDisks = [Option<BoundDisk<Attachment>>; AtaSlot::ALL.len()];
 
 fn bind_runtime_disks<D: ReadCheckpointState>(
     checkpoint: &CheckpointSet<'_, D>,
     disks: impl IntoIterator<Item = BoundDisk<Attachment>>,
-) -> Result<RuntimeIdeDisks, PcResumeFault<D::Error>> {
-    let mut by_slot = [const { None }; AtaSlot::ALL.len()];
+) -> Result<RuntimeDisks, PcResumeFault<D::Error>> {
+    let mut by_slot = RuntimeDisks::default();
     for disk in disks {
         let slot = disk.binding().slot();
-        let target = &mut by_slot[ata_slot(slot)?.index()];
+        let target = if let Some(ata) = AtaSlot::from_checkpoint_slot(slot) {
+            &mut by_slot.ide[ata.index()]
+        } else if let Some(floppy) = FloppyDrive::from_checkpoint_slot(slot) {
+            &mut by_slot.floppy[floppy.index()]
+        } else {
+            return Err(PcResumeFault::DiskSlot { found: slot });
+        };
         if target.is_some() {
             return Err(CheckpointFault::DuplicateOpenedSlot { slot }.into());
         }
         *target = Some(disk);
     }
-    checkpoint.require_runtime_disks(by_slot.iter().flatten().map(BoundDisk::binding))?;
+    checkpoint.require_runtime_disks(
+        by_slot
+            .ide
+            .iter()
+            .chain(&by_slot.floppy)
+            .flatten()
+            .map(BoundDisk::binding),
+    )?;
     Ok(by_slot)
 }
 
@@ -334,8 +355,9 @@ mod hosted {
     }
 
     /// Stage RAM and decode the PC under its checkpoint leases, then attach a
-    /// private runtime fork for each IDE disk. The state carrier can be any
-    /// occupied IDE socket and the source QCOW2 snapshots remain available.
+    /// private runtime fork for each IDE disk and mounted floppy. The state
+    /// carrier can be any occupied IDE or floppy slot and the source QCOW2 snapshots
+    /// remain available.
     pub fn resume_hosted_pc_checkpoint(
         checkpoint: &mut HostedCheckpoint,
         fork_directory: &Path,
@@ -624,7 +646,7 @@ impl PreparedPc {
     fn activate<D: ReadCheckpointState>(
         self,
         checkpoint: CheckpointSet<'_, D>,
-        disks: RuntimeIdeDisks,
+        disks: RuntimeDisks,
     ) -> Result<PcResumedCheckpoint, PcResumeFault<D::Error>> {
         let prepared = checkpoint.prepare(|carrier| self.install(carrier, disks))?;
         Ok(prepared.activate(ActivatedCheckpoint::into_machine))
@@ -633,7 +655,7 @@ impl PreparedPc {
     fn install<D: ReadCheckpointState>(
         self,
         carrier: &mut StateCarrier<'_, D>,
-        disks: RuntimeIdeDisks,
+        disks: RuntimeDisks,
     ) -> Result<PcResumedCheckpoint, PcResumeFault<D::Error>> {
         use PcRequiredSection as Required;
 
@@ -698,10 +720,17 @@ impl PreparedPc {
             need(dma8, Required::Dma(DmaController::EightBit))?,
             need(dma16, Required::Dma(DmaController::SixteenBit))?,
         )?;
-        machine.restore_qemu_fdc(
-            need(&state.fdc, Required::Fdc)?,
-            FloppyClockInstant::from_nanoseconds(now),
-        )?;
+        let fdc = need(&state.fdc, Required::Fdc)?;
+        for (drive, disk) in FloppyDrive::ALL.into_iter().zip(disks.floppy) {
+            if let Some(disk) = disk {
+                machine.mount_qemu_floppy(drive, disk.into_attachment())?;
+            }
+        }
+        machine
+            .device_manager
+            .floppy
+            .validate_checkpoint_media(fdc)?;
+        machine.restore_qemu_fdc(fdc, FloppyClockInstant::from_nanoseconds(now))?;
         machine.restore_qemu_rtc(
             need(&state.rtc, Required::Rtc)?,
             RtcClockInstant::from_nanoseconds(now),
@@ -726,7 +755,7 @@ impl PreparedPc {
             QemuVirtualClockDeadline::from_nanoseconds(now),
             &state.smbus_eeprom,
         )?;
-        for (slot, disk) in AtaSlot::ALL.into_iter().zip(disks) {
+        for (slot, disk) in AtaSlot::ALL.into_iter().zip(disks.ide) {
             if let Some(disk) = disk {
                 let geometry = disk_geometry
                     .geometry(slot)

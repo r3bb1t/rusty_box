@@ -13,6 +13,7 @@ use super::chipset::{ConventionalPciState, PciIdentity, write_conventional_pci};
 use super::wire::Wire;
 use super::{PcStateFault, PcStateResult, check_subsection, read_subsection, write_subsection};
 use crate::config::BxPhyAddress;
+use crate::emulator::AtaSlot;
 
 const DMA: &[u8] = b"ide bmdma";
 const DMA_CURRENT: &[u8] = b"ide bmdma_current";
@@ -327,13 +328,19 @@ pub enum IdeTransferEnd {
     DummyStop = 5,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum IdePioSource {
+    External(StreamOffset),
+    OpticalReadPacket([u8; crate::iodev::harddrv::PACKET_SIZE]),
+}
+
 /// Saved program I/O progress. The fixed-size source buffer remains in the
 /// checkpoint and is referenced by stream offset to keep decoding bounded.
 /// Its position uses the input's cursor origin or the checkpoint start for
 /// a positionless input such as a byte slice.
 #[derive(Debug, PartialEq, Eq)]
 pub struct IdePioState {
-    buffer: StreamOffset,
+    buffer: IdePioSource,
     offset: u32,
     remaining: u32,
     pub requested_sectors: i32,
@@ -344,7 +351,10 @@ pub struct IdePioState {
 
 impl IdePioState {
     pub const fn buffer_position(&self) -> StreamOffset {
-        self.buffer
+        match self.buffer {
+            IdePioSource::External(position) => position,
+            IdePioSource::OpticalReadPacket(_) => StreamOffset::new(0),
+        }
     }
 
     pub const fn buffer_offset(&self) -> ByteCount {
@@ -387,7 +397,7 @@ impl IdePioState {
             found => return Err(reject(IdeFault::PioCallback(found))),
         };
         Ok(Self {
-            buffer,
+            buffer: IdePioSource::External(buffer),
             offset: offset as u32,
             remaining: remaining as u32,
             requested_sectors,
@@ -407,8 +417,20 @@ impl IdePioState {
         let mut scratch = [0; PIO_CHUNK_BYTES];
         for at in (0..PIO_BUFFER_BYTES).step_by(PIO_CHUNK_BYTES) {
             let len = (PIO_BUFFER_BYTES - at).min(PIO_CHUNK_BYTES);
-            let offset = StreamOffset::new(self.buffer.bytes() + at as u64);
-            read_buffer(offset, &mut scratch[..len])?;
+            match &self.buffer {
+                IdePioSource::External(base) => {
+                    read_buffer(
+                        StreamOffset::new(base.bytes() + at as u64),
+                        &mut scratch[..len],
+                    )?;
+                }
+                IdePioSource::OpticalReadPacket(packet) => {
+                    scratch[..len].fill(0);
+                    if at == 0 {
+                        scratch[..packet.len()].copy_from_slice(packet);
+                    }
+                }
+            }
             target.write_bytes(&scratch[..len])?;
         }
         self.offset.write(target)?;
@@ -626,6 +648,18 @@ impl PiixIdeState {
         W: SnapWrite,
         F: FnMut(StreamOffset, &mut [u8]) -> StreamResult<W::Error>,
     {
+        self.write_body_with_sources(target, |_, offset, bytes| read_buffer(offset, bytes))
+    }
+
+    pub(super) fn write_body_with_sources<W, F>(
+        &self,
+        target: &mut W,
+        mut read_buffer: F,
+    ) -> PcStateResult<(), W::Error>
+    where
+        W: SnapWrite,
+        F: FnMut(AtaSlot, StreamOffset, &mut [u8]) -> StreamResult<W::Error>,
+    {
         write_conventional_pci(target, &self.pci.config, self.pci.interrupts)?;
         for dma in &self.dma {
             dma.write(target)?;
@@ -633,8 +667,10 @@ impl PiixIdeState {
         for bus in &self.bus {
             bus.write(target)?;
         }
-        for drive in self.drives.iter().flatten() {
-            drive.write(target, &mut read_buffer)?;
+        for (slot, drive) in AtaSlot::ALL.into_iter().zip(self.drives.iter().flatten()) {
+            drive.write(target, &mut |offset, bytes| {
+                read_buffer(slot, offset, bytes)
+            })?;
         }
         Ok(())
     }

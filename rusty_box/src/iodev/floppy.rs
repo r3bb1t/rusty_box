@@ -1,5 +1,6 @@
 //! ISA floppy controller used by the QEMU i440FX machine profile.
 
+use rusty_box_bximage::checkpoint::DiskSlot;
 use rusty_box_bximage::disk::{Attachment, DiskAccess, GuestOffset, ReadDisk};
 use rusty_box_core::time::VmClock;
 use rusty_box_devices::api::{DeviceCtx, DeviceKind, IoLen, IrqLine, IrqSink, PioDevice, TimerKey};
@@ -61,7 +62,22 @@ impl FloppyClockInstant {
 }
 
 impl FloppyDrive {
-    const fn index(self) -> usize {
+    pub const ALL: [Self; 2] = [Self::A, Self::B];
+
+    /// The PC checkpoint slots following the four IDE sockets.
+    pub const fn checkpoint_slot(self) -> DiskSlot {
+        DiskSlot::new(4 + self.index() as u16)
+    }
+
+    pub const fn from_checkpoint_slot(slot: DiskSlot) -> Option<Self> {
+        match slot.index() {
+            4 => Some(Self::A),
+            5 => Some(Self::B),
+            _ => None,
+        }
+    }
+
+    pub(crate) const fn index(self) -> usize {
         match self {
             Self::A => 0,
             Self::B => 1,
@@ -144,6 +160,8 @@ struct Medium {
 pub enum FloppyFault {
     #[error("the floppy size does not match a supported sector layout")]
     Geometry,
+    #[error("floppy drive {drive:?} does not match the standard 1440 KiB checkpoint layout")]
+    CheckpointGeometry { drive: FloppyDrive },
     #[error("the floppy controller is transferring data")]
     ActiveTransfer,
     #[error("the floppy controller needs compatible mounted media")]
@@ -189,6 +207,43 @@ impl FloppyController {
     #[cfg(feature = "alloc")]
     pub(crate) fn has_mounted_media(&self) -> bool {
         self.media.iter().any(Option::is_some)
+    }
+
+    #[cfg(feature = "std")]
+    pub(crate) fn checkpoint_attachment_mut(
+        &mut self,
+        drive: FloppyDrive,
+    ) -> Option<&mut Attachment> {
+        self.media[drive.index()]
+            .as_mut()
+            .map(|medium| &mut medium.image)
+    }
+
+    #[cfg(feature = "std")]
+    pub(crate) fn validate_checkpoint_capture(&self) -> Result<(), FloppyFault> {
+        if self.has_mounted_media() && self.state.phase() == FdcPhase::Execution {
+            return Err(FloppyFault::ActiveTransfer);
+        }
+        self.validate_checkpoint_media(&self.state)
+    }
+
+    #[cfg(feature = "alloc")]
+    pub(crate) fn validate_checkpoint_media(&self, state: &FdcState) -> Result<(), FloppyFault> {
+        for drive in FloppyDrive::ALL {
+            let index = drive.index();
+            if let Some(medium) = &self.media[index] {
+                // QEMU derives the geometry from the attached drive and
+                // medium. Its VMState has no field for last_sect, which
+                // guest commands can also change.
+                if medium.image.capacity().bytes() != 1440 * 1024
+                    || self.last_sectors[index] != medium.geometry.sectors
+                    || state.drives[index].media_rate != Some(medium.geometry.rate)
+                {
+                    return Err(FloppyFault::CheckpointGeometry { drive });
+                }
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn new() -> Self {

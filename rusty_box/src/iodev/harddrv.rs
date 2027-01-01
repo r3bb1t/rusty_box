@@ -1918,7 +1918,7 @@ impl AtaDrive {
         }
     }
 
-    pub(super) fn current_lba(&self) -> u64 {
+    pub(crate) fn current_lba(&self) -> u64 {
         if self.controller.lba_mode && self.controller.lba48 {
             ((self.controller.hob.hcyl as u64) << 40)
                 | ((self.controller.hob.lcyl as u64) << 32)

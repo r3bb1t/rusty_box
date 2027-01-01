@@ -22,6 +22,11 @@ const INACTIVE_TIMER: i64 = -1;
 pub(crate) const SMBUS_EEPROM_BASE: u8 = 0x50;
 pub const SMBUS_EEPROM_SLOTS: usize = 8;
 const SMBUS_SLAVE_BUFFER: usize = 34;
+const SMBUS_SLAVE_IDLE: i32 = 0;
+const SMBUS_SLAVE_WRITE: i32 = 1;
+const SMBUS_SLAVE_READ: i32 = 2;
+const SMBUS_SLAVE_DONE: i32 = 3;
+const SMBUS_SLAVE_CONFUSED: i32 = -1;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct I2cAddress(u8);
@@ -29,6 +34,11 @@ pub struct I2cAddress(u8);
 impl I2cAddress {
     pub const fn get(self) -> u8 {
         self.0
+    }
+
+    fn eeprom_slot(self) -> Option<usize> {
+        let slot = usize::from(self.0.wrapping_sub(SMBUS_EEPROM_BASE));
+        (slot < SMBUS_EEPROM_SLOTS).then_some(slot)
     }
 }
 
@@ -55,6 +65,10 @@ pub struct I2cBusState(u8);
 
 impl I2cBusState {
     pub const IDLE: Self = Self(0xFF);
+
+    pub(crate) const fn eeprom(slot: usize) -> Self {
+        Self(SmbusEepromState::slot_address(slot).get())
+    }
 
     pub const fn selection(self) -> I2cSelection {
         match self.0 {
@@ -198,7 +212,7 @@ impl PmSmbusState {
             block_data: latches.block_data,
             i2c_enable: QemuBool::from_bool(latches.i2c_enabled),
             operation_done: QemuBool::from_bool(latches.operation_done),
-            reading_i2c_block: QemuBool::from_bool(false),
+            reading_i2c_block: QemuBool::from_bool(latches.streaming_i2c),
             start_on_status_read: QemuBool::from_bool(latches.deferred),
         }
     }
@@ -238,6 +252,7 @@ pub(crate) struct SmbusMigrationLatches {
     pub i2c_enabled: bool,
     pub operation_done: bool,
     pub deferred: bool,
+    pub streaming_i2c: bool,
 }
 
 wire_state! {
@@ -258,7 +273,7 @@ impl SmbusEepromState {
     pub(crate) fn vacant(slot: usize) -> Self {
         Self {
             address: Self::slot_address(slot),
-            mode: 0,
+            mode: SMBUS_SLAVE_IDLE,
             length: 0,
             slave_buffer: [0; SMBUS_SLAVE_BUFFER],
             bytes: [0; 256],
@@ -283,27 +298,62 @@ impl SmbusEepromState {
         &self.bytes
     }
 
-    pub(crate) const fn accessed(&self) -> bool {
-        self.accessed.get()
+    pub(crate) const fn migration_needed(&self) -> bool {
+        self.accessed.get() || self.mode != SMBUS_SLAVE_IDLE
     }
 
-    pub(crate) const fn idle(&self) -> bool {
-        self.mode == 0 && self.length == 0
+    fn validate_native(&self, slot: usize) -> Result<(), PmRestoreFault> {
+        if self.address != Self::slot_address(slot)
+            || !(SMBUS_SLAVE_CONFUSED..=SMBUS_SLAVE_DONE).contains(&self.mode)
+            || !(0..=SMBUS_SLAVE_BUFFER as i32).contains(&self.length)
+        {
+            return Err(PmRestoreFault::SmbusEeprom(self.address));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn start(&mut self, read: bool) {
+        self.mode = match (self.mode, read) {
+            (SMBUS_SLAVE_IDLE, false) => SMBUS_SLAVE_WRITE,
+            (SMBUS_SLAVE_IDLE, true) => SMBUS_SLAVE_READ,
+            (SMBUS_SLAVE_WRITE, true) if self.length != 0 => {
+                self.commit_write();
+                SMBUS_SLAVE_READ
+            }
+            _ => SMBUS_SLAVE_CONFUSED,
+        };
     }
 
     pub(crate) fn receive(&mut self) -> u8 {
+        if self.mode != SMBUS_SLAVE_READ {
+            self.mode = SMBUS_SLAVE_CONFUSED;
+            return 0xFF;
+        }
         let byte = self.bytes[usize::from(self.offset)];
         self.offset = self.offset.wrapping_add(1);
         self.accessed = QemuBool::from_bool(true);
         byte
     }
 
-    pub(crate) fn send(&mut self, offset: u8, bytes: &[u8]) {
-        self.offset = offset;
+    pub(crate) fn send(&mut self, byte: u8) {
+        if self.mode == SMBUS_SLAVE_WRITE && (self.length as usize) < self.slave_buffer.len() {
+            self.slave_buffer[self.length as usize] = byte;
+            self.length += 1;
+        }
+    }
+
+    pub(crate) fn finish(&mut self, nack: bool) {
+        if !nack && self.mode == SMBUS_SLAVE_WRITE && self.length != 0 {
+            self.commit_write();
+        }
+        self.mode = SMBUS_SLAVE_IDLE;
+        self.length = 0;
+    }
+
+    fn commit_write(&mut self) {
+        self.offset = self.slave_buffer[0];
         self.accessed = QemuBool::from_bool(true);
-        self.slave_buffer[0] = offset;
-        self.slave_buffer[1..1 + bytes.len()].copy_from_slice(bytes);
-        for &byte in bytes {
+        for &byte in &self.slave_buffer[1..self.length as usize] {
             self.bytes[usize::from(self.offset)] = byte;
             self.offset = self.offset.wrapping_add(1);
         }
@@ -598,7 +648,7 @@ pub enum PmRestoreFault {
     PciInterrupt,
     #[error("the saved {0:?} hotplug controller has state outside the static machine profile")]
     Hotplug(PmHotplugController),
-    #[error("the saved PIIX4 SMBus has an unfinished slave transfer: {0:?}")]
+    #[error("the saved PIIX4 SMBus has an unsupported I2C selection: {0:?}")]
     I2cTransfer(I2cSelection),
     #[error("the saved PIIX4 SMBus has an unfinished byte-by-byte operation")]
     SmbusTransfer,
@@ -624,7 +674,7 @@ pub enum PmCaptureFault {
     TimerOwner,
     #[error("the PIIX4 PM timer disagrees with the QEMU virtual clock")]
     TimerDeadline,
-    #[error("the PIIX4 SMBus is in the middle of a slave transfer")]
+    #[error("QEMU cannot resume the active PIIX4 SMBus broadcast with its broadcast flag intact")]
     SmbusTransfer,
 }
 
@@ -681,7 +731,7 @@ impl PiixPmState {
         }
     }
 
-    fn validate_native(&self, bus: I2cBusState) -> Result<u64, PmRestoreFault> {
+    fn validate_native(&self) -> Result<u64, PmRestoreFault> {
         if self.interrupts().into_iter().any(core::convert::identity) {
             return Err(PmRestoreFault::PciInterrupt);
         }
@@ -706,15 +756,6 @@ impl PiixPmState {
             || self.cpu_hotplug.ost_status != 0
         {
             return Err(PmRestoreFault::Hotplug(PmHotplugController::Cpu));
-        }
-        let selection = bus.selection();
-        if selection != I2cSelection::Idle {
-            return Err(PmRestoreFault::I2cTransfer(selection));
-        }
-        if self.smbus.reading_i2c_block()
-            || (self.smbus.status & 1 != 0 && !self.smbus.start_on_status_read())
-        {
-            return Err(PmRestoreFault::SmbusTransfer);
         }
         if self.smbus.index.get() > SMBUS_BLOCK_SIZE as u32 {
             return Err(PmRestoreFault::SmbusIndex(self.smbus.index));
@@ -772,15 +813,30 @@ impl<T: Instrumentation> Emulator<T> {
         if self.cpu_count() != 1 {
             return Err(PmRestoreFault::CpuTopology);
         }
-        let threshold = saved.validate_native(bus)?;
+        let threshold = saved.validate_native()?;
+        let active_eeprom = match bus.selection() {
+            I2cSelection::Idle => None,
+            selection @ I2cSelection::Device(address) => {
+                let slot = address
+                    .eeprom_slot()
+                    .ok_or(PmRestoreFault::I2cTransfer(selection))?;
+                if eeprom[slot].is_none() {
+                    return Err(PmRestoreFault::SmbusEeprom(address));
+                }
+                Some(slot)
+            }
+            selection @ I2cSelection::Broadcast => {
+                // QEMU saves address zero for a broadcast but its I2C post-load
+                // hook only reinstates the slave list, leaving broadcast clear.
+                return Err(PmRestoreFault::I2cTransfer(selection));
+            }
+        };
         for (slot, state) in eeprom
             .iter()
             .enumerate()
             .filter_map(|(slot, state)| state.as_ref().map(|state| (slot, state)))
         {
-            if !state.idle() || state.address() != SmbusEepromState::slot_address(slot) {
-                return Err(PmRestoreFault::SmbusEeprom(state.address()));
-            }
+            state.validate_native(slot)?;
         }
         let clock = self.pc_system.clock_at(self.pc_system.time_ticks());
         let pm = saved.pm_io_base();
@@ -811,7 +867,7 @@ impl<T: Instrumentation> Emulator<T> {
         }
         manager
             .acpi
-            .install_qemu_pm(saved, source, clock, threshold, eeprom);
+            .install_qemu_pm(saved, source, clock, threshold, active_eeprom, eeprom);
         manager.pci2isa.apmc = saved.apm.control;
         manager.pci2isa.apms = saved.apm.status;
         manager.commit_qemu_pm_ports(&mut self.devices, pm, smbus);

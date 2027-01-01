@@ -373,7 +373,22 @@ impl PcCheckpointSections {
         &self,
         section: &DeviceSection,
         target: &mut W,
+        mut read_ide_buffer: impl FnMut(
+            rusty_box_core::snap::StreamOffset,
+            &mut [u8],
+        ) -> rusty_box_core::snap::StreamResult<W::Error>,
+    ) -> PcStateResult<(), W::Error> {
+        self.write_section_with_ide_sources(section, target, |_, offset, bytes| {
+            read_ide_buffer(offset, bytes)
+        })
+    }
+
+    fn write_section_with_ide_sources<W: SnapWrite>(
+        &self,
+        section: &DeviceSection,
+        target: &mut W,
         read_ide_buffer: impl FnMut(
+            crate::emulator::AtaSlot,
             rusty_box_core::snap::StreamOffset,
             &mut [u8],
         ) -> rusty_box_core::snap::StreamResult<W::Error>,
@@ -433,7 +448,7 @@ impl PcCheckpointSections {
                 self.ide
                     .as_ref()
                     .ok_or_else(missing)?
-                    .write_body(target, read_ide_buffer)?;
+                    .write_body_with_sources(target, read_ide_buffer)?;
             }
             b"dma" => {
                 let controller = dma_controller(section)?;

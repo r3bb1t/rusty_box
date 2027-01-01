@@ -9,7 +9,7 @@ use rusty_box_core::snap::qemu::{
     CheckpointLayout, CheckpointSource, DeviceSection, EncodeFault, EncodeOptions, FramingFault,
     MigrationInstanceId, MigrationSectionId, MigrationSectionVersion, encode_checkpoint,
 };
-use rusty_box_core::snap::{ByteCount, SnapError, SnapWrite, StreamError};
+use rusty_box_core::snap::{SnapError, SnapWrite};
 
 use super::{
     DmaRestoreFault, HpetCaptureFault, IdeCaptureFault, IoApicRestoreFault, PcCheckpointSections,
@@ -118,20 +118,22 @@ impl PcResumedCheckpoint {
     }
 
     /// Emit the running PC's RAM and device state. Stage the disks at the same
-    /// boundary before publishing the checkpoint. IDE transfers must be idle.
+    /// boundary before publishing the checkpoint. Keep the same optical media
+    /// attached when loading the stream in QEMU. For mounted floppy media,
+    /// use coordinated checkpoint publication to stage the media and state.
     pub fn write_qemu_checkpoint<W: SnapWrite>(
         &mut self,
         target: &mut W,
         scratch: &mut [u8],
     ) -> Result<(), PcCheckpointExportFault<W::Error>> {
+        if self.machine.device_manager.floppy.has_mounted_media() {
+            return Err(PcCaptureFault::FloppyMedia.into());
+        }
         self.settle_for_export()?;
         self.write_settled_checkpoint(target, scratch)
     }
 
     fn settle_for_export(&mut self) -> Result<(), PcCaptureFault> {
-        if self.machine.device_manager.floppy.has_mounted_media() {
-            return Err(PcCaptureFault::FloppyMedia);
-        }
         if !self.machine.cpu().mmio.is_empty() {
             return Err(PcCaptureFault::ExternalMmio);
         }
@@ -228,7 +230,7 @@ impl PcResumedCheckpoint {
             .cloned()
             .ok_or(PcCaptureFault::Missing(Required::Fdc))?;
         let rtc = machine.capture_qemu_rtc()?;
-        let ide = machine.capture_qemu_idle_ide(required(&source.ide, Required::Ide)?)?;
+        let ide = machine.capture_qemu_ide(required(&source.ide, Required::Ide)?)?;
         let pm = machine.capture_qemu_pm()?;
         let pit = machine.capture_qemu_pit()?;
         let input = machine.capture_qemu_pc_input()?;
@@ -321,12 +323,21 @@ impl CheckpointSource for PcExportSource<'_> {
         target: &mut W,
     ) -> Result<(), SnapError<Self::Fault, W::Error>> {
         self.state
-            .write_section(device, target, |at, out| {
-                Err(StreamError::Truncated {
-                    at: Some(at),
-                    requested: ByteCount::new(out.len() as u64),
-                    available: ByteCount::new(0),
-                })
+            .write_section_with_ide_sources(device, target, |slot, at, out| {
+                let bus = &self.machine.device_manager.ide.drives.channels[slot.channel()];
+                let controller = &bus.drives[slot.drive()].controller;
+                let active = match &bus.qemu_atapi_reply {
+                    Some(reply) if usize::from(bus.drive_select) == slot.drive() => {
+                        reply.pending_bytes()
+                    }
+                    _ => &controller.buffer[..controller.buffer_size],
+                };
+                let from = active.get(at.bytes() as usize..).unwrap_or_default();
+                let count = from.len().min(out.len());
+                out[..count].copy_from_slice(&from[..count]);
+                // QEMU's fixed wire buffer is larger than a native ATA batch.
+                out[count..].fill(0);
+                Ok(())
             })
             .map_err(|error| error.map_fault(PcCaptureSourceFault::Device))
     }
@@ -336,20 +347,25 @@ impl CheckpointSource for PcExportSource<'_> {
 mod hosted {
     use std::io::{self, Write};
 
+    use rusty_box_bximage::checkpoint::DiskSlot;
     use rusty_box_bximage::disk::Attachment;
     use rusty_box_bximage::files::checkpoint::{
         CaptureRuntimeCheckpoint, RuntimeCheckpointError, RuntimeCheckpointStage,
         RuntimeStateWriter,
     };
-    use rusty_box_core::snap::StreamResult;
+    use rusty_box_core::snap::{StreamError, StreamResult};
 
     use super::*;
     use crate::emulator::AtaSlot;
+    use crate::iodev::floppy::{FloppyDrive, FloppyFault};
+    use crate::iodev::harddrv::DeviceType;
 
     #[derive(Debug, thiserror::Error)]
     pub enum HostedPcCaptureFault {
-        #[error("the runtime checkpoint carrier has no IDE disk attachment")]
-        MissingCarrier,
+        #[error("no checkpoint carrier attachment at {slot:?}")]
+        MissingCarrier { slot: DiskSlot },
+        #[error(transparent)]
+        Floppy(#[from] FloppyFault),
         #[error(transparent)]
         State(#[from] PcCheckpointExportFault<io::Error>),
     }
@@ -361,32 +377,58 @@ mod hosted {
             &mut self,
             stage: &mut RuntimeCheckpointStage<'_, '_>,
         ) -> Result<(), RuntimeCheckpointError<Self::Error>> {
-            let carrier = AtaSlot::from_checkpoint_slot(stage.carrier_slot())
-                .filter(|slot| disk(self.machine_mut(), *slot).is_some())
-                .ok_or(RuntimeCheckpointError::Machine(
-                    HostedPcCaptureFault::MissingCarrier,
-                ))?;
+            let carrier = stage.carrier_slot();
+            if attachment(self.machine_mut(), carrier).is_none() {
+                return Err(RuntimeCheckpointError::Machine(
+                    HostedPcCaptureFault::MissingCarrier { slot: carrier },
+                ));
+            }
             // Flush disks only after device work has settled, so RAM and the
             // staged disk generations describe the same instruction boundary.
             self.settle_for_export().map_err(|error| {
                 RuntimeCheckpointError::Machine(PcCheckpointExportFault::State(error).into())
             })?;
-            for slot in AtaSlot::ALL.into_iter().filter(|slot| *slot != carrier) {
-                if let Some(disk) = disk(self.machine_mut(), slot) {
-                    stage.stage_disk(slot.checkpoint_slot(), disk, disk.access())?;
+            self.machine
+                .device_manager
+                .floppy
+                .validate_checkpoint_capture()
+                .map_err(|error| RuntimeCheckpointError::Machine(error.into()))?;
+            let disks = AtaSlot::ALL
+                .into_iter()
+                .map(AtaSlot::checkpoint_slot)
+                .chain(
+                    FloppyDrive::ALL
+                        .into_iter()
+                        .map(FloppyDrive::checkpoint_slot),
+                );
+            for slot in disks.filter(|slot| *slot != carrier) {
+                if let Some(disk) = attachment(self.machine_mut(), slot) {
+                    stage.stage_disk(slot, disk, disk.access())?;
                 }
             }
             stage.stage_snapshot_carrier(|writer| {
                 self.write_settled_checkpoint(&mut StateWriter(writer), &mut [0; 4096])?;
-                disk(self.machine_mut(), carrier).ok_or(HostedPcCaptureFault::MissingCarrier)
+                attachment(self.machine_mut(), carrier)
+                    .ok_or(HostedPcCaptureFault::MissingCarrier { slot: carrier })
             })?;
             Ok(())
         }
     }
 
-    fn disk(machine: &mut Emulator, slot: AtaSlot) -> Option<&mut Attachment> {
-        machine.device_manager.ide.drives.channels[slot.channel()].drives[slot.drive()]
-            .image_attachment_mut()
+    fn attachment(machine: &mut Emulator, slot: DiskSlot) -> Option<&mut Attachment> {
+        if let Some(floppy) = FloppyDrive::from_checkpoint_slot(slot) {
+            return machine
+                .device_manager
+                .floppy
+                .checkpoint_attachment_mut(floppy);
+        }
+        let slot = AtaSlot::from_checkpoint_slot(slot)?;
+        let drive =
+            &mut machine.device_manager.ide.drives.channels[slot.channel()].drives[slot.drive()];
+        if drive.device_type != DeviceType::Disk {
+            return None;
+        }
+        drive.image_attachment_mut()
     }
 
     struct StateWriter<'a, 'file>(&'a mut RuntimeStateWriter<'file>);

@@ -39,6 +39,7 @@ impl QemuPmRuntime {
         saved: &PiixPmState,
         source: QemuVirtualClockDeadline,
         destination: VmClock,
+        active_eeprom: Option<usize>,
         eeprom: &[Option<SmbusEepromState>; SMBUS_EEPROM_SLOTS],
     ) -> Self {
         let status = saved.gpe.status.to_le_bytes();
@@ -47,7 +48,7 @@ impl QemuPmRuntime {
             source,
             destination,
             gpe: [status[0], status[1], enable[0], enable[1]],
-            smbus: QemuSmbus::new(&saved.smbus, eeprom),
+            smbus: QemuSmbus::new(&saved.smbus, active_eeprom, eeprom),
         }
     }
 
@@ -85,18 +86,27 @@ struct QemuSmbus {
     operation_done: bool,
     deferred: bool,
     streaming_i2c: bool,
+    // A repeated START keeps the existing selection, independently of SMBHSTADD.
+    selected_eeproms: u8,
+    broadcast: bool,
     spd: [SmbusEepromState; SMBUS_EEPROM_SLOTS],
 }
 
 impl QemuSmbus {
-    fn new(saved: &PmSmbusState, eeprom: &[Option<SmbusEepromState>; SMBUS_EEPROM_SLOTS]) -> Self {
+    fn new(
+        saved: &PmSmbusState,
+        active_eeprom: Option<usize>,
+        eeprom: &[Option<SmbusEepromState>; SMBUS_EEPROM_SLOTS],
+    ) -> Self {
         Self {
             auxiliary: saved.auxiliary_control,
             block_data: saved.block_data,
             i2c_enabled: saved.i2c_enabled(),
             operation_done: saved.operation_done(),
             deferred: saved.start_on_status_read(),
-            streaming_i2c: false,
+            streaming_i2c: saved.reading_i2c_block(),
+            selected_eeproms: active_eeprom.map_or(0, |slot| 1 << slot),
+            broadcast: false,
             spd: core::array::from_fn(|slot| {
                 eeprom[slot]
                     .clone()
@@ -105,11 +115,19 @@ impl QemuSmbus {
         }
     }
 
-    fn capture(&self, registers: &SmBusState) -> Result<PmSmbusState, PmCaptureFault> {
-        if self.streaming_i2c || (registers.stat & HOST_BUSY != 0 && !self.deferred) {
+    fn capture_bus(&self) -> Result<I2cBusState, PmCaptureFault> {
+        if self.broadcast {
             return Err(PmCaptureFault::SmbusTransfer);
         }
-        Ok(PmSmbusState::capture(
+        Ok(if self.selected_eeproms == 0 {
+            I2cBusState::IDLE
+        } else {
+            I2cBusState::eeprom(self.selected_eeproms.trailing_zeros() as usize)
+        })
+    }
+
+    fn capture(&self, registers: &SmBusState) -> PmSmbusState {
+        PmSmbusState::capture(
             registers,
             SmbusMigrationLatches {
                 auxiliary: self.auxiliary,
@@ -117,42 +135,130 @@ impl QemuSmbus {
                 i2c_enabled: self.i2c_enabled,
                 operation_done: self.operation_done,
                 deferred: self.deferred,
+                streaming_i2c: self.streaming_i2c,
             },
-        ))
+        )
+    }
+
+    fn selected_eeproms(&mut self) -> impl Iterator<Item = &mut SmbusEepromState> {
+        let selected = self.selected_eeproms;
+        self.spd
+            .iter_mut()
+            .enumerate()
+            .filter_map(move |(slot, spd)| (selected & (1 << slot) != 0).then_some(spd))
+    }
+
+    fn start_i2c(&mut self, address: u8, read: bool) -> bool {
+        self.broadcast |= address == 0;
+        if self.selected_eeproms == 0 {
+            self.selected_eeproms = if self.broadcast {
+                u8::MAX
+            } else {
+                let slot = address.wrapping_sub(SMBUS_EEPROM_BASE);
+                1_u8.checked_shl(u32::from(slot)).unwrap_or(0)
+            };
+        }
+        for spd in self.selected_eeproms() {
+            spd.start(read);
+        }
+        self.selected_eeproms != 0
+    }
+
+    fn send_i2c(&mut self, byte: u8) {
+        for spd in self.selected_eeproms() {
+            spd.send(byte);
+        }
+    }
+
+    fn receive_i2c(&mut self) -> u8 {
+        if self.broadcast {
+            return 0xFF;
+        }
+        self.selected_eeproms()
+            .next()
+            .map_or(0xFF, SmbusEepromState::receive)
+    }
+
+    fn finish_i2c(&mut self, nack: bool) {
+        for spd in self.selected_eeproms() {
+            spd.finish(nack);
+        }
+        self.selected_eeproms = 0;
+        self.broadcast = false;
+    }
+
+    fn start_i2c_read(&mut self, address: u8, command: Option<u8>) -> bool {
+        if let Some(command) = command {
+            if !self.start_i2c(address, false) {
+                return false;
+            }
+            self.send_i2c(command);
+        }
+        self.start_i2c(address, true)
+    }
+
+    fn read_i2c<const N: usize>(&mut self, address: u8, command: Option<u8>) -> Option<[u8; N]> {
+        if !self.start_i2c_read(address, command) {
+            return None;
+        }
+        let data = core::array::from_fn(|_| self.receive_i2c());
+        self.finish_i2c(true);
+        Some(data)
+    }
+
+    fn write_i2c(&mut self, address: u8, data: &[u8]) -> bool {
+        if !self.start_i2c(address, false) {
+            return false;
+        }
+        for &byte in data {
+            self.send_i2c(byte);
+        }
+        self.finish_i2c(false);
+        true
     }
 
     fn transaction(&mut self, regs: &mut SmBusState) {
-        let address = usize::from((regs.addr >> 1).wrapping_sub(SMBUS_EEPROM_BASE));
-        let protocol = (regs.ctl >> 2) & 7;
-        let Some(spd) = self.spd.get_mut(address) else {
-            regs.stat |= DEVICE_ERROR;
-            return;
-        };
         if regs.stat & DEVICE_ERROR != 0 {
             return;
         }
+        let address = regs.addr >> 1;
+        let protocol = (regs.ctl >> 2) & 7;
         let read = regs.addr & 1 != 0;
-        match (protocol, read) {
-            (0, _) => {}
-            (1, false) => spd.send(regs.cmd, &[]),
-            (1, true) => regs.data0 = spd.receive(),
-            (2, false) => spd.send(regs.cmd, &[regs.data0]),
-            (2, true) => {
-                spd.send(regs.cmd, &[]);
-                regs.data0 = spd.receive();
+        let succeeded = match (protocol, read) {
+            (0, _) => {
+                let started = self.start_i2c(address, read);
+                if started {
+                    self.finish_i2c(false);
+                }
+                started
             }
-            (3, false) => spd.send(regs.cmd, &[regs.data0, regs.data1]),
-            (3, true) => {
-                spd.send(regs.cmd, &[]);
-                regs.data0 = spd.receive();
-                regs.data1 = spd.receive();
+            (1, false) => self.write_i2c(address, &[regs.cmd]),
+            (1 | 2, true) => {
+                let command = (protocol == 2).then_some(regs.cmd);
+                if let Some([byte]) = self.read_i2c(address, command) {
+                    regs.data0 = byte;
+                    true
+                } else {
+                    false
+                }
             }
+            (2, false) => self.write_i2c(address, &[regs.cmd, regs.data0]),
+            (3, false) => self.write_i2c(address, &[regs.cmd, regs.data0, regs.data1]),
+            (3, true) => match self.read_i2c(address, Some(regs.cmd)) {
+                Some([low, high]) => {
+                    regs.data0 = low;
+                    regs.data1 = high;
+                    true
+                }
+                None => false,
+            },
             (5, false) if self.auxiliary & BLOCK_BUFFER != 0 => {
                 if regs.index != regs.data0 {
                     regs.index = 0;
                     regs.stat |= DEVICE_ERROR;
                     return;
                 }
+                regs.index = 0;
                 self.finish_block_write(regs);
                 return;
             }
@@ -163,14 +269,11 @@ impl QemuSmbus {
                 self.operation_done = false;
                 return;
             }
-            (5, true) => {
-                if !self.i2c_enabled {
-                    spd.send(regs.cmd, &[]);
-                }
+            (5, true) if self.start_i2c_read(address, (!self.i2c_enabled).then_some(regs.cmd)) => {
                 let length = if self.i2c_enabled {
                     SMBUS_BLOCK_BYTES
                 } else {
-                    usize::from(spd.receive())
+                    usize::from(self.receive_i2c())
                 };
                 let length = if length <= SMBUS_BLOCK_BYTES {
                     length
@@ -178,8 +281,9 @@ impl QemuSmbus {
                     0
                 };
                 for byte in &mut regs.data[..length] {
-                    *byte = spd.receive();
+                    *byte = self.receive_i2c();
                 }
+                self.finish_i2c(true);
                 regs.data0 = length as u8;
                 regs.index = 0;
                 self.operation_done = false;
@@ -191,67 +295,70 @@ impl QemuSmbus {
                 }
                 return;
             }
-            (6, _) => {
-                spd.send(regs.data1, &[]);
-                self.block_data = spd.receive();
+            (6, _) if self.start_i2c_read(address, Some(regs.data1)) => {
+                self.block_data = self.receive_i2c();
                 self.streaming_i2c = true;
                 self.operation_done = false;
                 regs.stat |= HOST_BUSY | BYTE_DONE;
                 return;
             }
-            _ => {
-                regs.stat |= DEVICE_ERROR;
-                return;
-            }
-        }
-        regs.stat |= HOST_INTERRUPT;
+            _ => false,
+        };
+        regs.stat |= if succeeded {
+            HOST_INTERRUPT
+        } else {
+            DEVICE_ERROR
+        };
     }
 
     fn finish_block_write(&mut self, regs: &mut SmBusState) {
-        let address = usize::from((regs.addr >> 1).wrapping_sub(SMBUS_EEPROM_BASE));
+        let address = regs.addr >> 1;
         let length = usize::from(regs.data0).min(SMBUS_BLOCK_BYTES);
-        if address >= self.spd.len() {
+        let mut data = [0; SMBUS_BLOCK_BYTES + 2];
+        data[0] = regs.cmd;
+        let header = if self.i2c_enabled {
+            1
+        } else {
+            data[1] = length as u8;
+            2
+        };
+        data[header..header + length].copy_from_slice(&regs.data[..length]);
+        if !self.write_i2c(address, &data[..header + length]) {
             regs.stat |= DEVICE_ERROR;
             return;
-        }
-        let start = regs.cmd;
-        let spd = &mut self.spd[address];
-        if self.i2c_enabled {
-            spd.send(start, &regs.data[..length]);
-        } else {
-            let mut data = [0; SMBUS_BLOCK_BYTES + 1];
-            data[0] = length as u8;
-            data[1..=length].copy_from_slice(&regs.data[..length]);
-            spd.send(start, &data[..=length]);
-        }
-        if self.auxiliary & BLOCK_BUFFER != 0 {
-            regs.index = 0;
         }
         regs.stat = (regs.stat | HOST_INTERRUPT) & !HOST_BUSY;
         self.operation_done = true;
     }
 
     fn advance_block(&mut self, regs: &mut SmBusState) {
-        regs.index = (regs.index + 1) % SMBUS_BLOCK_BYTES as u8;
+        regs.index += 1;
+        if usize::from(regs.index) >= SMBUS_BLOCK_BYTES {
+            regs.index = 0;
+        }
         if self.streaming_i2c || regs.addr & 1 != 0 {
             self.block_data = if self.streaming_i2c {
-                let address = usize::from((regs.addr >> 1).wrapping_sub(SMBUS_EEPROM_BASE));
-                self.spd
-                    .get_mut(address)
-                    .map_or(0xFF, SmbusEepromState::receive)
+                self.receive_i2c()
             } else {
                 regs.data[usize::from(regs.index)]
             };
             if regs.ctl & LAST_BYTE != 0 {
                 regs.index = 0;
                 regs.stat = (regs.stat | HOST_INTERRUPT) & !HOST_BUSY;
-                self.streaming_i2c = false;
+                if self.streaming_i2c {
+                    self.streaming_i2c = false;
+                    self.finish_i2c(true);
+                }
                 self.operation_done = true;
             } else {
                 regs.stat |= BYTE_DONE;
             }
         } else if regs.index == regs.data0 {
-            self.finish_block_write(regs);
+            if (regs.ctl >> 2) & 7 == 6 {
+                regs.stat |= DEVICE_ERROR;
+            } else {
+                self.finish_block_write(regs);
+            }
         } else {
             regs.data[usize::from(regs.index)] = self.block_data;
             regs.stat |= BYTE_DONE;
@@ -309,7 +416,10 @@ impl QemuSmbus {
                     if !self.operation_done {
                         regs.index = 0;
                         self.operation_done = true;
-                        self.streaming_i2c = false;
+                        if self.streaming_i2c {
+                            self.streaming_i2c = false;
+                            self.finish_i2c(false);
+                        }
                     }
                     self.deferred = regs.ctl & INTERRUPT_ENABLE == 0;
                     if self.deferred {
@@ -356,6 +466,7 @@ impl BxAcpiCtrl {
         source: QemuVirtualClockDeadline,
         clock: VmClock,
         threshold: u64,
+        active_eeprom: Option<usize>,
         eeprom: &[Option<SmbusEepromState>; SMBUS_EEPROM_SLOTS],
     ) {
         self.pci_conf = *saved.config();
@@ -374,7 +485,13 @@ impl BxAcpiCtrl {
             index: smbus.index.get() as u8,
             data: smbus.data,
         };
-        self.qemu = Some(QemuPmRuntime::new(saved, source, clock, eeprom));
+        self.qemu = Some(QemuPmRuntime::new(
+            saved,
+            source,
+            clock,
+            active_eeprom,
+            eeprom,
+        ));
         self.update_qemu_sci(clock);
     }
 
@@ -412,17 +529,18 @@ impl BxAcpiCtrl {
                     control: PmControl::from_bits_retain(self.pmcntrl),
                 },
                 apm,
-                smbus: runtime.smbus.capture(&self.smbus)?,
+                smbus: runtime.smbus.capture(&self.smbus),
                 timer: AcpiPmTimer::capture(threshold, deadline),
                 gpe: AcpiGpeState {
                     status: u16::from_le_bytes([s0, s1]),
                     enable: u16::from_le_bytes([e0, e1]),
                 },
             }),
-            bus: I2cBusState::IDLE,
+            bus: runtime.smbus.capture_bus()?,
             eeprom: core::array::from_fn(|slot| {
                 let state = &runtime.smbus.spd[slot];
-                state.accessed().then(|| state.clone())
+                (state.migration_needed() || runtime.smbus.selected_eeproms & (1 << slot) != 0)
+                    .then(|| state.clone())
             }),
         })
     }
@@ -444,14 +562,10 @@ impl BxAcpiCtrl {
         self.suspend_to_ram_pending = false;
         self.reset_request = None;
         runtime.gpe = [0; 4];
-        runtime.smbus.operation_done = true;
-        runtime.smbus.streaming_i2c = false;
-        runtime.smbus.deferred = false;
+        // PIIX4 resets the EEPROM contents but keeps the SMBus host and transfer latches.
         for eeprom in &mut runtime.smbus.spd {
             eeprom.reset();
         }
-        self.smbus.stat = 0;
-        self.smbus.index = 0;
     }
 
     fn qemu_overflow_ns(&self) -> u64 {
@@ -618,6 +732,8 @@ mod tests {
                 operation_done: true,
                 deferred: false,
                 streaming_i2c: false,
+                selected_eeproms: 0,
+                broadcast: false,
                 spd: core::array::from_fn(SmbusEepromState::vacant),
             },
         }
@@ -635,6 +751,140 @@ mod tests {
         assert_eq!(smbus.read(&mut regs, 0), 1);
         assert_eq!(smbus.read(&mut regs, 0), 2);
         assert_eq!(smbus.read(&mut regs, 5), 0);
+    }
+
+    #[test]
+    fn byte_by_byte_smbus_blocks_preserve_host_state_between_bytes() {
+        let mut smbus = runtime().smbus;
+        let mut regs = SmBusState::default();
+        smbus.write(&mut regs, 0x0D, 0);
+        smbus.write(&mut regs, 4, 0xA0);
+        smbus.write(&mut regs, 3, 0xFE);
+        smbus.write(&mut regs, 5, 3);
+        smbus.write(&mut regs, 7, 0x11);
+        smbus.write(&mut regs, 2, START | INTERRUPT_ENABLE | (5 << 2));
+        smbus.write(&mut regs, 7, 0x22);
+        smbus.write(&mut regs, 0, BYTE_DONE);
+        let saved = smbus.capture(&regs);
+        assert_eq!(saved.status, HOST_BUSY | BYTE_DONE);
+        assert_eq!(saved.index.get(), 1);
+        assert_eq!(&saved.data[..2], &[0x11, 0x22]);
+        assert!(!saved.operation_done());
+
+        let mut smbus = QemuSmbus::new(&saved, None, &[const { None }; SMBUS_EEPROM_SLOTS]);
+        smbus.write(&mut regs, 7, 0x33);
+        smbus.write(&mut regs, 0, BYTE_DONE);
+        smbus.write(&mut regs, 0, BYTE_DONE);
+        assert_eq!(smbus.read(&mut regs, 0), HOST_INTERRUPT);
+        assert_eq!(smbus.spd[0].bytes()[0xFE..], [3, 0x11]);
+        assert_eq!(smbus.spd[0].bytes()[..2], [0x22, 0x33]);
+
+        smbus.write(&mut regs, 0, HOST_INTERRUPT);
+        smbus.write(&mut regs, 4, 0xA1);
+        smbus.write(&mut regs, 2, START | INTERRUPT_ENABLE | (5 << 2));
+        assert_eq!(smbus.read(&mut regs, 7), 0x11);
+        smbus.write(&mut regs, 0, BYTE_DONE);
+        let saved = smbus.capture(&regs);
+        assert_eq!(saved.status, HOST_BUSY | BYTE_DONE);
+        assert_eq!(saved.index.get(), 1);
+        assert_eq!(saved.block_data, 0x22);
+        let mut smbus = QemuSmbus::new(
+            &saved,
+            None,
+            &core::array::from_fn(|slot| (slot == 0).then(|| smbus.spd[slot].clone())),
+        );
+        smbus.write(&mut regs, 2, LAST_BYTE | (5 << 2));
+        smbus.write(&mut regs, 0, BYTE_DONE);
+        assert_eq!(smbus.read(&mut regs, 7), 0x33);
+        assert_eq!(smbus.read(&mut regs, 0), HOST_INTERRUPT);
+    }
+
+    #[test]
+    fn streaming_i2c_keeps_the_selected_eeprom_after_the_target_register_changes() {
+        let mut smbus = runtime().smbus;
+        let mut regs = SmBusState::default();
+        smbus.write(&mut regs, 0x0D, 0);
+        assert!(smbus.write_i2c(0x50, &[0xFE, 0x11, 0x22, 0x33]));
+        smbus.write(&mut regs, 4, 0xA0);
+        smbus.write(&mut regs, 6, 0xFE);
+        smbus.write(&mut regs, 2, START | INTERRUPT_ENABLE | (6 << 2));
+        assert_eq!(smbus.read(&mut regs, 7), 0x11);
+        smbus.write(&mut regs, 4, 0xA2);
+        let saved = smbus.capture(&regs);
+        assert!(saved.reading_i2c_block());
+        assert_eq!(saved.target_address().get(), 0x51);
+        assert_eq!(smbus.capture_bus(), Ok(I2cBusState::eeprom(0)));
+
+        let mut smbus = QemuSmbus::new(
+            &saved,
+            Some(0),
+            &core::array::from_fn(|slot| (slot == 0).then(|| smbus.spd[slot].clone())),
+        );
+
+        smbus.write(&mut regs, 0, BYTE_DONE);
+        assert_eq!(smbus.read(&mut regs, 7), 0x22);
+        smbus.write(&mut regs, 2, LAST_BYTE | (6 << 2));
+        smbus.write(&mut regs, 0, BYTE_DONE);
+        assert_eq!(smbus.read(&mut regs, 7), 0x33);
+        assert_eq!(smbus.read(&mut regs, 0), HOST_INTERRUPT);
+        assert_eq!(smbus.capture_bus(), Ok(I2cBusState::IDLE));
+        assert_eq!(smbus.spd[0].offset(), 1);
+        assert!(!smbus.spd[1].migration_needed());
+    }
+
+    #[test]
+    fn advancing_a_parked_block_wraps_a_full_buffer_to_its_first_byte() {
+        let mut smbus = runtime().smbus;
+        let mut regs = SmBusState::default();
+        assert!(smbus.write_i2c(0x50, &[0x20, 2, 0x11, 0x22]));
+        smbus.write(&mut regs, 0x0D, 0);
+        smbus.write(&mut regs, 4, 0xA1);
+        smbus.write(&mut regs, 3, 0x20);
+        smbus.write(&mut regs, 2, START | INTERRUPT_ENABLE | (5 << 2));
+        smbus.write(&mut regs, 0x0D, BLOCK_BUFFER);
+        for byte in 0x40..0x60 {
+            smbus.write(&mut regs, 7, byte);
+        }
+        smbus.write(&mut regs, 0x0D, 0);
+        assert_eq!(smbus.capture(&regs).index.get(), 32);
+        smbus.write(&mut regs, 0, BYTE_DONE);
+        assert_eq!(smbus.read(&mut regs, 7), 0x40);
+        assert_eq!(smbus.capture(&regs).index.get(), 0);
+    }
+
+    #[test]
+    fn refuses_to_capture_qemu_inflight_broadcasts() {
+        let mut smbus = runtime().smbus;
+        let mut regs = SmBusState::default();
+        smbus.write(&mut regs, 2, START | INTERRUPT_ENABLE | (6 << 2));
+        assert_eq!(smbus.read(&mut regs, 7), 0xFF);
+        assert_eq!(smbus.capture_bus(), Err(PmCaptureFault::SmbusTransfer));
+        smbus.write(&mut regs, 2, LAST_BYTE | (6 << 2));
+        smbus.write(&mut regs, 0, BYTE_DONE);
+        assert_eq!(smbus.capture_bus(), Ok(I2cBusState::IDLE));
+    }
+
+    #[test]
+    fn piix4_reset_keeps_the_transfer_and_clears_eeprom_contents() {
+        let mut acpi = BxAcpiCtrl::new();
+        let mut runtime = runtime();
+        let smbus = &mut runtime.smbus;
+        smbus.auxiliary = 0;
+        assert!(smbus.write_i2c(0x50, &[0xFE, 0xAA, 0xBB]));
+        smbus.write(&mut acpi.smbus, 4, 0xA0);
+        smbus.write(&mut acpi.smbus, 6, 0xFE);
+        smbus.write(&mut acpi.smbus, 2, START | INTERRUPT_ENABLE | (6 << 2));
+        acpi.qemu = Some(runtime);
+
+        acpi.reset_qemu_pm();
+        let smbus = &mut acpi.qemu.as_mut().unwrap().smbus;
+        assert_eq!(smbus.capture_bus(), Ok(I2cBusState::eeprom(0)));
+        assert_eq!(smbus.read(&mut acpi.smbus, 0), HOST_BUSY | BYTE_DONE);
+        assert_eq!(smbus.read(&mut acpi.smbus, 7), 0xAA);
+        smbus.write(&mut acpi.smbus, 2, LAST_BYTE | (6 << 2));
+        smbus.write(&mut acpi.smbus, 0, BYTE_DONE);
+        assert_eq!(smbus.read(&mut acpi.smbus, 7), 0);
+        assert_eq!(smbus.read(&mut acpi.smbus, 0), HOST_INTERRUPT);
     }
 
     #[test]

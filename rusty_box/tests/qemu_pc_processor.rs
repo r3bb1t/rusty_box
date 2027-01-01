@@ -1133,7 +1133,14 @@ fn resumes_a_qemu_pc_snapshot_on_the_native_machine() {
         0xBA, 0xF0, 1, 0xBE, 0, 0x60, 0xB9, 0, 1, 0x26, 0xF3, 0x6F, // ES-to-ATA
         0xBA, 0xF7, 1, 0xEC, 0xA8, 0x80, 0x75, 0xFB, // wait for completion
     ];
-    const QEMU_RESUME: &[u8] = &[0xB0, b'V', 0xE6, 0xE9, 0xF4, 0xEB, 0xFD];
+    const QEMU_RESUME: &[u8] = &[
+        0xBA, 0x47, 0xB5, 0xEC, 0xA2, 0x48, 0x41, // byte latched by RustyBox
+        0xBA, 0x42, 0xB5, 0xB0, 0x38, 0xEE, // mark next I2C byte as last
+        0xBA, 0x40, 0xB5, 0xB0, 0x80, 0xEE, 0xEC, 0xA2, 0x4A,
+        0x41, // advance and record status
+        0xBA, 0x47, 0xB5, 0xEC, 0xA2, 0x49, 0x41, // last byte from the selected EEPROM
+        0xB0, b'V', 0xE6, 0xE9, 0xF4, 0xEB, 0xFD,
+    ];
     const BEFORE: &[u8] = &[
         0xBA, 0xFF, 0x03, 0xB0, 0xA7, 0xEE, // write COM1 scratch register
         0xBA, 0x10, 0x05, 0x31, 0xC0, 0xEF, 0x42, 0xEC, // consume Q from fw_cfg
@@ -1164,12 +1171,24 @@ fn resumes_a_qemu_pc_snapshot_on_the_native_machine() {
         START_HPET,
         ATA_START,
         PM_MAP,
-        // Write SPD byte 0x37 and acknowledge completion before PM_START.
         &[
-            0xBA, 0x43, 0xB5, 0xB0, 0x37, 0xEE, 0xBA, 0x44, 0xB5, 0xB0, 0xA0, 0xEE, 0x42, 0xB0,
-            0x95, 0xEE, 0xBA, 0x42, 0xB5, 0xB0, 0x48, 0xEE, 0xBA, 0x40, 0xB5, 0xEC, 0xB0, 2, 0xEE,
+            0xBA, 0x43, 0xB5, 0xB0, 0x37, 0xEE, 0x42, 0xB0, 0xA0,
+            0xEE, // EEPROM 0, offset 0x37
+            0x42, 0xB0, 0x95, 0xEE, 0x42, 0xB0, 0xA6,
+            0xEE, // word to EEPROM offsets 0x37 and 0x38
+            0xBA, 0x42, 0xB5, 0xB0, 0x4D, 0xEE, // write the word
+            0xBA, 0x40, 0xB5, 0xB0, 2, 0xEE, // acknowledge completion
         ],
         PM_START,
+        &[
+            0xBA, 0x40, 0xB5, 0xEC, 0xB0, 2,
+            0xEE, // finish the deferred read and clear completion
+            0xBA, 0x4D, 0xB5, 0x30, 0xC0, 0xEE, // use the byte-by-byte block interface
+            0xBA, 0x46, 0xB5, 0xB0, 0x37, 0xEE, // start offset of the I2C block
+            0xBA, 0x42, 0xB5, 0xB0, 0x59, 0xEE, // start streaming from EEPROM 0
+            0xBA, 0x44, 0xB5, 0xB0, 0xA2,
+            0xEE, // redirect the register while EEPROM 0 is selected
+        ],
         &[0xBA, 0x02, 0xB4, 0xB8, 1, 5, 0xEF], // arm the PM overflow interrupt
         PIT_START,
         BEFORE,
@@ -1179,12 +1198,24 @@ fn resumes_a_qemu_pc_snapshot_on_the_native_machine() {
         PM_READBACK,
         PIT_READBACK,
         &[
+            0xBA, 0x47, 0xB5, 0xEC, 0xA2, 0x40, 0x41, // first byte latched by QEMU
+            0xBA, 0x40, 0xB5, 0xB0, 0x80, 0xEE, // acknowledge the first byte
+            0xBA, 0x47, 0xB5, 0xEC, 0xA2, 0x41, 0x41, // second byte from EEPROM 0
+            0xBA, 0x42, 0xB5, 0xB0, 0x38, 0xEE, // mark the next I2C byte as last
+            0xBA, 0x40, 0xB5, 0xB0, 0x80, 0xEE, 0xEC, 0xA2, 0x43,
+            0x41, // advance and record status
+            0xBA, 0x47, 0xB5, 0xEC, 0xA2, 0x42, 0x41, // last byte from EEPROM 0
             0xBA, 0x40, 0xB5, 0xB0, 2, 0xEE, // clear SMBus completion
             0xBA, 0x43, 0xB5, 0xB0, 0x62, 0xEE, // second EEPROM offset
             0x42, 0xB0, 0xA2, 0xEE, // select the previously untouched EEPROM
-            0x42, 0xB0, 0x95, 0xEE, // write 0x95
-            0xBA, 0x42, 0xB5, 0xB0, 0x48, 0xEE, // start byte-data write
-            0xBA, 0x40, 0xB5, 0xEC, 0xEC, // complete deferred command
+            0x42, 0xB0, 0x95, 0xEE, 0x42, 0xB0, 0x77,
+            0xEE, // word to EEPROM offsets 0x62 and 0x63
+            0xBA, 0x42, 0xB5, 0xB0, 0x4D, 0xEE, // write the word
+            0xBA, 0x40, 0xB5, 0xB0, 2, 0xEE, // acknowledge completion
+            0xBA, 0x46, 0xB5, 0xB0, 0x62, 0xEE, // start offset of the new I2C block
+            0xBA, 0x42, 0xB5, 0xB0, 0x59, 0xEE, // start streaming from EEPROM 1
+            0xBA, 0x44, 0xB5, 0xB0, 0xA0,
+            0xEE, // redirect the register while EEPROM 1 is selected
         ],
         &[0xBA, 0xF0, 1, 0xBF, 0, 0x50, 0xB9, 0xFD, 1, 0xF3, 0x6D], // finish both ATA sectors
         WRITE_SECTOR,
@@ -1231,6 +1262,8 @@ fn resumes_a_qemu_pc_snapshot_on_the_native_machine() {
                 .unwrap();
             let mut probe = Probe::default();
             decode(&original_state, &mut probe).unwrap();
+            assert!(matches!(probe.decoded.i2c.unwrap().selection(), I2cSelection::Device(address) if address.get() == 0x50));
+            assert!(probe.decoded.pm.as_ref().unwrap().smbus.reading_i2c_block());
             assert!(probe.decoded.smbus_eeprom[1].is_none());
             let source_clock = probe.decoded.timers.unwrap();
             let expiry = probe.decoded.pm.as_ref().unwrap().timer.deadline().unwrap();
@@ -1343,10 +1376,15 @@ fn resumes_a_qemu_pc_snapshot_on_the_native_machine() {
             machine
                 .mem_read(BxPhyAddress::new(0x4120), &mut pm)
                 .unwrap();
-            assert_eq!(pm, [1, 5, 1, 0, 0x5C, 0x37, 1, 2]);
+            assert_eq!(pm, [1, 5, 1, 0, 0x5C, 0x37, 0x81, 0x81]);
+            let mut first_stream = [0; 4];
+            machine.mem_read(BxPhyAddress::new(0x4140), &mut first_stream).unwrap();
+            assert_eq!(first_stream, [0x95, 0xA6, 0, 2]);
             let pm = machine.capture_qemu_pm().unwrap();
-            assert_eq!(pm.controller.smbus.data0, 0x95);
-            assert_eq!(pm.eeprom[0].as_ref().unwrap().offset(), 0x38);
+            assert!(matches!(pm.bus.selection(), I2cSelection::Device(address) if address.get() == 0x51));
+            assert!(pm.controller.smbus.reading_i2c_block());
+            assert_eq!(pm.controller.smbus.block_data, 0x95);
+            assert_eq!(pm.eeprom[0].as_ref().unwrap().offset(), 0x3A);
             assert_eq!(pm.eeprom[0].as_ref().unwrap().bytes()[0x37], 0x95);
             assert_eq!(
                 machine.mem_read_u8(BxPhyAddress::new(0x4162)).unwrap() & 0x13,
@@ -1431,6 +1469,8 @@ fn resumes_a_qemu_pc_snapshot_on_the_native_machine() {
             qmp.snapshot_save_as("verified");
             qmp.command(r#"{"execute":"cont"}"#);
             debug_marker(target.path(), b"V");
+            qmp.command(r#"{"execute":"pmemsave","arguments":{"val":16712,"size":3,"filename":"smbus.bin"}}"#);
+            assert_eq!(std::fs::read(target.path().join("smbus.bin")).unwrap(), [0x95, 0x77, 2]);
             qmp.quit();
             let mut readback = files::open_snapshot_reader(
                 &target.path().join("pc.qcow2"),
@@ -1448,8 +1488,11 @@ fn resumes_a_qemu_pc_snapshot_on_the_native_machine() {
             assert_eq!(accepted.decoded.rtc.unwrap().registers()[0x38], 0x6B);
             assert_eq!(accepted.decoded.fw_cfg.unwrap().offset, 2);
             assert_eq!(accepted.decoded.serial.unwrap().scratch(), 0xD7);
-            assert_eq!(accepted.decoded.pm.unwrap().smbus.data0, 0x95);
-            assert_eq!(accepted.decoded.smbus_eeprom[0].as_ref().unwrap().offset(), 0x38);
+            assert!(matches!(accepted.decoded.i2c.unwrap().selection(), I2cSelection::Device(address) if address.get() == 0x51));
+            let smbus = accepted.decoded.pm.unwrap().smbus;
+            assert!(smbus.reading_i2c_block());
+            assert_eq!(smbus.block_data, 0x95);
+            assert_eq!(accepted.decoded.smbus_eeprom[0].as_ref().unwrap().offset(), 0x3A);
             assert_eq!(accepted.decoded.smbus_eeprom[0].as_ref().unwrap().bytes()[0x37], 0x95);
             assert_eq!(accepted.decoded.smbus_eeprom[1].as_ref().unwrap().offset(), 0x63);
             assert_eq!(accepted.decoded.smbus_eeprom[1].as_ref().unwrap().bytes()[0x62], 0x95);
@@ -1461,10 +1504,10 @@ fn resumes_a_qemu_pc_snapshot_on_the_native_machine() {
 
 #[test]
 fn resumes_qemu_ata_dma_reads_and_writes() {
-    use rusty_box::qemu_state::{PcResumeInputs, resume_hosted_pc_checkpoint};
+    use rusty_box::qemu_state::{PcResumeInputs, resume_hosted_pc_checkpoint_for_export};
     use rusty_box_bximage::checkpoint::MediaIdentity;
     use rusty_box_bximage::files::checkpoint::{
-        CheckpointId, CheckpointSource, CheckpointStore, CheckpointView,
+        CheckpointId, CheckpointSource, CheckpointStore, CheckpointView, RuntimeCheckpointRequest,
     };
 
     #[derive(Clone, Copy, Debug)]
@@ -1589,6 +1632,9 @@ fn resumes_qemu_ata_dma_reads_and_writes() {
             };
             guest.extend_from_slice(before);
             guest.extend_from_slice(PAUSE);
+            if !bus_master_started {
+                guest.extend([0xBA, 0xF7, 1, 0xEC, 0xA8, 0x80, 0x75, 0xFB]); // wait for ATA BSY to clear before BM START
+            }
             guest.extend_from_slice(after);
         }
         guest.extend_from_slice(if short { WAIT_INACTIVE } else { WAIT_IRQ });
@@ -1597,7 +1643,9 @@ fn resumes_qemu_ata_dma_reads_and_writes() {
             guest.extend_from_slice(SELECT_LBA);
             guest.extend_from_slice(READBACK);
         }
-        guest.extend([0xB0, 0x7E, 0xA2, 0x12, 0x40, 0xF4, 0xEB, 0xFD]); // mark completion and halt
+        guest.extend([
+            0xB0, 0x7E, 0xA2, 0x12, 0x40, 0xB0, b'R', 0xE6, 0xE9, 0xF4, 0xEB, 0xFD,
+        ]); // mark completion and halt
         let mut firmware = vec![0; 2 * 65536];
         firmware.extend_from_slice(&pc_test_bios(&guest));
         let temp = tempfile::tempdir().unwrap();
@@ -1652,6 +1700,12 @@ fn resumes_qemu_ata_dma_reads_and_writes() {
                 let slot = AtaSlot::PRIMARY_MASTER.checkpoint_slot();
                 let store = CheckpointStore::open(&managed).unwrap();
                 let mut scratch = [0; 64 * 1024];
+                let capture = SnapshotCapture::new(
+                    SnapshotId::new(b"1").unwrap(),
+                    name,
+                    entry.created(),
+                    entry.vm_clock(),
+                );
                 let imported = store
                     .import_snapshot(
                         CheckpointId::new(1),
@@ -1663,12 +1717,7 @@ fn resumes_qemu_ata_dma_reads_and_writes() {
                             access: DiskAccess::ReadWrite,
                         }],
                         slot,
-                        SnapshotCapture::new(
-                            SnapshotId::new(b"1").unwrap(),
-                            name,
-                            entry.created(),
-                            entry.vm_clock(),
-                        ),
+                        capture,
                         &mut scratch,
                     )
                     .unwrap();
@@ -1679,17 +1728,49 @@ fn resumes_qemu_ata_dma_reads_and_writes() {
                     sectors_per_track: 63,
                 })
                 .unwrap();
-                let mut machine = resume_hosted_pc_checkpoint(
+                let mut native = resume_hosted_pc_checkpoint_for_export(
                     &mut checkpoint,
                     temp.path(),
                     PcResumeInputs::new(&firmware, MemorySize::mib(64), geometry),
                     &mut scratch,
                 )
-                .unwrap();
+                .unwrap_or_else(|fault| panic!("{saved:?}: {fault:?}"));
+                let machine = native.machine_mut();
                 assert_eq!(machine.reg_read(X86Reg::Rbx), CPU_VALUE);
                 if !io_error {
                     machine.reg_write(X86Reg::Rbx, REPLACEMENT);
                 }
+                if matches!(saved, SavedDma::ReadAwaitingStart | SavedDma::WriteAwaitingStart | SavedDma::StartedAwaitingRead | SavedDma::ReadStoppedOnIoError) {
+                    let active = temp.path().join("active-dma");
+                    std::fs::create_dir(&active).unwrap();
+                    std::fs::write(active.join("bios.bin"), &firmware).unwrap();
+                    let published = store.publish_runtime(
+                        RuntimeCheckpointRequest { id: CheckpointId::new(2), carrier: slot, snapshot: capture },
+                        &mut native,
+                        &mut scratch,
+                    ).unwrap_or_else(|fault| panic!("{saved:?}: {fault:?}"));
+                    let mut exported = store.open_runtime_checkpoint(published.id(), &[published.bindings()[0].identity()], &mut scratch).unwrap();
+                    exported.export_qcow2_member(slot, &active.join("pc.qcow2"), &mut scratch).unwrap();
+                    let mut qmp = launch_processor_qemu(&active);
+                    qmp.snapshot(SnapshotOperation::Load);
+                    qmp.command(r#"{"execute":"cont"}"#);
+                    debug_marker(&active, b"R");
+                    qmp.command(r#"{"execute":"stop"}"#);
+                    if writes_disk {
+                        qmp.command(r#"{"execute":"pmemsave","arguments":{"val":17920,"size":512,"filename":"sector.bin"}}"#);
+                        let mut expected = [0xA6; 512];
+                        expected[256..].fill(0x5C);
+                        assert_eq!(std::fs::read(active.join("sector.bin")).unwrap(), expected);
+                    } else {
+                        qmp.command(r#"{"execute":"pmemsave","arguments":{"val":16896,"size":256,"filename":"first.bin"}}"#);
+                        qmp.command(r#"{"execute":"pmemsave","arguments":{"val":17408,"size":256,"filename":"second.bin"}}"#);
+                        let first = std::fs::read(active.join("first.bin")).unwrap();
+                        let second = std::fs::read(active.join("second.bin")).unwrap();
+                        assert_eq!([first, second].concat(), ata_sector());
+                    }
+                    qmp.quit();
+                }
+                let machine = native.machine_mut();
                 machine
                     .step(RunBudget::Instructions(InstructionCount::new(500_000)))
                     .unwrap();
@@ -1741,14 +1822,16 @@ fn resumes_qemu_ata_dma_reads_and_writes() {
 
 #[test]
 fn resumes_qemu_atapi_packet_input_and_final_read_bursts() {
+    use rusty_box::cpu::CodeBreakpoint;
+    use rusty_box::emulator::StopReason;
     use rusty_box::qemu_state::{
         AtapiRestoreFault, HostedPcResumeFault, IdeRestoreFault, PcCdrom, PcResumeFault,
-        PcResumeInputs, resume_hosted_pc_checkpoint,
+        PcResumeInputs, resume_hosted_pc_checkpoint_for_export,
     };
     use rusty_box_bximage::checkpoint::MediaIdentity;
     use rusty_box_bximage::files::AttachmentOptions;
     use rusty_box_bximage::files::checkpoint::{
-        CheckpointId, CheckpointSource, CheckpointStore, CheckpointView,
+        CheckpointId, CheckpointSource, CheckpointStore, CheckpointView, RuntimeCheckpointRequest,
     };
 
     #[derive(Clone, Copy, Debug)]
@@ -1767,6 +1850,16 @@ fn resumes_qemu_atapi_packet_input_and_final_read_bursts() {
     const CDROM: AtaSlot = AtaSlot::SECONDARY_MASTER;
     const SECTOR: usize = 2048;
     const BUFFER: u16 = 0x5000;
+    const OPTICAL: &[&str] = &[
+        "-rtc",
+        "base=2024-01-02T03:04:05,clock=vm",
+        "-blockdev",
+        "driver=file,node-name=discfile,filename=disc.iso,read-only=on",
+        "-blockdev",
+        "driver=raw,node-name=disc,file=discfile,read-only=on",
+        "-device",
+        "ide-cd,drive=disc,bus=ide.1,unit=0",
+    ];
     const READY: &[u8] = &[
         0xBA, 0x77, 1, 0xEC, 0x24, 0x88, 0x3C, 8, 0x75, 0xF9, // wait for DRQ
         0xBA, 0x70, 1, // data port
@@ -1912,15 +2005,21 @@ fn resumes_qemu_atapi_packet_input_and_final_read_bursts() {
             0xEE, // PACKET
         ]);
         guest.extend_from_slice(READY);
+        let mut active_address = None;
+        let mut native_reply = None;
         if pending_packet {
             send_packet(&mut guest, &packet[..4]);
             guest.extend_from_slice(GATE);
-            send_packet(&mut guest, &packet[4..]);
+            send_packet(&mut guest, &packet[4..6]);
+            active_address = Some(0xF0000 + guest.len() as u64);
+            send_packet(&mut guest, &packet[6..]);
             if dma {
                 run_dma(&mut guest, false);
             } else {
                 guest.extend_from_slice(READY);
-                read_words(&mut guest, BUFFER, bytes);
+                read_words(&mut guest, BUFFER, bytes - 2);
+                native_reply = Some(0xF0000 + guest.len() as u64);
+                guest.extend([0xED, 0xAB]);
             }
         } else if tray_open {
             send_packet(&mut guest, &packet);
@@ -1935,6 +2034,9 @@ fn resumes_qemu_atapi_packet_input_and_final_read_bursts() {
         } else if queued {
             send_packet(&mut guest, &packet);
             guest.extend_from_slice(GATE);
+            if matches!(saved, SavedAtapi::QueuedDmaRead) {
+                active_address = Some(0xF0000 + guest.len() as u64);
+            }
             run_dma(&mut guest, short);
         } else {
             send_packet(&mut guest, &packet);
@@ -1942,6 +2044,7 @@ fn resumes_qemu_atapi_packet_input_and_final_read_bursts() {
             read_words(&mut guest, BUFFER, 2);
             guest.extend_from_slice(GATE);
             read_words(&mut guest, BUFFER + 2, limit - 4);
+            active_address = Some(0xF0000 + guest.len() as u64);
             guest.extend([0xED, 0xAB]); // last word via a scalar INW and STOSW
         }
         guest.extend([
@@ -1949,7 +2052,7 @@ fn resumes_qemu_atapi_packet_input_and_final_read_bursts() {
             0xBA, 0x72, 1, 0xEC, 0xA2, 1, 0x40, // interrupt reason
             0xBA, 0x74, 1, 0xEC, 0xA2, 3, 0x40, // byte-count register low
             0x42, 0xEC, 0xA2, 4, 0x40, // byte-count register high
-            0xF4, 0xEB, 0xFD,
+            0xB0, b'R', 0xE6, 0xE9, 0xF4, 0xEB, 0xFD,
         ]);
 
         let temp = tempfile::tempdir().unwrap();
@@ -1965,21 +2068,7 @@ fn resumes_qemu_atapi_packet_input_and_final_read_bursts() {
         std::fs::write(temp.path().join("bios.bin"), &firmware).unwrap();
         std::fs::write(&disc, &media).unwrap();
         ata_disk_fixture(&disk, GuestCapacity::from_bytes(8 * 1024 * 1024).unwrap());
-        let mut qmp = Qmp::launch(
-            temp.path(),
-            "pc.qcow2",
-            64,
-            &[
-                "-rtc",
-                "base=2024-01-02T03:04:05,clock=vm",
-                "-blockdev",
-                "driver=file,node-name=discfile,filename=disc.iso,read-only=on",
-                "-blockdev",
-                "driver=raw,node-name=disc,file=discfile,read-only=on",
-                "-device",
-                "ide-cd,drive=disc,bus=ide.1,unit=0",
-            ],
-        );
+        let mut qmp = Qmp::launch(temp.path(), "pc.qcow2", 64, OPTICAL);
         qmp.command(r#"{"execute":"cont"}"#);
         debug_marker(temp.path(), b"K");
         qmp.command(r#"{"execute":"stop"}"#);
@@ -1997,6 +2086,12 @@ fn resumes_qemu_atapi_packet_input_and_final_read_bursts() {
                 let slot = AtaSlot::PRIMARY_MASTER.checkpoint_slot();
                 let store = CheckpointStore::open(&managed).unwrap();
                 let mut scratch = [0; 64 * 1024];
+                let capture = SnapshotCapture::new(
+                    SnapshotId::new(b"1").unwrap(),
+                    name,
+                    entry.created(),
+                    entry.vm_clock(),
+                );
                 let imported = store
                     .import_snapshot(
                         CheckpointId::new(1),
@@ -2008,12 +2103,7 @@ fn resumes_qemu_atapi_packet_input_and_final_read_bursts() {
                             access: DiskAccess::ReadWrite,
                         }],
                         slot,
-                        SnapshotCapture::new(
-                            SnapshotId::new(b"1").unwrap(),
-                            name,
-                            entry.created(),
-                            entry.vm_clock(),
-                        ),
+                        capture,
                         &mut scratch,
                     )
                     .unwrap();
@@ -2030,8 +2120,7 @@ fn resumes_qemu_atapi_packet_input_and_final_read_bursts() {
                 let mut inputs = PcResumeInputs::new(&firmware, MemorySize::mib(64), geometry)
                     .with_cdrom(CDROM, PcCdrom::from_image(disc).unwrap());
                 inputs.ips = Ips::new(2_000_000);
-                let resumed =
-                    resume_hosted_pc_checkpoint(&mut checkpoint, temp.path(), inputs, &mut scratch);
+                let resumed = resume_hosted_pc_checkpoint_for_export(&mut checkpoint, temp.path(), inputs, &mut scratch);
                 if missing_cursor {
                     let Err(fault) = resumed else {
                         panic!("the source omitted its optical read cursor")
@@ -2050,9 +2139,39 @@ fn resumes_qemu_atapi_packet_input_and_final_read_bursts() {
                     );
                     return;
                 }
-                let mut machine = resumed.unwrap_or_else(|fault| panic!("{saved:?}: {fault:?}"));
+                let mut native = resumed.unwrap_or_else(|fault| panic!("{saved:?}: {fault:?}"));
+                let machine = native.machine_mut();
                 assert_eq!(machine.reg_read(X86Reg::Rbx), CPU_VALUE);
                 machine.reg_write(X86Reg::Rbx, REPLACEMENT);
+                for (index, address) in [active_address, native_reply].into_iter().flatten().enumerate() {
+                    let machine = native.machine_mut();
+                    machine.set_code_breakpoints(&[CodeBreakpoint::Linear(address)]).unwrap();
+                    let result = machine.step(RunBudget::Instructions(InstructionCount::new(400_000))).unwrap();
+                    assert!(matches!(result.stop, StopReason::Breakpoint(_)), "{saved:?}: {result:?}");
+                    let active = temp.path().join(format!("active-atapi-{index}"));
+                    std::fs::create_dir(&active).unwrap();
+                    std::fs::write(active.join("bios.bin"), &firmware).unwrap();
+                    std::fs::write(active.join("disc.iso"), &media).unwrap();
+                    let published = store.publish_runtime(
+                        RuntimeCheckpointRequest { id: CheckpointId::new(2 + index as u64), carrier: slot, snapshot: capture },
+                        &mut native,
+                        &mut scratch,
+                    ).unwrap_or_else(|fault| panic!("{saved:?}: {fault:?}"));
+                    let mut exported = store.open_runtime_checkpoint(published.id(), &[published.bindings()[0].identity()], &mut scratch).unwrap();
+                    exported.export_qcow2_member(slot, &active.join("pc.qcow2"), &mut scratch).unwrap();
+                    let mut qmp = Qmp::launch(&active, "pc.qcow2", 64, OPTICAL);
+                    qmp.snapshot(SnapshotOperation::Load);
+                    qmp.command(r#"{"execute":"cont"}"#);
+                    debug_marker(&active, b"R");
+                    qmp.command(r#"{"execute":"stop"}"#);
+                    qmp.command(&format!(r#"{{"execute":"pmemsave","arguments":{{"val":{BUFFER},"size":{bytes},"filename":"optical.bin"}}}}"#));
+                    assert_eq!(std::fs::read(active.join("optical.bin")).unwrap(), &media[SECTOR..SECTOR + bytes]);
+                    qmp.quit();
+                    let machine = native.machine_mut();
+                    machine.set_code_breakpoints(&[]).unwrap();
+                    machine.stop_flag().store(false, std::sync::atomic::Ordering::Relaxed);
+                }
+                let machine = native.machine_mut();
                 machine
                     .step(RunBudget::Instructions(InstructionCount::new(400_000)))
                     .unwrap();
@@ -2139,6 +2258,8 @@ enum SavedPio {
 }
 
 fn resume_four_disk_qemu_checkpoint(saved_pio: SavedPio) {
+    use rusty_box::cpu::CodeBreakpoint;
+    use rusty_box::emulator::StopReason;
     use rusty_box::qemu_state::{
         HostedPcResumeFault, PcIdeGeometry, PcResumeFault, PcResumeInputs,
         resume_hosted_pc_checkpoint, resume_hosted_pc_checkpoint_for_export,
@@ -2279,6 +2400,7 @@ fn resume_four_disk_qemu_checkpoint(saved_pio: SavedPio) {
         0xBA, data, high, 0xEF, // a write to the read buffer is ignored
         0xED, 0xA3, 0x10, 0x42,
     ]);
+    let active_pio_address = 0xF0000 + guest.len() as u64;
     drain_sector(&mut guest, 254);
     let [data, high] = port(writer, 0);
     if let Some((_, _, first_batch_tail)) = write {
@@ -2327,7 +2449,7 @@ fn resume_four_disk_qemu_checkpoint(saved_pio: SavedPio) {
             drain_sector(&mut guest, 255);
         }
     }
-    guest.extend([0xF4, 0xEB, 0xFD]);
+    guest.extend([0xB0, b'R', 0xE6, 0xE9, 0xF4, 0xEB, 0xFD]);
 
     let mut firmware = vec![0; 2 * 65536];
     firmware.extend_from_slice(&pc_test_bios(&guest));
@@ -2409,6 +2531,38 @@ fn resume_four_disk_qemu_checkpoint(saved_pio: SavedPio) {
             let machine = native.machine_mut();
             assert_eq!(machine.reg_read(X86Reg::Rbx), CPU_VALUE);
             machine.reg_write(X86Reg::Rbx, REPLACEMENT);
+            machine.set_code_breakpoints(&[CodeBreakpoint::Linear(active_pio_address)]).unwrap();
+            let result = machine.step(RunBudget::Instructions(InstructionCount::new(1024))).unwrap();
+            assert!(matches!(result.stop, StopReason::Breakpoint(_)), "{result:?}");
+            let active = temp.path().join("active-pio");
+            std::fs::create_dir(&active).unwrap();
+            std::fs::write(active.join("bios.bin"), &firmware).unwrap();
+            let published = store.publish_runtime(
+                RuntimeCheckpointRequest { id: CheckpointId::new(3), carrier: state_slot, snapshot: capture },
+                &mut native,
+                &mut scratch,
+            ).unwrap();
+            let identities: Vec<_> = published.bindings().iter().map(|binding| binding.identity()).collect();
+            let mut active_set = store.open_runtime_checkpoint(published.id(), &identities, &mut scratch).unwrap();
+            for (file, slot) in DISKS.into_iter().zip(AtaSlot::ALL) {
+                active_set.export_qcow2_member(slot.checkpoint_slot(), &active.join(file), &mut scratch).unwrap();
+            }
+            let mut qmp = Qmp::launch(&active, DISKS[0], 64, QEMU_IDE);
+            qmp.snapshot_with_devices(SnapshotOperation::Load, NODES[3], &NODES);
+            qmp.command(r#"{"execute":"cont"}"#);
+            debug_marker(&active, b"R");
+            qmp.command(r#"{"execute":"stop"}"#);
+            qmp.command(r#"{"execute":"pmemsave","arguments":{"val":16912,"size":14,"filename":"pio.bin"}}"#);
+            let pio = std::fs::read(active.join("pio.bin")).unwrap();
+            assert_eq!(&pio[..2], &[0, 0xB2]);
+            if write.is_some() {
+                assert_eq!(&pio[4..12], &[3, 0xC0, 3, 0xD0, 3, 0xE0, 0, 0]);
+            }
+            qmp.quit();
+
+            let machine = native.machine_mut();
+            machine.set_code_breakpoints(&[]).unwrap();
+            machine.stop_flag().store(false, std::sync::atomic::Ordering::Relaxed);
             // Idle drives can each take a full-stroke seek on their first read.
             let result = machine
                 .step(RunBudget::Instructions(InstructionCount::new(1_000_000)))
