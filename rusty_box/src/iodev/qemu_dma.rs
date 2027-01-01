@@ -2,9 +2,10 @@
 
 use rusty_box_bximage::disk::{Lba, SectorCount};
 
-use super::harddrv::{AtaDrive, AtaStatus, BxHardDriveC, SECTOR_SIZE};
+use super::harddrv::{ATA_CMD_PACKET, AtaDrive, AtaStatus, BxHardDriveC, DeviceType, SECTOR_SIZE};
 use super::irq::IrqFabric;
 use super::pci_ide::BxPciIde;
+use super::qemu_atapi::{AtapiBlockLayout, AtapiReadCommand};
 use crate::config::BxPhyAddress;
 use crate::memory::BxMemC;
 
@@ -78,6 +79,13 @@ struct DescriptorTable {
     len: usize,
     next: u32,
     excess: bool,
+    missing: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DmaTransferKind {
+    Disk,
+    Packet,
 }
 
 #[derive(Debug)]
@@ -88,7 +96,13 @@ enum DmaFault {
 }
 
 impl DescriptorTable {
-    fn read(mem: &mut BxMemC, base: u32, next: u32, mut needed: usize) -> Result<Self, DmaFault> {
+    fn read(
+        mem: &mut BxMemC,
+        base: u32,
+        next: u32,
+        mut needed: usize,
+        kind: DmaTransferKind,
+    ) -> Result<Self, DmaFault> {
         let mut table = Self {
             spans: [Span {
                 address: BxPhyAddress::new(0),
@@ -97,10 +111,13 @@ impl DescriptorTable {
             len: 0,
             next,
             excess: false,
+            missing: 0,
         };
         // QEMU walks at most one page of entries. Freeze the used ranges
         // before transferring data, since a destination may overlap the PRDs.
-        while table.next.wrapping_sub(base) < (PRD_LIMIT * PRD_BYTES) as u32 {
+        while (kind == DmaTransferKind::Disk || needed != 0)
+            && table.next.wrapping_sub(base) < (PRD_LIMIT * PRD_BYTES) as u32
+        {
             let mut prd = [0; PRD_BYTES];
             mem.read_qemu_dma_ram(BxPhyAddress::new(u64::from(table.next)), &mut prd)
                 .map_err(DmaFault::Memory)?;
@@ -125,9 +142,10 @@ impl DescriptorTable {
                 break;
             }
         }
-        if needed != 0 {
+        if needed != 0 && kind == DmaTransferKind::Disk {
             return Err(DmaFault::ShortTable);
         }
+        table.missing = needed;
         for span in &table.spans[..table.len] {
             mem.check_qemu_dma_ram(span.address, span.bytes)
                 .map_err(DmaFault::Memory)?;
@@ -136,7 +154,7 @@ impl DescriptorTable {
     }
 }
 
-pub(super) fn service_disk_dma(
+pub(super) fn service_dma(
     channel: usize,
     drives: &mut BxHardDriveC,
     pci: &mut BxPciIde,
@@ -149,6 +167,10 @@ pub(super) fn service_disk_dma(
     }
     let drive = drives.channels[channel].selected_drive();
     let controller = &drive.controller;
+    if controller.current_command == ATA_CMD_PACKET && drive.device_type == DeviceType::Cdrom {
+        service_atapi_dma(channel, drives, pci, irq, mem);
+        return;
+    }
     let sectors = SectorCount::new(u64::from(controller.num_sectors));
     let start = Lba::new(drive.current_lba());
     let capacity = SectorCount::new(drive.geometry.total_sectors);
@@ -163,20 +185,26 @@ pub(super) fn service_disk_dma(
         return;
     };
     let bytes = sectors.count() as usize * SECTOR_SIZE;
-    let result =
-        DescriptorTable::read(mem, engine.dtpr, engine.prd_current, bytes).and_then(|mut table| {
-            transfer(
-                command,
-                &mut table.spans[..table.len],
-                sectors,
-                channel as u8,
-                drives,
-                pci,
-                irq,
-                mem,
-            )?;
-            Ok(table)
-        });
+    let result = DescriptorTable::read(
+        mem,
+        engine.dtpr,
+        engine.prd_current,
+        bytes,
+        DmaTransferKind::Disk,
+    )
+    .and_then(|mut table| {
+        transfer(
+            command,
+            &mut table.spans[..table.len],
+            sectors,
+            channel as u8,
+            drives,
+            pci,
+            irq,
+            mem,
+        )?;
+        Ok(table)
+    });
     let engine = &mut pci.bmdma[channel];
     engine.data_ready = false;
     match result {
@@ -223,7 +251,7 @@ fn transfer(
     mem: &mut BxMemC,
 ) -> Result<(), DmaFault> {
     let mut buffer = [0; SECTOR_SIZE];
-    let mut next_span = 0;
+    let mut cursor = DmaCursor { spans, next: 0 };
     for _ in 0..sectors.count() {
         let mut sector_size = SECTOR_SIZE as u32;
         if command.reads_disk()
@@ -231,28 +259,126 @@ fn transfer(
         {
             return Err(DmaFault::Sector);
         }
-        let mut left = buffer.as_mut_slice();
-        while !left.is_empty() {
-            let Some(span) = spans.get_mut(next_span) else {
-                return Err(DmaFault::ShortTable);
-            };
-            let count = left.len().min(span.bytes);
-            let (bytes, tail) = left.split_at_mut(count);
+        cursor.copy(&mut buffer, |address, bytes| {
             if command.reads_disk() {
-                mem.write_qemu_dma_ram(span.address, bytes)
-                    .map_err(DmaFault::Memory)?;
+                mem.write_qemu_dma_ram(address, bytes)
             } else {
-                mem.read_qemu_dma_ram(span.address, bytes)
-                    .map_err(DmaFault::Memory)?;
+                mem.read_qemu_dma_ram(address, bytes)
             }
-            left = tail;
-            span.address = span.address + count as u64;
-            span.bytes -= count;
-            next_span += usize::from(span.bytes == 0);
-        }
+        })?;
         if !command.reads_disk() && !drives.bmdma_write_sector(channel, &buffer, irq, pci) {
             return Err(DmaFault::Sector);
         }
     }
     Ok(())
+}
+
+struct DmaCursor<'a> {
+    spans: &'a mut [Span],
+    next: usize,
+}
+
+impl DmaCursor<'_> {
+    fn copy(
+        &mut self,
+        mut remaining: &mut [u8],
+        mut transfer: impl FnMut(BxPhyAddress, &mut [u8]) -> Result<(), crate::error::Error>,
+    ) -> Result<(), DmaFault> {
+        while !remaining.is_empty() {
+            let span = self.spans.get_mut(self.next).ok_or(DmaFault::ShortTable)?;
+            let count = remaining.len().min(span.bytes);
+            let (bytes, tail) = remaining.split_at_mut(count);
+            transfer(span.address, bytes).map_err(DmaFault::Memory)?;
+            remaining = tail;
+            span.address = span.address + count as u64;
+            span.bytes -= count;
+            self.next += usize::from(span.bytes == 0);
+        }
+        Ok(())
+    }
+}
+
+fn service_atapi_dma(
+    channel: usize,
+    drives: &mut BxHardDriveC,
+    pci: &mut BxPciIde,
+    irq: &mut IrqFabric,
+    mem: &mut BxMemC,
+) {
+    let drive = drives.channels[channel].selected_drive();
+    let engine = &pci.bmdma[channel];
+    let total = usize::try_from(drive.atapi.total_bytes_remaining).unwrap_or(0);
+    let reads_blocks = AtapiReadCommand::from_opcode(drive.atapi.command).is_some();
+    let result = if drive.controller.packet_dma && pci.qemu_bus_master_enabled() {
+        DescriptorTable::read(
+            mem,
+            engine.dtpr,
+            engine.prd_current,
+            total,
+            DmaTransferKind::Packet,
+        )
+        .and_then(|mut table| {
+            let mut cursor = DmaCursor {
+                spans: &mut table.spans[..table.len],
+                next: 0,
+            };
+            let mut copy = |address, bytes: &mut [u8]| mem.write_qemu_dma_ram(address, bytes);
+            let covered = total - table.missing;
+            if reads_blocks {
+                let mut remaining = covered;
+                let mut sector = [0; AtapiBlockLayout::Raw as usize];
+                while remaining != 0 {
+                    let mut sector_size = 0;
+                    if !drives.bmdma_read_sector(
+                        channel as u8,
+                        &mut sector,
+                        &mut sector_size,
+                        irq,
+                        pci,
+                    ) {
+                        return Err(DmaFault::Sector);
+                    }
+                    let count = (sector_size as usize).min(remaining);
+                    if count == 0 {
+                        return Err(DmaFault::Sector);
+                    }
+                    cursor.copy(&mut sector[..count], &mut copy)?;
+                    remaining -= count;
+                }
+            } else {
+                let drive = drives.channels[channel].selected_drive_mut();
+                let reply = drive
+                    .controller
+                    .buffer
+                    .get_mut(..total)
+                    .ok_or(DmaFault::Sector)?;
+                cursor.copy(&mut reply[..covered], &mut copy)?;
+            }
+            Ok(table)
+        })
+    } else {
+        Err(DmaFault::Sector)
+    };
+
+    let engine = &mut pci.bmdma[channel];
+    engine.data_ready = false;
+    engine.status &= !1;
+    match result {
+        Ok(table) => {
+            engine.prd_current = table.next;
+            // A short ATAPI table receives the available prefix. QEMU clears
+            // Active without a completion IRQ in that case.
+            if table.missing == 0 {
+                drives.bmdma_complete(channel as u8, irq, pci);
+            }
+        }
+        Err(fault) => {
+            tracing::debug!("QEMU ATAPI DMA channel {channel} failed: {fault:?}");
+            if matches!(fault, DmaFault::Sector) {
+                drives.atapi_dma_read_error(channel, irq, pci);
+            } else {
+                drives.bmdma_abort(channel as u8, irq, pci);
+            }
+        }
+    }
 }

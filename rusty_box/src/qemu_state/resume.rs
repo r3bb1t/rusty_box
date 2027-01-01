@@ -22,7 +22,7 @@ use rusty_box_core::snap::{
 
 use super::{
     DmaController, DmaRestoreFault, FwCfgRestoreFault, HpetRestoreFault, IdeRestoreFault,
-    IoApicRestoreFault, LocalApicRestoreFault, PC_SECTION_SLOTS, PcCheckpointSections,
+    IoApicRestoreFault, LocalApicRestoreFault, PC_SECTION_SLOTS, PcCdrom, PcCheckpointSections,
     PcCpuRuntimeFault, PcFirmwareMemory, PcInputRestoreFault, PcRequiredSection,
     PcSerialRestoreFault, PcStateFault, PciChipsetRestoreFault, PicController, PicRestoreFault,
     PitInstant, PitRestoreFault, PmRestoreFault, QemuVirtualClockDeadline, RegisterImageFault,
@@ -98,6 +98,7 @@ pub struct PcResumeInputs<'a> {
     pub disk_geometry: PcIdeGeometry,
     pub ips: Ips,
     pub firmware: PcFirmwareMemory,
+    optical: [Option<PcCdrom>; AtaSlot::ALL.len()],
 }
 
 impl<'a> PcResumeInputs<'a> {
@@ -112,7 +113,27 @@ impl<'a> PcResumeInputs<'a> {
             disk_geometry: disk_geometry.into(),
             ips: Ips::BOCHS_DEFAULT,
             firmware: PcFirmwareMemory::default(),
+            optical: [const { None }; AtaSlot::ALL.len()],
         }
+    }
+
+    /// Configure an optical socket from the original QEMU machine. The disc
+    /// belongs to the hardware configuration outside the checkpoint disk set.
+    pub fn with_cdrom(mut self, slot: AtaSlot, drive: PcCdrom) -> Self {
+        self.optical[slot.index()] = Some(drive);
+        self
+    }
+
+    fn require_slots<D: ReadCheckpointState>(
+        &self,
+        checkpoint: &CheckpointSet<'_, D>,
+    ) -> Result<(), PcResumeFault<D::Error>> {
+        for slot in AtaSlot::ALL {
+            if self.disk_geometry.geometry(slot).is_some() && self.optical[slot.index()].is_some() {
+                return Err(PcResumeFault::IdeMediaConflict { slot });
+            }
+        }
+        self.disk_geometry.require_slots(checkpoint)
     }
 }
 
@@ -163,6 +184,8 @@ pub enum PcResumeFault<E> {
     MissingGeometry { slot: AtaSlot },
     #[error("geometry was supplied for empty IDE socket {slot:?}")]
     UnexpectedGeometry { slot: AtaSlot },
+    #[error("IDE socket {slot:?} has both hard disk geometry and an optical drive")]
+    IdeMediaConflict { slot: AtaSlot },
     #[error("PC resume needs between 1 MiB and 3 GiB of page-aligned RAM, found {found:?}")]
     MemorySize { found: ByteCount },
     #[error("PC resume needs a BIOS in 64 KiB units up to 4 MiB, found {found:?}")]
@@ -246,7 +269,7 @@ pub fn resume_pc_checkpoint_with_disks<D: ReadCheckpointState>(
     inputs: PcResumeInputs<'_>,
     scratch: &mut [u8],
 ) -> Result<Box<Emulator>, PcResumeFault<D::Error>> {
-    inputs.disk_geometry.require_slots(&checkpoint)?;
+    inputs.require_slots(&checkpoint)?;
     let disks = bind_runtime_disks(&checkpoint, disks)?;
     let prepared = checkpoint.inspect(|carrier| load_pc_checkpoint(carrier, inputs, scratch))?;
     prepared.activate(checkpoint, disks)
@@ -307,7 +330,7 @@ mod hosted {
         scratch: &mut [u8],
     ) -> Result<Box<Emulator>, HostedPcResumeFault> {
         let mut set = checkpoint_set(checkpoint)?;
-        inputs.disk_geometry.require_slots(&set)?;
+        inputs.require_slots(&set)?;
         let prepared = set.inspect(|carrier| load_pc_checkpoint(carrier, inputs, scratch))?;
         let disks = checkpoint.fork_for_runtime(fork_directory, scratch)?;
         let set = checkpoint_set(checkpoint)?;
@@ -366,6 +389,15 @@ fn load_pc_checkpoint<D: ReadCheckpointState>(
         .bios(inputs.bios)
         .build()
         .map_err(PcResumeFault::Build)?;
+    for (slot, optical) in AtaSlot::ALL.into_iter().zip(inputs.optical) {
+        if let Some(optical) = optical {
+            machine
+                .device_manager
+                .ide
+                .drives
+                .attach_qemu_cdrom(slot, optical);
+        }
+    }
     machine
         .service_scheduler_boundary(0)
         .map_err(PcResumeFault::Mapping)?;
@@ -660,6 +692,7 @@ impl PreparedPc {
                 machine.attach_disk_image(slot, disk.into_attachment(), geometry);
             }
         }
+        machine.restore_qemu_pic(need(master, Required::Pic(PicController::Master))?, slave)?;
         machine
             .restore_qemu_ide(need(&state.ide, Required::Ide)?, slave, |at, out| {
                 carrier
@@ -670,7 +703,6 @@ impl PreparedPc {
                     })
             })
             .map_err(PcResumeFault::Ide)?;
-        machine.restore_qemu_pic(need(master, Required::Pic(PicController::Master))?, slave)?;
         machine.restore_qemu_ioapic(need(&state.ioapic, Required::IoApic)?)?;
         if let Some(serial) = &state.serial {
             machine.restore_qemu_serial(serial, QemuVirtualClockDeadline::from_nanoseconds(now))?;

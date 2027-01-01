@@ -142,6 +142,8 @@ pub use crate::pic;
 pub mod ide;
 pub mod pit;
 #[cfg(feature = "qemu-state")]
+pub(crate) mod qemu_atapi;
+#[cfg(feature = "qemu-state")]
 pub(crate) mod qemu_dma;
 pub(crate) mod realtime;
 pub mod serial;

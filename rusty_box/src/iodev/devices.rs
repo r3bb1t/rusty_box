@@ -1556,7 +1556,7 @@ impl DeviceManager {
 
         #[cfg(feature = "qemu-state")]
         if pci_ide.qemu_mode() {
-            super::qemu_dma::service_disk_dma(channel, harddrv, pci_ide, irq, mem);
+            super::qemu_dma::service_dma(channel, harddrv, pci_ide, irq, mem);
             return;
         }
 

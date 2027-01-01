@@ -465,6 +465,7 @@ pub enum Asc {
     InvFieldInCmdPacket = 0x24,
     MediumMayHaveChanged = 0x28,
     MediumNotPresent = 0x3A,
+    MediaRemovalPrevented = 0x53,
 }
 
 /// ATAPI sense info (Bochs harddrv.h)
@@ -496,6 +497,14 @@ pub struct CdromState {
     pub curr_lba: u32,
     pub next_lba: u32,
     pub remaining_blocks: i32,
+}
+
+#[cfg(feature = "qemu-state")]
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct QemuOpticalState {
+    pub(crate) tray_open: bool,
+    pub(crate) new_media: bool,
+    pub(crate) eject_requested: bool,
 }
 
 impl Default for AtaController {
@@ -532,6 +541,9 @@ impl Default for AtaController {
 use rusty_box_bximage::disk::{
     Attachment, AttachmentError, GuestOffset, Lba, ReadDisk, SectorCount,
 };
+
+#[cfg(feature = "qemu-state")]
+use super::qemu_atapi::AtapiPhase;
 
 /// Host-visible reason an ATA transfer was aborted.
 #[derive(Debug, thiserror::Error)]
@@ -614,6 +626,8 @@ pub struct AtaDrive {
     pub(crate) atapi: AtapiState,
     /// CD-ROM state
     pub(crate) cdrom: CdromState,
+    #[cfg(feature = "qemu-state")]
+    pub(crate) qemu_optical: QemuOpticalState,
     /// Media status_changed state machine (Bochs harddrv.h)
     /// 0 = no change, 1 = newly inserted (tray open sim), -1 = tray close sim
     pub(crate) status_changed: i32,
@@ -663,6 +677,8 @@ impl AtaDrive {
             sense: SenseInfo::default(),
             atapi: AtapiState::default(),
             cdrom: CdromState::default(),
+            #[cfg(feature = "qemu-state")]
+            qemu_optical: QemuOpticalState::default(),
             status_changed: 0,
             id_drive: [0u16; 256],
             identify_set: false,
@@ -698,6 +714,8 @@ impl AtaDrive {
             sense: SenseInfo::default(),
             atapi: AtapiState::default(),
             cdrom: CdromState::default(),
+            #[cfg(feature = "qemu-state")]
+            qemu_optical: QemuOpticalState::default(),
             status_changed: 0,
             id_drive: [0u16; 256],
             identify_set: false,
@@ -737,6 +755,8 @@ impl AtaDrive {
             sense: SenseInfo::default(),
             atapi: AtapiState::default(),
             cdrom: CdromState::default(),
+            #[cfg(feature = "qemu-state")]
+            qemu_optical: QemuOpticalState::default(),
             status_changed: 0,
             id_drive: [0u16; 256],
             identify_set: false,
@@ -800,6 +820,15 @@ impl AtaDrive {
             return Some(data.as_slice());
         }
         None
+    }
+
+    #[cfg(feature = "qemu-state")]
+    pub(crate) fn has_optical_medium(&self) -> bool {
+        #[cfg(feature = "std")]
+        if self.cdrom_file.is_some() {
+            return true;
+        }
+        self.image_attachment.is_some() || self.disk_slice().is_some_and(|data| !data.is_empty())
     }
 
     /// Attach a CD-ROM ISO image (requires std feature)
@@ -1010,7 +1039,7 @@ impl AtaDrive {
                 }
                 buf[..2352].fill(0);
                 buf[1..11].fill(0xFF);
-                let raw_block = lba.wrapping_add(150);
+                let raw_block = u64::from(lba) + 150;
                 buf[12] = ((raw_block / 75) / 60) as u8;
                 buf[13] = ((raw_block / 75) % 60) as u8;
                 buf[14] = (raw_block % 75) as u8;
@@ -1020,6 +1049,12 @@ impl AtaDrive {
             _ => return false,
         };
         let payload_end = payload_offset + CDROM_SECTOR_SIZE;
+
+        if let Some(image) = self.image_attachment.as_mut() {
+            let offset = GuestOffset::from_bytes(u64::from(lba) * CDROM_SECTOR_SIZE as u64);
+            let result = image.read(offset, &mut buf[payload_offset..payload_end]);
+            return self.record_disk_result(result.map_err(AtaTransferFault::from));
+        }
 
         // In-memory path (UEFI, WASM, or attach_cdrom_data)
         if let Some(data) = self.disk_slice() {
@@ -1063,6 +1098,15 @@ impl AtaDrive {
         let total_bytes = count * CDROM_SECTOR_SIZE;
         if buf.len() < total_bytes {
             return 0;
+        }
+        if let Some(image) = self.image_attachment.as_mut() {
+            let offset = GuestOffset::from_bytes(u64::from(start_lba) * CDROM_SECTOR_SIZE as u64);
+            let result = image.read(offset, &mut buf[..total_bytes]);
+            return if self.record_disk_result(result.map_err(AtaTransferFault::from)) {
+                count
+            } else {
+                0
+            };
         }
         // In-memory path
         if let Some(data) = self.disk_slice() {
@@ -1949,6 +1993,8 @@ pub struct AtaChannel {
     pub(crate) drives: [AtaDrive; 2],
     /// Currently selected drive (0=master, 1=slave)
     pub(crate) drive_select: u8,
+    #[cfg(feature = "qemu-state")]
+    pub(crate) qemu_atapi_reply: Option<super::qemu_atapi::QemuAtapiReply>,
 }
 
 impl AtaChannel {
@@ -1961,6 +2007,8 @@ impl AtaChannel {
             irq,
             drives: [AtaDrive::new(), AtaDrive::new()],
             drive_select: 0,
+            #[cfg(feature = "qemu-state")]
+            qemu_atapi_reply: None,
         }
     }
 
@@ -2029,6 +2077,24 @@ impl BxHardDriveC {
         }
     }
 
+    #[cfg(all(feature = "qemu-state", feature = "alloc"))]
+    pub(crate) fn attach_qemu_cdrom(
+        &mut self,
+        slot: crate::emulator::AtaSlot,
+        optical: crate::qemu_state::PcCdrom,
+    ) {
+        let mut drive = AtaDrive::create_cdrom();
+        drive.device_num = slot.drive() as u8;
+        if let Some((image, sectors)) = optical.into_medium() {
+            drive.image_attachment = Some(image);
+            drive.cdrom.ready = true;
+            drive.cdrom.max_lba = sectors.get() - 1;
+            drive.cdrom.curr_lba = drive.cdrom.max_lba;
+        }
+        drive.controller.cylinder_no = 0xEB14;
+        self.channels[slot.channel()].drives[slot.drive()] = drive;
+    }
+
     /// Initialize the hard drive controller
     pub fn init(&mut self) {
         tracing::debug!("HardDrive: Initializing ATA/IDE Controller");
@@ -2038,6 +2104,10 @@ impl BxHardDriveC {
     /// Reset the controller
     pub fn reset(&mut self) {
         for channel in &mut self.channels {
+            #[cfg(feature = "qemu-state")]
+            {
+                channel.qemu_atapi_reply = None;
+            }
             for drive in &mut channel.drives {
                 drive.controller = AtaController::default();
                 // Set drive signature (Bochs set_signature): head_no=0, sector_count=1, sector_no=1
@@ -2520,6 +2590,10 @@ impl BxHardDriveC {
         if is_cdrom {
             // Bochs harddrv.cc: set interrupt_reason I/O=1, C/D=1, REL=0
             drive.controller.sector_count = (drive.controller.sector_count & 0xF8) | 0x03;
+            if pci_ide.qemu_mode() {
+                drive.controller.status = AtaStatus::DRDY | AtaStatus::DSC;
+                drive.atapi.total_bytes_remaining = 0;
+            }
         } else {
             // Bochs harddrv.cc bmdma_complete disk branch: write_fault=0,
             // seek_complete=1, corrected_data=0, curr_lsector = next_lsector
@@ -2759,14 +2833,31 @@ impl BxHardDriveC {
             None => return 0xFF,
         };
         let qemu_mode = self.qemu_mode();
-        let channel = &mut self.channels[channel_num];
-        let base = channel.ioaddr1;
-        let drive_select = channel.drive_select;
+        let base = self.channels[channel_num].ioaddr1;
         let offset = if port == ATA_PRIMARY_CONTROL_PORT || port == ATA_SECONDARY_CONTROL_PORT {
             ATA_ALT_STATUS
         } else {
             port.offset_from(base)
         };
+
+        #[cfg(feature = "qemu-state")]
+        if offset == ATA_DATA && self.channels[channel_num].qemu_atapi_reply.is_some() {
+            let bytes = match io_len {
+                1 | 2 => 2,
+                4 => 4,
+                _ => return 0,
+            };
+            let mut data = [0; 4];
+            self.read_qemu_atapi_reply(channel_num, &mut data[..bytes], bytes, irq, pci_ide);
+            return if io_len == 1 {
+                u32::from(data[0])
+            } else {
+                u32::from_le_bytes(data)
+            };
+        }
+
+        let channel = &mut self.channels[channel_num];
+        let drive_select = channel.drive_select;
 
         // Bochs harddrv.cc read_handler distinguishes "no drive on the whole
         // channel" (`BX_ANY_IS_PRESENT`) from "the selected drive is absent"
@@ -2825,6 +2916,13 @@ impl BxHardDriveC {
                 }
                 let current_command = drive.controller.current_command;
                 if qemu_mode && is_pio_disk_write(current_command) {
+                    return 0;
+                }
+                #[cfg(feature = "qemu-state")]
+                if qemu_mode
+                    && current_command == ATA_CMD_PACKET
+                    && !AtapiPhase::DataIn.matches(drive.controller.sector_count)
+                {
                     return 0;
                 }
                 // QEMU consumes one word for an INB, as required by the
@@ -3103,6 +3201,13 @@ impl BxHardDriveC {
             None => return 0,
         };
 
+        #[cfg(feature = "qemu-state")]
+        if let Some(count) =
+            self.read_qemu_atapi_reply(channel_num, buf, usize::from(io_len), irq, pci_ide)
+        {
+            return count;
+        }
+
         let qemu_mode = self.qemu_mode();
         let selected = self.channels[channel_num].drive_select;
         let drive = &mut self.channels[channel_num].drives[selected as usize];
@@ -3116,6 +3221,13 @@ impl BxHardDriveC {
 
         let current_command = drive.controller.current_command;
         if qemu_mode && is_pio_disk_write(current_command) {
+            return 0;
+        }
+        #[cfg(feature = "qemu-state")]
+        if qemu_mode
+            && current_command == ATA_CMD_PACKET
+            && !AtapiPhase::DataIn.matches(drive.controller.sector_count)
+        {
             return 0;
         }
         let mut total_copied = 0;
@@ -3425,6 +3537,13 @@ impl BxHardDriveC {
                     return;
                 }
                 let command = drive.controller.current_command;
+                #[cfg(feature = "qemu-state")]
+                if qemu_mode
+                    && command == ATA_CMD_PACKET
+                    && !AtapiPhase::Packet.matches(drive.controller.sector_count)
+                {
+                    return;
+                }
                 // QEMU accepts only full data-port words during an active PIO write.
                 if qemu_mode
                     && (io_len == 1
@@ -3582,16 +3701,21 @@ impl BxHardDriveC {
 
                 let drive = channel.selected_drive();
                 let busy = drive.controller.status.contains(AtaStatus::BSY);
-                let qemu_disk_transfer = qemu_mode
-                    && drive.device_type == DeviceType::Disk
-                    && drive.controller.status.contains(AtaStatus::DRQ);
-                if busy || qemu_disk_transfer {
+                let qemu_transfer = qemu_mode && drive.controller.status.contains(AtaStatus::DRQ);
+                let packet_reset = qemu_mode
+                    && drive.device_type == DeviceType::Cdrom
+                    && value as u8 == ATA_CMD_DEVICE_RESET;
+                if !packet_reset && (busy || qemu_transfer) {
                     tracing::trace!(
                         "ATA ch{}: command {:#04x} sent during an active command, ignoring",
                         channel_num,
                         value
                     );
                     return;
+                }
+                #[cfg(feature = "qemu-state")]
+                if packet_reset {
+                    channel.qemu_atapi_reply = None;
                 }
 
                 self.execute_command(channel_num, value as u8, irq, pci_ide);
@@ -3638,6 +3762,10 @@ impl BxHardDriveC {
                     if qemu_mode {
                         pci_ide.pending_timer_arm[channel_num] = None;
                         pci_ide.bmdma[channel_num].data_ready = false;
+                    }
+                    #[cfg(feature = "qemu-state")]
+                    {
+                        channel.qemu_atapi_reply = None;
                     }
                     for d in 0..2 {
                         // Bochs: BSY=1, DRDY=0, WF=0, DSC=1, DRQ=0, CORR=0, ERR=0
@@ -3722,6 +3850,7 @@ impl BxHardDriveC {
         alloc_length: i32,
         lazy: bool,
     ) {
+        let qemu_mode = self.qemu_mode();
         let drive = self.channels[channel_num].selected_drive_mut();
         // Bochs harddrv.cc
         let mut byte_count = drive.controller.cylinder_no as i32;
@@ -3732,7 +3861,7 @@ impl BxHardDriveC {
             byte_count -= 1;
         }
 
-        let alloc_length = if alloc_length == 0 {
+        let alloc_length = if alloc_length == 0 && !qemu_mode {
             byte_count
         } else {
             alloc_length
@@ -3763,7 +3892,9 @@ impl BxHardDriveC {
             byte_count = alloc_length;
         }
 
-        drive.controller.cylinder_no = byte_count as u16;
+        if !(qemu_mode && drive.controller.packet_dma) {
+            drive.controller.cylinder_no = byte_count as u16;
+        }
         drive.atapi.command = command;
         drive.atapi.drq_bytes = byte_count;
         drive.atapi.total_bytes_remaining = if req_length < alloc_length {
@@ -3778,6 +3909,7 @@ impl BxHardDriveC {
     /// Bochs sets individual fields: busy=0, drive_ready=1, write_fault=0, drq=0, err=1
     /// preserving other bits like seek_complete (DSC).
     fn atapi_cmd_error(&mut self, channel_num: usize, sense_key: SenseKey, asc: Asc) {
+        let qemu_mode = self.qemu_mode();
         let drive = self.channels[channel_num].selected_drive_mut();
         drive.controller.error = AtaError::from_bits_retain((sense_key as u8) << 4);
         drive.controller.sector_count = (drive.controller.sector_count & 0xF8) | 0x03; // i_o=1, c_d=1
@@ -3793,6 +3925,9 @@ impl BxHardDriveC {
         drive.sense.sense_key = sense_key as u8;
         drive.sense.asc = asc as u8;
         drive.sense.ascq = 0;
+        if qemu_mode {
+            drive.controller.status = AtaStatus::DRDY | AtaStatus::ERR;
+        }
     }
 
     /// Set ATAPI command completed (no data) (Bochs atapi_cmd_nop, harddrv.cc)
@@ -3800,6 +3935,7 @@ impl BxHardDriveC {
     /// Bochs sets individual fields: busy=0, drive_ready=1, drq=0, err=0
     /// preserving other bits like seek_complete (DSC).
     fn atapi_cmd_nop(&mut self, channel_num: usize) {
+        let qemu_mode = self.qemu_mode();
         let drive = self.channels[channel_num].selected_drive_mut();
         drive.controller.sector_count = (drive.controller.sector_count & 0xF8) | 0x03; // i_o=1, c_d=1
         drive
@@ -3807,6 +3943,49 @@ impl BxHardDriveC {
             .status
             .remove(AtaStatus::BSY | AtaStatus::DRQ | AtaStatus::ERR);
         drive.controller.status.insert(AtaStatus::DRDY);
+        if qemu_mode {
+            drive.controller.status = AtaStatus::DRDY | AtaStatus::DSC;
+            drive.controller.error = AtaError::empty();
+        }
+    }
+
+    #[cfg(feature = "qemu-state")]
+    pub(super) fn atapi_dma_read_error(
+        &mut self,
+        channel: usize,
+        irq: &mut super::irq::IrqFabric,
+        pci: &mut super::pci_ide::BxPciIde,
+    ) {
+        let (key, asc) = if self.channels[channel].selected_drive().cdrom.ready {
+            (SenseKey::IllegalRequest, Asc::LogicalBlockOor)
+        } else {
+            (SenseKey::NotReady, Asc::MediumNotPresent)
+        };
+        self.atapi_cmd_error(channel, key, asc);
+        self.raise_interrupt(channel, irq, pci);
+    }
+
+    #[cfg(feature = "qemu-state")]
+    fn read_qemu_atapi_reply(
+        &mut self,
+        channel: usize,
+        out: &mut [u8],
+        element: usize,
+        irq: &mut super::irq::IrqFabric,
+        pci: &mut super::pci_ide::BxPciIde,
+    ) -> Option<usize> {
+        let bus = &mut self.channels[channel];
+        let reply = bus.qemu_atapi_reply.as_mut()?;
+        let count = reply.read(out, element);
+        if reply.complete() {
+            bus.qemu_atapi_reply = None;
+            let ata = &mut bus.selected_drive_mut().controller;
+            ata.status = AtaStatus::DRDY | AtaStatus::DSC;
+            ata.error = AtaError::empty();
+            ata.sector_count = AtapiPhase::Complete.set(ata.sector_count);
+            self.raise_interrupt(channel, irq, pci);
+        }
+        Some(count)
     }
 
     /// Signal data ready to send (Bochs ready_to_send_atapi, harddrv.cc)
@@ -3824,6 +4003,24 @@ impl BxHardDriveC {
         pci_ide: &mut super::pci_ide::BxPciIde,
     ) {
         let drive = self.channels[channel_num].selected_drive_mut();
+        if pci_ide.qemu_mode()
+            && !drive.controller.packet_dma
+            && drive.atapi.total_bytes_remaining == 0
+        {
+            self.atapi_cmd_nop(channel_num);
+            self.raise_interrupt(channel_num, irq, pci_ide);
+            return;
+        }
+        #[cfg(feature = "qemu-state")]
+        if drive.controller.packet_dma && pci_ide.qemu_mode() {
+            drive.controller.status = AtaStatus::DRDY | AtaStatus::DSC | AtaStatus::DRQ;
+            if super::qemu_atapi::AtapiReadCommand::from_opcode(drive.atapi.command).is_some() {
+                drive.controller.status.insert(AtaStatus::BSY);
+            }
+            drive.controller.buffer_index = drive.controller.buffer_size;
+            pci_ide.bmdma_start_transfer(channel_num as u8);
+            return;
+        }
         drive.controller.sector_count = (drive.controller.sector_count & 0xF8) | 0x02; // i_o=1, c_d=0
         drive
             .controller
@@ -3840,6 +4037,115 @@ impl BxHardDriveC {
         }
     }
 
+    #[cfg(feature = "qemu-state")]
+    fn handle_qemu_atapi_control(
+        &mut self,
+        channel: usize,
+        irq: &mut super::irq::IrqFabric,
+        pci: &mut super::pci_ide::BxPciIde,
+    ) -> bool {
+        let drive = self.channels[channel].selected_drive_mut();
+        let command = drive.controller.buffer[0];
+        if !matches!(command, 0x03 | 0x12 | 0x46 | 0x4A) {
+            if drive.sense.sense_key == SenseKey::UnitAttention as u8 {
+                // QEMU reports CHECK CONDITION until REQUEST SENSE consumes it.
+                drive.controller.error =
+                    AtaError::from_bits_retain(0x20 | (SenseKey::UnitAttention as u8) << 4);
+                drive.controller.status = AtaStatus::ERR;
+                drive.controller.sector_count = 0;
+                self.raise_interrupt(channel, irq, pci);
+                return true;
+            }
+            if drive.cdrom.ready && drive.status_changed != 0 {
+                let (key, asc, next) = if drive.status_changed == 1 {
+                    (SenseKey::NotReady, Asc::MediumNotPresent, -1)
+                } else {
+                    (SenseKey::UnitAttention, Asc::MediumMayHaveChanged, 0)
+                };
+                drive.status_changed = next;
+                self.atapi_cmd_error(channel, key, asc);
+                self.raise_interrupt(channel, irq, pci);
+                return true;
+            }
+        }
+
+        match command {
+            0x00 => {
+                if drive.cdrom.ready {
+                    self.atapi_cmd_nop(channel);
+                } else {
+                    self.atapi_cmd_error(channel, SenseKey::NotReady, Asc::MediumNotPresent);
+                }
+            }
+            0x1B => {
+                let control = drive.controller.buffer[4];
+                let start = control & 1 != 0;
+                let load_or_eject = control & 2 != 0 && control & 0xF0 == 0;
+                let inserted = drive.has_optical_medium();
+                if load_or_eject && !start && !drive.qemu_optical.tray_open && drive.cdrom.locked {
+                    let key = if inserted {
+                        SenseKey::NotReady
+                    } else {
+                        SenseKey::IllegalRequest
+                    };
+                    self.atapi_cmd_error(channel, key, Asc::MediaRemovalPrevented);
+                } else {
+                    if load_or_eject {
+                        drive.qemu_optical.tray_open = !start;
+                        drive.cdrom.ready = start && inserted;
+                    }
+                    self.atapi_cmd_nop(channel);
+                }
+            }
+            0x1E => {
+                drive.cdrom.locked = drive.controller.buffer[4] & 1 != 0;
+                self.atapi_cmd_nop(channel);
+            }
+            0x4A if drive.controller.buffer[1] & 1 != 0 => {
+                let cdb = &drive.controller.buffer;
+                let allocation = i32::from(u16::from_be_bytes([cdb[7], cdb[8]]));
+                let len = if cdb[4] & (1 << 4) != 0 {
+                    let optical = &mut drive.qemu_optical;
+                    let (event, status) = if optical.tray_open {
+                        (0, 1)
+                    } else {
+                        let event = if core::mem::take(&mut optical.new_media) {
+                            4
+                        } else if core::mem::take(&mut optical.eject_requested) {
+                            1
+                        } else {
+                            0
+                        };
+                        (event, u8::from(drive.cdrom.ready) << 1)
+                    };
+                    drive.controller.buffer[..8].copy_from_slice(&[
+                        0,
+                        4,
+                        4,
+                        1 << 4,
+                        event,
+                        status,
+                        0,
+                        0,
+                    ]);
+                    8
+                } else {
+                    drive.controller.buffer[..4].copy_from_slice(&[0, 0, 0x80, 1 << 4]);
+                    4
+                };
+                if allocation != 0 {
+                    self.init_send_atapi_command(channel, command, len, allocation, false);
+                    self.ready_to_send_atapi(channel, irq, pci);
+                    return true;
+                }
+                self.atapi_cmd_nop(channel);
+            }
+            _ => return false,
+        }
+        self.raise_interrupt(channel, irq, pci);
+        true
+    }
+
     /// Handle an ATAPI command (Bochs harddrv.cc)
     fn handle_atapi_command(
         &mut self,
@@ -3847,6 +4153,11 @@ impl BxHardDriveC {
         irq: &mut super::irq::IrqFabric,
         pci_ide: &mut super::pci_ide::BxPciIde,
     ) {
+        #[cfg(feature = "qemu-state")]
+        if self.qemu_mode() && self.handle_qemu_atapi_control(channel_num, irq, pci_ide) {
+            return;
+        }
+        let qemu_mode = self.qemu_mode();
         let drive = self.channels[channel_num].selected_drive_mut();
         let atapi_command = drive.controller.buffer[0];
         drive.controller.buffer_size = CDROM_SECTOR_SIZE;
@@ -3859,7 +4170,7 @@ impl BxHardDriveC {
         );
 
         // Clear sense unless REQUEST SENSE
-        if atapi_command != 0x03 {
+        if !qemu_mode && atapi_command != 0x03 {
             drive.sense.sense_key = SenseKey::None as u8;
             drive.sense.asc = 0;
             drive.sense.ascq = 0;
@@ -4133,16 +4444,12 @@ impl BxHardDriveC {
             0x28 | 0xA8 => {
                 // READ (10) / READ (12)
                 let drive = self.channels[channel_num].selected_drive_mut();
-                let mut transfer_length: i32;
-                if atapi_command == 0x28 {
-                    transfer_length = ((drive.controller.buffer[7] as i32) << 8)
-                        | drive.controller.buffer[8] as i32;
+                let cdb = &drive.controller.buffer;
+                let mut transfer_length = if atapi_command == 0x28 {
+                    u32::from(u16::from_be_bytes([cdb[7], cdb[8]]))
                 } else {
-                    transfer_length = ((drive.controller.buffer[6] as i32) << 24)
-                        | ((drive.controller.buffer[7] as i32) << 16)
-                        | ((drive.controller.buffer[8] as i32) << 8)
-                        | drive.controller.buffer[9] as i32;
-                }
+                    u32::from_be_bytes([cdb[6], cdb[7], cdb[8], cdb[9]])
+                };
                 let lba = ((drive.controller.buffer[2] as u32) << 24)
                     | ((drive.controller.buffer[3] as u32) << 16)
                     | ((drive.controller.buffer[4] as u32) << 8)
@@ -4155,7 +4462,15 @@ impl BxHardDriveC {
                     self.raise_interrupt(channel_num, irq, pci_ide);
                     return;
                 }
-                if lba > max_lba {
+                if qemu_mode && transfer_length == 0 {
+                    self.atapi_cmd_nop(channel_num);
+                    self.raise_interrupt(channel_num, irq, pci_ide);
+                    return;
+                }
+                if lba > max_lba
+                    || (qemu_mode
+                        && u64::from(lba) + u64::from(transfer_length) > u64::from(max_lba) + 1)
+                {
                     self.atapi_cmd_error(
                         channel_num,
                         SenseKey::IllegalRequest,
@@ -4165,10 +4480,9 @@ impl BxHardDriveC {
                     return;
                 }
                 // Bochs harddrv.cc — clip transfer when read extends past end of disc
-                if transfer_length > 0 && (lba + transfer_length as u32 - 1) > max_lba {
-                    transfer_length = (max_lba - lba + 1) as i32;
-                }
-                if transfer_length <= 0 {
+                transfer_length =
+                    u64::from(transfer_length).min(u64::from(max_lba - lba) + 1) as u32;
+                if transfer_length == 0 {
                     self.atapi_cmd_nop(channel_num);
                     self.raise_interrupt(channel_num, irq, pci_ide);
                     return;
@@ -4181,7 +4495,17 @@ impl BxHardDriveC {
                     transfer_length
                 );
 
-                let total_bytes = transfer_length * CDROM_SECTOR_SIZE as i32;
+                let Ok(total_bytes) =
+                    i32::try_from(u64::from(transfer_length) * CDROM_SECTOR_SIZE as u64)
+                else {
+                    self.atapi_cmd_error(
+                        channel_num,
+                        SenseKey::IllegalRequest,
+                        Asc::InvFieldInCmdPacket,
+                    );
+                    self.raise_interrupt(channel_num, irq, pci_ide);
+                    return;
+                };
                 self.init_send_atapi_command(
                     channel_num,
                     atapi_command,
@@ -4190,11 +4514,15 @@ impl BxHardDriveC {
                     true,
                 );
                 let drive = self.channels[channel_num].selected_drive_mut();
-                drive.cdrom.remaining_blocks = transfer_length;
+                drive.cdrom.remaining_blocks = total_bytes / CDROM_SECTOR_SIZE as i32;
                 drive.cdrom.next_lba = lba;
                 // Bochs harddrv.cc: start_seek(channel) — the seek timer
                 // fires seek_timer, which calls ready_to_send_atapi().
-                self.start_seek(channel_num);
+                if qemu_mode && drive.controller.packet_dma {
+                    self.ready_to_send_atapi(channel_num, irq, pci_ide);
+                } else {
+                    self.start_seek(channel_num);
+                }
             }
             0x43 => {
                 // READ TOC
@@ -4254,7 +4582,7 @@ impl BxHardDriveC {
                         let blocks = max_lba + 1;
                         if msf != 0 {
                             // Bochs cdrom.cc: add 150-frame lead-in offset
-                            let adj = blocks + 150;
+                            let adj = u64::from(blocks) + 150;
                             let m = ((adj / 75) / 60) as u8;
                             let s = ((adj / 75) % 60) as u8;
                             let f = (adj % 75) as u8;
@@ -4759,7 +5087,7 @@ impl BxHardDriveC {
                 let transfer_length = ((drive.controller.buffer[6] as i32) << 16)
                     | ((drive.controller.buffer[7] as i32) << 8)
                     | drive.controller.buffer[8] as i32;
-                let transfer_req = drive.controller.buffer[9];
+                let transfer_req = drive.controller.buffer[9] & 0xF8;
                 let ready = drive.cdrom.ready;
 
                 if !ready {
@@ -4767,21 +5095,46 @@ impl BxHardDriveC {
                     self.raise_interrupt(channel_num, irq, pci_ide);
                     return;
                 }
-                if transfer_length == 0 || (transfer_req & 0xF8) == 0 {
+                if qemu_mode
+                    && transfer_length != 0
+                    && u64::from(lba) + transfer_length as u64 > u64::from(drive.cdrom.max_lba) + 1
+                {
+                    self.atapi_cmd_error(
+                        channel_num,
+                        SenseKey::IllegalRequest,
+                        Asc::LogicalBlockOor,
+                    );
+                    self.raise_interrupt(channel_num, irq, pci_ide);
+                    return;
+                }
+                if transfer_length == 0 || transfer_req == 0 {
                     self.atapi_cmd_nop(channel_num);
                     self.raise_interrupt(channel_num, irq, pci_ide);
                     return;
                 }
-                let sector_size = if (transfer_req & 0xF8) == 0xF8 {
-                    2352
-                } else {
-                    2048
-                };
+                if qemu_mode && !matches!(transfer_req, 0x10 | 0xF8) {
+                    self.atapi_cmd_error(
+                        channel_num,
+                        SenseKey::IllegalRequest,
+                        Asc::InvFieldInCmdPacket,
+                    );
+                    self.raise_interrupt(channel_num, irq, pci_ide);
+                    return;
+                }
+                let sector_size = if transfer_req == 0xF8 { 2352 } else { 2048 };
                 self.channels[channel_num]
                     .selected_drive_mut()
                     .controller
                     .buffer_size = sector_size as usize;
-                let total_bytes = transfer_length * sector_size;
+                let Some(total_bytes) = transfer_length.checked_mul(sector_size) else {
+                    self.atapi_cmd_error(
+                        channel_num,
+                        SenseKey::IllegalRequest,
+                        Asc::InvFieldInCmdPacket,
+                    );
+                    self.raise_interrupt(channel_num, irq, pci_ide);
+                    return;
+                };
                 self.init_send_atapi_command(
                     channel_num,
                     atapi_command,
@@ -4793,7 +5146,11 @@ impl BxHardDriveC {
                 drive.cdrom.remaining_blocks = transfer_length;
                 drive.cdrom.next_lba = lba;
                 // Bochs harddrv.cc READ CD: start_seek(channel)
-                self.start_seek(channel_num);
+                if qemu_mode && drive.controller.packet_dma {
+                    self.ready_to_send_atapi(channel_num, irq, pci_ide);
+                } else {
+                    self.start_seek(channel_num);
+                }
             }
             0x2B => {
                 // SEEK (Bochs harddrv.cc)

@@ -2,8 +2,8 @@
 
 use rusty_box::qemu_state::PcStateFault;
 pub use rusty_box::qemu_state::{
-    HostedPcResumeFault, PcCheckpointInspection, PcCheckpointInspectionStatus, PcIdeGeometry,
-    PcResumeInputs, resume_hosted_pc_checkpoint,
+    HostedPcResumeFault, PcCdrom, PcCdromFault, PcCheckpointInspection,
+    PcCheckpointInspectionStatus, PcIdeGeometry, PcResumeInputs, resume_hosted_pc_checkpoint,
 };
 use rusty_box_aarch64::qemu_state::{ArmCheckpointFault, ArmCheckpointInspection};
 pub use rusty_box_aarch64::qemu_state::{

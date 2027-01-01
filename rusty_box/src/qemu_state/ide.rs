@@ -1,7 +1,11 @@
 //! `vmstate_ide_pci`, QEMU 11.2 `hw/ide/{pci,core}.c`.
 
+#[cfg(feature = "alloc")]
+mod atapi;
 mod native;
-pub use native::IdeRestoreFault;
+#[cfg(feature = "alloc")]
+pub use atapi::{PcCdrom, PcCdromFault};
+pub use native::{AtapiRestoreFault, IdeRestoreFault};
 use rusty_box_core::snap::qemu::SectionReader;
 use rusty_box_core::snap::{ByteCount, SnapError, SnapRead, SnapWrite, StreamOffset, StreamResult};
 
@@ -195,6 +199,10 @@ enum DiskDmaDirection {
 }
 
 impl IdeRecovery {
+    const fn is_atapi_dma(self) -> bool {
+        self.flags == 0x20 // IDE_RETRY_ATAPI
+    }
+
     fn disk_dma_direction(self) -> Option<DiskDmaDirection> {
         match self.flags {
             0x28 => Some(DiskDmaDirection::Read), // IDE_RETRY_DMA | IDE_RETRY_READ

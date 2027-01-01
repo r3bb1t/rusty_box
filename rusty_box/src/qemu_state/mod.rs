@@ -45,10 +45,12 @@ pub use dma::{DmaChannelState, DmaController, DmaRestoreFault, DmaState};
 pub use fdc::{FdcDirection, FdcDriveState, FdcFault, FdcPhase, FdcResultTimer, FdcState};
 pub use hpet::{HpetComparatorIndex, HpetComparatorState, HpetRestoreFault, HpetState, HpetTicks};
 pub use ide::{
-    IdeBusError, IdeBusState, IdeChannel, IdeChs, IdeDmaProgress, IdeDmaState, IdeDriveState,
-    IdeFault, IdeMediaEvents, IdePioState, IdeRecovery, IdeRestoreFault, IdeRetryRange,
-    IdeTaskFile, IdeTransferEnd, IdeTrayState, IdeUnit, PiixIdeState,
+    AtapiRestoreFault, IdeBusError, IdeBusState, IdeChannel, IdeChs, IdeDmaProgress, IdeDmaState,
+    IdeDriveState, IdeFault, IdeMediaEvents, IdePioState, IdeRecovery, IdeRestoreFault,
+    IdeRetryRange, IdeTaskFile, IdeTransferEnd, IdeTrayState, IdeUnit, PiixIdeState,
 };
+#[cfg(feature = "alloc")]
+pub use ide::{PcCdrom, PcCdromFault};
 pub use ioapic::{IoApicRestoreFault, IoApicState};
 pub use pc_input::{
     PcInputRestoreFault, PcInputState, PckbdExtendedState, PckbdState, Port92State, Ps2CommonState,
