@@ -68,6 +68,22 @@ pub enum PcSerialRestoreFault {
     Timer,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum PcSerialCaptureFault {
+    #[error("COM1 is outside the restored QEMU UART profile")]
+    Profile,
+    #[error("COM1 has pending scheduler or interrupt work")]
+    PendingWork,
+    #[error("COM1 has pending guest transmission")]
+    TransmitPending,
+    #[error("COM1 has active modem loopback")]
+    ModemLoopback,
+    #[error("COM1's receive deadline is outside the QEMU clock range")]
+    ReceiveDeadline,
+    #[error("COM1 interrupt identification disagrees with the saved IRQ4 line")]
+    InterruptLevel,
+}
+
 wire_state! {
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub(crate) struct SerialRegisters {
@@ -155,7 +171,50 @@ pub struct PcSerialState {
     modem_poll: Option<SerialModemPoll>,
 }
 
+pub(crate) struct SerialMigrationLatches {
+    pub(crate) receive_deadline: Option<i64>,
+    pub(crate) receive_timeout: bool,
+    pub(crate) transmit_interrupt: bool,
+    pub(crate) modem_poll_parked: bool,
+}
+
 impl PcSerialState {
+    pub(crate) fn capture(
+        registers: SerialRegisters,
+        fifo_control: u8,
+        received: impl ExactSizeIterator<Item = u8>,
+        latches: SerialMigrationLatches,
+    ) -> Self {
+        let length = received.len() as u32;
+        let mut data = [0; FIFO_CAPACITY];
+        for (slot, byte) in data.iter_mut().zip(received) {
+            *slot = byte;
+        }
+        Self {
+            version: MigrationSectionVersion::from_wire(3),
+            registers,
+            fifo_control,
+            transmit_interrupt: Some(latches.transmit_interrupt),
+            transmitter: None,
+            receive_fifo: (length != 0).then_some(SerialFifo {
+                data,
+                head: 0,
+                length,
+            }),
+            transmit_fifo: None,
+            receive_timer: latches.receive_deadline,
+            receive_timeout: latches.receive_timeout.then_some(true),
+            modem_poll: latches.modem_poll_parked.then_some(SerialModemPoll {
+                mode: 0,
+                deadline: -1,
+            }),
+        }
+    }
+
+    pub const fn scratch(&self) -> u8 {
+        self.registers.scratch
+    }
+
     pub(super) const fn version(&self) -> MigrationSectionVersion {
         self.version
     }
@@ -287,6 +346,11 @@ impl PcSerialState {
             .is_some_and(|poll| poll.mode != 0 || poll.deadline != -1)
     }
 
+    pub(crate) fn modem_poll_parked(&self) -> bool {
+        self.modem_poll
+            .is_some_and(|poll| poll.mode == 0 && poll.deadline == -1)
+    }
+
     pub(crate) fn transmit_interrupt_pending(&self) -> bool {
         self.transmit_interrupt
             .unwrap_or(self.registers.identify & 0x0E == 0x02)
@@ -408,5 +472,47 @@ mod tests {
         let mut reencoded = Vec::new();
         state.write_body(&mut reencoded).unwrap();
         assert_eq!(reencoded, &body[..body.len() - 1]);
+    }
+
+    #[test]
+    fn headless_com1_recaptures_the_original_fifo_deadline_and_parked_poll() {
+        std::thread::Builder::new()
+            .stack_size(32 * 1024 * 1024)
+            .spawn(|| {
+                let source = PcSerialState::capture(
+                    SerialRegisters {
+                        divisor: 12,
+                        receive: 0,
+                        enable: 1,
+                        identify: 0xC1,
+                        line_control: 3,
+                        modem_control: 8,
+                        line_status: 0x61,
+                        modem_status: 0xB0,
+                        scratch: 0,
+                    },
+                    0x49,
+                    b"XY".iter().copied(),
+                    SerialMigrationLatches {
+                        receive_deadline: Some(1001),
+                        receive_timeout: false,
+                        transmit_interrupt: false,
+                        modem_poll_parked: true,
+                    },
+                );
+                let mut machine = crate::emulator::MachineBuilder::new(
+                    crate::emulator::EmulatorConfig::default(),
+                )
+                .build()
+                .unwrap();
+                machine
+                    .restore_qemu_serial(&source, QemuVirtualClockDeadline::from_nanoseconds(1000))
+                    .unwrap();
+                let captured = machine.capture_qemu_serial().unwrap();
+                assert_eq!(captured, source);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 }

@@ -103,8 +103,10 @@ use rusty_box_core::snap::qemu::{
 };
 use rusty_box_core::snap::{ByteCount, SnapError, SnapRead, SnapWrite};
 pub use serial::{
-    PcSerialFault, PcSerialField, PcSerialRestoreFault, PcSerialState, PcSerialTimer,
+    PcSerialCaptureFault, PcSerialFault, PcSerialField, PcSerialRestoreFault, PcSerialState,
+    PcSerialTimer,
 };
+pub(crate) use serial::{SerialMigrationLatches, SerialRegisters};
 
 // Stock headless devices, optional COM1, and space to report an unknown header.
 const PC_SECTION_SLOTS: usize = 32;

@@ -1128,6 +1128,7 @@ fn resumes_a_qemu_pc_snapshot_on_the_native_machine() {
         0xE4, 0x71, 0xA2, 0x11, 0x40, // CMOS data at the restored selector
         0xB0, 0x6B, 0xE6, 0x71, // change this byte for export
         0xBA, 0xFF, 0x03, 0xEC, 0xA2, 0x12, 0x40, // read back the UART scratch register
+        0xB0, 0xD7, 0xEE, // update the UART scratch register for export
         0x66, 0xBB, 0, 0, 0xD0, 0xFE, // HPET MMIO base
         0x64, 0x67, 0x66, 0x8B, 0x83, 0xF0, 0, 0, 0, 0x66, 0xA3, 0x14, 0x40, // save counter
     ];
@@ -1345,6 +1346,7 @@ fn resumes_a_qemu_pc_snapshot_on_the_native_machine() {
             );
             let fw_cfg = machine.capture_qemu_fw_cfg(probe.decoded.fw_cfg.take().unwrap()).unwrap();
             assert_eq!((fw_cfg.entry, fw_cfg.offset), (0, 2));
+            let serial = machine.capture_qemu_serial().unwrap();
 
             // Give QEMU the rewritten records without executing the guest.
             // The fixture intentionally uses the original RAM and untouched
@@ -1361,6 +1363,7 @@ fn resumes_a_qemu_pc_snapshot_on_the_native_machine() {
             probe.decoded.pc_speaker = Some(pit.speaker);
             probe.decoded.ide = Some(captured_ide);
             probe.decoded.fw_cfg = Some(fw_cfg);
+            probe.decoded.serial = Some(serial);
             probe.decoded.pic = machine.capture_qemu_pic().unwrap().map(Some);
             probe.decoded.ioapic = Some(machine.capture_qemu_ioapic().unwrap());
             let mut exported = original_state.clone();
@@ -1397,6 +1400,7 @@ fn resumes_a_qemu_pc_snapshot_on_the_native_machine() {
             assert_eq!(accepted.decoded.cpu.unwrap().body.instruction_pointer, ip);
             assert_eq!(accepted.decoded.rtc.unwrap().registers()[0x38], 0x6B);
             assert_eq!(accepted.decoded.fw_cfg.unwrap().offset, 2);
+            assert_eq!(accepted.decoded.serial.unwrap().scratch(), 0xD7);
         })
         .unwrap()
         .join()
