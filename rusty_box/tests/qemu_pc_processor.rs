@@ -1301,22 +1301,8 @@ fn resumes_qemu_ata_dma_reads_and_writes() {
         ReadWithExtraPrdBytes,
         WriteWithShortTable,
         ReadStoppedOnIoError,
+        WriteStoppedOnIoError,
     }
-
-    const READ_ERROR_DISKS: &[&str] = &[
-        "-blockdev",
-        "driver=file,node-name=storage,filename=pc.qcow2",
-        "-blockdev",
-        "driver=qcow2,node-name=carrier,file=storage",
-        "-blockdev",
-        concat!(
-            "driver=blkdebug,node-name=fault,image=carrier,",
-            "inject-error.0.event=none,inject-error.0.iotype=read,",
-            "inject-error.0.sector=1,inject-error.0.errno=5,inject-error.0.once=on"
-        ),
-        "-device",
-        "ide-hd,drive=fault,bus=ide.0,rerror=stop",
-    ];
 
     const PROGRAM_PRDS: &[u8] = &[
         0x66, 0xC7, 0x06, 0x00, 0x34, 0x00, 0x42, 0, 0, // descriptor 0 address
@@ -1368,19 +1354,25 @@ fn resumes_qemu_ata_dma_reads_and_writes() {
         SavedDma::ReadWithExtraPrdBytes,
         SavedDma::WriteWithShortTable,
         SavedDma::ReadStoppedOnIoError,
+        SavedDma::WriteStoppedOnIoError,
     ] {
-        let io_error = matches!(saved, SavedDma::ReadStoppedOnIoError);
+        let io_error = matches!(
+            saved,
+            SavedDma::ReadStoppedOnIoError | SavedDma::WriteStoppedOnIoError
+        );
         let bus_master_started = matches!(saved, SavedDma::StartedAwaitingRead) || io_error;
         let writes_disk = matches!(
             saved,
-            SavedDma::WriteAwaitingStart | SavedDma::WriteWithShortTable
+            SavedDma::WriteAwaitingStart
+                | SavedDma::WriteWithShortTable
+                | SavedDma::WriteStoppedOnIoError
         );
         let short = matches!(saved, SavedDma::WriteWithShortTable);
         let extra = matches!(saved, SavedDma::ReadWithExtraPrdBytes);
         let opcode = match saved {
             SavedDma::StartedAwaitingRead => 0xC9, // READ DMA without retries
             SavedDma::WriteAwaitingStart => 0xCB,  // WRITE DMA without retries
-            SavedDma::WriteWithShortTable => 0xCA,
+            SavedDma::WriteWithShortTable | SavedDma::WriteStoppedOnIoError => 0xCA,
             _ => 0xC8,
         };
         let dma = [SELECT_LBA, &[0xBA, 0xF7, 1, 0xB0, opcode, 0xEE]].concat();
@@ -1441,10 +1433,25 @@ fn resumes_qemu_ata_dma_reads_and_writes() {
         std::fs::write(temp.path().join("bios.bin"), &firmware).unwrap();
         ata_disk_fixture(&disk, GuestCapacity::from_bytes(8 * 1024 * 1024).unwrap());
         let mut qmp = if io_error {
+            let operation = if writes_disk { "write" } else { "read" };
+            let fault = format!(
+                "driver=blkdebug,node-name=fault,image=carrier,\
+                inject-error.0.event=none,inject-error.0.iotype={operation},\
+                inject-error.0.sector=1,inject-error.0.errno=5,inject-error.0.once=on"
+            );
             Qmp::launch_with_disks(
                 temp.path(),
                 64,
-                READ_ERROR_DISKS,
+                &[
+                    "-blockdev",
+                    "driver=file,node-name=storage,filename=pc.qcow2",
+                    "-blockdev",
+                    "driver=qcow2,node-name=carrier,file=storage",
+                    "-blockdev",
+                    &fault,
+                    "-device",
+                    "ide-hd,drive=fault,bus=ide.0,rerror=stop,werror=stop",
+                ],
                 &["-rtc", "base=2024-01-02T03:04:05,clock=vm"],
             )
         } else {
@@ -1560,21 +1567,27 @@ fn resumes_qemu_ata_dma_reads_and_writes() {
 
 #[test]
 fn resumes_all_four_ide_disks_from_a_secondary_slave_qemu_checkpoint() {
-    resume_four_disk_qemu_checkpoint(SavedPioWrite::Sectors);
+    resume_four_disk_qemu_checkpoint(SavedPio::WriteSectors);
 }
 
 #[test]
 fn resumes_qemu_write_multiple_ext_with_a_short_final_batch() {
-    resume_four_disk_qemu_checkpoint(SavedPioWrite::MultipleExt);
+    resume_four_disk_qemu_checkpoint(SavedPio::WriteMultipleExt);
+}
+
+#[test]
+fn resumes_a_partly_read_qemu_identify_reply() {
+    resume_four_disk_qemu_checkpoint(SavedPio::Identify);
 }
 
 #[derive(Clone, Copy)]
-enum SavedPioWrite {
-    Sectors,
-    MultipleExt,
+enum SavedPio {
+    WriteSectors,
+    WriteMultipleExt,
+    Identify,
 }
 
-fn resume_four_disk_qemu_checkpoint(write: SavedPioWrite) {
+fn resume_four_disk_qemu_checkpoint(saved_pio: SavedPio) {
     use rusty_box::qemu_state::{
         HostedPcResumeFault, PcIdeGeometry, PcResumeFault, PcResumeInputs,
         resume_hosted_pc_checkpoint,
@@ -1645,6 +1658,21 @@ fn resume_four_disk_qemu_checkpoint(write: SavedPioWrite) {
         guest.extend([0xBF, 0, 0x50, 0xB9, remaining, 0, 0xF3, 0x6D]);
     }
 
+    fn identify_response(guest: &mut Vec<u8>, slot: AtaSlot, address: u16, words: u16) {
+        let [select, high] = port(slot, 6);
+        let [status, _] = port(slot, 7);
+        let [data, _] = port(slot, 0);
+        let drive_head = 0xA0 | (slot.drive() as u8) << 4;
+        guest.extend([
+            0xBA, select, high, 0xB0, drive_head, 0xEE, // select the drive without LBA mode
+            0xBA, status, high, 0xB0, 0xEC, 0xEE, // IDENTIFY DEVICE
+        ]);
+        wait_for_pio(guest);
+        let [a0, a1] = address.to_le_bytes();
+        let [w0, w1] = words.to_le_bytes();
+        guest.extend([0xBA, data, high, 0xBF, a0, a1, 0xB9, w0, w1, 0xF3, 0x6D]);
+    }
+
     let temp = tempfile::tempdir().unwrap();
     let paths = DISKS.map(|file| temp.path().join(file));
     for (index, path) in paths.iter().enumerate() {
@@ -1669,19 +1697,26 @@ fn resume_four_disk_qemu_checkpoint(write: SavedPioWrite) {
     let mut guest = vec![0xFA, 0xFC]; // CLI; CLD
     issue_sectors(&mut guest, reader, 0x20, 1, 1);
     guest.push(0xED); // consume one word before the snapshot
-    let (command, sectors, first_batch_tail) = match write {
-        SavedPioWrite::Sectors => (0x30, 2, 254_u16),
-        SavedPioWrite::MultipleExt => {
+    let write = match saved_pio {
+        SavedPio::WriteSectors => Some((0x30, 2, 254_u16)),
+        SavedPio::WriteMultipleExt => {
             let [select, _] = port(writer, 6);
             let [count, _] = port(writer, 2);
             guest.extend([0xBA, select, writer_high, 0xB0, 0xF0, 0xEE]);
             guest.extend([0xBA, count, writer_high, 0xB0, 2, 0xEE]);
             guest.extend([0xBA, status, writer_high, 0xB0, 0xC6, 0xEE]); // SET MULTIPLE MODE
-            (WRITE_MULTIPLE_EXT, 3, 510)
+            Some((WRITE_MULTIPLE_EXT, 3, 510))
+        }
+        SavedPio::Identify => {
+            identify_response(&mut guest, writer, 0x4400, 256);
+            identify_response(&mut guest, writer, 0x4600, 1);
+            None
         }
     };
-    issue_sectors(&mut guest, writer, command, 2, sectors);
-    guest.extend([0xB8, 0x03, 0xC0, 0xEF]); // buffer one word before the snapshot
+    if let Some((command, sectors, _)) = write {
+        issue_sectors(&mut guest, writer, command, 2, sectors);
+        guest.extend([0xB8, 0x03, 0xC0, 0xEF]); // buffer one word before the snapshot
+    }
     guest.extend([
         0xC7, 0x06, 0x1A, 0x42, 0xFF, 0xFF, // sentinel for the untouched sector readback
         0x66, 0xBB, 0xEE, 0xCA, 0xAD, 0x0B, // mov ebx, 0x0badcaee
@@ -1695,45 +1730,51 @@ fn resume_four_disk_qemu_checkpoint(write: SavedPioWrite) {
     ]);
     drain_sector(&mut guest, 254);
     let [data, high] = port(writer, 0);
-    let [sector, _] = port(writer, 3);
-    let [status, _] = port(writer, 7);
-    guest.extend([
-        0xBA, sector, high, 0xB0, 7, 0xEE, // cannot redirect the pending write
-        0xBA, status, high, 0xB0, 0xEC, 0xEE, // cannot replace the pending command
-        0xBA, data, high, 0xED, 0xEE, // a word read and byte write are ignored
-    ]);
-    drain_sector(&mut guest, 1); // REP INSW cannot consume the write buffer either
-    let [words_low, words_high] = first_batch_tail.to_le_bytes();
-    guest.extend([
-        0xBA, data, high, 0xB8, 0x03, 0xD0, // fill the rest of the buffered sector
-        0xB9, words_low, words_high, 0xEF, 0xE2, 0xFD, // out dx, ax; loop
-        0x66, 0xEF, // ignore a dword with only one word left in the buffer
-        0xEF, 0xBA, status, high,
-    ]);
-    wait_for_pio(&mut guest);
-    guest.extend([
-        0xBA, data, high, 0xB8, 0x03, 0xE0, // fill the last sector
-        0xB9, 0, 1, 0xEF, 0xE2, 0xFD, 0xB9, 0, 1, 0xEF, 0xE2,
-        0xFD, // extra writes after DRQ clears are ignored
-    ]);
+    if let Some((_, _, first_batch_tail)) = write {
+        let [sector, _] = port(writer, 3);
+        guest.extend([
+            0xBA, sector, high, 0xB0, 7, 0xEE, // cannot redirect the pending write
+            0xBA, status, high, 0xB0, 0xEC, 0xEE, // cannot replace the pending command
+            0xBA, data, high, 0xED, 0xEE, // a word read and byte write are ignored
+        ]);
+        drain_sector(&mut guest, 1); // REP INSW cannot consume the write buffer either
+        let [words_low, words_high] = first_batch_tail.to_le_bytes();
+        guest.extend([
+            0xBA, data, high, 0xB8, 0x03, 0xD0, // fill the rest of the buffered sector
+            0xB9, words_low, words_high, 0xEF, 0xE2, 0xFD, // out dx, ax; loop
+            0x66, 0xEF, // ignore a dword with only one word left in the buffer
+            0xEF, 0xBA, status, high,
+        ]);
+        wait_for_pio(&mut guest);
+        guest.extend([
+            0xBA, data, high, 0xB8, 0x03, 0xE0, // fill the last sector
+            0xB9, 0, 1, 0xEF, 0xE2, 0xFD, 0xB9, 0, 1, 0xEF, 0xE2,
+            0xFD, // extra writes after DRQ clears are ignored
+        ]);
+    } else {
+        guest.extend([0xBA, data, high, 0xBF, 2, 0x46, 0xB9, 255, 0, 0xF3, 0x6D]);
+        guest.extend([0xBA, status, high, 0xEC, 0xA2, 0x14, 0x42]);
+    }
     for (index, slot) in AtaSlot::ALL.into_iter().enumerate() {
         issue_sectors(&mut guest, slot, 0x20, 1, 1);
         guest.extend([0xED, 0xA3, index as u8 * 2, 0x42]);
         drain_sector(&mut guest, 255);
     }
-    issue_sectors(&mut guest, writer, 0x20, 2, 1);
-    guest.extend([0xED, 0xA3, 0x14, 0x42, 0xED, 0xA3, 0x16, 0x42]);
-    drain_sector(&mut guest, 254);
-    issue_sectors(&mut guest, writer, 0x20, 1 + sectors, 1);
-    guest.extend([0xED, 0xA3, 0x18, 0x42]);
-    drain_sector(&mut guest, 255);
-    issue_sectors(&mut guest, writer, 0x20, 2 + sectors, 1);
-    guest.extend([0xED, 0xA3, 0x1A, 0x42]);
-    drain_sector(&mut guest, 255);
-    if matches!(write, SavedPioWrite::MultipleExt) {
-        issue_sectors(&mut guest, writer, 0x20, 3, 1);
-        guest.extend([0xED, 0xA3, 0x1C, 0x42]);
+    if let Some((_, sectors, _)) = write {
+        issue_sectors(&mut guest, writer, 0x20, 2, 1);
+        guest.extend([0xED, 0xA3, 0x14, 0x42, 0xED, 0xA3, 0x16, 0x42]);
+        drain_sector(&mut guest, 254);
+        issue_sectors(&mut guest, writer, 0x20, 1 + sectors, 1);
+        guest.extend([0xED, 0xA3, 0x18, 0x42]);
         drain_sector(&mut guest, 255);
+        issue_sectors(&mut guest, writer, 0x20, 2 + sectors, 1);
+        guest.extend([0xED, 0xA3, 0x1A, 0x42]);
+        drain_sector(&mut guest, 255);
+        if matches!(saved_pio, SavedPio::WriteMultipleExt) {
+            issue_sectors(&mut guest, writer, 0x20, 3, 1);
+            guest.extend([0xED, 0xA3, 0x1C, 0x42]);
+            drain_sector(&mut guest, 255);
+        }
     }
     guest.extend([0xF4, 0xEB, 0xFD]);
 
@@ -1821,22 +1862,42 @@ fn resume_four_disk_qemu_checkpoint(write: SavedPioWrite) {
                 .step(RunBudget::Instructions(InstructionCount::new(1_000_000)))
                 .unwrap();
             assert!(!result.is_terminal(), "{result:?}");
-            for (at, word) in [
-                (0x4210, 0xB200),
-                (0x4214, 0xC003),
-                (0x4216, 0xD003),
-                (0x4218, 0xE003),
-                (0x421A, 0),
-            ] {
+            assert_eq!(
+                machine.mem_read_u16_le(BxPhyAddress::new(0x4210)).unwrap(),
+                0xB200
+            );
+            if write.is_some() {
+                for (at, word) in [
+                    (0x4214, 0xC003),
+                    (0x4216, 0xD003),
+                    (0x4218, 0xE003),
+                    (0x421A, 0),
+                ] {
+                    assert_eq!(
+                        machine.mem_read_u16_le(BxPhyAddress::new(at)).unwrap(),
+                        word
+                    );
+                }
+                if matches!(saved_pio, SavedPio::WriteMultipleExt) {
+                    assert_eq!(
+                        machine.mem_read_u16_le(BxPhyAddress::new(0x421C)).unwrap(),
+                        0xD003
+                    );
+                }
+            } else {
+                let mut original = [0; 512];
+                let mut resumed = [0; 512];
+                machine
+                    .mem_read(BxPhyAddress::new(0x4400), &mut original)
+                    .unwrap();
+                machine
+                    .mem_read(BxPhyAddress::new(0x4600), &mut resumed)
+                    .unwrap();
+                assert_ne!(original, [0; 512]);
+                assert_eq!(resumed, original);
                 assert_eq!(
-                    machine.mem_read_u16_le(BxPhyAddress::new(at)).unwrap(),
-                    word
-                );
-            }
-            if matches!(write, SavedPioWrite::MultipleExt) {
-                assert_eq!(
-                    machine.mem_read_u16_le(BxPhyAddress::new(0x421C)).unwrap(),
-                    0xD003
+                    machine.mem_read_u8(BxPhyAddress::new(0x4214)).unwrap(),
+                    0x50
                 );
             }
             for (index, slot) in AtaSlot::ALL.into_iter().enumerate() {

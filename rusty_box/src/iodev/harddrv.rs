@@ -2932,7 +2932,7 @@ impl BxHardDriveC {
                                 }
                             }
                         }
-                        ATA_CMD_IDENTIFY | ATA_CMD_IDENTIFY_PACKET => {
+                        ATA_CMD_IDENTIFY | ATA_CMD_IDENTIFY_PACKET if !qemu_mode => {
                             drive.controller.status = AtaStatus::DRDY | AtaStatus::DSC;
                             drive.controller.error = AtaError::empty();
                         }
@@ -3226,7 +3226,7 @@ impl BxHardDriveC {
                             }
                         }
                     }
-                    ATA_CMD_IDENTIFY | ATA_CMD_IDENTIFY_PACKET => {
+                    ATA_CMD_IDENTIFY | ATA_CMD_IDENTIFY_PACKET if !qemu_mode => {
                         drive.controller.status = AtaStatus::DRDY | AtaStatus::DSC;
                         drive.controller.error = AtaError::empty();
                         break;
@@ -4849,7 +4849,6 @@ impl BxHardDriveC {
         irq: &mut super::irq::IrqFabric,
         pci_ide: &mut super::pci_ide::BxPciIde,
     ) {
-        #[cfg(feature = "qemu-state")]
         let qemu_mode = self.qemu_mode();
         // Bochs harddrv.cc: RECALIBRATE range masking
         // Commands 0x10-0x1F all map to RECALIBRATE (only top nibble matters)
@@ -5357,7 +5356,11 @@ impl BxHardDriveC {
                 // command-write prologue only clears status.ERR).
                 drive.controller.error = AtaError::empty();
                 drive.fill_identify_buffer(pci_ide.bmdma_present());
-                drive.controller.status.insert(AtaStatus::DRQ);
+                if qemu_mode {
+                    drive.controller.status = AtaStatus::DRDY | AtaStatus::DSC | AtaStatus::DRQ;
+                } else {
+                    drive.controller.status.insert(AtaStatus::DRQ);
+                }
                 drive.controller.interrupt_pending = true;
             }
             ATA_CMD_SET_FEATURES => {

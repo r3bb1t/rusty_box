@@ -11,9 +11,9 @@ use crate::cpu::Instrumentation;
 use crate::emulator::Emulator;
 use crate::iodev::IoPort;
 use crate::iodev::harddrv::{
-    ATA_CMD_READ_MULTIPLE, ATA_CMD_READ_SECTORS, ATA_CMD_READ_SECTORS_EXT, ATA_CMD_WRITE_MULTIPLE,
-    ATA_CMD_WRITE_SECTORS, ATA_CMD_WRITE_SECTORS_EXT, AtaDrive, AtaError, AtaHob, AtaStatus,
-    CONTROLLER_BUFFER_SIZE, DeviceType, MAX_MULTIPLE_SECTORS, SECTOR_SIZE,
+    ATA_CMD_IDENTIFY, ATA_CMD_READ_MULTIPLE, ATA_CMD_READ_SECTORS, ATA_CMD_READ_SECTORS_EXT,
+    ATA_CMD_WRITE_MULTIPLE, ATA_CMD_WRITE_SECTORS, ATA_CMD_WRITE_SECTORS_EXT, AtaDrive, AtaError,
+    AtaHob, AtaStatus, CONTROLLER_BUFFER_SIZE, DeviceType, MAX_MULTIPLE_SECTORS, SECTOR_SIZE,
 };
 use crate::iodev::pci_ide::BxPciIde;
 use crate::iodev::qemu_dma::AtaDmaCommand;
@@ -58,7 +58,7 @@ struct PioContinuation {
     offset: usize,
     end: usize,
     command: u8,
-    next_sector: i64,
+    next_sector: Option<i64>,
     buffer: [u8; CONTROLLER_BUFFER_SIZE],
 }
 
@@ -76,9 +76,10 @@ impl<T: Instrumentation> Emulator<T> {
     /// checkpoint's disk generations before calling. The interrupt fabric
     /// must already hold the ATA input levels in `slave_pic`.
     ///
-    /// The supported transfers are LBA disk reads and writes with up to the
-    /// controller's 16 sectors per DRQ, and restartable LBA disk DMA. A saved
-    /// PIO buffer is restored before the transfer continues. The callback must
+    /// The supported transfers include one-sector ATA command replies, LBA
+    /// disk reads and writes with up to 16 sectors per DRQ, and restartable
+    /// LBA disk DMA. A saved PIO buffer is restored before the transfer
+    /// continues. The callback must
     /// read the same source, using the stream origin from IDE decode. An
     /// error leaves the existing controller and BAR4 mapping intact.
     pub fn restore_qemu_ide<E>(
@@ -334,18 +335,32 @@ fn prepare_transfer(
 ) -> Option<PioContinuation> {
     let pio = saved.pio.as_ref()?;
     let task = &saved.task;
-    let scheduled = usize::try_from(pio.requested_sectors).ok()?;
     let offset = usize::try_from(pio.buffer_offset().bytes()).ok()?;
     let end = offset.checked_add(usize::try_from(pio.remaining().bytes()).ok()?)?;
-    let batch = end / SECTOR_SIZE;
     if !selected
-        || task.select & 0x40 == 0
         || pio.elementary_transfer_size != 0
         || pio.packet_transfer_size != 0
-        || !(1..=MAX_MULTIPLE_SECTORS).contains(&scheduled)
-        || (scheduled > 1 && scheduled != saved.multiple_sectors as usize)
         || offset >= end
         || offset % 2 != 0
+    {
+        return None;
+    }
+    if pio.callback == IdeTransferEnd::Stop && end == SECTOR_SIZE {
+        // IDENTIFY and other one-sector replies end by dropping DRQ. The
+        // response is carried in the stream and never uses a disk address.
+        return Some(PioContinuation {
+            offset,
+            end,
+            command: ATA_CMD_IDENTIFY,
+            next_sector: None,
+            buffer: [0; CONTROLLER_BUFFER_SIZE],
+        });
+    }
+    let scheduled = usize::try_from(pio.requested_sectors).ok()?;
+    let batch = end / SECTOR_SIZE;
+    if task.select & 0x40 == 0
+        || !(1..=MAX_MULTIPLE_SECTORS).contains(&scheduled)
+        || (scheduled > 1 && scheduled != saved.multiple_sectors as usize)
         || end % SECTOR_SIZE != 0
         || batch > scheduled
         || (task.lba48 == 0 && task.sector_count > 256)
@@ -402,7 +417,7 @@ fn prepare_transfer(
         offset,
         end,
         command,
-        next_sector: lba as i64,
+        next_sector: Some(lba as i64),
         buffer: [0; CONTROLLER_BUFFER_SIZE],
     })
 }
@@ -445,7 +460,9 @@ fn install_drive(
         ata.buffer_index = transfer.offset;
         ata.buffer_size = transfer.end;
         ata.current_command = transfer.command;
-        disk.next_lsector = transfer.next_sector;
+        if let Some(next_sector) = transfer.next_sector {
+            disk.next_lsector = next_sector;
+        }
     } else {
         ata.buffer_index = 0;
         ata.buffer_size = 0;
