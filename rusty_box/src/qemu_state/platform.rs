@@ -4,7 +4,9 @@ use rusty_box_core::snap::{SnapError, SnapRead, SnapWrite, StreamResult};
 #[cfg(feature = "alloc")]
 use super::X86CpuState;
 use super::wire::Wire;
-use super::{PcStateFault, PcStateResult, check_subsection, read_subsection, write_subsection};
+use super::{
+    PcProcessor, PcStateFault, PcStateResult, check_subsection, read_subsection, write_subsection,
+};
 pub use crate::cpu::apic::{LocalApicRegister, LocalApicRestoreFault};
 #[cfg(feature = "alloc")]
 use crate::cpu::cpu::{BxCpuC, CpuActivityState};
@@ -20,6 +22,8 @@ mod execution {
     pub(super) const POLL: u32 = 0x0010;
     pub(super) const SMI: u32 = 0x0040;
     pub(super) const NMI: u32 = 0x0200;
+    pub(super) const INIT: u32 = 0x0400;
+    pub(super) const SIPI: u32 = 0x0800;
     pub(super) const INTERNAL: u32 = 0x0001 | 0x0004 | POLL;
     pub(super) const HF_INHIBIT_IRQ: u32 = 1 << 3;
     pub(super) const HF_SMM_OR_NESTED_GUEST: u32 = (1 << 19) | (1 << 21);
@@ -104,12 +108,20 @@ pub enum PcProcessorCaptureFault {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum PcCpuRuntimeFault {
-    #[error("the destination must have one QEMU 11.2 qemu64 processor")]
+    #[error("the destination processor does not match the QEMU 11.2 qemu64 profile")]
     NativeProfile,
+    #[error("the application processor has an unexpected A20 address mask: {mask:#x}")]
+    ApplicationA20Mask { mask: i32 },
     #[error("the saved A20 address mask is invalid: {mask:#x}")]
     A20Mask { mask: i32 },
     #[error("the saved HALT state is invalid: {halted}")]
     HaltState { halted: u32 },
+    #[error("the saved processor is running while its LAPIC waits for a startup IPI")]
+    RunningWhileWaitingForSipi,
+    #[error("an interrupt can wake the saved processor before its startup IPI")]
+    InterruptBeforeSipi,
+    #[error("the saved processor has a pending INIT outside the supported startup state")]
+    InitOutsideStartup,
     #[error("the saved processor has a pending exception {vector}")]
     Exception { vector: i32 },
     #[error("the saved processor has crashed")]
@@ -130,13 +142,22 @@ pub enum PcCpuRuntimeFault {
     TscAux { bits: u64 },
 }
 
+#[cfg(feature = "alloc")]
+#[derive(Clone, Copy)]
+pub(crate) enum PcCpuRunState {
+    Running,
+    Halted,
+    WaitingForSipi { pending: Option<u8> },
+}
+
 /// The QEMU-only execution state that architectural register import omits.
 #[cfg(feature = "alloc")]
 pub(crate) struct PcCpuRuntime<'a> {
     pub(crate) source: &'a X86CpuState,
     pub(crate) tsc: u64,
     pub(crate) a20_open: bool,
-    pub(crate) halted: bool,
+    pub(crate) activity: PcCpuRunState,
+    pub(crate) init_pending: bool,
     pub(crate) irq_shadow: bool,
     pub(crate) nmi_masked: bool,
     pub(crate) nmi_pending: bool,
@@ -152,6 +173,7 @@ impl<'a> PcCpuRuntime<'a> {
     fn prepare(
         source: &'a X86CpuState,
         common: &CpuCommonState,
+        apic: &LocalApicState,
         timers: &TimerState,
     ) -> Result<Self, PcCpuRuntimeFault> {
         use execution::*;
@@ -173,10 +195,30 @@ impl<'a> PcCpuRuntime<'a> {
             return Err(PcCpuRuntimeFault::Crashed);
         }
         let requests = common.interrupt_request;
-        let unsupported = requests & !(HARD | SMI | NMI | INTERNAL);
+        let unsupported = requests & !(HARD | SMI | NMI | INIT | SIPI | INTERNAL);
         if unsupported != 0 {
             return Err(PcCpuRuntimeFault::InterruptRequest { bits: unsupported });
         }
+        let nmi_masked = source.body.hidden_flags2 & HF2_NMI != 0;
+        let activity = if let Some(sipi) = &apic.sipi {
+            if !halted {
+                return Err(PcCpuRuntimeFault::RunningWhileWaitingForSipi);
+            }
+            let pending = (requests & SIPI != 0).then_some(sipi.vector as u8);
+            if pending.is_none() && (requests & SMI != 0 || !nmi_masked && requests & NMI != 0) {
+                return Err(PcCpuRuntimeFault::InterruptBeforeSipi);
+            }
+            PcCpuRunState::WaitingForSipi { pending }
+        } else {
+            if requests & INIT != 0 {
+                return Err(PcCpuRuntimeFault::InitOutsideStartup);
+            }
+            if halted && requests & SIPI == 0 {
+                PcCpuRunState::Halted
+            } else {
+                PcCpuRunState::Running
+            }
+        };
         if source.body.hidden_flags & HF_SMM_OR_NESTED_GUEST != 0
             || source.body.hidden_flags2 & HF2_GIF == 0
             || source.body.hidden_flags2 & !(HF2_GIF | HF2_NMI | HF2_VGIF) != 0
@@ -226,9 +268,10 @@ impl<'a> PcCpuRuntime<'a> {
             // counter plus the CPU's TSC offset. The env.tsc field is for KVM.
             tsc: timers.cpu_ticks_offset as u64,
             a20_open,
-            halted,
+            activity,
+            init_pending: requests & INIT != 0,
             irq_shadow: source.body.hidden_flags & HF_INHIBIT_IRQ != 0,
-            nmi_masked: source.body.hidden_flags2 & HF2_NMI != 0,
+            nmi_masked,
             nmi_pending: requests & NMI != 0,
             smi_pending: requests & SMI != 0,
             interrupt_poll_pending: requests & POLL != 0,
@@ -327,7 +370,7 @@ pub struct LocalApicState {
 }
 
 impl LocalApicState {
-    /// Activate this state on its matching one-vCPU xAPIC processor. The
+    /// Activate this state on its matching QEMU xAPIC processor. The
     /// processor's interrupt event is derived from the new IRR, ISR and TPR.
     /// Activation requires an unprogrammed timer. Scheduled work needs the
     /// machine clock.
@@ -386,6 +429,20 @@ impl<T: crate::cpu::Instrumentation> crate::Emulator<T> {
     #[cfg(feature = "alloc")]
     pub fn capture_qemu_processor(
         &self,
+        state: X86CpuState,
+    ) -> Result<PcProcessorCapture, PcProcessorCaptureFault> {
+        if self.cpu_count() != 1 {
+            return Err(LocalApicRestoreFault::NativeProfile.into());
+        }
+        self.capture_qemu_processor_for(PcProcessor::Bootstrap, state)
+    }
+
+    /// Capture one processor from a resumed QEMU PC using that processor's
+    /// original CPU section as the template.
+    #[cfg(feature = "alloc")]
+    pub fn capture_qemu_processor_for(
+        &self,
+        processor: PcProcessor,
         mut state: X86CpuState,
     ) -> Result<PcProcessorCapture, PcProcessorCaptureFault> {
         use execution::*;
@@ -396,8 +453,11 @@ impl<T: crate::cpu::Instrumentation> crate::Emulator<T> {
         {
             return Err(PcProcessorCaptureFault::BoundaryPending);
         }
-        let local_apic = self.capture_qemu_local_apic()?;
-        let cpu = self.cpu_ref(0);
+        if processor.index() >= self.cpu_count() {
+            return Err(LocalApicRestoreFault::NativeProfile.into());
+        }
+        let cpu = self.cpu_ref(processor.index());
+        let local_apic = LocalApicState::capture_from(cpu)?;
         if cpu.owes_a_debug_trap() {
             return Err(PcProcessorCaptureFault::DebugTrap);
         }
@@ -411,7 +471,7 @@ impl<T: crate::cpu::Instrumentation> crate::Emulator<T> {
             i64::try_from(cpu.get_tsc(now)).map_err(|_| PcProcessorCaptureFault::ClockRange)?;
         let halted = match cpu.activity_state {
             CpuActivityState::Active => 0,
-            CpuActivityState::Hlt => 1,
+            CpuActivityState::Hlt | CpuActivityState::WaitForSipi => 1,
             activity => return Err(PcProcessorCaptureFault::Activity(activity)),
         };
         let pending = cpu.pending_event;
@@ -419,18 +479,20 @@ impl<T: crate::cpu::Instrumentation> crate::Emulator<T> {
             & !(BxCpuC::<T>::BX_EVENT_PENDING_INTR
                 | BxCpuC::<T>::BX_EVENT_PENDING_LAPIC_INTR
                 | BxCpuC::<T>::BX_EVENT_NMI
+                | BxCpuC::<T>::BX_EVENT_INIT
                 | BxCpuC::<T>::BX_EVENT_SMI);
         if other != 0 {
             return Err(PcProcessorCaptureFault::PendingEvents(other));
         }
         let interrupt_request = (u32::from(cpu.has_deliverable_ext_int()) * HARD)
             | (u32::from(pending & BxCpuC::<T>::BX_EVENT_NMI != 0) * NMI)
+            | (u32::from(pending & BxCpuC::<T>::BX_EVENT_INIT != 0) * INIT)
             | (u32::from(pending & BxCpuC::<T>::BX_EVENT_SMI != 0) * SMI);
         let mut registers = crate::cpu::arch_state::VcpuArchState::default();
         cpu.export_arch_state(&mut registers);
         state.update_architectural_registers(&registers)?;
         cpu.capture_qemu_runtime_registers(&mut state)?;
-        state.body.a20_mask = if self.pc_system.a20_mask().is_open() {
+        state.body.a20_mask = if cpu.a20_routing().mask(self.pc_system.a20_mask()).is_open() {
             -1
         } else {
             A20_CLOSED
@@ -449,7 +511,7 @@ impl<T: crate::cpu::Instrumentation> crate::Emulator<T> {
             cpu_ticks_offset,
             virtual_clock_offset,
         };
-        PcCpuRuntime::prepare(&state, &common, &timers)?;
+        PcCpuRuntime::prepare(&state, &common, &local_apic, &timers)?;
         Ok(PcProcessorCapture {
             cpu: state,
             common,
@@ -463,18 +525,34 @@ impl<T: crate::cpu::Instrumentation> crate::Emulator<T> {
     #[cfg(feature = "alloc")]
     pub(crate) fn restore_qemu_cpu_runtime(
         &mut self,
+        processor: PcProcessor,
         state: &X86CpuState,
         common: &CpuCommonState,
+        apic: &LocalApicState,
         timers: &TimerState,
     ) -> Result<(), PcCpuRuntimeFault> {
-        if self.cpu_count() != 1 {
+        if processor.index() >= self.cpu_count() {
             return Err(PcCpuRuntimeFault::NativeProfile);
         }
-        let state = PcCpuRuntime::prepare(state, common, timers)?;
+        let state = PcCpuRuntime::prepare(state, common, apic, timers)?;
+        if processor == PcProcessor::Application && !state.a20_open {
+            return Err(PcCpuRuntimeFault::ApplicationA20Mask {
+                mask: state.source.body.a20_mask,
+            });
+        }
         let ticks = self.pc_system.time_ticks();
-        self.cpu_mut_at(0).install_qemu_runtime(&state, ticks)?;
-        self.pc_system.set_enable_a20(state.a20_open);
-        self.memory.set_a20_mask(self.pc_system.a20_mask());
+        self.cpu_mut_at(processor.index())
+            .install_qemu_runtime(&state, ticks)?;
+        if let PcCpuRunState::WaitingForSipi {
+            pending: Some(vector),
+        } = state.activity
+        {
+            self.exec_ctx(processor.index()).deliver_sipi(vector);
+        }
+        if processor == PcProcessor::Bootstrap {
+            self.pc_system.set_enable_a20(state.a20_open);
+            self.memory.set_a20_mask(self.pc_system.a20_mask());
+        }
         self.rebuild_cpu_masks_from_scan();
         Ok(())
     }
@@ -506,8 +584,21 @@ impl<T: crate::cpu::Instrumentation> crate::Emulator<T> {
         if self.cpu_count() != 1 {
             return Err(LocalApicRestoreFault::NativeProfile);
         }
+        self.restore_qemu_lapic_for_processor(PcProcessor::Bootstrap, state, timers)
+    }
+
+    pub(crate) fn restore_qemu_lapic_for_processor(
+        &mut self,
+        processor: PcProcessor,
+        state: &LocalApicState,
+        timers: &TimerState,
+    ) -> Result<(), LocalApicRestoreFault> {
+        let index = processor.index();
+        if index >= self.cpu_count() {
+            return Err(LocalApicRestoreFault::NativeProfile);
+        }
         if !self
-            .cpu_ref(0)
+            .cpu_ref(index)
             .lapic
             .timer_handle
             .is_some_and(|handle| handle != 0 && handle < self.pc_system.num_timers())
@@ -518,7 +609,7 @@ impl<T: crate::cpu::Instrumentation> crate::Emulator<T> {
             .map_err(|_| LocalApicRestoreFault::TimerClock)?;
         let clock = self.pc_system.clock_at(self.pc_system.time_ticks());
         let pic_asserted = self.device_manager.irq().int_pin_asserted();
-        let cpu = self.cpu_mut_at(0);
+        let cpu = self.cpu_mut_at(index);
         cpu.restore_qemu_local_apic_at(state, source, clock)?;
         cpu.lapic.restore_qemu_lint0_level(pic_asserted);
         cpu.set_legacy_intr_level(pic_asserted);

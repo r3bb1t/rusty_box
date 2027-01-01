@@ -4113,6 +4113,44 @@ fn bsp_icr_init_sipi_restarts_active_application_processor() {
         .unwrap();
 }
 
+#[cfg(feature = "qemu-state")]
+#[test]
+fn qemu_ioapic_low_priority_routes_to_one_processor() {
+    use rusty_box_devices::api::IrqLine;
+
+    use crate::iodev::ioapic::{IOAPIC_NUM_PINS, IoApicDeliveryMode, IoRedirectEntry};
+    use crate::qemu_state::IoApicState;
+
+    let config = EmulatorConfig {
+        cpu_params: BxParams::default()
+            .with_topology(TEST_SMP_PACKAGES, TEST_SMP_CORES, TEST_SMP_THREADS)
+            .unwrap(),
+        ..EmulatorConfig::default()
+    };
+    let mut emu = MachineBuilder::new(config).build().unwrap();
+    let mut routes = [IoRedirectEntry::default(); IOAPIC_NUM_PINS];
+    let lowest_priority = (IoApicDeliveryMode::LowPriority as u64) << 8;
+    routes[5] = IoRedirectEntry::from_encoded((0xFF << 56) | lowest_priority | 0x41);
+    routes[6] = IoRedirectEntry::from_encoded((1 << 56) | lowest_priority | 0x42);
+    emu.restore_qemu_ioapic(&IoApicState::from_live(0, 0, 0, routes))
+        .unwrap();
+
+    emu.cpu_mut_at(BSP_INDEX).lapic.set_tpr(0xF0);
+    emu.device_manager.irq.set_isa_level(IrqLine(5), true);
+    emu.device_manager.irq.set_isa_level(IrqLine(6), true);
+    emu.service_scheduler_boundary(0).unwrap();
+
+    const IRR_64_95: u32 = 0x220;
+    assert_eq!(
+        emu.cpu_ref(BSP_INDEX).lapic.read_aligned(IRR_64_95, 0),
+        1 << 1
+    );
+    assert_eq!(
+        emu.cpu_ref(AP_INDEX).lapic.read_aligned(IRR_64_95, 0),
+        1 << 2
+    );
+}
+
 #[test]
 fn init_does_not_recall_ipis_already_sent_by_active_ap() {
     std::thread::Builder::new()

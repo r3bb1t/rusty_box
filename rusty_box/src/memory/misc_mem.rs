@@ -124,7 +124,7 @@ impl BxMemC {
         rw: MemoryAccessType,
         policy: CpuMemoryPolicy,
     ) -> Result<Option<core::ops::Range<usize>>> {
-        let a20_addr = self.a20_addr(addr);
+        let a20_addr = policy.a20_mask(self.a20_mask()).apply(addr);
         // The address as Bochs's memory map decodes it.
         let a = a20_addr.get();
         let is_bios = if a > u64::from(u32::MAX) {
@@ -425,7 +425,8 @@ impl BxMemC {
     ) -> Result<PhysAccess> {
         use crate::memory::memory_rusty_box::{BIOSROMSZ, MemoryAreaT, bios_map_last128k};
 
-        let a20 = self.a20_addr(addr);
+        let a20_mask = policy.a20_mask(self.a20_mask());
+        let a20 = a20_mask.apply(addr);
         // The address as Bochs's memory map decodes it.
         let mut a20_addr = a20.get();
 
@@ -455,7 +456,7 @@ impl BxMemC {
         if smram_hit {
             // Write to SMRAM - delegate to stub for regular memory write
             self.inherited_memory_stub
-                .write_physical_page(addr, len, data, self.a20_mask)?;
+                .write_physical_page(addr, len, data, a20_mask)?;
             return Ok(PhysAccess::Done);
         }
 
@@ -484,7 +485,7 @@ impl BxMemC {
                 // Log writes to very low RAM (first 4KB) - these might be IVT/BDA initialization
                 // Regular RAM - delegate to stub
                 self.inherited_memory_stub
-                    .write_physical_page(addr, len, data, self.a20_mask)?;
+                    .write_physical_page(addr, len, data, a20_mask)?;
                 return Ok(PhysAccess::Done);
             }
 
@@ -586,7 +587,8 @@ impl BxMemC {
             BIOSROMSZ, EXROM_MASK, MemoryAreaT, bios_map_last128k,
         };
 
-        let a20 = self.a20_addr(addr);
+        let a20_mask = policy.a20_mask(self.a20_mask());
+        let a20 = a20_mask.apply(addr);
         // The address as Bochs's memory map decodes it.
         let mut a20_addr = a20.get();
 
@@ -614,7 +616,7 @@ impl BxMemC {
         {
             // Read from SMRAM - delegate to stub for regular memory read
             self.inherited_memory_stub
-                .read_physical_page(addr, len, data, self.a20_mask)?;
+                .read_physical_page(addr, len, data, a20_mask)?;
             return Ok(PhysAccess::Done);
         }
 
@@ -637,7 +639,7 @@ impl BxMemC {
             if !(0x000A0000..0x00100000).contains(&a20_addr) {
                 // Regular RAM - delegate to stub
                 self.inherited_memory_stub
-                    .read_physical_page(addr, len, data, self.a20_mask)?;
+                    .read_physical_page(addr, len, data, a20_mask)?;
                 return Ok(PhysAccess::Done);
             }
 
@@ -754,7 +756,7 @@ impl BxMemC {
             bx_translate_gpa_to_linear,
         };
 
-        let a20 = self.a20_addr(addr);
+        let a20 = policy.a20_mask(self.a20_mask()).apply(addr);
         // The address as Bochs's memory map decodes it.
         let mut a20_addr = a20.get();
         let is_bios = a20_addr >= u64::from(self.bios_rom_addr) && a20_addr <= 0xFFFF_FFFF;

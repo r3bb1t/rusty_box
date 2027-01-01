@@ -40,6 +40,14 @@ pub enum CpuError {
     #[error(transparent)]
     CpuId(#[from] super::cpuid::CpuIdError),
 
+    #[cfg(feature = "qemu-state")]
+    #[error("qemu64 needs one or two single-core sockets, found {0:?}")]
+    QemuCpuTopology(crate::params::CpuTopology),
+
+    #[cfg(feature = "qemu-state")]
+    #[error("qemu64 requires the original ISA capability set")]
+    QemuCpuFeatureOverrides,
+
     #[error("Decoder error")]
     Decoder(#[from] super::decoder::DecodeError),
 

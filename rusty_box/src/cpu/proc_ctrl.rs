@@ -111,8 +111,10 @@ impl<T: crate::cpu::instrumentation::Instrumentation> BxCpuC<T> {
             }
             CpuActivityState::Hlt | CpuActivityState::Mwait | CpuActivityState::MwaitIf => {}
             CpuActivityState::WaitForSipi => {
-                // Bochs masks these, then falls through to mask interrupts.
-                self.mask_event(Self::BX_EVENT_INIT | Self::BX_EVENT_SMI | Self::BX_EVENT_NMI);
+                self.mask_event(Self::BX_EVENT_INIT | Self::BX_EVENT_SMI);
+                if !self.lapic.uses_qemu_profile() {
+                    self.mask_event(Self::BX_EVENT_NMI);
+                }
                 self.clear_if_for_sleep();
             }
             // Shutdown masks interrupts, so only NMI/SMI/INIT can wake a CPU

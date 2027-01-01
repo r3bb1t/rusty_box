@@ -88,7 +88,7 @@ impl IoApicState {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum IoApicRestoreFault {
-    #[error("the pinned QEMU IOAPIC profile requires one processor")]
+    #[error("the destination CPU topology is outside the QEMU IOAPIC profile")]
     CpuTopology,
     #[error("destination does not have the pinned IOAPIC mapping")]
     Mapping,
@@ -109,7 +109,7 @@ impl<T: Instrumentation> Emulator<T> {
     /// restore. LAPIC, PIC, and the devices driving the pins are restored
     /// separately. On QEMU, a level route's IRR is its only saved input latch.
     pub fn restore_qemu_ioapic(&mut self, state: &IoApicState) -> Result<(), IoApicRestoreFault> {
-        if self.cpu_count() != 1 {
+        if super::PcCpuTopology::from_native(self.config().cpu_params.cpu_topology()).is_none() {
             return Err(IoApicRestoreFault::CpuTopology);
         }
         let fabric = self.device_manager.irq_mut();

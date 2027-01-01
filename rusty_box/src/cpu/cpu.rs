@@ -1816,11 +1816,9 @@ impl<T: crate::cpu::instrumentation::Instrumentation> BxCpuC<T> {
     /// watching the tick stop, so honouring the mask is what lets that probe
     /// reach its true answer.
     ///
-    /// Only the bootstrap processor holds that wire (`BxLocalApic::preset_lint0`),
-    /// which is why an application processor draining the bus latch mid slice
-    /// now declines the line instead of taking it: the level itself is not
-    /// consumed, and the next scheduler boundary republishes it onto the
-    /// bootstrap processor, where it belongs.
+    /// The scheduler sends the wire to the bootstrap processor on the Bochs
+    /// profile. On QEMU it also samples the pin at each application LAPIC
+    /// when the bootstrap LAPIC is enabled.
     #[inline]
     pub(crate) fn set_legacy_intr_level(&mut self, asserted: bool) {
         #[cfg(feature = "qemu-state")]
@@ -2012,6 +2010,17 @@ impl<T: crate::cpu::instrumentation::Instrumentation> BxCpuC<T> {
     #[inline]
     pub(crate) fn memory_access_policy(&self, addr: BxPhyAddress) -> CpuMemoryPolicy {
         CpuMemoryPolicy::new(self.smm_mode(), self.is_monitor(addr.page_base(), 0xFFF))
+            .with_a20_routing(self.a20_routing())
+    }
+
+    pub(crate) fn a20_routing(&self) -> crate::memory::A20Routing {
+        use crate::memory::A20Routing;
+
+        if self.bx_cpuid != 0 && self.lapic.uses_qemu_profile() {
+            A20Routing::AlwaysOpen
+        } else {
+            A20Routing::Chipset
+        }
     }
 
     /// Apply queued SMC invalidations this cpu has not seen yet (watermark).

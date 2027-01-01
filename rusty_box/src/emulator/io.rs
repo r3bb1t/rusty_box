@@ -114,7 +114,11 @@ impl<'a> PcIo<'a> {
             // the INTA that takes it is what turns "an interrupt arrived that
             // nobody expected" into a sequence with an order.
             tracing::debug!(target: "irq", "BUS: PIC line -> {level}, onto the processor");
-            cpu.set_legacy_intr_level(level);
+            if cpu.lapic.shares_qemu_pic() {
+                cpu.request_scheduler_boundary();
+            } else {
+                cpu.set_legacy_intr_level(level);
+            }
         }
         if let Some(level) = hrq_level {
             // Bochs pc_system.cc set_HRQ: `HRQ = val; if (val)

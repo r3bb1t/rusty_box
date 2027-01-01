@@ -13,9 +13,9 @@ use rusty_box_core::snap::{SnapError, SnapWrite};
 
 use super::{
     DmaRestoreFault, HpetCaptureFault, IdeCaptureFault, IoApicRestoreFault, PcCheckpointSections,
-    PcInputRestoreFault, PcProcessorCaptureFault, PcRequiredSection, PcSerialCaptureFault,
-    PcStateFault, PciChipsetRestoreFault, PicRestoreFault, PitCaptureFault, PmCaptureFault,
-    RtcCaptureFault,
+    PcInputRestoreFault, PcProcessor, PcProcessorCaptureFault, PcProcessorSections,
+    PcRequiredSection, PcSerialCaptureFault, PcStateFault, PciChipsetRestoreFault, PicRestoreFault,
+    PitCaptureFault, PmCaptureFault, RtcCaptureFault,
 };
 use crate::Emulator;
 use crate::cpu::CpuError;
@@ -63,6 +63,8 @@ pub enum PcCaptureFault {
     Section(FramingFault),
     #[error(transparent)]
     Processor(#[from] PcProcessorCaptureFault),
+    #[error("the processors disagree on the machine-wide QEMU timer record")]
+    ProcessorClock,
     #[error(transparent)]
     Chipset(#[from] PciChipsetRestoreFault),
     #[error(transparent)]
@@ -221,8 +223,28 @@ impl PcResumedCheckpoint {
 
         let source = &self.source;
         let machine = &mut self.machine;
-        let processor =
-            machine.capture_qemu_processor(required(&source.cpu, Required::Cpu)?.clone())?;
+        let processor = machine.capture_qemu_processor_for(
+            PcProcessor::Bootstrap,
+            required(&source.cpu, Required::Cpu)?.clone(),
+        )?;
+        let application_processor = source
+            .application_processor
+            .as_ref()
+            .map(|template| {
+                let capture = machine.capture_qemu_processor_for(
+                    PcProcessor::Application,
+                    required(&template.cpu, Required::Cpu)?.clone(),
+                )?;
+                if capture.timers != processor.timers {
+                    return Err(PcCaptureFault::ProcessorClock);
+                }
+                Ok(PcProcessorSections {
+                    local_apic: Some(capture.local_apic),
+                    cpu_common: Some(capture.common),
+                    cpu: Some(capture.cpu),
+                })
+            })
+            .transpose()?;
         let chipset = machine.capture_qemu_chipset()?;
         let dma = machine.capture_qemu_dma()?.map(Some);
         let fdc = machine
@@ -247,7 +269,7 @@ impl PcResumedCheckpoint {
             timers: Some(processor.timers),
             cpu_common: Some(processor.common),
             cpu: Some(processor.cpu),
-            application_processor: None,
+            application_processor,
             vapic: source.vapic.clone(),
             i440fx: Some(chipset.i440fx),
             pci_host: Some(chipset.pci_host),

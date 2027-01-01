@@ -1010,15 +1010,12 @@ impl BxIoApic {
             // physical destination mode; anything else is queued for the
             // machine to route.
             let trigger = entry.trigger_mode();
-            let mut delivery_mode = entry.delivery_mode();
-            if qemu_mode && delivery_mode == IoApicDeliveryMode::LowPriority as u8 {
-                // QEMU chooses the first matching LAPIC. This profile has only one.
-                delivery_mode = IoApicDeliveryMode::Fixed as u8;
-            }
+            let delivery_mode = entry.delivery_mode();
             let dest = entry.destination() as u32;
             let dest_mode = entry.destination_mode();
-            let queued = !(delivery_mode == IoApicDeliveryMode::LowPriority as u8
-                && dest_mode == 0)
+            let queued = (qemu_mode
+                || delivery_mode != IoApicDeliveryMode::LowPriority as u8
+                || dest_mode != 0)
                 && self.enqueue_delivery(
                     pin as u8,
                     vector,

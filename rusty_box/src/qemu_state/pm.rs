@@ -540,12 +540,26 @@ wire_state! {
 }
 
 impl AcpiCpuSlotState {
+    const IDLE: Self = Self {
+        inserting: QemuBool::from_bool(false),
+        removing: QemuBool::from_bool(false),
+        ost_event: AcpiOstEvent(0),
+        ost_status: AcpiOstStatus(0),
+    };
+
     pub const fn inserting(&self) -> bool {
         self.inserting.get()
     }
 
     pub const fn removing(&self) -> bool {
         self.removing.get()
+    }
+
+    fn is_idle(&self) -> bool {
+        !self.inserting()
+            && !self.removing()
+            && self.ost_event.get() == 0
+            && self.ost_status.get() == 0
     }
 }
 
@@ -729,7 +743,7 @@ impl PiixPmState {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum PmRestoreFault {
-    #[error("the QEMU PIIX4 profile requires one processor")]
+    #[error("the destination CPU topology or the saved QEMU PIIX4 slot count is unsupported")]
     CpuTopology,
     #[error("the PIIX4 PM destination already has mapped windows or deferred device work")]
     DestinationBusy,
@@ -759,6 +773,8 @@ pub enum PmRestoreFault {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum PmCaptureFault {
+    #[error("the destination CPU topology has no QEMU PIIX4 slot layout")]
+    CpuTopology,
     #[error("the PIIX4 PM does not have a restored QEMU clock")]
     Profile,
     #[error("the PIIX4 PM has pending interrupt, power or reset work")]
@@ -825,7 +841,12 @@ impl PiixPmState {
         }
     }
 
-    fn validate_native(&self) -> Result<u64, PmRestoreFault> {
+    fn validate_native(&self, topology: PcCpuTopology) -> Result<u64, PmRestoreFault> {
+        if self.cpu_hotplug.application_processor.is_some()
+            != (topology == PcCpuTopology::TwoSockets)
+        {
+            return Err(PmRestoreFault::CpuTopology);
+        }
         if self.interrupts().into_iter().any(core::convert::identity) {
             return Err(PmRestoreFault::PciInterrupt);
         }
@@ -848,7 +869,11 @@ impl PiixPmState {
             || self.cpu_hotplug.command != AcpiCpuHotplugCommand::GET_NEXT_EVENT
             || self.cpu_hotplug.ost_event.get() != 0
             || self.cpu_hotplug.ost_status.get() != 0
-            || self.cpu_hotplug.application_processor.is_some()
+            || self
+                .cpu_hotplug
+                .application_processor
+                .as_ref()
+                .is_some_and(|slot| !slot.is_idle())
         {
             return Err(PmRestoreFault::Hotplug(PmHotplugController::Cpu));
         }
@@ -861,8 +886,10 @@ impl PiixPmState {
 }
 
 impl<T: Instrumentation> Emulator<T> {
-    /// Capture a restored single-CPU PC's PM controller at a scheduler boundary.
+    /// Capture a restored PC's PM controller at a scheduler boundary.
     pub fn capture_qemu_pm(&self) -> Result<PcPmCapture, PmCaptureFault> {
+        let topology = PcCpuTopology::from_native(self.config().cpu_params.cpu_topology())
+            .ok_or(PmCaptureFault::CpuTopology)?;
         if self.devices.has_pending_boundary_work() || self.pc_system.has_fired_timers() {
             return Err(PmCaptureFault::PendingWork);
         }
@@ -873,7 +900,7 @@ impl<T: Instrumentation> Emulator<T> {
             .filter(|handle| *handle != 0 && *handle < self.pc_system.num_timers())
             .ok_or(PmCaptureFault::TimerOwner)?;
         let clock = self.pc_system.clock_at(self.pc_system.time_ticks());
-        manager.acpi.capture_qemu_pm(
+        let mut captured = manager.acpi.capture_qemu_pm(
             ApmState {
                 control: manager.pci2isa.apmc,
                 status: manager.pci2isa.apms,
@@ -882,10 +909,14 @@ impl<T: Instrumentation> Emulator<T> {
             self.pc_system
                 .is_timer_active(handle)
                 .then(|| self.pc_system.timer_countdown(handle)),
-        )
+        )?;
+        if topology == PcCpuTopology::TwoSockets {
+            captured.controller.cpu_hotplug.application_processor = Some(AcpiCpuSlotState::IDLE);
+        }
+        Ok(captured)
     }
 
-    /// Install PIIX4 PM with factory-zeroed EEPROMs on a single-CPU QEMU PC.
+    /// Install PIIX4 PM with factory-zeroed EEPROMs on a QEMU PC.
     /// Use [`Self::restore_qemu_pm_with_eeprom`] if the stream includes SPD records.
     pub fn restore_qemu_pm(
         &mut self,
@@ -905,10 +936,9 @@ impl<T: Instrumentation> Emulator<T> {
         source: QemuVirtualClockDeadline,
         eeprom: &[Option<SmbusEepromState>; SMBUS_EEPROM_SLOTS],
     ) -> Result<(), PmRestoreFault> {
-        if self.cpu_count() != 1 {
-            return Err(PmRestoreFault::CpuTopology);
-        }
-        let threshold = saved.validate_native()?;
+        let topology = PcCpuTopology::from_native(self.config().cpu_params.cpu_topology())
+            .ok_or(PmRestoreFault::CpuTopology)?;
+        let threshold = saved.validate_native(topology)?;
         let active_eeprom = match bus.selection() {
             I2cSelection::Idle => None,
             selection @ I2cSelection::Device(address) => {

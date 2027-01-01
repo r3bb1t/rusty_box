@@ -4,7 +4,7 @@ use core::ops::Range;
 
 use super::direct::{DirectOffset, DirectParts};
 use super::flat::{FlatParts, checked_range};
-use super::{BxMemC, CpuMemoryPolicy, MemoryError, PhysAccess, Result};
+use super::{A20Routing, BxMemC, CpuMemoryPolicy, MemoryError, PhysAccess, Result};
 use crate::config::{A20Mask, BxPhyAddress};
 use crate::cpu::rusty_box::MemoryAccessType;
 
@@ -13,7 +13,7 @@ use crate::cpu::rusty_box::MemoryAccessType;
 #[repr(u8)]
 #[allow(clippy::large_enum_variant)]
 pub(crate) enum ExecutionMemory<'a> {
-    Pc(&'a mut BxMemC),
+    Pc(&'a mut BxMemC, A20Routing),
     Borrowed(FlatParts<'a>),
     Direct(DirectParts<'a>),
 }
@@ -27,7 +27,7 @@ pub(crate) struct CacheState {
 impl ExecutionMemory<'_> {
     pub(crate) fn reborrow(&mut self) -> ExecutionMemory<'_> {
         match self {
-            Self::Pc(memory) => ExecutionMemory::Pc(memory),
+            Self::Pc(memory, a20) => ExecutionMemory::Pc(memory, *a20),
             Self::Borrowed(memory) => ExecutionMemory::Borrowed(memory.reborrow()),
             Self::Direct(memory) => ExecutionMemory::Direct(memory.reborrow()),
         }
@@ -36,7 +36,7 @@ impl ExecutionMemory<'_> {
     #[inline(always)]
     pub(crate) fn cache_state(&self) -> CacheState {
         match self {
-            Self::Pc(mem) => CacheState {
+            Self::Pc(mem, _) => CacheState {
                 code_sequence: mem.smc_seq_next(),
                 residency_epoch: mem.swap_epoch(),
             },
@@ -76,7 +76,7 @@ impl ExecutionMemory<'_> {
             }
         }
         match self {
-            Self::Pc(_) => super::memory_rusty_box::bx_guest_ram_span(addr, len, capacity),
+            Self::Pc(..) => super::memory_rusty_box::bx_guest_ram_span(addr, len, capacity),
             Self::Borrowed(_) => checked_range(addr, len, capacity),
             Self::Direct(_) => None,
         }
@@ -85,7 +85,7 @@ impl ExecutionMemory<'_> {
     #[cfg(test)]
     pub(crate) fn pc_mut(&mut self) -> Option<&mut BxMemC> {
         match self {
-            Self::Pc(mem) => Some(mem),
+            Self::Pc(mem, _) => Some(mem),
             Self::Borrowed(_) | Self::Direct(_) => None,
         }
     }
@@ -93,7 +93,7 @@ impl ExecutionMemory<'_> {
     #[inline]
     pub(crate) fn a20_mask(&self) -> A20Mask {
         match self {
-            Self::Pc(mem) => mem.a20_mask(),
+            Self::Pc(mem, a20) => a20.mask(mem.a20_mask()),
             Self::Borrowed(_) | Self::Direct(_) => A20Mask::OPEN,
         }
     }
@@ -104,7 +104,7 @@ impl ExecutionMemory<'_> {
 
     pub(crate) fn get_memory_len(&self) -> usize {
         match self {
-            Self::Pc(mem) => mem.get_memory_len(),
+            Self::Pc(mem, _) => mem.get_memory_len(),
             Self::Borrowed(mem) => mem.bytes.len(),
             Self::Direct(_) => 0,
         }
@@ -113,7 +113,7 @@ impl ExecutionMemory<'_> {
     #[inline(always)]
     pub(crate) fn swap_epoch(&self) -> u64 {
         match self {
-            Self::Pc(mem) => mem.swap_epoch(),
+            Self::Pc(mem, _) => mem.swap_epoch(),
             Self::Borrowed(_) | Self::Direct(_) => 0,
         }
     }
@@ -127,7 +127,7 @@ impl ExecutionMemory<'_> {
         capacity: usize,
     ) -> Option<Range<usize>> {
         match self {
-            Self::Pc(mem) => {
+            Self::Pc(mem, _) => {
                 let end = addr.checked_add(u64::try_from(len).ok()?)?;
                 if !((addr.get() < 0xA0000 && end.get() <= 0xA0000) || addr.get() >= 0x100000)
                     || mem.mmio.overlaps_page(addr)
@@ -151,18 +151,20 @@ impl ExecutionMemory<'_> {
         policy: CpuMemoryPolicy,
     ) -> Result<Option<Range<usize>>> {
         match self {
-            Self::Pc(mem) => Ok(mem.host_mem_range(addr, rw, policy)?.and_then(|range| {
-                let a20 = mem.a20_addr(addr);
-                // A direct mapping at a device-owned address witnesses the
-                // PC's SMRAM execute override. Ordinary MMIO returned None.
-                if mem.mmio.covers(a20) {
-                    return Some(range);
-                }
-                let len = mem
-                    .mmio
-                    .direct_len(a20, range.len().min(4096 - addr.page_offset() as usize));
-                (len != 0).then_some(range.start..range.start + len)
-            })),
+            Self::Pc(mem, a20) => Ok(mem
+                .host_mem_range(addr, rw, policy.with_a20_routing(*a20))?
+                .and_then(|range| {
+                    let a20 = a20.mask(mem.a20_mask()).apply(addr);
+                    // A direct mapping at a device-owned address witnesses the
+                    // PC's SMRAM execute override. Ordinary MMIO returned None.
+                    if mem.mmio.covers(a20) {
+                        return Some(range);
+                    }
+                    let len = mem
+                        .mmio
+                        .direct_len(a20, range.len().min(4096 - addr.page_offset() as usize));
+                    (len != 0).then_some(range.start..range.start + len)
+                })),
             Self::Borrowed(mem) => {
                 if (rw as u32 & 1) != 0 && policy.monitor_hit() {
                     return Ok(None);
@@ -210,7 +212,7 @@ impl ExecutionMemory<'_> {
 
     pub(crate) fn permits_external_page(&self, page: BxPhyAddress) -> bool {
         match self {
-            Self::Pc(_) => false,
+            Self::Pc(..) => false,
             Self::Borrowed(mem) => !mem.has_backing_at(page),
             Self::Direct(mem) => !mem.has_backing_at(page),
         }
@@ -233,7 +235,7 @@ impl ExecutionMemory<'_> {
             return Ok(None);
         };
         match self {
-            Self::Pc(mem) => {
+            Self::Pc(mem, _) => {
                 Ok(mem.allocation_slice(u64::try_from(range.start)?, u64::try_from(range.len())?))
             }
             Self::Borrowed(mem) => Ok(mem.bytes.get_mut(range)),
@@ -243,7 +245,7 @@ impl ExecutionMemory<'_> {
 
     pub(crate) fn physical_access_len(&self, addr: BxPhyAddress, len: usize) -> usize {
         match self {
-            Self::Pc(mem) => mem.mmio.access_len(mem.a20_addr(addr), len),
+            Self::Pc(mem, _) => mem.mmio.access_len(self.a20_addr(addr), len),
             Self::Borrowed(_) | Self::Direct(_) => len,
         }
     }
@@ -256,7 +258,9 @@ impl ExecutionMemory<'_> {
         out: &mut [u8],
     ) -> Result<PhysAccess> {
         match self {
-            Self::Pc(mem) => mem.read_physical_page(policy, addr, len, out),
+            Self::Pc(mem, a20) => {
+                mem.read_physical_page(policy.with_a20_routing(*a20), addr, len, out)
+            }
             Self::Borrowed(mem) => {
                 if len > out.len() || len > 4096 - addr.page_offset() as usize {
                     return Err(MemoryError::ReadPhysicalPage { addr, len }.into());
@@ -294,7 +298,9 @@ impl ExecutionMemory<'_> {
         data: &mut [u8],
     ) -> Result<PhysAccess> {
         match self {
-            Self::Pc(mem) => mem.write_physical_page(policy, addr, len, data),
+            Self::Pc(mem, a20) => {
+                mem.write_physical_page(policy.with_a20_routing(*a20), addr, len, data)
+            }
             Self::Borrowed(mem) => {
                 if len > data.len() || len > 4096 - addr.page_offset() as usize {
                     return Err(MemoryError::WritePhysicalPage { addr, len }.into());
@@ -320,7 +326,7 @@ impl ExecutionMemory<'_> {
 
     pub(crate) fn read_ram(&mut self, addr: BxPhyAddress, out: &mut [u8]) -> Result<usize> {
         match self {
-            Self::Pc(mem) => mem.read_ram(addr, out),
+            Self::Pc(mem, a20) => mem.read_ram_with_mask(addr, out, a20.mask(mem.a20_mask())),
             Self::Borrowed(mem) => {
                 if out.is_empty()
                     && mem.regions.is_none()
@@ -351,7 +357,7 @@ impl ExecutionMemory<'_> {
     /// Tracked host/DMA writer between interpreter runs in the same loan.
     pub(crate) fn write_ram(&mut self, addr: BxPhyAddress, data: &[u8]) -> Result<usize> {
         match self {
-            Self::Pc(mem) => mem.write_ram(addr, data),
+            Self::Pc(mem, a20) => mem.write_ram_with_mask(addr, data, a20.mask(mem.a20_mask())),
             Self::Borrowed(mem) => {
                 if data.is_empty()
                     && mem.regions.is_none()
@@ -382,7 +388,7 @@ impl ExecutionMemory<'_> {
 
     pub(crate) fn smc_mark_icache_mask(&mut self, addr: BxPhyAddress, mask: u32) {
         match self {
-            Self::Pc(mem) => mem.smc_mark_icache_mask(addr, mask),
+            Self::Pc(mem, _) => mem.smc_mark_icache_mask(addr, mask),
             Self::Borrowed(mem) => {
                 if let Some(stamp) = mem
                     .stamp_index(addr)
@@ -398,7 +404,7 @@ impl ExecutionMemory<'_> {
     #[inline(always)]
     pub(crate) fn smc_range_has_stamps(&self, addr: BxPhyAddress, len: u32) -> bool {
         match self {
-            Self::Pc(mem) => mem.smc_range_has_stamps(addr, len),
+            Self::Pc(mem, _) => mem.smc_range_has_stamps(addr, len),
             Self::Borrowed(mem) => mem
                 .stamp_index(addr)
                 .and_then(|index| mem.stamps.get(index))
@@ -422,7 +428,7 @@ impl ExecutionMemory<'_> {
         cached_page: Option<crate::cpu::tlb::RamPage>,
     ) -> u64 {
         match self {
-            Self::Pc(mem) => {
+            Self::Pc(mem, _) => {
                 mem.smc_dec_write_stamp(addr, len);
                 mem.smc_seq_next()
             }
@@ -457,7 +463,7 @@ impl ExecutionMemory<'_> {
     #[inline]
     pub(crate) fn smc_seq_next(&self) -> u64 {
         match self {
-            Self::Pc(mem) => mem.smc_seq_next(),
+            Self::Pc(mem, _) => mem.smc_seq_next(),
             Self::Borrowed(mem) => mem.writes.next(),
             Self::Direct(mem) => mem.writes.next(),
         }
@@ -468,7 +474,7 @@ impl ExecutionMemory<'_> {
         since: u64,
     ) -> (bool, &[crate::cpu::icache::PendingSmc]) {
         match self {
-            Self::Pc(mem) => mem.smc_pending_since(since),
+            Self::Pc(mem, _) => mem.smc_pending_since(since),
             Self::Borrowed(mem) => mem.writes.since(since),
             Self::Direct(mem) => mem.writes.since(since),
         }

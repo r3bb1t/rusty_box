@@ -66,14 +66,16 @@ impl<T: crate::cpu::instrumentation::Instrumentation> BxCpuC<T> {
     }
 
     pub fn initialize(&mut self, _config: BxParams) -> Result<()> {
-        if self.cpuid.uses_model_cpuid()
-            && (_config.cpu_count() != 1
-                || !_config.cpu_include_features.is_empty()
-                || !_config.cpu_exclude_features.is_empty())
-        {
-            return Err(super::CpuError::UnsupportedCpuOperation {
-                operation: "qemu64 requires one processor with its fixed ISA capability set",
-            });
+        #[cfg(feature = "qemu-state")]
+        if self.cpuid.uses_model_cpuid() {
+            let topology = _config.cpu_topology();
+            if crate::qemu_state::PcCpuTopology::from_native(topology).is_none() {
+                return Err(super::CpuError::QemuCpuTopology(topology));
+            }
+            if !_config.cpu_include_features.is_empty() || !_config.cpu_exclude_features.is_empty()
+            {
+                return Err(super::CpuError::QemuCpuFeatureOverrides);
+            }
         }
         tracing::debug!("Initialized cpu model {}", self.cpuid.get_name());
 

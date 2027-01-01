@@ -5,11 +5,11 @@ use super::cpu::BxCpuC;
 #[cfg(feature = "alloc")]
 use super::cpu::CpuActivityState;
 use super::instrumentation::Instrumentation;
-use super::msr::BX_MSR_TSC_AUX;
+use super::msr::{BX_MSR_TSC, BX_MSR_TSC_AUX};
 #[cfg(feature = "alloc")]
 use crate::config::A20Mask;
 #[cfg(feature = "alloc")]
-use crate::qemu_state::{PcCpuRuntime, PcCpuRuntimeFault, X86CpuState};
+use crate::qemu_state::{PcCpuRunState, PcCpuRuntime, PcCpuRuntimeFault, X86CpuState};
 
 const MCG_CAP: u32 = 0x179;
 const MCG_STATUS: u32 = 0x17A;
@@ -142,6 +142,16 @@ impl<T: Instrumentation> BxCpuC<T> {
             A20Mask::CLOSED
         };
         self.invalidate_host_memory_mappings();
+        self.activity_state = CpuActivityState::Active;
+        self.async_event &= !Self::BX_ASYNC_EVENT_SLEEP;
+        self.unmask_event(Self::BX_EVENT_INIT | Self::BX_EVENT_SMI);
+        match runtime.activity {
+            PcCpuRunState::Running => {}
+            PcCpuRunState::Halted => self.enter_sleep_state(CpuActivityState::Hlt),
+            PcCpuRunState::WaitingForSipi { .. } => {
+                self.enter_sleep_state(CpuActivityState::WaitForSipi)
+            }
+        }
         if runtime.irq_shadow {
             // This checkpoint RIP is already at the inhibited boundary.
             // The mask expires as soon as its next instruction retires.
@@ -159,8 +169,8 @@ impl<T: Instrumentation> BxCpuC<T> {
         if runtime.smi_pending {
             self.deliver_smi();
         }
-        if runtime.halted {
-            self.enter_sleep_state(CpuActivityState::Hlt);
+        if runtime.init_pending {
+            self.deliver_init();
         }
         Ok(())
     }
@@ -187,6 +197,9 @@ impl<T: Instrumentation> BxCpuC<T> {
             return None;
         }
         match index {
+            // QEMU's TCG helper ignores IA32_TSC writes. Its raw tick
+            // counter is machine-wide; each CPU has a separate SVM offset.
+            BX_MSR_TSC => {}
             MCG_CAP => return Some(Err(MsrRefusal::ReadOnly)),
             MCG_CTL | MC0_CTL..=MCA_END => {
                 let bank_control = index == MCG_CTL || (index - MC0_CTL) % MCA_BANK_WIDTH == 0;

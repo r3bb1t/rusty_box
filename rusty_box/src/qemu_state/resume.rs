@@ -25,10 +25,11 @@ use super::export::{PcCaptureLayout, PcResumedCheckpoint};
 use super::{
     DmaController, DmaRestoreFault, FwCfgRestoreFault, HpetRestoreFault, IdeRestoreFault,
     IoApicRestoreFault, LocalApicRestoreFault, PC_SECTION_SLOTS, PcCdrom, PcCheckpointSections,
-    PcCpuRuntimeFault, PcFirmwareMemory, PcInputRestoreFault, PcRequiredSection,
-    PcSerialRestoreFault, PcStateFault, PciChipsetRestoreFault, PicController, PicRestoreFault,
-    PitInstant, PitRestoreFault, PmRestoreFault, QemuVirtualClockDeadline, RegisterImageFault,
-    RtcClockInstant, RtcRestoreFault, VapicMode, pc_checkpoint_decode_options, qemu64_cpu_model,
+    PcCpuRuntimeFault, PcCpuTopology, PcFirmwareMemory, PcInputRestoreFault, PcProcessor,
+    PcRequiredSection, PcSerialRestoreFault, PcStateFault, PciChipsetRestoreFault, PicController,
+    PicRestoreFault, PitInstant, PitRestoreFault, PmRestoreFault, QemuVirtualClockDeadline,
+    RegisterImageFault, RtcClockInstant, RtcRestoreFault, VapicMode, pc_checkpoint_decode_options,
+    qemu64_cpu_model,
 };
 use crate::Emulator;
 use crate::config::{A20Mask, BxPhyAddress};
@@ -107,6 +108,7 @@ pub struct PcResumeInputs<'a> {
     pub disk_geometry: PcIdeGeometry,
     pub ips: Ips,
     pub firmware: PcFirmwareMemory,
+    cpu_topology: PcCpuTopology,
     optical: [Option<PcCdrom>; AtaSlot::ALL.len()],
 }
 
@@ -122,8 +124,15 @@ impl<'a> PcResumeInputs<'a> {
             disk_geometry: disk_geometry.into(),
             ips: Ips::BOCHS_DEFAULT,
             firmware: PcFirmwareMemory::default(),
+            cpu_topology: PcCpuTopology::Single,
             optical: [const { None }; AtaSlot::ALL.len()],
         }
+    }
+
+    /// Configure the source machine's CPU and ACPI slot layout.
+    pub const fn with_cpu_topology(mut self, topology: PcCpuTopology) -> Self {
+        self.cpu_topology = topology;
+        self
     }
 
     /// Configure an optical socket from the original QEMU machine. The disc
@@ -201,6 +210,8 @@ pub enum PcResumeFault<E> {
     BiosSize { found: ByteCount },
     #[error("PC resume needs a nonzero emulated instruction rate")]
     InstructionRate,
+    #[error("the destination could not configure the source CPU topology: {0:?}")]
+    CpuTopology(crate::params::BxParamError),
     #[error("PC resume needs {required:?} of scratch space, found {supplied:?}")]
     Scratch {
         required: ByteCount,
@@ -269,10 +280,10 @@ pub fn resume_pc_checkpoint<D: ReadCheckpointState>(
     resume_pc_checkpoint_with_disks(checkpoint, [disk], inputs, scratch)
 }
 
-/// Restore a headless `pc-i440fx-11.2` checkpoint with one `qemu64` TCG
-/// processor, a VM-clock RTC, up to four IDE hard disks, and optional floppy
-/// checkpoint peers. Supply each verified attachment or byte-identical runtime
-/// fork in any order.
+/// Restore a headless `pc-i440fx-11.2` checkpoint with one or two single-core
+/// `qemu64` TCG sockets, a VM-clock RTC, up to four IDE hard disks, and optional
+/// floppy checkpoint peers. Supply each verified attachment or byte-identical
+/// runtime fork in any order.
 pub fn resume_pc_checkpoint_with_disks<D: ReadCheckpointState>(
     checkpoint: CheckpointSet<'_, D>,
     disks: impl IntoIterator<Item = BoundDisk<Attachment>>,
@@ -430,6 +441,9 @@ fn load_pc_checkpoint<D: ReadCheckpointState>(
     let config = EmulatorConfig {
         memory: inputs.memory,
         ips: inputs.ips,
+        cpu_params: crate::params::BxParams::default()
+            .with_topology(inputs.cpu_topology.sockets(), 1, 1)
+            .map_err(PcResumeFault::CpuTopology)?,
         ..EmulatorConfig::default()
     };
     let mut machine = MachineBuilder::new(config)
@@ -456,7 +470,7 @@ fn load_pc_checkpoint<D: ReadCheckpointState>(
         bios_pages: PageCoverage::new(inputs.bios.len()),
         option_pages: PageCoverage::new(OPTION_ROM_BYTES),
         firmware: inputs.firmware,
-        state: PcCheckpointSections::default(),
+        state: PcCheckpointSections::with_cpu_topology(inputs.cpu_topology),
         blocks: Vec::new(),
     };
     let source = BoundedReader::new(
@@ -702,7 +716,6 @@ impl PreparedPc {
             u64::try_from(timers.virtual_clock_offset).map_err(|_| PcResumeFault::VirtualClock)?;
         let cpu = need(&state.cpu, Required::Cpu)?;
         let apic = need(&state.local_apic, Required::LocalApic)?;
-        let registers = cpu.architectural_registers(apic)?;
         let [dma8, dma16] = &state.dma;
         let [master, slave] = &state.pic;
         let slave = need(slave, Required::Pic(PicController::Slave))?;
@@ -778,13 +791,24 @@ impl PreparedPc {
         if let Some(serial) = &state.serial {
             machine.restore_qemu_serial(serial, QemuVirtualClockDeadline::from_nanoseconds(now))?;
         }
-        machine.restore_qemu_local_apic_with_clock(apic, timers)?;
-        machine.cpu_mut().import_arch_state(&registers)?;
-        machine.restore_qemu_cpu_runtime(
+        install_processor(
+            &mut machine,
+            PcProcessor::Bootstrap,
             cpu,
             need(&state.cpu_common, Required::CpuCommon)?,
+            apic,
             timers,
         )?;
+        if let Some(processor) = &state.application_processor {
+            install_processor(
+                &mut machine,
+                PcProcessor::Application,
+                need(&processor.cpu, Required::Cpu)?,
+                need(&processor.cpu_common, Required::CpuCommon)?,
+                need(&processor.local_apic, Required::LocalApic)?,
+                timers,
+            )?;
+        }
         machine.restore_qemu_pc_input(
             need(&state.ps2_keyboard, Required::Ps2Keyboard)?,
             need(&state.ps2_mouse, Required::Ps2Mouse)?,
@@ -797,6 +821,23 @@ impl PreparedPc {
             layout,
         })
     }
+}
+
+fn install_processor<E>(
+    machine: &mut Emulator,
+    processor: PcProcessor,
+    cpu: &super::X86CpuState,
+    common: &super::CpuCommonState,
+    apic: &super::LocalApicState,
+    timers: &super::TimerState,
+) -> Result<(), PcResumeFault<E>> {
+    let registers = cpu.architectural_registers(apic)?;
+    machine.restore_qemu_lapic_for_processor(processor, apic, timers)?;
+    machine
+        .cpu_mut_at(processor.index())
+        .import_arch_state(&registers)?;
+    machine.restore_qemu_cpu_runtime(processor, cpu, common, apic, timers)?;
+    Ok(())
 }
 
 fn need<T>(value: &Option<T>, section: PcRequiredSection) -> Result<&T, PcStateFault> {

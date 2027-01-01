@@ -75,12 +75,12 @@ pub use pit::{
     PcPitCapture, PcSpeakerState, PitCaptureFault, PitChannelState, PitFault, PitInstant,
     PitRestoreFault, PitState,
 };
-#[cfg(feature = "alloc")]
-pub(crate) use platform::PcCpuRuntime;
 pub use platform::{
     ApicSipi, CpuCommonState, LocalApicBody, LocalApicRegister, LocalApicRestoreFault,
     LocalApicState, PcCpuRuntimeFault, TimerState,
 };
+#[cfg(feature = "alloc")]
+pub(crate) use platform::{PcCpuRunState, PcCpuRuntime};
 #[cfg(feature = "alloc")]
 pub use platform::{PcProcessorCapture, PcProcessorCaptureFault};
 pub use pm::{
@@ -138,6 +138,44 @@ pub enum PcCpuTopology {
     TwoSockets,
 }
 
+impl PcCpuTopology {
+    pub(crate) fn from_native(topology: crate::params::CpuTopology) -> Option<Self> {
+        match (
+            topology.n_processors(),
+            topology.n_cores(),
+            topology.n_threads(),
+        ) {
+            (1, 1, 1) => Some(Self::Single),
+            (2, 1, 1) => Some(Self::TwoSockets),
+            _ => None,
+        }
+    }
+
+    #[cfg(feature = "alloc")]
+    const fn sockets(self) -> u32 {
+        match self {
+            Self::Single => 1,
+            Self::TwoSockets => 2,
+        }
+    }
+}
+
+/// A processor in the supported i440FX checkpoint topologies.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PcProcessor {
+    Bootstrap,
+    Application,
+}
+
+impl PcProcessor {
+    pub(crate) const fn index(self) -> usize {
+        match self {
+            Self::Bootstrap => 0,
+            Self::Application => 1,
+        }
+    }
+}
+
 /// Decode a complete stock i440FX checkpoint stream, including its optional
 /// QEMU VM description. The input must be bounded to the saved VMState bytes.
 pub const fn pc_checkpoint_decode_options() -> DecodeOptions {
@@ -180,7 +218,6 @@ pub fn inspect_pc_checkpoint<R: SnapRead>(
 /// Inspect the stream using the CPU topology configured on the source machine.
 /// Supply at least one 4 KiB RAM page of scratch space. QEMU stores neither
 /// the ACPI slot count nor the socket and core layout in this VMState record.
-/// Native checkpoint continuation currently accepts the single-CPU profile.
 pub fn inspect_pc_checkpoint_with_cpu_topology<R: SnapRead>(
     source: R,
     scratch: &mut [u8],

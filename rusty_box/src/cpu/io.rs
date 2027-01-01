@@ -1766,7 +1766,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
                 pc_system,
                 device_manager,
             },
-            crate::memory::execution::ExecutionMemory::Pc(memory),
+            crate::memory::execution::ExecutionMemory::Pc(memory, _),
         ) = (&mut self.hardware, &mut self.memory)
         {
             devices.outp(

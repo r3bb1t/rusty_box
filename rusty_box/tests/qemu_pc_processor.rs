@@ -2867,27 +2867,227 @@ fn resume_four_disk_qemu_checkpoint(saved_pio: SavedPio) {
         .unwrap();
 }
 
-#[test]
-fn decodes_and_reencodes_two_qemu_i440fx_processors() {
-    let cpu_options = [
-        "-smp",
-        "2,sockets=2,cores=1,threads=1,maxcpus=2",
-        "-rtc",
-        "base=2024-01-02T03:04:05,clock=vm",
-    ];
-    let capacity = GuestCapacity::from_bytes(8 * 1024 * 1024).unwrap();
-    let bios = two_processor_bios();
-    let directory = tempfile::tempdir().unwrap();
-    let disk = directory.path().join("pc.qcow2");
-    ata_disk_fixture(&disk, capacity);
-    std::fs::write(directory.path().join("bios.bin"), &bios).unwrap();
+const TWO_PROCESSOR_OPTIONS: &[&str] = &[
+    "-smp",
+    "2,sockets=2,cores=1,threads=1,maxcpus=2",
+    "-rtc",
+    "base=2024-01-02T03:04:05,clock=vm",
+];
 
-    let mut qemu = Qmp::launch(directory.path(), "pc.qcow2", 32, &cpu_options);
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TwoProcessorCheckpoint {
+    WaitingForSipi,
+    Running,
+}
+
+fn save_two_processor_fixture(directory: &Path, boundary: TwoProcessorCheckpoint) -> Vec<u8> {
+    let bios = two_processor_bios(boundary);
+    let disk = directory.join("pc.qcow2");
+    ata_disk_fixture(&disk, GuestCapacity::from_bytes(8 * 1024 * 1024).unwrap());
+    std::fs::write(directory.join("bios.bin"), &bios).unwrap();
+    let mut qemu = Qmp::launch(directory, "pc.qcow2", 32, TWO_PROCESSOR_OPTIONS);
     qemu.command(r#"{"execute":"cont"}"#);
-    debug_marker(directory.path(), b"AB");
+    debug_marker(
+        directory,
+        match boundary {
+            TwoProcessorCheckpoint::WaitingForSipi => b"P",
+            TwoProcessorCheckpoint::Running => b"AB",
+        },
+    );
     qemu.command(r#"{"execute":"stop"}"#);
     qemu.snapshot(SnapshotOperation::Save);
     qemu.quit();
+    bios
+}
+
+#[test]
+fn resumes_and_exports_two_qemu_i440fx_processors() {
+    round_trip_two_qemu_processors(TwoProcessorCheckpoint::Running);
+}
+
+#[test]
+fn resumes_and_exports_an_application_processor_waiting_for_sipi() {
+    round_trip_two_qemu_processors(TwoProcessorCheckpoint::WaitingForSipi);
+}
+
+fn round_trip_two_qemu_processors(boundary: TwoProcessorCheckpoint) {
+    use rusty_box::cpu::arch_state::VcpuArchState;
+    use rusty_box::qemu_state::{PcResumeInputs, resume_hosted_pc_checkpoint_for_export};
+    use rusty_box_bximage::checkpoint::MediaIdentity;
+    use rusty_box_bximage::files::checkpoint::{
+        CheckpointId, CheckpointSource, CheckpointStore, CheckpointView, RuntimeCheckpointRequest,
+    };
+
+    let directory = tempfile::tempdir().unwrap();
+    let bios = save_two_processor_fixture(directory.path(), boundary);
+    let disk = directory.path().join("pc.qcow2");
+    let name = SnapshotName::new(SNAPSHOT).unwrap();
+    let key = SnapshotKey::Name(name);
+    let metadata = files::open_snapshot_reader(&disk, key, ViewSize::Saved)
+        .unwrap()
+        .metadata();
+    let store = CheckpointStore::open(directory.path()).unwrap();
+    let slot = AtaSlot::PRIMARY_MASTER.checkpoint_slot();
+    let mut scratch = vec![0; 65536];
+    let capture = SnapshotCapture::new(
+        SnapshotId::new(b"1").unwrap(),
+        name,
+        metadata.created(),
+        metadata.vm_clock(),
+    );
+    let imported = store
+        .import_snapshot(
+            CheckpointId::new(1),
+            &[CheckpointSource {
+                slot,
+                medium: MediaIdentity::from_bytes([1; 32]),
+                path: &disk,
+                view: CheckpointView::Snapshot(key),
+                access: DiskAccess::ReadWrite,
+            }],
+            slot,
+            capture,
+            &mut scratch,
+        )
+        .unwrap();
+    let mut checkpoint = imported.open(&store, &mut scratch).unwrap();
+    let geometry = DiskGeometry::decode(EncodedChs {
+        cylinders: 16,
+        heads: 16,
+        sectors_per_track: 63,
+    })
+    .unwrap();
+    let inputs = PcResumeInputs::new(&bios, MemorySize::mib(32), geometry)
+        .with_cpu_topology(PcCpuTopology::TwoSockets);
+    let mut resumed = resume_hosted_pc_checkpoint_for_export(
+        &mut checkpoint,
+        directory.path(),
+        inputs,
+        &mut scratch,
+    )
+    .unwrap();
+    let machine = resumed.machine_mut();
+    assert_eq!(machine.cpu_count(), 2);
+    let mut registers = VcpuArchState::default();
+    if boundary == TwoProcessorCheckpoint::Running {
+        for (index, rbx) in [(0, 0x1BAD_C0DE), (1, 0x0BAD_BEEF)] {
+            machine
+                .processor(index)
+                .cpu()
+                .export_arch_state(&mut registers);
+            assert_eq!(registers.gprs[3], rbx);
+        }
+    }
+
+    machine.mem_write(BxPhyAddress::new(0x4103), &[1]).unwrap();
+    if boundary == TwoProcessorCheckpoint::Running {
+        machine
+            .step(RunBudget::Instructions(InstructionCount::new(2048)))
+            .unwrap();
+        let mut ready = [0; 2];
+        machine
+            .mem_read(BxPhyAddress::new(0x410A), &mut ready)
+            .unwrap();
+        assert_eq!(ready, [1, 1]);
+        for (index, rbx) in [(0, 0x5566_7788), (1, 0x1122_3344)] {
+            machine
+                .processor(index)
+                .cpu()
+                .export_arch_state(&mut registers);
+            assert_eq!(registers.gprs[3], rbx);
+        }
+    }
+    machine.mem_write(BxPhyAddress::new(0x4109), &[1]).unwrap();
+    let destination = tempfile::tempdir().unwrap();
+    std::fs::write(destination.path().join("bios.bin"), &bios).unwrap();
+    let id = CheckpointId::new(2);
+    let published = store
+        .publish_runtime(
+            RuntimeCheckpointRequest {
+                id,
+                carrier: slot,
+                snapshot: capture,
+            },
+            &mut resumed,
+            &mut scratch,
+        )
+        .unwrap();
+    let exported_disk = destination.path().join("pc.qcow2");
+    store
+        .open_runtime_checkpoint(id, &[published.bindings()[0].identity()], &mut scratch)
+        .unwrap()
+        .export_qcow2_member(slot, &exported_disk, &mut scratch)
+        .unwrap();
+
+    {
+        // Inspect both export paths before QEMU can change the LAPIC state.
+        let mut exported =
+            files::open_snapshot_reader(&exported_disk, key, ViewSize::Saved).unwrap();
+        let mut state = vec![0; exported.metadata().vm_state_length().bytes() as usize];
+        exported
+            .read_vm_state(VmStateOffset::ZERO, &mut state)
+            .unwrap();
+        let mut probe = Probe {
+            decoded: PcCheckpointSections::with_cpu_topology(PcCpuTopology::TwoSockets),
+            ..Probe::default()
+        };
+        decode(&state, &mut probe).unwrap();
+        let processor = probe.decoded.application_processor.unwrap();
+        let lapic = processor.local_apic.unwrap();
+        assert_eq!(lapic.body.arbitration_id, 1);
+        const VECTOR_41_MASK: u32 = 1 << 1;
+        if boundary == TwoProcessorCheckpoint::WaitingForSipi {
+            assert_eq!(lapic.sipi.unwrap().waiting, 1);
+            assert_ne!(processor.cpu_common.unwrap().interrupt_request & 0x0400, 0); // Pending INIT.
+        } else {
+            let bsp = probe.decoded.local_apic.unwrap();
+            assert_ne!(bsp.body.interrupt_request[2] & VECTOR_41_MASK, 0);
+            assert_eq!(lapic.body.interrupt_request[2] & VECTOR_41_MASK, 0);
+        }
+    }
+
+    let machine = resumed.machine_mut();
+    machine
+        .step(RunBudget::Instructions(InstructionCount::new(2048)))
+        .unwrap();
+    let mut markers = [0; 7];
+    machine
+        .mem_read(BxPhyAddress::new(0x4101), &mut markers)
+        .unwrap();
+    assert_eq!(markers, [0xA7, 0xA7, 1, 1, 0, 0xC5, 0x5C]);
+
+    let mut qemu = Qmp::launch(destination.path(), "pc.qcow2", 32, TWO_PROCESSOR_OPTIONS);
+    qemu.snapshot(SnapshotOperation::Load);
+    qemu.command(r#"{"execute":"cont"}"#);
+    debug_marker(
+        destination.path(),
+        match boundary {
+            TwoProcessorCheckpoint::WaitingForSipi => b"ACD",
+            TwoProcessorCheckpoint::Running => b"CD",
+        },
+    );
+    qemu.command(r#"{"execute":"stop"}"#);
+    qemu.command(
+        r#"{"execute":"pmemsave","arguments":{"val":16641,"size":7,"filename":"processors.bin"}}"#,
+    );
+    assert_eq!(
+        std::fs::read(destination.path().join("processors.bin")).unwrap(),
+        markers
+    );
+    qemu.command(r#"{"execute":"pmemsave","arguments":{"val":16650,"size":2,"filename":"phase-counts.bin"}}"#);
+    assert_eq!(
+        std::fs::read(destination.path().join("phase-counts.bin")).unwrap(),
+        [1, 1]
+    );
+    qemu.quit();
+}
+
+#[test]
+fn decodes_and_reencodes_two_qemu_i440fx_processors() {
+    let directory = tempfile::tempdir().unwrap();
+    let bios = save_two_processor_fixture(directory.path(), TwoProcessorCheckpoint::Running);
+    let disk = directory.path().join("pc.qcow2");
+    let capacity = GuestCapacity::from_bytes(8 * 1024 * 1024).unwrap();
 
     let name = SnapshotName::new(SNAPSHOT).unwrap();
     let mut snapshot =
@@ -3005,7 +3205,7 @@ fn decodes_and_reencodes_two_qemu_i440fx_processors() {
         .unwrap();
     drop(image);
 
-    let mut qemu = Qmp::launch(destination.path(), "pc.qcow2", 32, &cpu_options);
+    let mut qemu = Qmp::launch(destination.path(), "pc.qcow2", 32, TWO_PROCESSOR_OPTIONS);
     qemu.snapshot(SnapshotOperation::Load);
     qemu.snapshot_save_as("reloaded");
     qemu.command(r#"{"execute":"cont"}"#);
@@ -3040,7 +3240,7 @@ fn decodes_and_reencodes_two_qemu_i440fx_processors() {
     );
 }
 
-fn two_processor_bios() -> Vec<u8> {
+fn two_processor_bios(boundary: TwoProcessorCheckpoint) -> Vec<u8> {
     #[rustfmt::skip]
     let enter_protected = [
         0xFA, // cli
@@ -3054,28 +3254,72 @@ fn two_processor_bios() -> Vec<u8> {
         0x66, 0xBB, 0xEF, 0xBE, 0xAD, 0x0B, // EBX = 0x0badbeef
         0xB0, b'A', 0xE6, 0xE9,
         0xC6, 0x06, 0, 0x41, 0xA7, // wake BSP polling the byte at 0x4100
-        0x66, 0x81, 0xFB, 0xDC, 0xFE, 0x65, 0x87, 0x75, 0xF7, // wait for new EBX
+        0x80, 0x3E, 3, 0x41, 1, 0x74, 9, // or a host RAM signal
+        0x66, 0x81, 0xFB, 0xDC, 0xFE, 0x65, 0x87, 0x75, 0xF0, // wait for new EBX
+        0xB8, 0xFF, 0xFF, 0x8E, 0xE0, // FS = 0xffff
+        0x64, 0xA0, 0x18, 0x41, 0xA2, 6, 0x41, // record byte at FS:0x4118 (0x104108)
+        0x66, 0xB8, 1, 0, 0, 0, 0x0F, 0xA2, // CPUID(1)
+        0x66, 0xC1, 0xEB, 24, 0x88, 0x1E, 4, 0x41, // record initial APIC ID
+        0x66, 0xBB, 0x44, 0x33, 0x22, 0x11, // new EBX must survive export
+        0x80, 0x3E, 3, 0x41, 1, 0x75, 11, // skip the second host gate in the detached fixture
+        0xFE, 0x06, 0x0A, 0x41, // count AP entries into phase two
+        0x80, 0x3E, 9, 0x41, 1, 0x75, 0xF9, // wait at the second gate
+        0x66, 0x81, 0xFB, 0x44, 0x33, 0x22, 0x11, 0x75, 0xF7, // verify EBX
         0xB0, b'C', 0xE6, 0xE9,
         0xC6, 0x06, 1, 0x41, 0xA7, // wake BSP polling the byte at 0x4101
         0xF4, 0xEB, 0xFD, // halt
     ];
     #[rustfmt::skip]
-    let bsp = [
+    let mut bsp = [
         0xFC, 0x66, 0xB8, 0x10, 0, 0x8E, 0xD8, 0x8E, 0xC0, // DS, ES = 16
+        0xB0, 2, 0xE6, 0x92, // open BSP A20
+        0xC6, 0x05, 8, 0x41, 0x10, 0, 0xC5, // high byte
+        0xC6, 0x05, 8, 0x41, 0, 0, 0x5C, // low byte
         0xBE, 0, 4, 0x0F, 0, 0xBF, 0, 0x80, 0, 0, // copy trampoline from ROM to 0x8000
         0xB9, ap.len() as u8, 0, 0, 0, 0xF3, 0xA4,
         0xC7, 0x05, 0xF0, 0, 0xE0, 0xFE, 0xFF, 1, 0, 0, // enable LAPIC
         0xC7, 0x05, 0x10, 3, 0xE0, 0xFE, 0, 0, 0, 1, // ICR destination APIC ID 1
         0xC7, 0x05, 0, 3, 0xE0, 0xFE, 0, 0x45, 0, 0, // INIT to AP
+    ].to_vec();
+    if boundary == TwoProcessorCheckpoint::WaitingForSipi {
+        #[rustfmt::skip]
+        bsp.extend_from_slice(&[
+            0xC7, 0x05, 0, 3, 0xE0, 0xFE, 0, 0x85, 0, 0, // INIT level deassert to AP
+            0xB0, b'P', 0xE6, 0xE9,
+            0x80, 0x3D, 3, 0x41, 0, 0, 1, 0x75, 0xF7, // wait before sending SIPI
+        ]);
+    }
+    #[rustfmt::skip]
+    bsp.extend_from_slice(&[
         0xC7, 0x05, 0, 3, 0xE0, 0xFE, 8, 0x46, 0, 0, // SIPI to vector 8
         0x80, 0x3D, 0, 0x41, 0, 0, 0xA7, 0x75, 0xF7, // wait for AP
+        0x30, 0xC0, 0xE6, 0x92, // close BSP A20
         0xBB, 0xDE, 0xC0, 0xAD, 0x1B, // EBX = 0x1badc0de
-        0xB0, b'B', 0xE6, 0xE9,
-        0x81, 0xFB, 0xCD, 0xAB, 0x34, 0x12, 0x75, 0xF8, // wait for new EBX
+    ]);
+    if boundary == TwoProcessorCheckpoint::Running {
+        bsp.extend_from_slice(&[0xB0, b'B', 0xE6, 0xE9]);
+    }
+    #[rustfmt::skip]
+    bsp.extend_from_slice(&[
+        0x80, 0x3D, 3, 0x41, 0, 0, 1, 0x74, 8, // or a host RAM signal
+        0x81, 0xFB, 0xCD, 0xAB, 0x34, 0x12, 0x75, 0xEF, // wait for new EBX
+        0xC7, 0x05, 0, 3, 0xE0, 0xFE, 0, 0x85, 0, 0, // record arbitration ID on AP
+        0xC7, 0x05, 0x10, 3, 0xE0, 0xFE, 0, 0, 0, 0xFF, // broadcast destination
+        0xC7, 0x05, 0, 3, 0xE0, 0xFE, 0x41, 1, 0, 0, // lowest-priority IPI vector 0x41
+        0xB9, 0x10, 0, 0, 0, 0x31, 0xC0, 0x31, 0xD2, 0x0F, 0x30, // WRMSR IA32_TSC
+        0xA0, 8, 0x41, 0x10, 0, 0xA2, 7, 0x41, 0, 0, // read 0x104108 through closed A20
+        0xB8, 1, 0, 0, 0, 0x0F, 0xA2, // CPUID(1)
+        0xC1, 0xEB, 24, 0x88, 0x1D, 5, 0x41, 0, 0, // record initial APIC ID
+        0xBB, 0x88, 0x77, 0x66, 0x55, // new EBX must survive export
+        0x80, 0x3D, 3, 0x41, 0, 0, 1, 0x75, 15, // skip the second gate in the detached fixture
+        0xFE, 0x05, 0x0B, 0x41, 0, 0, // count BSP entries into phase two
+        0x80, 0x3D, 9, 0x41, 0, 0, 1, 0x75, 0xF7, // wait at the second gate
+        0x81, 0xFB, 0x88, 0x77, 0x66, 0x55, 0x75, 0xF8, // verify EBX
         0x80, 0x3D, 1, 0x41, 0, 0, 0xA7, 0x75, 0xF7, // wait for AP
+        0xC6, 0x05, 2, 0x41, 0, 0, 0xA7, // signal BSP completion
         0xB0, b'D', 0xE6, 0xE9,
         0xF4, 0xEB, 0xFD, // halt
-    ];
+    ]);
     let mut bios = pc_test_bios(&enter_protected);
     bios[0x40..0x40 + bsp.len()].copy_from_slice(&bsp);
     bios[0x400..0x400 + ap.len()].copy_from_slice(&ap);
@@ -3374,9 +3618,10 @@ fn qemu_pc_processor_round_trip_and_resume() {
     let smp = rusty_box::params::BxParams::default()
         .with_topology(1, 2, 1)
         .unwrap();
+    let unsupported_topology = smp.cpu_topology();
     assert!(matches!(
         interpreter.initialize(smp),
-        Err(CpuError::UnsupportedCpuOperation { .. })
+        Err(CpuError::QemuCpuTopology(topology)) if topology == unsupported_topology
     ));
     interpreter.reset(ResetReason::Hardware);
     let apic_base = interpreter.read_msr_for_api(0x1B).unwrap();

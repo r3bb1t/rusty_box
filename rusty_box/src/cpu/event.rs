@@ -865,7 +865,9 @@ impl<T: crate::cpu::instrumentation::Instrumentation> BxCpuC<T> {
     /// Bochs `deliver_INIT`: signal a software reset if INIT is unmasked.
     #[inline]
     pub(crate) fn deliver_init(&mut self) {
-        if (Self::BX_EVENT_INIT & self.event_mask) == 0 {
+        let qemu_parked =
+            self.lapic.uses_qemu_profile() && self.activity_state == CpuActivityState::WaitForSipi;
+        if qemu_parked || (Self::BX_EVENT_INIT & self.event_mask) == 0 {
             self.signal_event(Self::BX_EVENT_INIT);
         }
     }
@@ -875,9 +877,28 @@ impl<T: crate::cpu::instrumentation::Instrumentation> BxCpuC<T> {
 /// non-root operation exits, and the exit walks the VMEXIT MSR store/load lists
 /// in guest memory (Bochs event.cc `deliver_SIPI`).
 impl<T: crate::cpu::instrumentation::Instrumentation> ExecCtx<'_, T> {
-    /// Bochs `deliver_SIPI`: start a CPU waiting for SIPI at `vector * 0x100`.
+    /// Start a CPU waiting for SIPI at physical address `vector * 0x1000`.
     pub(crate) fn deliver_sipi(&mut self, vector: u8) {
+        #[cfg(feature = "qemu-state")]
+        self.lapic.note_qemu_sipi(vector);
+        let qemu = self.lapic.uses_qemu_profile();
+        // TCG processes INIT before SIPI, including when both IPIs arrive
+        // before an already running application CPU gets a slice.
+        if qemu
+            && self.bx_cpuid != 0
+            && !self.in_smm
+            && !self.in_svm_guest
+            && !self.in_vmx_guest
+            && self.pending_event & BxCpuC::<T>::BX_EVENT_INIT != 0
+        {
+            self.reset(super::ResetReason::Software);
+        }
         if !matches!(self.activity_state, CpuActivityState::WaitForSipi) {
+            if qemu && self.activity_state == CpuActivityState::Hlt {
+                // TCG exits HLT for SIPI even if the LAPIC ignores the vector.
+                self.activity_state = CpuActivityState::Active;
+                self.async_event &= !BxCpuC::<T>::BX_ASYNC_EVENT_SLEEP;
+            }
             tracing::info!(
                 "CPU {} started by APIC, but was not halted at that time",
                 self.bx_cpuid
@@ -885,9 +906,10 @@ impl<T: crate::cpu::instrumentation::Instrumentation> ExecCtx<'_, T> {
             return;
         }
 
-        self.unmask_event(
-            BxCpuC::<T>::BX_EVENT_INIT | BxCpuC::<T>::BX_EVENT_SMI | BxCpuC::<T>::BX_EVENT_NMI,
-        );
+        self.unmask_event(BxCpuC::<T>::BX_EVENT_INIT | BxCpuC::<T>::BX_EVENT_SMI);
+        if !qemu {
+            self.unmask_event(BxCpuC::<T>::BX_EVENT_NMI);
+        }
         // Bochs event.cc deliver_SIPI: SIPI arriving while in VMX non-root
         // operation (guest activity state wait-for-SIPI) causes
         // VMexit(VMX_VMEXIT_SIPI, vector) — the exit unwinds (Bochs longjmp),
@@ -1646,22 +1668,25 @@ mod tests {
     const LAPIC_VECTOR_REG_BIT: u32 = 1 << 1;
 
     #[cfg(feature = "qemu-state")]
-    fn qemu_lapic_cpu() -> alloc::boxed::Box<BxCpuC> {
+    fn qemu_lapic_cpu(id: u8) -> alloc::boxed::Box<BxCpuC> {
         use crate::cpu::builder::BxCpuBuilder;
         use crate::qemu_state::{LocalApicBody, LocalApicState, qemu64_cpu_model};
 
         let mut cpu = BxCpuBuilder::new_with_model(qemu64_cpu_model())
             .build()
             .unwrap();
-        cpu.configure_smp(0, Default::default());
+        cpu.configure_smp(
+            u32::from(id),
+            crate::params::CpuTopology::new_unchecked(u32::from(id) + 1, 1, 1),
+        );
         cpu.reset(ResetReason::Hardware);
         // This CPU-only fixture has no scheduled LAPIC timer to cancel.
         assert!(cpu.lapic.timer_handle.is_none());
         cpu.lapic.timer_deactivate_request = false;
         LocalApicState {
             body: LocalApicBody {
-                base: 0xFEE0_0900,
-                id: 0,
+                base: 0xFEE0_0800 | (u32::from(id == 0) << 8),
+                id,
                 arbitration_id: 0,
                 task_priority: 0,
                 spurious_vector: 0xFF,
@@ -1689,10 +1714,27 @@ mod tests {
 
     #[cfg(feature = "qemu-state")]
     #[test]
+    fn qemu_restarts_an_active_ap_with_consecutive_init_and_sipi() {
+        let mut ap = qemu_lapic_cpu(1);
+        let mut bus = TestBus::new();
+        bus.ctx(&mut ap).deliver_sipi(TEST_SIPI_VECTOR);
+        assert_eq!(ap.activity_state, CpuActivityState::Active);
+        ap.set_rax(NONZERO_RAX_SENTINEL);
+
+        ap.deliver_init();
+        bus.ctx(&mut ap).deliver_sipi(TEST_SIPI_VECTOR + 1);
+        assert_eq!(ap.activity_state, CpuActivityState::Active);
+        assert_eq!(ap.get_cs_selector(), TEST_SIPI_CS_SELECTOR + 0x100);
+        assert_eq!(ap.rip(), 0);
+        assert_eq!(ap.rax(), 0);
+    }
+
+    #[cfg(feature = "qemu-state")]
+    #[test]
     fn qemu_apic_retracts_intr_when_priority_or_svr_masks_it() {
         use crate::cpu::apic::APIC_EDGE_TRIGGERED;
 
-        let mut cpu = qemu_lapic_cpu();
+        let mut cpu = qemu_lapic_cpu(0);
         let pending = BxCpuC::<()>::BX_EVENT_PENDING_LAPIC_INTR;
         cpu.lapic.write_aligned(LAPIC_SVR_OFFSET, 0x1FF, 0);
         cpu.lapic
@@ -1721,7 +1763,7 @@ mod tests {
     fn qemu_extint_beats_lapic_and_disabled_svr_preserves_lint0_writes() {
         use crate::cpu::apic::APIC_EDGE_TRIGGERED;
 
-        let mut cpu = qemu_lapic_cpu();
+        let mut cpu = qemu_lapic_cpu(0);
         let mut bus = TestBus::new();
         cpu.lapic.write_aligned(0x350, 0x700, 0);
         assert_eq!(cpu.lapic.read_aligned(0x350, 0), 0x700);
@@ -1757,7 +1799,7 @@ mod tests {
             (0, Some(LAPIC_VECTOR)),
             (LvtBits::TRIGGER_MODE.bits(), None),
         ] {
-            let mut cpu = qemu_lapic_cpu();
+            let mut cpu = qemu_lapic_cpu(0);
             let mut bus = TestBus::new();
             cpu.lapic.write_aligned(LAPIC_SVR_OFFSET, 0x1FF, 0);
             cpu.eflags.insert(EFlags::IF_);
@@ -1788,7 +1830,7 @@ mod tests {
     fn qemu_pic_delivers_nmi_and_smi_lint0_once_per_assertion() {
         use crate::cpu::apic::{ApicDeliveryMode, LocalApicCpuEvent};
 
-        let mut cpu = qemu_lapic_cpu();
+        let mut cpu = qemu_lapic_cpu(0);
         for (mode, event) in [
             (ApicDeliveryMode::Nmi, LocalApicCpuEvent::Nmi),
             (ApicDeliveryMode::Smi, LocalApicCpuEvent::Smi),

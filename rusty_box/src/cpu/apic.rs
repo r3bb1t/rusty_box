@@ -35,7 +35,7 @@ pub const BX_LAPIC_BASE_ADDR: BxPhyAddress = BxPhyAddress::new(0xFEE00000);
 const APIC_BASE_EXTENDED_MODE: u64 = 1 << 10;
 
 #[cfg(feature = "qemu-state")]
-const QEMU_PC_APIC_BASE: u64 = 0xFEE0_0900;
+const QEMU_PC_APIC_BASE: u64 = 0xFEE0_0800;
 
 /// A QEMU Local APIC register with a value outside the supported profile.
 #[cfg(feature = "qemu-state")]
@@ -43,7 +43,6 @@ const QEMU_PC_APIC_BASE: u64 = 0xFEE0_0900;
 pub enum LocalApicRegister {
     ApicBase,
     Id,
-    ArbitrationId,
     SpuriousVector,
     DestinationFormat,
     InService,
@@ -59,7 +58,7 @@ pub enum LocalApicRegister {
     TimerCountShift,
 }
 
-/// The live boundary of the pinned, single-CPU QEMU xAPIC profile.
+/// The live boundary of the pinned QEMU xAPIC profile.
 #[cfg(feature = "qemu-state")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LocalApicRestoreFault {
@@ -146,7 +145,7 @@ impl<T: super::Instrumentation> super::BxCpuC<T> {
         timer: Option<QemuLapicTimer>,
     ) -> Result<(), LocalApicRestoreFault> {
         self.lapic.check_qemu_boundary(false)?;
-        Self::validate_qemu_local_apic(state, timer.is_some())?;
+        self.validate_qemu_local_apic(state, timer.is_some())?;
         let activation = timer.map(|timer| timer.activation()).transpose()?.flatten();
         if !self.try_set_apic_base(u64::from(state.body.base)) {
             return Err(LocalApicRestoreFault::BaseConflict);
@@ -155,6 +154,10 @@ impl<T: super::Instrumentation> super::BxCpuC<T> {
         let body = &state.body;
         let lapic = &mut self.lapic;
         lapic.compatibility = ApicCompatibility::Qemu11_2;
+        lapic.qemu_arbitration_id = body.arbitration_id;
+        if let Some(sipi) = &state.sipi {
+            lapic.qemu_sipi_vector = sipi.vector as u8;
+        }
         lapic.software_enabled = body.spurious_vector & 0x100 != 0;
         lapic.spurious_vector = body.spurious_vector as u8;
         lapic.focus_disable = false;
@@ -195,14 +198,14 @@ impl<T: super::Instrumentation> super::BxCpuC<T> {
     pub(crate) fn capture_qemu_local_apic(
         &self,
     ) -> Result<crate::qemu_state::LocalApicState, LocalApicRestoreFault> {
-        use crate::qemu_state::{LocalApicBody, LocalApicState};
+        use crate::qemu_state::{ApicSipi, LocalApicBody, LocalApicState};
 
         let lapic = &self.lapic;
         lapic.check_qemu_boundary(lapic.qemu_timer.is_some())?;
         if !lapic.uses_qemu_profile() {
             return Err(LocalApicRestoreFault::NativeProfile);
         }
-        if self.msr.apicbase != QEMU_PC_APIC_BASE {
+        if self.msr.apicbase != self.qemu_pc_apic_base() {
             return Err(LocalApicRestoreFault::Register {
                 register: LocalApicRegister::ApicBase,
                 bits: self.msr.apicbase,
@@ -215,7 +218,7 @@ impl<T: super::Instrumentation> super::BxCpuC<T> {
             body: LocalApicBody {
                 base: self.msr.apicbase as u32,
                 id: lapic.apic_id as u8,
-                arbitration_id: 0,
+                arbitration_id: lapic.qemu_arbitration_id,
                 task_priority: lapic.task_priority as u8,
                 spurious_vector: u32::from(lapic.spurious_vector)
                     | (u32::from(lapic.software_enabled) << 8),
@@ -234,21 +237,34 @@ impl<T: super::Instrumentation> super::BxCpuC<T> {
                 next_time: next,
                 timer_expiry: expiry,
             },
-            sipi: None,
+            sipi: (self.activity_state == super::cpu::CpuActivityState::WaitForSipi).then_some(
+                ApicSipi {
+                    vector: i32::from(lapic.qemu_sipi_vector),
+                    waiting: 1,
+                },
+            ),
         };
-        Self::validate_qemu_local_apic(&state, lapic.qemu_timer.is_some())?;
+        self.validate_qemu_local_apic(&state, lapic.qemu_timer.is_some())?;
         Ok(state)
     }
 
     #[cfg(feature = "qemu-state")]
+    fn qemu_pc_apic_base(&self) -> u64 {
+        QEMU_PC_APIC_BASE | (u64::from(self.bx_cpuid == 0) << 8)
+    }
+
+    #[cfg(feature = "qemu-state")]
     fn validate_qemu_local_apic(
+        &self,
         state: &crate::qemu_state::LocalApicState,
         clocked: bool,
     ) -> Result<(), LocalApicRestoreFault> {
         use LocalApicRegister as Reg;
 
         let body = &state.body;
-        if state.sipi.is_some() {
+        if state.sipi.as_ref().is_some_and(|sipi| {
+            self.bx_cpuid == 0 || sipi.waiting != 1 || u8::try_from(sipi.vector).is_err()
+        }) {
             return Err(LocalApicRestoreFault::StartupSequence);
         }
         if !clocked
@@ -263,13 +279,12 @@ impl<T: super::Instrumentation> super::BxCpuC<T> {
             (
                 Reg::ApicBase,
                 body.base,
-                u64::from(body.base) == QEMU_PC_APIC_BASE,
+                u64::from(body.base) == self.qemu_pc_apic_base(),
             ),
-            (Reg::Id, u32::from(body.id), body.id == 0),
             (
-                Reg::ArbitrationId,
-                u32::from(body.arbitration_id),
-                body.arbitration_id == 0,
+                Reg::Id,
+                u32::from(body.id),
+                u32::from(body.id) == self.bx_cpuid,
             ),
             (
                 Reg::SpuriousVector,
@@ -762,6 +777,10 @@ pub struct BxLocalApic {
     /// Last sampled level of the PIC wire to LINT0.
     #[cfg(feature = "qemu-state")]
     lint0_asserted: bool,
+    #[cfg(feature = "qemu-state")]
+    qemu_sipi_vector: u8,
+    #[cfg(feature = "qemu-state")]
+    qemu_arbitration_id: u8,
     /// QEMU's local timer uses virtual nanoseconds before its APIC divider.
     #[cfg(feature = "qemu-state")]
     qemu_timer: Option<QemuLapicTimer>,
@@ -916,6 +935,10 @@ impl Default for BxLocalApic {
             #[cfg(feature = "qemu-state")]
             lint0_asserted: false,
             #[cfg(feature = "qemu-state")]
+            qemu_sipi_vector: 0,
+            #[cfg(feature = "qemu-state")]
+            qemu_arbitration_id: 0,
+            #[cfg(feature = "qemu-state")]
             qemu_timer: None,
             timer_initial: 0,
             timer_current: 0,
@@ -968,8 +991,8 @@ impl BxLocalApic {
 
     #[cfg(feature = "qemu-state")]
     fn check_qemu_boundary(&self, allow_timer: bool) -> Result<(), LocalApicRestoreFault> {
-        if self.bus_cpu_count != 1
-            || self.apic_id != 0
+        if self.bus_cpu_count > 2
+            || self.apic_id >= self.bus_cpu_count
             || !self.xapic
             || self.apic_version_id != 0x0005_0014
         {
@@ -1202,6 +1225,30 @@ impl BxLocalApic {
     #[inline]
     pub(crate) fn set_bus_cpu_count(&mut self, cpu_count: u32) {
         self.bus_cpu_count = cpu_count.max(1);
+    }
+
+    pub(crate) fn shares_qemu_pic(&self) -> bool {
+        self.uses_qemu_profile() && self.bus_cpu_count > 1
+    }
+
+    #[cfg(feature = "qemu-state")]
+    pub(super) fn note_qemu_sipi(&mut self, vector: u8) {
+        if self.uses_qemu_profile() {
+            self.qemu_sipi_vector = vector;
+        }
+    }
+
+    #[cfg(feature = "qemu-state")]
+    pub(crate) fn reset_qemu_arbitration_id(&mut self) {
+        self.qemu_arbitration_id = self.apic_id as u8;
+    }
+
+    pub(crate) fn is_init_level_deassert(command: u32) -> bool {
+        let delivery_mode = (command >> 8) & 7;
+        let level_trigger = 1 << 15;
+        let assert = 1 << 14;
+        delivery_mode == ApicDeliveryMode::Init as u32
+            && command & (level_trigger | assert) == level_trigger
     }
 
     fn enqueue_pending_ipi(&mut self, ipi: PendingIpi) {
@@ -1826,15 +1873,24 @@ impl BxLocalApic {
     fn send_ipi(&mut self, dest: ApicDest, lo_cmd: u32) {
         let dest_shorthand = (lo_cmd >> 18) & 3;
         let trig_mode = ((lo_cmd >> 15) & 1) as u8;
-        let level = (lo_cmd >> 14) & 1;
         let delivery_mode = ((lo_cmd >> 8) & 7) as u8;
         let vector = (lo_cmd & 0xFF) as u8;
 
-        // INIT Level Deassert — special no-op mode (apic.cc)
-        if delivery_mode == ApicDeliveryMode::Init as u8 && level == 0 && trig_mode == 1 {
-            // "INIT Level Deassert": causes all APICs to set their
-            // arbitration ID to their APIC ID. Not supported by P4/Xeon.
-            // We don't model APIC bus arbitration ID, so just return.
+        let reset_arbitration = Self::is_init_level_deassert(lo_cmd);
+        if self.uses_qemu_profile()
+            && (reset_arbitration || delivery_mode == ApicDeliveryMode::LowPriority as u8)
+        {
+            self.enqueue_pending_ipi(PendingIpi {
+                dest,
+                lo_cmd,
+                shorthand: dest_shorthand as u8,
+                exclude_source: false,
+                accepted: false,
+            });
+            return;
+        }
+        // The Bochs LAPIC models a P4/Xeon without APIC bus arbitration.
+        if reset_arbitration {
             return;
         }
 

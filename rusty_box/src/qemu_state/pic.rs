@@ -261,7 +261,7 @@ impl PicState {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum PicRestoreFault {
-    #[error("the pinned QEMU 8259 profile requires one processor")]
+    #[error("the destination CPU topology is outside the QEMU 8259 profile")]
     CpuTopology,
     #[error("8259 restore requires the master controller followed by the slave controller")]
     Controllers,
@@ -294,7 +294,7 @@ impl<T: Instrumentation> Emulator<T> {
         master: &PicState,
         slave: &PicState,
     ) -> Result<(), PicRestoreFault> {
-        if self.cpu_count() != 1 {
+        if super::PcCpuTopology::from_native(self.config().cpu_params.cpu_topology()).is_none() {
             return Err(PicRestoreFault::CpuTopology);
         }
         if master.controller != PicController::Master || slave.controller != PicController::Slave {
@@ -334,7 +334,7 @@ impl<T: Instrumentation> Emulator<T> {
     /// Capture the master and slave records, in stream order, at a committed
     /// machine boundary.
     pub fn capture_qemu_pic(&self) -> Result<[PicState; 2], PicRestoreFault> {
-        if self.cpu_count() != 1 {
+        if super::PcCpuTopology::from_native(self.config().cpu_params.cpu_topology()).is_none() {
             return Err(PicRestoreFault::CpuTopology);
         }
         let manager = &self.device_manager;

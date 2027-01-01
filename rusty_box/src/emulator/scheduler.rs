@@ -3,7 +3,9 @@ use super::{
     BOCHS_APIC_BUS_ID_MASK, CpuMask, DeliveryRoute, Emulator, Progress, SliceEngine, SliceRequest,
 };
 use crate::Result;
-use crate::cpu::apic::{LocalApicCpuEvent, LocalApicTimerActivation, PendingIpi};
+#[cfg(feature = "qemu-state")]
+use crate::cpu::apic::BxLocalApic;
+use crate::cpu::apic::{ApicDeliveryMode, LocalApicCpuEvent, LocalApicTimerActivation, PendingIpi};
 use crate::cpu::cpu::CpuActivityState;
 use crate::cpu::instrumentation::Instrumentation;
 use crate::cpu::{BxCpuC, CpuError, ResetReason, Result as CpuResult};
@@ -639,7 +641,27 @@ impl<'a, T: Instrumentation, E: SliceEngine<T>> Emulator<T, E> {
         let delivery_mode = ((ipi.lo_cmd >> 8) & 7) as u8;
         let trigger_mode = ((ipi.lo_cmd >> 15) & 1) as u8;
 
-        if delivery_mode == 1 {
+        #[cfg(feature = "qemu-state")]
+        if self.cpu_ref(src).lapic.uses_qemu_profile()
+            && BxLocalApic::is_init_level_deassert(ipi.lo_cmd)
+        {
+            for target in 0..cpu_count {
+                if self.ipi_targets_cpu(src, ipi, target) {
+                    self.cpu_mut_at(target).lapic.reset_qemu_arbitration_id();
+                }
+            }
+            return;
+        }
+
+        if delivery_mode == ApicDeliveryMode::LowPriority as u8 {
+            if self.cpu_ref(src).lapic.uses_qemu_profile() {
+                if let Some(target) =
+                    (0..cpu_count).find(|&target| self.ipi_targets_cpu(src, ipi, target))
+                {
+                    self.deliver_lapic_bus_interrupt(target, vector, delivery_mode, trigger_mode);
+                }
+                return;
+            }
             if !self.cpu_ref(0).lapic.is_xapic() {
                 let mut focus_target = None;
                 for target in 0..cpu_count {
@@ -715,6 +737,7 @@ impl<'a, T: Instrumentation, E: SliceEngine<T>> Emulator<T, E> {
                         || (ipi.dest & BOCHS_APIC_BUS_ID_MASK) == BOCHS_APIC_BUS_ID_MASK
                 }
             }
+            1 => target == src,
             2 => true,
             3 => target != src,
             _ => false,
@@ -784,7 +807,16 @@ impl<'a, T: Instrumentation, E: SliceEngine<T>> Emulator<T, E> {
         delivery: crate::iodev::ioapic::PendingIoApicDelivery,
     ) -> bool {
         let cpu_count = self.cpu_count();
-        if delivery.delivery_mode == 1 {
+        if delivery.delivery_mode == ApicDeliveryMode::LowPriority as u8 {
+            if self.device_manager.irq.ioapic().qemu_mode() {
+                if let Some(target) =
+                    (0..cpu_count).find(|&target| self.ioapic_targets_cpu(delivery, target))
+                {
+                    self.deliver_ioapic_to_lapic(delivery, target);
+                    return true;
+                }
+                return false;
+            }
             if delivery.dest_mode == 0 {
                 return false;
             }
@@ -1336,7 +1368,7 @@ impl<'a, T: Instrumentation, E: SliceEngine<T>> Emulator<T, E> {
         let pic_asserted = self.device_manager.irq.int_pin_asserted()
             || self.device_manager.irq.pic().irq_pending
             || self.pc_system.intr_raised;
-        self.cpu_mut().set_legacy_intr_level(pic_asserted);
+        self.publish_legacy_intr_level(pic_asserted);
 
         for cpu_index in 0..self.cpu_count() {
             let cpu = self.cpu_mut_at(cpu_index);
@@ -1344,6 +1376,22 @@ impl<'a, T: Instrumentation, E: SliceEngine<T>> Emulator<T, E> {
                 cpu.signal_event(BxCpuC::<()>::BX_EVENT_PENDING_LAPIC_INTR);
             } else {
                 cpu.clear_event(BxCpuC::<()>::BX_EVENT_PENDING_LAPIC_INTR);
+            }
+        }
+    }
+
+    fn publish_legacy_intr_level(&mut self, asserted: bool) {
+        use crate::cpu::apic::ApicMode;
+
+        self.cpu_mut().set_legacy_intr_level(asserted);
+        let lapic = &self.cpu().lapic;
+        if lapic.shares_qemu_pic() {
+            let bsp_apic_enabled =
+                matches!(lapic.get_mode(), ApicMode::XapicMode | ApicMode::X2apicMode);
+            for index in 1..self.cpu_count() {
+                self.cpu_mut_at(index)
+                    .set_legacy_intr_level(asserted && bsp_apic_enabled);
+                self.refresh_cpu_masks(index);
             }
         }
     }
@@ -1357,7 +1405,7 @@ impl<'a, T: Instrumentation, E: SliceEngine<T>> Emulator<T, E> {
         let asserted = self.device_manager.irq.int_pin_asserted();
         self.device_manager.irq.pic_mut().irq_pending = false;
         self.device_manager.irq.pic_mut().irq_cleared = false;
-        self.cpu_mut().set_legacy_intr_level(asserted);
+        self.publish_legacy_intr_level(asserted);
         // The engine hears the same pin, as this boundary found it: every
         // boundary at which it is ASSERTED, and once when it falls.
         //
@@ -1428,11 +1476,11 @@ impl<'a, T: Instrumentation, E: SliceEngine<T>> Emulator<T, E> {
         }
 
         if self.pc_system.intr_raised {
-            self.cpu_mut().set_legacy_intr_level(true);
+            self.publish_legacy_intr_level(true);
             self.pc_system.intr_raised = false;
         }
         if self.pc_system.intr_cleared {
-            self.cpu_mut().set_legacy_intr_level(false);
+            self.publish_legacy_intr_level(false);
             self.pc_system.intr_cleared = false;
         }
         if self.pc_system.async_event_pending {

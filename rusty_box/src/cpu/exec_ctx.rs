@@ -100,9 +100,10 @@ impl<'a, T: Instrumentation> ExecCtx<'a, T> {
             pc_system,
             ..
         } = io;
+        let a20 = cpu.a20_routing();
         Self::assemble::<false>(
             cpu,
-            ExecutionMemory::Pc(memory),
+            ExecutionMemory::Pc(memory, a20),
             Hardware::Pc {
                 devices,
                 device_manager,
@@ -125,9 +126,10 @@ impl<'a, T: Instrumentation> ExecCtx<'a, T> {
             });
         }
         cpu.slice_clock = super::cpu::SliceClock::Detached;
+        let a20 = cpu.a20_routing();
         Ok(Self::assemble::<false>(
             cpu,
-            ExecutionMemory::Pc(memory),
+            ExecutionMemory::Pc(memory, a20),
             Hardware::CpuOnly,
         ))
     }
@@ -168,7 +170,7 @@ impl<'a, T: Instrumentation> ExecCtx<'a, T> {
         hardware: Hardware<'a>,
     ) -> Self {
         let (mem_host_base, mem_host_len, mem_alloc_base, alloc_len) = match &mut memory {
-            ExecutionMemory::Pc(mem) => {
+            ExecutionMemory::Pc(mem, _) => {
                 let (ram_base, ram_len) = mem.identity_guest_base();
                 let (alloc_base, alloc_len) = mem.allocation_span();
                 (ram_base, ram_len, alloc_base, alloc_len)
@@ -225,7 +227,7 @@ impl<'a, T: Instrumentation> ExecCtx<'a, T> {
             ExecutionRequest, MmioSubscriberError, MmioWrite, PcDma, PcInterrupt, WindowOffset,
         };
 
-        let (ExecutionMemory::Pc(memory), Hardware::Pc { device_manager, .. }) =
+        let (ExecutionMemory::Pc(memory, _), Hardware::Pc { device_manager, .. }) =
             (&mut self.memory, &mut self.hardware)
         else {
             unreachable!("composed MMIO is attached only to a software PC");
@@ -332,7 +334,7 @@ impl<'a, T: Instrumentation> ExecCtx<'a, T> {
                 device_manager,
                 pc_system,
             } => match &mut self.memory {
-                ExecutionMemory::Pc(memory) => Some(CpuWithIo {
+                ExecutionMemory::Pc(memory, _) => Some(CpuWithIo {
                     cpu: self.cpu,
                     io: PcIo::new(memory, devices, device_manager, pc_system),
                 }),
@@ -358,7 +360,7 @@ impl<'a, T: Instrumentation> ExecCtx<'a, T> {
             ..
         } = &mut self.hardware
         {
-            if let ExecutionMemory::Pc(memory) = &mut self.memory {
+            if let ExecutionMemory::Pc(memory, _) = &mut self.memory {
                 device_manager.acknowledge_dma(memory);
             }
             if let Some(level) = device_manager.dma.take_hrq_request() {

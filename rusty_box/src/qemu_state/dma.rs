@@ -118,7 +118,7 @@ impl DmaState {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum DmaRestoreFault {
-    #[error("the pinned QEMU ISA DMA profile requires one processor")]
+    #[error("the destination CPU topology is outside the QEMU ISA DMA profile")]
     CpuTopology,
     #[error(
         "ISA DMA restore requires the eight-bit controller followed by the sixteen-bit controller"
@@ -152,7 +152,7 @@ impl<T: Instrumentation> Emulator<T> {
         eight_bit: &DmaState,
         sixteen_bit: &DmaState,
     ) -> Result<(), DmaRestoreFault> {
-        if self.cpu_count() != 1 {
+        if super::PcCpuTopology::from_native(self.config().cpu_params.cpu_topology()).is_none() {
             return Err(DmaRestoreFault::CpuTopology);
         }
         if eight_bit.controller != DmaController::EightBit
@@ -191,7 +191,7 @@ impl<T: Instrumentation> Emulator<T> {
     /// The QEMU wire format can represent a boundary after request pins
     /// drop and the guest has read any outstanding terminal-count status.
     pub fn capture_qemu_dma(&self) -> Result<[DmaState; 2], DmaRestoreFault> {
-        if self.cpu_count() != 1 {
+        if super::PcCpuTopology::from_native(self.config().cpu_params.cpu_topology()).is_none() {
             return Err(DmaRestoreFault::CpuTopology);
         }
         if self.pc_system.get_hrq() || self.devices.hrq_level_pending() {

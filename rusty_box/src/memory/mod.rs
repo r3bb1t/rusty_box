@@ -26,6 +26,22 @@ use residency::{Residency, ResidentParts};
 pub use super::error::Result;
 use crate::config::{A20Mask, BxPhyAddress};
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum A20Routing {
+    #[default]
+    Chipset,
+    AlwaysOpen,
+}
+
+impl A20Routing {
+    pub(crate) const fn mask(self, chipset: A20Mask) -> A20Mask {
+        match self {
+            Self::Chipset => chipset,
+            Self::AlwaysOpen => A20Mask::OPEN,
+        }
+    }
+}
+
 /// The only CPU state consumed by handler-aware physical-memory operations.
 ///
 /// It is computed while the CPU is ordinarily reborrowed, before memory is
@@ -34,6 +50,7 @@ use crate::config::{A20Mask, BxPhyAddress};
 pub(crate) struct CpuMemoryPolicy {
     smm_mode: bool,
     monitor_hit: bool,
+    a20: A20Routing,
     /// Whether this access comes from CPU context. Bochs memory.cc wraps the
     /// whole SMRAM window in `if (cpu != NULL) { ... }`, so a device access
     /// (DMA, an MMIO device writing memory) never reaches SMRAM through it
@@ -49,6 +66,7 @@ impl Default for CpuMemoryPolicy {
         Self {
             smm_mode: false,
             monitor_hit: false,
+            a20: A20Routing::Chipset,
             cpu_context: true,
         }
     }
@@ -60,6 +78,7 @@ impl CpuMemoryPolicy {
         Self {
             smm_mode,
             monitor_hit,
+            a20: A20Routing::Chipset,
             cpu_context: true,
         }
     }
@@ -71,6 +90,7 @@ impl CpuMemoryPolicy {
         Self {
             smm_mode: false,
             monitor_hit: false,
+            a20: A20Routing::Chipset,
             cpu_context: false,
         }
     }
@@ -89,6 +109,15 @@ impl CpuMemoryPolicy {
     #[inline]
     pub(crate) const fn monitor_hit(self) -> bool {
         self.monitor_hit
+    }
+
+    pub(crate) const fn with_a20_routing(mut self, routing: A20Routing) -> Self {
+        self.a20 = routing;
+        self
+    }
+
+    pub(crate) const fn a20_mask(self, chipset: A20Mask) -> A20Mask {
+        self.a20.mask(chipset)
     }
 }
 
