@@ -1211,7 +1211,19 @@ impl DeviceManager {
     }
 
     #[cfg(feature = "qemu-state")]
-    pub(crate) fn commit_qemu_ide_bar(&mut self, io: &mut BxDevicesC, base: Option<IoPort>) {
+    pub(crate) fn commit_qemu_ide_bar(
+        &mut self,
+        io: &mut BxDevicesC,
+        base: Option<IoPort>,
+        config: &[u8; 256],
+    ) {
+        if !self.ide.bus_master.qemu_mode() {
+            // Unregister the old BAR using its original port widths, even
+            // when both profiles place the BAR at the same address.
+            self.ide.bus_master.bmdma_base = 0;
+            self.register_pci_ide_bmdma_ports(io);
+        }
+        self.ide.bus_master.activate_qemu_config(config);
         self.ide.bus_master.bmdma_base = base.map_or(0, |port| u32::from(port.get()));
         self.register_pci_ide_bmdma_ports(io);
     }
@@ -1541,6 +1553,12 @@ impl DeviceManager {
             ..
         } = *self;
         let (harddrv, pci_ide, ide_scratch) = ide.split();
+
+        #[cfg(feature = "qemu-state")]
+        if pci_ide.qemu_mode() {
+            super::qemu_dma::service_disk_dma(channel, harddrv, pci_ide, irq, mem);
+            return;
+        }
 
         // Bochs pci_ide.cc timer: engine stopped or no PRD — nothing to do.
         if (pci_ide.bmdma[channel].status & 0x01) == 0 || pci_ide.bmdma[channel].prd_current == 0 {

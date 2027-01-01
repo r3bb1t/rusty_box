@@ -189,6 +189,21 @@ pub struct IdeRecovery {
     pub unit: IdeUnit,
 }
 
+enum DiskDmaDirection {
+    Read,
+    Write,
+}
+
+impl IdeRecovery {
+    fn disk_dma_direction(self) -> Option<DiskDmaDirection> {
+        match self.flags {
+            0x28 => Some(DiskDmaDirection::Read), // IDE_RETRY_DMA | IDE_RETRY_READ
+            0x08 => Some(DiskDmaDirection::Write), // IDE_RETRY_DMA
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct IdeBusState {
     pub control: u8,
@@ -554,6 +569,16 @@ impl PiixIdeState {
             sector_count: dma.compatibility_retry.sector_count,
             unit: dma.compatibility_retry.unit(),
         })
+    }
+
+    #[cfg(feature = "alloc")]
+    pub(super) fn has_disk_dma_recovery(&self) -> bool {
+        [IdeChannel::Primary, IdeChannel::Secondary]
+            .into_iter()
+            .any(|channel| {
+                self.effective_recovery(channel)
+                    .is_some_and(|retry| retry.disk_dma_direction().is_some())
+            })
     }
 
     pub(super) fn read<R: SnapRead>(

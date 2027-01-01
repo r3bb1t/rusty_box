@@ -248,7 +248,8 @@ other layout and `AtaSlot::checkpoint_slot` to identify the corresponding
 disk in the checkpoint. Any populated socket can carry the saved VM state.
 The resume path loads RAM, checks the BIOS against the snapshot, and
 attaches private forks of the saved disks. The returned interpreter
-machine is ready to step, including buffered LBA PIO reads and writes.
+machine is ready to step, including buffered LBA PIO and restartable
+bus-master DMA reads and writes.
 Supply configuration-specific firmware
 files via `PcFirmwareMemory::with_catalog`. The `qemu-state` and `std`
 features enable this hosted entry point.

@@ -600,7 +600,7 @@ impl BxMemC {
         Ok(copied)
     }
 
-    /// Validate a QEMU ISA DMA transfer against the system RAM mapping. The
+    /// Validate a QEMU DMA transfer against the system RAM mapping. The
     /// legacy VGA, SMRAM and ROM/shadow window needs chipset-specific routing.
     #[cfg(feature = "qemu-state")]
     pub(crate) fn check_qemu_dma_ram(&self, addr: BxPhyAddress, len: usize) -> Result<()> {
@@ -629,12 +629,12 @@ impl BxMemC {
         Ok(())
     }
 
-    /// QEMU's ISA DMA accesses system memory with CPU A20 gating bypassed.
+    /// QEMU DMA accesses system memory with CPU A20 gating bypassed.
     #[cfg(feature = "qemu-state")]
     pub(crate) fn read_qemu_dma_ram(&mut self, addr: BxPhyAddress, out: &mut [u8]) -> Result<()> {
         self.check_qemu_dma_ram(addr, out.len())?;
         if self.read_ram_with_mask(addr, out, A20Mask::OPEN)? != out.len() {
-            return Err(MemoryError::Internal("short ISA DMA RAM read").into());
+            return Err(MemoryError::Internal("short DMA RAM read").into());
         }
         Ok(())
     }
@@ -643,7 +643,7 @@ impl BxMemC {
     pub(crate) fn write_qemu_dma_ram(&mut self, addr: BxPhyAddress, data: &[u8]) -> Result<()> {
         self.check_qemu_dma_ram(addr, data.len())?;
         if self.write_ram_with_mask(addr, data, A20Mask::OPEN)? != data.len() {
-            return Err(MemoryError::Internal("short ISA DMA RAM write").into());
+            return Err(MemoryError::Internal("short DMA RAM write").into());
         }
         Ok(())
     }

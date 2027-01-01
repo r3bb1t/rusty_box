@@ -11,7 +11,6 @@
 //! - Physical Region Descriptor (PRD) table processing
 //! - Timer-driven DMA transfers (Bochs pci_ide.cc)
 
-#[cfg(test)]
 use rusty_box_devices::api::IoLen;
 use rusty_box_devices::pci::{
     ConfigAccess, ConfigOffset, ConfigRead, ConfigValue, DevFn, PciDeviceNumber, PciFunctionNumber,
@@ -74,6 +73,12 @@ const PCI_CONF_SIZE: usize = 256;
 /// BM-DMA I/O mask for the 16-port register block.
 /// Bochs: bmdma_iomask[16] (pci_ide.cc)
 const BMDMA_IOMASK: [u8; 16] = [1, 0, 1, 0, 4, 0, 0, 0, 1, 0, 1, 0, 4, 0, 0, 0];
+const QEMU_BMDMA_IOMASK: [u8; 16] = [1, 0, 1, 0, 7, 3, 3, 1, 1, 0, 1, 0, 7, 3, 3, 1];
+
+fn prdt_access(register: u8, width: u8) -> Option<(u8, u32)> {
+    let bytes = IoLen::from_bytes(width)?.bytes();
+    (register + bytes <= 8).then(|| ((register - 4) * 8, u32::MAX >> ((4 - bytes) * 8)))
+}
 
 /// BM-DMA buffer size per channel (128 KB)
 const BMDMA_BUFFER_SIZE: usize = 0x20000;
@@ -403,7 +408,7 @@ impl BxPciIde {
         self.pci_conf = *config;
     }
 
-    const fn qemu_mode(&self) -> bool {
+    pub(crate) const fn qemu_mode(&self) -> bool {
         #[cfg(feature = "qemu-state")]
         {
             self.qemu_mode
@@ -412,6 +417,11 @@ impl BxPciIde {
         {
             false
         }
+    }
+
+    #[cfg(feature = "qemu-state")]
+    pub(super) const fn qemu_bus_master_enabled(&self) -> bool {
+        self.pci_conf[4] & 4 != 0
     }
 
     pub(crate) fn qemu_bmdma_base(config: &[u8; PCI_CONF_SIZE]) -> Option<IoPort> {
@@ -462,8 +472,12 @@ impl BxPciIde {
     /// Signal that data is ready for DMA transfer on a channel.
     /// Bochs: bx_pci_ide_c::bmdma_start_transfer() (pci_ide.cc)
     pub fn bmdma_start_transfer(&mut self, channel: u8) {
-        if (channel as usize) < 2 {
-            self.bmdma[channel as usize].data_ready = true;
+        if channel < 2 {
+            let index = usize::from(channel);
+            self.bmdma[index].data_ready = true;
+            if self.qemu_mode() && self.bmdma[index].status & 1 != 0 {
+                self.pending_timer_arm[index] = Some(1);
+            }
         }
     }
 
@@ -514,7 +528,7 @@ impl BxPciIde {
 
     /// Read from BM-DMA register space.
     /// Bochs: bx_pci_ide_c::read() (pci_ide.cc)
-    pub fn bmdma_read(&self, port: IoPort, _io_len: u8) -> u32 {
+    pub fn bmdma_read(&self, port: IoPort, io_len: u8) -> u32 {
         if self.bmdma_base == 0 {
             return 0xFFFF_FFFF;
         }
@@ -541,6 +555,10 @@ impl BxPciIde {
                 value
             }
             // Descriptor Table Pointer (pci_ide.cc)
+            0x04..=0x07 if self.qemu_mode() => prdt_access(reg, io_len)
+                .map_or(u32::MAX, |(shift, mask)| {
+                    (self.bmdma[channel].dtpr >> shift) & mask
+                }),
             0x04 => {
                 let value = self.bmdma[channel].dtpr;
                 tracing::trace!("BM-DMA read DTPR ch={}, val={:#010x}", channel, value);
@@ -554,7 +572,7 @@ impl BxPciIde {
 
     /// Write to BM-DMA register space.
     /// Bochs: bx_pci_ide_c::write() (pci_ide.cc)
-    pub fn bmdma_write(&mut self, port: IoPort, value: u32, _io_len: u8) {
+    pub fn bmdma_write(&mut self, port: IoPort, value: u32, io_len: u8) {
         if self.bmdma_base == 0 {
             return;
         }
@@ -592,12 +610,20 @@ impl BxPciIde {
                     // bx_pc_system.activate_timer(timer_index, 1, 0).
                     // Deferred: the emulator loop drains this and arms the
                     // one-shot (I/O dispatch has no pc_system access).
-                    self.pending_timer_arm[channel] = Some(1);
+                    if !self.qemu_mode() || self.bmdma[channel].data_ready {
+                        self.pending_timer_arm[channel] = Some(1);
+                    }
                 } else if (value & 0x01 == 0) && self.bmdma[channel].cmd_ssbm {
                     // Stop DMA — Bochs pci_ide.cc
                     self.bmdma[channel].cmd_ssbm = false;
                     self.bmdma[channel].status &= !0x01;
-                    self.bmdma[channel].data_ready = false;
+                    if self.qemu_mode() {
+                        // QEMU keeps the ATA callback queued when no backend
+                        // transfer has started. Starting again can release it.
+                        self.pending_timer_arm[channel] = None;
+                    } else {
+                        self.bmdma[channel].data_ready = false;
+                    }
                     tracing::debug!("BM-DMA stop ch={}", channel);
                 }
             }
@@ -612,6 +638,12 @@ impl BxPciIde {
                     | (self.bmdma[channel].status & (!(value as u8) & 0x06));
             }
             // Descriptor Table Pointer (pci_ide.cc)
+            0x04..=0x07 if self.qemu_mode() => {
+                if let Some((shift, mask)) = prdt_access(reg, io_len) {
+                    let dtpr = &mut self.bmdma[channel].dtpr;
+                    *dtpr = ((*dtpr & !(mask << shift)) | ((value & mask) << shift)) & !3;
+                }
+            }
             0x04 => {
                 self.bmdma[channel].dtpr = value & 0xFFFF_FFFC; // aligned to 4 bytes
                 tracing::trace!(
@@ -626,11 +658,12 @@ impl BxPciIde {
 
     /// Get the I/O access mask for a BM-DMA register offset.
     pub fn bmdma_io_mask(&self, offset: u8) -> u8 {
-        if (offset as usize) < BMDMA_IOMASK.len() {
-            BMDMA_IOMASK[offset as usize]
+        let masks = if self.qemu_mode() {
+            &QEMU_BMDMA_IOMASK
         } else {
-            0
-        }
+            &BMDMA_IOMASK
+        };
+        masks.get(usize::from(offset)).copied().unwrap_or(0)
     }
 }
 
@@ -920,6 +953,45 @@ mod tests {
         assert_eq!(ide.pci_conf[0x0A], 0x01);
         // DMA base not set
         assert_eq!(ide.bmdma_base, 0);
+    }
+
+    #[cfg(feature = "qemu-state")]
+    #[test]
+    fn qemu_bus_master_stop_preserves_the_waiting_disk_command() {
+        let mut ide = BxPciIde::new();
+        let config = ide.pci_conf;
+        ide.activate_qemu_config(&config);
+        ide.bmdma_base = 0xC000;
+        let command = IoPort::new(0xC000);
+
+        ide.bmdma_start_transfer(0);
+        assert_eq!(ide.take_pending_timer_arm(0), None);
+        ide.bmdma_write(command, 9, 1);
+        ide.bmdma_write(command, 8, 1);
+        assert_eq!(ide.take_pending_timer_arm(0), None);
+        assert!(ide.bmdma[0].data_ready);
+        assert_eq!(ide.bmdma[0].status & 1, 0);
+        ide.bmdma_write(command, 9, 1);
+        assert_eq!(ide.take_pending_timer_arm(0), Some(1));
+    }
+
+    #[cfg(feature = "qemu-state")]
+    #[test]
+    fn qemu_prdt_writes_update_only_the_addressed_bytes() {
+        let mut ide = BxPciIde::new();
+        let config = ide.pci_conf;
+        ide.activate_qemu_config(&config);
+        ide.bmdma_base = 0xC000;
+        let pointer = IoPort::new(0xC004);
+        let upper_word = IoPort::new(0xC006);
+        let top_byte = IoPort::new(0xC007);
+
+        ide.bmdma_write(pointer, 0x3456_7800, 4);
+        ide.bmdma_write(pointer, 0x4413, 2);
+        ide.bmdma_write(top_byte, 0x9A, 1);
+        assert_eq!(ide.bmdma_read(pointer, 4), 0x9A56_4410);
+        assert_eq!(ide.bmdma_read(upper_word, 2), 0x9A56);
+        assert_eq!(ide.bmdma_read(top_byte, 1), 0x9A);
     }
 
     #[test]

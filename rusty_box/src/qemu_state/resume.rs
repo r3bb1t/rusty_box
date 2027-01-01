@@ -574,10 +574,17 @@ impl PreparedPc {
             disk_geometry,
         } = self;
         if let Some(global) = state.global_state.map(|record| record.state()) {
-            if !matches!(
+            let normal_run_state = matches!(
                 global.run_state,
                 RunState::Paused | RunState::Running | RunState::SaveVm
-            ) || global.suspension == Suspension::Suspended
+            );
+            let retrying_disk_dma = global.run_state == RunState::IoError
+                && state
+                    .ide
+                    .as_ref()
+                    .is_some_and(|ide| ide.has_disk_dma_recovery());
+            if !(normal_run_state || retrying_disk_dma)
+                || global.suspension == Suspension::Suspended
             {
                 return Err(PcResumeFault::RunState(global));
             }

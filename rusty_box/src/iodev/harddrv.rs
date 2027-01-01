@@ -1874,7 +1874,7 @@ impl AtaDrive {
         }
     }
 
-    fn current_lba(&self) -> u64 {
+    pub(super) fn current_lba(&self) -> u64 {
         if self.controller.lba_mode && self.controller.lba48 {
             ((self.controller.hob.hcyl as u64) << 40)
                 | ((self.controller.hob.lcyl as u64) << 32)
@@ -2466,9 +2466,8 @@ impl BxHardDriveC {
 
     /// Abort a BM-DMA transfer after an unrecoverable guest-memory failure.
     ///
-    /// The ATA command reports ABRT and the bus-master status reports ERROR;
-    /// unlike `bmdma_complete`, this never presents a short DMA write as a
-    /// normal successful command completion.
+    /// The ATA command reports ABRT. The Bochs profile also sets the
+    /// bus-master ERROR bit.
     pub fn bmdma_abort(
         &mut self,
         channel: u8,
@@ -2485,7 +2484,15 @@ impl BxHardDriveC {
             .current_command;
         self.command_aborted(ch, command, irq, pci_ide);
         pci_ide.bmdma[ch].status &= !0x01;
-        pci_ide.bmdma[ch].status |= 0x02;
+        if self.qemu_mode() {
+            self.channels[ch]
+                .selected_drive_mut()
+                .controller
+                .status
+                .remove(AtaStatus::DSC);
+        } else {
+            pci_ide.bmdma[ch].status |= 0x02;
+        }
     }
 
     /// Complete a BM-DMA transfer — set final status and raise interrupt.
@@ -3628,6 +3635,10 @@ impl BxHardDriveC {
                 if (value & 0x04) != 0 && prev_reset == 0 {
                     // Transition 0→1: Assert SRST (Bochs harddrv.cc)
                     tracing::trace!("ATA: Software reset asserted ch={}", channel_num);
+                    if qemu_mode {
+                        pci_ide.pending_timer_arm[channel_num] = None;
+                        pci_ide.bmdma[channel_num].data_ready = false;
+                    }
                     for d in 0..2 {
                         // Bochs: BSY=1, DRDY=0, WF=0, DSC=1, DRQ=0, CORR=0, ERR=0
                         channel.drives[d].controller.status = AtaStatus::BSY | AtaStatus::DSC;
@@ -4838,6 +4849,8 @@ impl BxHardDriveC {
         irq: &mut super::irq::IrqFabric,
         pci_ide: &mut super::pci_ide::BxPciIde,
     ) {
+        #[cfg(feature = "qemu-state")]
+        let qemu_mode = self.qemu_mode();
         // Bochs harddrv.cc: RECALIBRATE range masking
         // Commands 0x10-0x1F all map to RECALIBRATE (only top nibble matters)
         let command = if (command & 0xF0) == 0x10 {
@@ -4894,6 +4907,20 @@ impl BxHardDriveC {
         // PACKET) so a prior error code persists across commands that Bochs does
         // not clear (SET FEATURES/MULTIPLE, READ VERIFY, WRITE DMA, power, ...).
         drive.controller.status.remove(AtaStatus::ERR);
+
+        #[cfg(feature = "qemu-state")]
+        if let Some(dma) = super::qemu_dma::AtaDmaCommand::from_opcode(command)
+            .filter(|_| qemu_mode && drive.device_type == DeviceType::Disk)
+        {
+            drive.lba48_transform(dma.extended());
+            drive.controller.current_command = dma as u8;
+            drive.controller.error = AtaError::empty();
+            drive.controller.status = AtaStatus::DRDY | AtaStatus::DSC | AtaStatus::DRQ;
+            drive.controller.buffer_index = 0;
+            drive.controller.buffer_size = 0;
+            pci_ide.bmdma_start_transfer(channel_num as u8);
+            return;
+        }
 
         tracing::trace!(
             "ATA: Command {:#04x} drive={} scount={} sno={} cyl={} head={} lba_mode={}",

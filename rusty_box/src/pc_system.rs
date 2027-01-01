@@ -1208,7 +1208,7 @@ impl BxPcSystemC {
     // ========================================================================
 
     /// Validate a timer index (must be in range, in use, and not null timer).
-    fn validate_timer_index(&self, timer_index: usize) -> Result<(), PcSystemError> {
+    pub(crate) fn validate_timer_index(&self, timer_index: usize) -> Result<(), PcSystemError> {
         if timer_index >= BX_MAX_TIMERS {
             return Err(PcSystemError::TimerIndexOutOfBounds(timer_index));
         }

@@ -1,9 +1,12 @@
 //! Activate buffered disk transfers on the ATA and PIIX bus-master models.
 
+use rusty_box_bximage::disk::{Lba, SectorCount};
 use rusty_box_core::snap::{SnapError, StreamOffset, StreamResult};
 use rusty_box_devices::api::IrqLine;
 
-use super::{IdeChannel, IdeDriveState, IdeTransferEnd, IdeUnit, PiixIdeState};
+use super::{
+    DiskDmaDirection, IdeChannel, IdeDriveState, IdeRecovery, IdeTransferEnd, IdeUnit, PiixIdeState,
+};
 use crate::cpu::Instrumentation;
 use crate::emulator::Emulator;
 use crate::iodev::IoPort;
@@ -13,6 +16,8 @@ use crate::iodev::harddrv::{
     CONTROLLER_BUFFER_SIZE, DeviceType, MAX_MULTIPLE_SECTORS, SECTOR_SIZE,
 };
 use crate::iodev::pci_ide::BxPciIde;
+use crate::iodev::qemu_dma::AtaDmaCommand;
+use crate::pc_system::Repeat;
 use crate::qemu_state::PicState;
 
 const CHANNELS: [IdeChannel; 2] = [IdeChannel::Primary, IdeChannel::Secondary];
@@ -28,8 +33,15 @@ pub enum IdeRestoreFault {
     BarPortOccupied(IoPort),
     #[error("IDE PCI interrupt pins are asserted")]
     PciInterrupts,
-    #[error("{0:?} IDE bus-master transfer is active or has retry state")]
+    #[error("{0:?} IDE bus-master registers contain unsupported state")]
     BusMaster(IdeChannel),
+    #[error("{channel:?} IDE recovery request cannot be resumed: {request:?}")]
+    Recovery {
+        channel: IdeChannel,
+        request: IdeRecovery,
+    },
+    #[error("{0:?} IDE bus-master work could not be scheduled")]
+    BusMasterTimer(IdeChannel),
     #[error("{0:?} IDE channel is held in software reset")]
     SoftwareReset(IdeChannel),
     #[error("ATA IRQ levels must come from the slave PIC")]
@@ -50,15 +62,23 @@ struct PioContinuation {
     buffer: [u8; CONTROLLER_BUFFER_SIZE],
 }
 
+#[derive(Clone, Copy)]
+struct DmaContinuation {
+    unit: IdeUnit,
+    command: AtaDmaCommand,
+    first: Lba,
+    count: SectorCount,
+}
+
 impl<T: Instrumentation> Emulator<T> {
-    /// Activate the saved PIIX IDE task files, idle bus-master channels and
-    /// buffered ATA disk transfers on this interpreter machine. Attach the
+    /// Activate the saved PIIX IDE task files, bus-master channels, and ATA
+    /// disk transfers on this interpreter machine. Attach the
     /// checkpoint's disk generations before calling. The interrupt fabric
     /// must already hold the ATA input levels in `slave_pic`.
     ///
     /// The supported transfers are LBA disk reads and writes with up to the
-    /// controller's 16 sectors per DRQ. The saved buffer is restored before
-    /// the transfer continues on the attached disk. The callback must
+    /// controller's 16 sectors per DRQ, and restartable LBA disk DMA. A saved
+    /// PIO buffer is restored before the transfer continues. The callback must
     /// read the same source, using the stream origin from IDE decode. An
     /// error leaves the existing controller and BAR4 mapping intact.
     pub fn restore_qemu_ide<E>(
@@ -97,7 +117,9 @@ impl<T: Instrumentation> Emulator<T> {
             .validate_qemu_ide_bar(&self.devices, base)
             .map_err(SnapError::Rejected)?;
 
-        let mut transfers = [None, None];
+        let mut pio_transfers = [None, None];
+        let mut dma_transfers = [None, None];
+        let mut dma_deadlines = [None, None];
         let mut irq_levels = [false; 2];
         for channel in CHANNELS {
             let i = channel as usize;
@@ -106,12 +128,43 @@ impl<T: Instrumentation> Emulator<T> {
             if bus.control & 4 != 0 {
                 return Err(SnapError::Rejected(IdeRestoreFault::SoftwareReset(channel)));
             }
-            if dma.command & !8 != 0
-                || dma.status() & !0x66 != 0
+            if dma.command & !9 != 0
+                || dma.status() & !0x67 != 0
+                || (dma.status() & 1 != 0 && dma.command & 1 == 0)
+                || dma.descriptor_table_address().get() & 3 != 0
                 || dma.current.is_some()
-                || saved.effective_recovery(channel).is_some()
             {
                 return Err(SnapError::Rejected(IdeRestoreFault::BusMaster(channel)));
+            }
+            if let Some(request) = saved.effective_recovery(channel) {
+                let unit = request.unit as usize;
+                let transfer = prepare_dma(
+                    request,
+                    &drives.channels[i].drives[unit],
+                    &saved.drives[i][unit],
+                    bus.selected_drive,
+                )
+                .ok_or(SnapError::Rejected(IdeRestoreFault::Recovery {
+                    channel,
+                    request,
+                }))?;
+                dma_transfers[i] = Some(transfer);
+                if dma.status() & 1 != 0 {
+                    let timer_fault =
+                        || SnapError::Rejected(IdeRestoreFault::BusMasterTimer(channel));
+                    let handle = manager.ide.bus_master.bmdma[i]
+                        .timer_index
+                        .ok_or_else(timer_fault)?;
+                    self.pc_system
+                        .validate_timer_index(handle)
+                        .map_err(|_| timer_fault())?;
+                    let deadline = self
+                        .pc_system
+                        .time_ticks()
+                        .checked_add(1)
+                        .ok_or_else(timer_fault)?;
+                    dma_deadlines[i] = Some((handle, deadline));
+                }
             }
             let irq = IrqLine(14 + i as u8);
             irq_levels[i] = slave_pic
@@ -124,13 +177,14 @@ impl<T: Instrumentation> Emulator<T> {
                 let j = unit as usize;
                 let disk = &drives.channels[i].drives[j];
                 let drive = &saved.drives[i][j];
-                validate_drive(disk, drive)
+                let uses_dma = dma_transfers[i].is_some_and(|transfer| transfer.unit == unit);
+                validate_drive(disk, drive, uses_dma)
                     .then_some(())
                     .ok_or(SnapError::Rejected(IdeRestoreFault::Drive {
                         channel,
                         unit,
                     }))?;
-                if let Some(pio) = &drive.pio {
+                if let Some(pio) = drive.pio.as_ref().filter(|_| !uses_dma) {
                     let mut transfer =
                         prepare_transfer(disk, drive, bus.selected_drive == unit).ok_or(
                             SnapError::Rejected(IdeRestoreFault::Transfer { channel, unit }),
@@ -142,20 +196,29 @@ impl<T: Instrumentation> Emulator<T> {
                     if saved_bytes != 0 {
                         read_buffer(pio.buffer_position(), &mut transfer.buffer[..saved_bytes])?;
                     }
-                    transfers[i] = Some(transfer);
+                    pio_transfers[i] = Some(transfer);
                 }
             }
         }
 
         for channel in CHANNELS {
             let i = channel as usize;
+            if let Some((handle, deadline)) = dma_deadlines[i] {
+                self.pc_system
+                    .activate_timer_at_ticks(handle, deadline, Repeat::Once)
+                    .map_err(|_| SnapError::Rejected(IdeRestoreFault::BusMasterTimer(channel)))?;
+            }
             let saved_bus = &saved.bus[i];
             let bus = &mut manager.ide.drives.channels[i];
             bus.drive_select = saved_bus.selected_drive as u8;
             for unit in UNITS {
                 let j = unit as usize;
                 let selected = unit == saved_bus.selected_drive;
-                let transfer = if selected { transfers[i].take() } else { None };
+                let transfer = if selected {
+                    pio_transfers[i].take()
+                } else {
+                    None
+                };
                 install_drive(
                     &mut bus.drives[j],
                     &saved.drives[i][j],
@@ -163,22 +226,24 @@ impl<T: Instrumentation> Emulator<T> {
                     selected && irq_levels[i],
                     transfer,
                 );
+                if let Some(dma) = dma_transfers[i].filter(|dma| dma.unit == unit) {
+                    dma.install(&mut bus.drives[j]);
+                }
             }
 
             let saved_dma = &saved.dma[i];
             let dma = &mut manager.ide.bus_master.bmdma[i];
-            dma.cmd_ssbm = false;
+            dma.cmd_ssbm = saved_dma.command & 1 != 0;
             dma.cmd_rwcon = saved_dma.command & 8 != 0;
             dma.status = saved_dma.status();
             dma.dtpr = saved_dma.descriptor_table_address().get() as u32;
             dma.prd_current = dma.dtpr;
             dma.buffer_top = 0;
             dma.buffer_idx = 0;
-            dma.data_ready = false;
+            dma.data_ready = dma_transfers[i].is_some();
         }
         manager.ide.drives.qemu_mode = true;
-        manager.ide.bus_master.activate_qemu_config(saved.config());
-        manager.commit_qemu_ide_bar(&mut self.devices, base);
+        manager.commit_qemu_ide_bar(&mut self.devices, base, saved.config());
         Ok(())
     }
 }
@@ -191,7 +256,7 @@ fn bar4(config: &[u8; 256]) -> Result<Option<IoPort>, IdeRestoreFault> {
     Ok(BxPciIde::qemu_bmdma_base(config))
 }
 
-fn validate_drive(disk: &AtaDrive, saved: &IdeDriveState) -> bool {
+fn validate_drive(disk: &AtaDrive, saved: &IdeDriveState, uses_dma: bool) -> bool {
     let task = &saved.task;
     let multiple = saved.multiple_sectors;
     if saved.chs.is_some()
@@ -204,8 +269,8 @@ fn validate_drive(disk: &AtaDrive, saved: &IdeDriveState) -> bool {
         || multiple as usize > MAX_MULTIPLE_SECTORS
         || (multiple != 0 && !(multiple as u32).is_power_of_two())
         || task.sector_count > 65_536
-        || task.status & AtaStatus::BSY.bits() != 0
-        || (task.status & AtaStatus::DRQ.bits() != 0) != saved.pio.is_some()
+        || (!uses_dma && task.status & AtaStatus::BSY.bits() != 0)
+        || (!uses_dma && (task.status & AtaStatus::DRQ.bits() != 0) != saved.pio.is_some())
     {
         return false;
     }
@@ -213,6 +278,52 @@ fn validate_drive(disk: &AtaDrive, saved: &IdeDriveState) -> bool {
         DeviceType::None => saved.identify_data().is_none() && saved.pio.is_none(),
         DeviceType::Disk => disk.geometry.total_sectors != 0,
         DeviceType::Cdrom => false,
+    }
+}
+
+fn prepare_dma(
+    retry: IdeRecovery,
+    disk: &AtaDrive,
+    saved: &IdeDriveState,
+    selected: IdeUnit,
+) -> Option<DmaContinuation> {
+    // QEMU retries the original disk DMA request from the PRD table base.
+    let command = match (retry.disk_dma_direction()?, saved.task.lba48 != 0) {
+        (DiskDmaDirection::Read, false) => AtaDmaCommand::Read,
+        (DiskDmaDirection::Read, true) => AtaDmaCommand::ReadExt,
+        (DiskDmaDirection::Write, false) => AtaDmaCommand::Write,
+        (DiskDmaDirection::Write, true) => AtaDmaCommand::WriteExt,
+    };
+    let first = Lba::new(u64::try_from(retry.sector).ok()?);
+    let count = SectorCount::new(u64::from(retry.sector_count));
+    let capacity = SectorCount::new(disk.geometry.total_sectors);
+    if retry.unit != selected
+        || disk.device_type != DeviceType::Disk
+        || saved.task.select & 0x40 == 0
+        || !AtaStatus::from_bits_retain(saved.task.status)
+            .intersects(AtaStatus::BSY | AtaStatus::DRQ)
+        || saved
+            .pio
+            .as_ref()
+            .is_some_and(|pio| pio.remaining().bytes() != 0)
+        || !command.covers(first, count, capacity)
+    {
+        return None;
+    }
+    Some(DmaContinuation {
+        unit: retry.unit,
+        command,
+        first,
+        count,
+    })
+}
+
+impl DmaContinuation {
+    fn install(self, drive: &mut AtaDrive) {
+        self.command.set_task_range(drive, self.first, self.count);
+        let task = &mut drive.controller;
+        task.status = AtaStatus::DRDY | AtaStatus::DSC | AtaStatus::DRQ;
+        task.current_command = self.command as u8;
     }
 }
 

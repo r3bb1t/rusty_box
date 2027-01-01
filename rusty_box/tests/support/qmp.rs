@@ -23,6 +23,27 @@ pub struct Qmp {
 
 impl Qmp {
     pub fn launch(directory: &Path, image: &str, memory_mib: u16, extra: &[&str]) -> Self {
+        Self::launch_with_disks(
+            directory,
+            memory_mib,
+            &[
+                "-blockdev",
+                &format!("driver=file,node-name=storage,filename={image}"),
+                "-blockdev",
+                "driver=qcow2,node-name=carrier,file=storage",
+                "-device",
+                "ide-hd,drive=carrier,bus=ide.0",
+            ],
+            extra,
+        )
+    }
+
+    pub fn launch_with_disks(
+        directory: &Path,
+        memory_mib: u16,
+        disks: &[&str],
+        extra: &[&str],
+    ) -> Self {
         let binary =
             std::env::var_os("QEMU_SYSTEM_X86_64").unwrap_or_else(|| "qemu-system-x86_64".into());
         let mut command = Command::new(binary);
@@ -48,17 +69,12 @@ impl Qmp {
                 "-bios",
                 "bios.bin",
                 "-S",
-                "-blockdev",
-                &format!("driver=file,node-name=storage,filename={image}"),
-                "-blockdev",
-                "driver=qcow2,node-name=carrier,file=storage",
-                "-device",
-                "ide-hd,drive=carrier,bus=ide.0",
                 "-debugcon",
                 "file:debug",
                 "-qmp",
                 "stdio",
             ])
+            .args(disks)
             .args(extra)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -173,6 +189,22 @@ impl Qmp {
             assert!(!line.contains("\"error\""), "{line}");
             reply |= line.contains("\"return\"");
             event |= line.contains("\"POWERDOWN\"");
+        }
+    }
+
+    #[allow(dead_code, reason = "only the processor suite injects a disk error")]
+    pub fn wait_for_io_error(&mut self) {
+        let deadline = Instant::now() + TIMEOUT;
+        loop {
+            let status = self.command_until(r#"{"execute":"query-status"}"#, deadline);
+            if status.contains("\"io-error\"") {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "expected disk I/O error, QEMU reported {status}"
+            );
+            thread::sleep(POLL_INTERVAL);
         }
     }
 

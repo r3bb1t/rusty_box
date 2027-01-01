@@ -1286,6 +1286,279 @@ fn resumes_a_qemu_pc_snapshot_on_the_native_machine() {
 }
 
 #[test]
+fn resumes_qemu_ata_dma_reads_and_writes() {
+    use rusty_box::qemu_state::{PcResumeInputs, resume_hosted_pc_checkpoint};
+    use rusty_box_bximage::checkpoint::MediaIdentity;
+    use rusty_box_bximage::files::checkpoint::{
+        CheckpointId, CheckpointSource, CheckpointStore, CheckpointView,
+    };
+
+    #[derive(Clone, Copy, Debug)]
+    enum SavedDma {
+        ReadAwaitingStart,
+        StartedAwaitingRead,
+        WriteAwaitingStart,
+        ReadWithExtraPrdBytes,
+        WriteWithShortTable,
+        ReadStoppedOnIoError,
+    }
+
+    const READ_ERROR_DISKS: &[&str] = &[
+        "-blockdev",
+        "driver=file,node-name=storage,filename=pc.qcow2",
+        "-blockdev",
+        "driver=qcow2,node-name=carrier,file=storage",
+        "-blockdev",
+        concat!(
+            "driver=blkdebug,node-name=fault,image=carrier,",
+            "inject-error.0.event=none,inject-error.0.iotype=read,",
+            "inject-error.0.sector=1,inject-error.0.errno=5,inject-error.0.once=on"
+        ),
+        "-device",
+        "ide-hd,drive=fault,bus=ide.0,rerror=stop",
+    ];
+
+    const PROGRAM_PRDS: &[u8] = &[
+        0x66, 0xC7, 0x06, 0x00, 0x34, 0x00, 0x42, 0, 0, // descriptor 0 address
+        0x66, 0xC7, 0x06, 0x04, 0x34, 0x00, 0x01, 0, 0, // descriptor 0: 256 bytes
+        0x66, 0xC7, 0x06, 0x08, 0x34, 0x00, 0x44, 0, 0, // descriptor 1 address
+        0x66, 0xC7, 0x06, 0x0C, 0x34, 0x00, 0x01, 0, 0x80, // descriptor 1: 256 bytes, end
+        0xBA, 0x04, 0xC0, 0x66, 0xB8, 0, 0x34, 0, 0, 0x66, 0xEF, // set PRD table base
+    ];
+    const CONFIG: &[u8] = &[
+        0xFA, 0xFC, // cli; cld
+        0xBA, 0xF8, 0x0C, 0x66, 0xB8, 0x20, 0x09, 0, 0x80, 0x66, 0xEF, 0xBA, 0xFC, 0x0C, 0x66,
+        0xB8, 1, 0xC0, 0, 0, 0x66, 0xEF, // BAR4 at 0xC000
+        0xBA, 0xF8, 0x0C, 0x66, 0xB8, 4, 0x09, 0, 0x80, 0x66, 0xEF, 0xBA, 0xFC, 0x0C, 0xB8, 5, 0,
+        0xEF, // PCI command: I/O and bus master enabled
+    ];
+    const SELECT_LBA: &[u8] = &[
+        0xBA, 0xF6, 1, 0xB0, 0xE0, 0xEE, // select primary master in LBA mode
+        0xBA, 0xF2, 1, 0xB0, 1, 0xEE, 0x42, 0xEE, // request one sector at LBA 1
+        0x42, 0x30, 0xC0, 0xEE, 0x42, 0xEE,
+    ];
+    const PAUSE: &[u8] = &[
+        0x66, 0xBB, 0xEE, 0xCA, 0xAD, 0x0B, // mov ebx, 0x0badcaee
+        0xB0, b'K', 0xE6, 0xE9, // signal QEMU host
+        0x66, 0x81, 0xFB, 0xEF, 0xBE, 0xAD, 0xDE, 0x75, 0xF7, // wait for resume signal
+        0xBA, 2, 0xC0, 0xEC, 0xA2, 0x10, 0x40, // save pre-transfer BM status
+        0xBA, 4, 0xC0, 0xED, 0xA3, 0x20, 0x40, 0xEF, // read and rewrite low PRDT word
+        0x42, 0x42, 0xED, 0xA3, 0x22, 0x40, 0xEF, // read and rewrite high PRDT word
+    ];
+    const WAIT_IRQ: &[u8] = &[
+        0xBA, 2, 0xC0, 0xEC, 0xA8, 4, 0x74, 0xFB, // wait for DMA IRQ
+    ];
+    const WAIT_INACTIVE: &[u8] = &[
+        0xBA, 2, 0xC0, 0xEC, 0xA8, 1, 0x75, 0xFB, // wait for the short table to clear Active
+    ];
+    const WRITE_PAYLOAD: &[u8] = &[
+        0xBF, 0, 0x42, 0xB8, 0xA6, 0xA6, 0xB9, 0x80, 0, 0xF3, 0xAB, // first 256 bytes
+        0xBF, 0, 0x44, 0xB8, 0x5C, 0x5C, 0xB9, 0x80, 0, 0xF3, 0xAB, // second 256 bytes
+    ];
+    const READBACK: &[u8] = &[
+        0xBA, 0xF7, 1, 0xB0, 0x20, 0xEE, // READ SECTORS
+        0xEC, 0x24, 0x88, 0x3C, 8, 0x75, 0xF9, // wait for DRQ and acknowledge IRQ
+        0xBA, 0xF0, 1, 0xBF, 0, 0x46, 0xB9, 0, 1, 0xF3, 0x6D, // read 512 bytes
+    ];
+
+    for saved in [
+        SavedDma::ReadAwaitingStart,
+        SavedDma::StartedAwaitingRead,
+        SavedDma::WriteAwaitingStart,
+        SavedDma::ReadWithExtraPrdBytes,
+        SavedDma::WriteWithShortTable,
+        SavedDma::ReadStoppedOnIoError,
+    ] {
+        let io_error = matches!(saved, SavedDma::ReadStoppedOnIoError);
+        let bus_master_started = matches!(saved, SavedDma::StartedAwaitingRead) || io_error;
+        let writes_disk = matches!(
+            saved,
+            SavedDma::WriteAwaitingStart | SavedDma::WriteWithShortTable
+        );
+        let short = matches!(saved, SavedDma::WriteWithShortTable);
+        let extra = matches!(saved, SavedDma::ReadWithExtraPrdBytes);
+        let opcode = match saved {
+            SavedDma::StartedAwaitingRead => 0xC9, // READ DMA without retries
+            SavedDma::WriteAwaitingStart => 0xCB,  // WRITE DMA without retries
+            SavedDma::WriteWithShortTable => 0xCA,
+            _ => 0xC8,
+        };
+        let dma = [SELECT_LBA, &[0xBA, 0xF7, 1, 0xB0, opcode, 0xEE]].concat();
+        let start = [0xBA, 0, 0xC0, 0xB0, if writes_disk { 1 } else { 9 }, 0xEE];
+        let mut guest = [CONFIG, PROGRAM_PRDS].concat();
+        if writes_disk {
+            guest.extend_from_slice(WRITE_PAYLOAD);
+        }
+        if short || extra {
+            let last_bytes = if short { [0x80, 0] } else { [0, 2] };
+            guest.extend([
+                0x66,
+                0xC7,
+                0x06,
+                0x0C,
+                0x34,
+                last_bytes[0],
+                last_bytes[1],
+                0,
+                0x80,
+            ]);
+        }
+        if extra {
+            // A DMA read overwrites the next descriptor while writing the
+            // first span. The second span must use the original descriptor.
+            guest.extend([0x66, 0xC7, 0x06, 0, 0x34, 0x08, 0x34, 0, 0]);
+        }
+        if io_error {
+            guest.extend_from_slice(&start);
+            guest.extend([
+                0x66, 0xBB, 0xEE, 0xCA, 0xAD, 0x0B, // mov ebx, 0x0badcaee
+                0xBA, 2, 0xC0, 0xEC, 0xA2, 0x10, 0x40, // confirm the bus master is armed
+            ]);
+            guest.extend_from_slice(&dma);
+        } else {
+            let (before, after) = if bus_master_started {
+                (&start[..], &dma[..])
+            } else {
+                (&dma[..], &start[..])
+            };
+            guest.extend_from_slice(before);
+            guest.extend_from_slice(PAUSE);
+            guest.extend_from_slice(after);
+        }
+        guest.extend_from_slice(if short { WAIT_INACTIVE } else { WAIT_IRQ });
+        guest.extend([0xA2, 0x11, 0x40]); // record final bus-master status
+        if writes_disk {
+            guest.extend_from_slice(SELECT_LBA);
+            guest.extend_from_slice(READBACK);
+        }
+        guest.extend([0xB0, 0x7E, 0xA2, 0x12, 0x40, 0xF4, 0xEB, 0xFD]); // mark completion and halt
+        let mut firmware = vec![0; 2 * 65536];
+        firmware.extend_from_slice(&pc_test_bios(&guest));
+        let temp = tempfile::tempdir().unwrap();
+        let disk = temp.path().join("pc.qcow2");
+        let managed = temp.path().join("checkpoints");
+        std::fs::create_dir(&managed).unwrap();
+        std::fs::write(temp.path().join("bios.bin"), &firmware).unwrap();
+        ata_disk_fixture(&disk, GuestCapacity::from_bytes(8 * 1024 * 1024).unwrap());
+        let mut qmp = if io_error {
+            Qmp::launch_with_disks(
+                temp.path(),
+                64,
+                READ_ERROR_DISKS,
+                &["-rtc", "base=2024-01-02T03:04:05,clock=vm"],
+            )
+        } else {
+            launch_processor_qemu(temp.path())
+        };
+        qmp.command(r#"{"execute":"cont"}"#);
+        if io_error {
+            qmp.wait_for_io_error();
+        } else {
+            debug_marker(temp.path(), b"K");
+            qmp.command(r#"{"execute":"stop"}"#);
+        }
+        qmp.snapshot(SnapshotOperation::Save);
+        qmp.quit();
+
+        thread::Builder::new()
+            .stack_size(64 * 1024 * 1024)
+            .spawn(move || {
+                let name = SnapshotName::new(SNAPSHOT).unwrap();
+                let key = SnapshotKey::Name(name);
+                let entry = files::open_snapshot_reader(&disk, key, ViewSize::Saved)
+                    .unwrap()
+                    .metadata();
+                let slot = AtaSlot::PRIMARY_MASTER.checkpoint_slot();
+                let store = CheckpointStore::open(&managed).unwrap();
+                let mut scratch = [0; 64 * 1024];
+                let imported = store
+                    .import_snapshot(
+                        CheckpointId::new(1),
+                        &[CheckpointSource {
+                            slot,
+                            medium: MediaIdentity::from_bytes([9; 32]),
+                            path: &disk,
+                            view: CheckpointView::Snapshot(key),
+                            access: DiskAccess::ReadWrite,
+                        }],
+                        slot,
+                        SnapshotCapture::new(
+                            SnapshotId::new(b"1").unwrap(),
+                            name,
+                            entry.created(),
+                            entry.vm_clock(),
+                        ),
+                        &mut scratch,
+                    )
+                    .unwrap();
+                let mut checkpoint = imported.open(&store, &mut scratch).unwrap();
+                let geometry = DiskGeometry::decode(EncodedChs {
+                    cylinders: 16,
+                    heads: 16,
+                    sectors_per_track: 63,
+                })
+                .unwrap();
+                let mut machine = resume_hosted_pc_checkpoint(
+                    &mut checkpoint,
+                    temp.path(),
+                    PcResumeInputs::new(&firmware, MemorySize::mib(64), geometry),
+                    &mut scratch,
+                )
+                .unwrap();
+                assert_eq!(machine.reg_read(X86Reg::Rbx), CPU_VALUE);
+                if !io_error {
+                    machine.reg_write(X86Reg::Rbx, REPLACEMENT);
+                }
+                machine
+                    .step(RunBudget::Instructions(InstructionCount::new(500_000)))
+                    .unwrap();
+                let mut statuses = [0; 3];
+                machine
+                    .mem_read(BxPhyAddress::new(0x4010), &mut statuses)
+                    .unwrap();
+                let final_status = if short { 0 } else { 4 | u8::from(extra) };
+                assert_eq!(
+                    [statuses[0] & 7, statuses[1] & 7, statuses[2]],
+                    [u8::from(bus_master_started), final_status, 0x7E],
+                    "{saved:?}"
+                );
+                if !io_error {
+                    assert_eq!(
+                        machine.mem_read_u32_le(BxPhyAddress::new(0x4020)).unwrap(),
+                        0x3400
+                    );
+                }
+                let mut bytes = [0; 512];
+                if writes_disk {
+                    machine
+                        .mem_read(BxPhyAddress::new(0x4600), &mut bytes)
+                        .unwrap();
+                    let expected = if short {
+                        ata_sector()
+                    } else {
+                        let mut expected = [0xA6; 512];
+                        expected[256..].fill(0x5C);
+                        expected
+                    };
+                    assert_eq!(bytes, expected, "{saved:?}");
+                } else {
+                    let (first, second) = bytes.split_at_mut(256);
+                    let first_address = if extra { 0x3408 } else { 0x4200 };
+                    machine
+                        .mem_read(BxPhyAddress::new(first_address), first)
+                        .unwrap();
+                    machine.mem_read(BxPhyAddress::new(0x4400), second).unwrap();
+                    assert_eq!(bytes, ata_sector(), "{saved:?}");
+                    assert_eq!(machine.mem_read_u8(BxPhyAddress::new(0x4500)).unwrap(), 0);
+                }
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+}
+
+#[test]
 fn resumes_all_four_ide_disks_from_a_secondary_slave_qemu_checkpoint() {
     resume_four_disk_qemu_checkpoint(SavedPioWrite::Sectors);
 }
