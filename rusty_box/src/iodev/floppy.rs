@@ -148,6 +148,16 @@ impl FloppyGeometry {
             (track * u64::from(self.sectors) + u64::from(sector - 1)) * SECTOR_SIZE as u64,
         ))
     }
+
+    #[cfg(feature = "alloc")]
+    fn checkpoint_geometry(self) -> bool {
+        // The standard 3½-inch layouts have the same CHS geometry whenever
+        // QEMU identifies them at the matching saved data rate.
+        matches!(
+            (self.cylinders, self.sides, self.sectors),
+            (80, 2, 9 | 18 | 36)
+        )
+    }
 }
 
 #[derive(Debug)]
@@ -160,10 +170,14 @@ struct Medium {
 pub enum FloppyFault {
     #[error("the floppy size does not match a supported sector layout")]
     Geometry,
-    #[error("floppy drive {drive:?} does not match the standard 1440 KiB checkpoint layout")]
+    #[error("floppy drive {drive:?} does not match a supported checkpoint layout")]
     CheckpointGeometry { drive: FloppyDrive },
     #[error("the floppy controller is transferring data")]
     ActiveTransfer,
+    #[error("QEMU VMState cannot restore the pending floppy DMA request")]
+    CheckpointDmaExecution,
+    #[error("floppy PIO execution has direction {direction:?} and main status {status:#04x}")]
+    CheckpointPioState { direction: FdcDirection, status: u8 },
     #[error("the floppy controller needs compatible mounted media")]
     Media,
     #[error("invalid floppy data cursor {position} for {phase:?} with length {length}")]
@@ -221,10 +235,42 @@ impl FloppyController {
 
     #[cfg(feature = "std")]
     pub(crate) fn validate_checkpoint_capture(&self) -> Result<(), FloppyFault> {
-        if self.has_mounted_media() && self.state.phase() == FdcPhase::Execution {
-            return Err(FloppyFault::ActiveTransfer);
+        let state = &self.state;
+        self.validate_checkpoint_media(state)?;
+        if !self.has_mounted_media()
+            || state.phase() != FdcPhase::Execution
+            || state
+                .result_timer
+                .and_then(FdcResultTimer::deadline)
+                .is_some()
+        {
+            return Ok(());
         }
-        self.validate_checkpoint_media(&self.state)
+
+        // The FDC record carries the PIO FIFO and byte position. QEMU's ISA
+        // DMA record omits the request line, and its FDC post-load does not
+        // reassert it, so exporting a queued DMA transfer would stall QEMU.
+        if state.msr & NON_DMA == 0 {
+            return Err(FloppyFault::CheckpointDmaExecution);
+        }
+        match (state.data_dir, state.msr & (READY | TO_HOST)) {
+            (FdcDirection::Write, READY) => {}
+            (FdcDirection::Read, status) if status == READY | TO_HOST => {}
+            (direction, _) => {
+                return Err(FloppyFault::CheckpointPioState {
+                    direction,
+                    status: state.msr,
+                });
+            }
+        }
+        if state.data_pos >= state.data_len {
+            return Err(FloppyFault::Cursor {
+                phase: FdcPhase::Execution,
+                position: state.data_pos,
+                length: state.data_len,
+            });
+        }
+        self.validate_restore(state)
     }
 
     #[cfg(feature = "alloc")]
@@ -235,7 +281,7 @@ impl FloppyController {
                 // QEMU derives the geometry from the attached drive and
                 // medium. Its VMState has no field for last_sect, which
                 // guest commands can also change.
-                if medium.image.capacity().bytes() != 1440 * 1024
+                if !medium.geometry.checkpoint_geometry()
                     || self.last_sectors[index] != medium.geometry.sectors
                     || state.drives[index].media_rate != Some(medium.geometry.rate)
                 {
@@ -663,12 +709,13 @@ impl FloppyController {
                         self.state.fifo.fill(0);
                     }
                 }
-                let byte = self.state.fifo[position];
                 self.state.data_pos += 1;
                 if self.state.data_pos == self.state.data_len {
                     self.finish_transfer(0, 0, 0, self.position());
                 }
-                byte
+                // QEMU reads the byte after writing the result into the FIFO.
+                // A short transfer can overlap those result bytes.
+                self.state.fifo[position]
             }
             _ => 0,
         }
@@ -696,12 +743,15 @@ impl FloppyController {
             }
             FdcPhase::Execution if self.state.msr & NON_DMA != 0 => {
                 let end = self.state.data_pos == self.state.data_len;
-                if end || position + 1 == SECTOR_SIZE {
-                    if !self.write_sector() {
-                        self.finish_transfer(ABNORMAL, WRITE_PROTECTED, 0, self.position());
-                        return;
-                    }
-                    self.next_sector();
+                if end {
+                    self.state.msr &= !READY;
+                }
+                // QEMU leaves the controller in Execution if the sector write
+                // fails or a non-multitrack request reaches the end of track.
+                if (end || position + 1 == SECTOR_SIZE)
+                    && (!self.write_sector() || !self.next_sector())
+                {
+                    return;
                 }
                 if end {
                     self.finish_transfer(0, 0, 0, self.position());

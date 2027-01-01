@@ -98,7 +98,7 @@ impl From<DiskGeometry> for PcIdeGeometry {
 
 /// The source BIOS, memory and ATA geometry for a headless i440FX PC.
 /// The checkpoint restores RAM and checks the BIOS byte for byte. Supply
-/// mounted 1440 KiB floppy media as verified checkpoint peers in the slots
+/// mounted 720, 1440, or 2880 KiB floppy media as verified checkpoint peers in the slots
 /// identified by [`FloppyDrive::checkpoint_slot`]. Use the same drive layout
 /// and access mode when loading the saved set in QEMU.
 pub struct PcResumeInputs<'a> {
