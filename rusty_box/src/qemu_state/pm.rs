@@ -6,7 +6,9 @@ use rusty_box_devices::pci::PciDeviceNumber;
 
 use super::chipset::{ConventionalPciState, PciIdentity, write_conventional_pci};
 use super::wire::Wire;
-use super::{PcStateFault, PcStateResult, check_subsection, read_subsection, write_subsection};
+use super::{
+    PcCpuTopology, PcStateFault, PcStateResult, check_subsection, read_subsection, write_subsection,
+};
 use crate::cpu::Instrumentation;
 use crate::emulator::Emulator;
 use crate::iodev::IoPort;
@@ -491,17 +493,101 @@ wire_state! {
 
 pm_scalar!(AcpiCpuSelector(u32), get);
 pm_scalar!(AcpiMemorySlotSelector(u32), get);
+pm_scalar!(
+    /// Guest-selected operation of the ACPI CPU hotplug controller.
+    AcpiCpuHotplugCommand(u8),
+    get
+);
+pm_scalar!(
+    /// ACPI _OST source event, kept as the guest reported it.
+    AcpiOstEvent(u32),
+    get
+);
+pm_scalar!(
+    /// ACPI _OST status, kept as the guest reported it.
+    AcpiOstStatus(u32),
+    get
+);
+
+impl AcpiCpuHotplugCommand {
+    pub const GET_CPU_ID: Self = Self(3);
+    pub const GET_NEXT_EVENT: Self = Self(0);
+    pub const REPORT_OST_EVENT: Self = Self(1);
+    pub const REPORT_OST_STATUS: Self = Self(2);
+}
+
+impl AcpiOstEvent {
+    pub const fn from_wire(value: u32) -> Self {
+        Self(value)
+    }
+}
+
+impl AcpiOstStatus {
+    pub const fn from_wire(value: u32) -> Self {
+        Self(value)
+    }
+}
 
 wire_state! {
-    /// Native QEMU ACPI CPU-hotplug record with one configured CPU slot.
+    /// QEMU ACPI state for one configured processor slot.
     #[derive(Debug, PartialEq, Eq)]
-    pub struct AcpiCpuHotplug {
-        pub selector: AcpiCpuSelector,
-        pub command: u8,
+    pub struct AcpiCpuSlotState {
         inserting: QemuBool,
         removing: QemuBool,
-        pub ost_event: u32,
-        pub ost_status: u32,
+        pub ost_event: AcpiOstEvent,
+        pub ost_status: AcpiOstStatus,
+    }
+}
+
+impl AcpiCpuSlotState {
+    pub const fn inserting(&self) -> bool {
+        self.inserting.get()
+    }
+
+    pub const fn removing(&self) -> bool {
+        self.removing.get()
+    }
+}
+
+/// QEMU ACPI CPU-hotplug state. The stream omits the configured CPU slot count.
+#[derive(Debug, PartialEq, Eq)]
+pub struct AcpiCpuHotplug {
+    pub selector: AcpiCpuSelector,
+    pub command: AcpiCpuHotplugCommand,
+    inserting: QemuBool,
+    removing: QemuBool,
+    pub ost_event: AcpiOstEvent,
+    pub ost_status: AcpiOstStatus,
+    pub application_processor: Option<AcpiCpuSlotState>,
+}
+
+impl Wire for AcpiCpuHotplug {
+    fn read<R: SnapRead>(source: &mut SectionReader<R>) -> StreamResult<R::Error, Self> {
+        let selector = AcpiCpuSelector::read(source)?;
+        let command = AcpiCpuHotplugCommand::read(source)?;
+        let bsp = AcpiCpuSlotState::read(source)?;
+        Ok(Self {
+            selector,
+            command,
+            inserting: bsp.inserting,
+            removing: bsp.removing,
+            ost_event: bsp.ost_event,
+            ost_status: bsp.ost_status,
+            application_processor: None,
+        })
+    }
+
+    fn write<W: SnapWrite>(&self, target: &mut W) -> StreamResult<W::Error> {
+        self.selector.write(target)?;
+        self.command.write(target)?;
+        self.inserting.write(target)?;
+        self.removing.write(target)?;
+        self.ost_event.write(target)?;
+        self.ost_status.write(target)?;
+        if let Some(slot) = &self.application_processor {
+            slot.write(target)?;
+        }
+        Ok(())
     }
 }
 
@@ -521,7 +607,7 @@ pub enum PmSubsection {
     CpuHotplug,
 }
 
-/// PIIX4 PM v3 with stock bridge hotplug, one possible processor and zero
+/// PIIX4 PM v3 with stock bridge hotplug, topology-defined CPU slots and zero
 /// memory hotplug slots. QEMU takes those layout choices from the destination
 /// object, so neither the bridge layout nor the slot counts appear on wire.
 #[derive(Debug, PartialEq, Eq)]
@@ -562,6 +648,7 @@ impl PiixPmState {
 
     pub(super) fn read<R: SnapRead>(
         source: &mut SectionReader<R>,
+        topology: PcCpuTopology,
     ) -> PcStateResult<Self, R::Error> {
         let pci = ConventionalPciState::read(
             source,
@@ -591,7 +678,11 @@ impl PiixPmState {
                     memory_hotplug_selector = Some(AcpiMemorySlotSelector::read(source)?);
                 }
                 CPU_HOTPLUG if cpu_hotplug.is_none() => {
-                    cpu_hotplug = Some(AcpiCpuHotplug::read(source)?);
+                    let mut state = AcpiCpuHotplug::read(source)?;
+                    if topology == PcCpuTopology::TwoSockets {
+                        state.application_processor = Some(AcpiCpuSlotState::read(source)?);
+                    }
+                    cpu_hotplug = Some(state);
                 }
                 MEMORY_HOTPLUG | CPU_HOTPLUG => {
                     return Err(SnapError::Rejected(PcStateFault::DuplicateSubsection {
@@ -722,11 +813,12 @@ impl PiixPmState {
             memory_hotplug_selector: AcpiMemorySlotSelector(0),
             cpu_hotplug: AcpiCpuHotplug {
                 selector: AcpiCpuSelector(0),
-                command: 0,
+                command: AcpiCpuHotplugCommand::GET_NEXT_EVENT,
                 inserting: QemuBool::from_bool(false),
                 removing: QemuBool::from_bool(false),
-                ost_event: 0,
-                ost_status: 0,
+                ost_event: AcpiOstEvent(0),
+                ost_status: AcpiOstStatus(0),
+                application_processor: None,
             },
         }
     }
@@ -751,9 +843,10 @@ impl PiixPmState {
         if self.cpu_hotplug.selector.get() != 0
             || self.cpu_hotplug.inserting()
             || self.cpu_hotplug.removing()
-            || self.cpu_hotplug.command != 0
-            || self.cpu_hotplug.ost_event != 0
-            || self.cpu_hotplug.ost_status != 0
+            || self.cpu_hotplug.command != AcpiCpuHotplugCommand::GET_NEXT_EVENT
+            || self.cpu_hotplug.ost_event.get() != 0
+            || self.cpu_hotplug.ost_status.get() != 0
+            || self.cpu_hotplug.application_processor.is_some()
         {
             return Err(PmRestoreFault::Hotplug(PmHotplugController::Cpu));
         }

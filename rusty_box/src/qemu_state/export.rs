@@ -247,6 +247,7 @@ impl PcResumedCheckpoint {
             timers: Some(processor.timers),
             cpu_common: Some(processor.common),
             cpu: Some(processor.cpu),
+            application_processor: None,
             vapic: source.vapic.clone(),
             i440fx: Some(chipset.i440fx),
             pci_host: Some(chipset.pci_host),

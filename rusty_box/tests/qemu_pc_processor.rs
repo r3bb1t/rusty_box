@@ -26,11 +26,12 @@ use rusty_box::iodev::acpi::{PmControl, PmEnable};
 use rusty_box::iodev::floppy::{FloppyClockInstant, FloppyDrive};
 use rusty_box::memory::flat::FlatMemory;
 use rusty_box::qemu_state::{
-    DmaController, FdcPhase, FdcResultTimer, FdcState, HpetState, I2cSelection, IdeBusError,
-    IdeChannel, IdeFault, IdeRecovery, IdeUnit, IoApicState, PcCheckpointInspectionStatus,
-    PcCheckpointSections, PcSpeakerState, PcStateFault, PcStateResult, PicController, PicState,
-    PiixIdeState, PitInstant, PitState, PmSubsection, RegisterImageFault, RtcClockInstant,
-    VapicMode, inspect_pc_checkpoint, pc_checkpoint_decode_options, qemu64_cpu_model,
+    AcpiOstEvent, DmaController, FdcPhase, FdcResultTimer, FdcState, HpetState, I2cSelection,
+    IdeBusError, IdeChannel, IdeFault, IdeRecovery, IdeUnit, IoApicState,
+    PcCheckpointInspectionStatus, PcCheckpointSections, PcCpuTopology, PcSpeakerState,
+    PcStateFault, PcStateResult, PicController, PicState, PiixIdeState, PitInstant, PitState,
+    PmSubsection, RegisterImageFault, RtcClockInstant, VapicMode, inspect_pc_checkpoint,
+    inspect_pc_checkpoint_with_cpu_topology, pc_checkpoint_decode_options, qemu64_cpu_model,
 };
 use rusty_box::snapshot::{
     AtaSnapshotFault, IoApicSnapshotFault, PcSnapshotFault, PitSnapshotFault,
@@ -2844,6 +2845,222 @@ fn resume_four_disk_qemu_checkpoint(saved_pio: SavedPio) {
         .unwrap()
         .join()
         .unwrap();
+}
+
+#[test]
+fn decodes_and_reencodes_two_qemu_i440fx_processors() {
+    let cpu_options = [
+        "-smp",
+        "2,sockets=2,cores=1,threads=1,maxcpus=2",
+        "-rtc",
+        "base=2024-01-02T03:04:05,clock=vm",
+    ];
+    let capacity = GuestCapacity::from_bytes(8 * 1024 * 1024).unwrap();
+    let bios = two_processor_bios();
+    let directory = tempfile::tempdir().unwrap();
+    let disk = directory.path().join("pc.qcow2");
+    ata_disk_fixture(&disk, capacity);
+    std::fs::write(directory.path().join("bios.bin"), &bios).unwrap();
+
+    let mut qemu = Qmp::launch(directory.path(), "pc.qcow2", 32, &cpu_options);
+    qemu.command(r#"{"execute":"cont"}"#);
+    debug_marker(directory.path(), b"AB");
+    qemu.command(r#"{"execute":"stop"}"#);
+    qemu.snapshot(SnapshotOperation::Save);
+    qemu.quit();
+
+    let name = SnapshotName::new(SNAPSHOT).unwrap();
+    let mut snapshot =
+        files::open_snapshot_reader(&disk, SnapshotKey::Name(name), ViewSize::Saved).unwrap();
+    let metadata = snapshot.metadata();
+    let mut bytes = vec![0; metadata.vm_state_length().bytes() as usize];
+    snapshot
+        .read_vm_state(VmStateOffset::ZERO, &mut bytes)
+        .unwrap();
+
+    let mut scratch = [0; 4096];
+    assert!(matches!(
+        inspect_pc_checkpoint(bytes.as_slice(), &mut scratch),
+        Err(SnapError::Rejected(DecodeFault::Destination(PcStateFault::SectionInstance { section })))
+            if section.name().as_bytes() == b"apic" && section.instance().wire() == 1
+    ));
+    let topology = PcCpuTopology::TwoSockets;
+    let inspection =
+        inspect_pc_checkpoint_with_cpu_topology(bytes.as_slice(), &mut scratch, topology).unwrap();
+    assert_eq!(inspection.status, PcCheckpointInspectionStatus::Complete);
+    assert_eq!(inspection.sections.cpu_topology(), topology);
+    let bsp = inspection.sections.cpu.as_ref().unwrap();
+    let ap = inspection.sections.application_processor.as_ref().unwrap();
+    assert_eq!(bsp.body.general[3], 0x1BAD_C0DE);
+    assert_eq!(ap.cpu.as_ref().unwrap().body.general[3], 0x0BAD_BEEF);
+    let bsp_apic = &inspection.sections.local_apic.as_ref().unwrap().body;
+    let ap_apic = &ap.local_apic.as_ref().unwrap().body;
+    assert_eq!((bsp_apic.id, ap_apic.id), (0, 1));
+    assert_eq!((bsp_apic.base, ap_apic.base), (0xFEE0_0900, 0xFEE0_0800));
+    assert!(
+        inspection
+            .sections
+            .pm
+            .as_ref()
+            .unwrap()
+            .cpu_hotplug
+            .application_processor
+            .is_some()
+    );
+
+    let mut probe = Probe {
+        decoded: PcCheckpointSections::with_cpu_topology(topology),
+        ..Probe::default()
+    };
+    decode(&bytes, &mut probe).unwrap();
+    for (name, version) in [(b"apic".as_slice(), 3), (b"cpu_common", 1), (b"cpu", 12)] {
+        let instances: Vec<_> = probe
+            .sections
+            .iter()
+            .filter(|section| {
+                section.name().as_bytes() == name && section.version().wire() == version
+            })
+            .map(|section| section.instance().wire())
+            .collect();
+        assert_eq!(instances, [0, 1]);
+    }
+    for (section, body) in probe.sections.iter().zip(&probe.bodies) {
+        let mut encoded = Vec::new();
+        probe
+            .decoded
+            .write_section(section, &mut encoded, |at, out| read_pio(&bytes, at, out))
+            .unwrap();
+        assert_eq!(&encoded, &bytes[body.clone()], "{section:?}");
+    }
+
+    // QEMU checks each processor body against its instance and loads ACPI
+    // slot data in fixed order independently of the CPU section instances.
+    probe.decoded.cpu.as_mut().unwrap().body.general[3] = 0x1234_ABCD;
+    probe
+        .decoded
+        .application_processor
+        .as_mut()
+        .unwrap()
+        .cpu
+        .as_mut()
+        .unwrap()
+        .body
+        .general[3] = 0x8765_FEDC;
+    let cpu_hotplug = &mut probe.decoded.pm.as_mut().unwrap().cpu_hotplug;
+    cpu_hotplug.ost_event = AcpiOstEvent::from_wire(1);
+    cpu_hotplug
+        .application_processor
+        .as_mut()
+        .unwrap()
+        .ost_event = AcpiOstEvent::from_wire(3);
+    for (section, body) in probe.sections.iter().zip(probe.bodies) {
+        if matches!(section.name().as_bytes(), b"cpu" | b"0000:00:01.3/piix4_pm") {
+            let mut encoded = Vec::new();
+            probe
+                .decoded
+                .write_section(section, &mut encoded, |at, out| read_pio(&bytes, at, out))
+                .unwrap();
+            bytes[body].copy_from_slice(&encoded);
+        }
+    }
+
+    let destination = tempfile::tempdir().unwrap();
+    let disk = destination.path().join("pc.qcow2");
+    ata_disk_fixture(&disk, capacity);
+    std::fs::write(destination.path().join("bios.bin"), &bios).unwrap();
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&disk)
+        .unwrap();
+    let mut image = WritableImage::open(FileStore::new(file)).unwrap();
+    let capture = SnapshotCapture::new(
+        SnapshotId::new(b"1").unwrap(),
+        name,
+        metadata.created(),
+        metadata.vm_clock(),
+    );
+    image
+        .create_snapshot_with_state(capture, &mut SavedBytes(&bytes), &mut [0; 4096])
+        .unwrap();
+    drop(image);
+
+    let mut qemu = Qmp::launch(destination.path(), "pc.qcow2", 32, &cpu_options);
+    qemu.snapshot(SnapshotOperation::Load);
+    qemu.snapshot_save_as("reloaded");
+    qemu.command(r#"{"execute":"cont"}"#);
+    debug_marker(destination.path(), b"CD");
+    qemu.quit();
+
+    let key = SnapshotKey::Name(SnapshotName::new(b"reloaded").unwrap());
+    let mut snapshot = files::open_snapshot_reader(&disk, key, ViewSize::Saved).unwrap();
+    bytes.resize(snapshot.metadata().vm_state_length().bytes() as usize, 0);
+    snapshot
+        .read_vm_state(VmStateOffset::ZERO, &mut bytes)
+        .unwrap();
+    let reloaded =
+        inspect_pc_checkpoint_with_cpu_topology(bytes.as_slice(), &mut scratch, topology).unwrap();
+    assert_eq!(reloaded.status, PcCheckpointInspectionStatus::Complete);
+    assert_eq!(
+        reloaded.sections.cpu.as_ref().unwrap().body.general[3],
+        0x1234_ABCD
+    );
+    let ap = reloaded.sections.application_processor.as_ref().unwrap();
+    assert_eq!(ap.cpu.as_ref().unwrap().body.general[3], 0x8765_FEDC);
+    let cpu_hotplug = &reloaded.sections.pm.as_ref().unwrap().cpu_hotplug;
+    assert_eq!(cpu_hotplug.ost_event.get(), 1);
+    assert_eq!(
+        cpu_hotplug
+            .application_processor
+            .as_ref()
+            .unwrap()
+            .ost_event
+            .get(),
+        3
+    );
+}
+
+fn two_processor_bios() -> Vec<u8> {
+    #[rustfmt::skip]
+    let enter_protected = [
+        0xFA, // cli
+        0x2E, 0x66, 0x0F, 0x01, 0x16, 0xC0, 0xFF, // lgdtd cs:0xffc0
+        0x0F, 0x20, 0xC0, 0x66, 0x83, 0xC8, 1, 0x0F, 0x22, 0xC0, // PE = 1
+        0x66, 0xEA, 0x40, 0, 0x0F, 0, 8, 0, // far jump 8:0xf0040
+    ];
+    #[rustfmt::skip]
+    let ap = [
+        0xFA, 0x31, 0xC0, 0x8E, 0xD8, // cli; DS = 0
+        0x66, 0xBB, 0xEF, 0xBE, 0xAD, 0x0B, // EBX = 0x0badbeef
+        0xB0, b'A', 0xE6, 0xE9,
+        0xC6, 0x06, 0, 0x41, 0xA7, // wake BSP polling the byte at 0x4100
+        0x66, 0x81, 0xFB, 0xDC, 0xFE, 0x65, 0x87, 0x75, 0xF7, // wait for new EBX
+        0xB0, b'C', 0xE6, 0xE9,
+        0xC6, 0x06, 1, 0x41, 0xA7, // wake BSP polling the byte at 0x4101
+        0xF4, 0xEB, 0xFD, // halt
+    ];
+    #[rustfmt::skip]
+    let bsp = [
+        0xFC, 0x66, 0xB8, 0x10, 0, 0x8E, 0xD8, 0x8E, 0xC0, // DS, ES = 16
+        0xBE, 0, 4, 0x0F, 0, 0xBF, 0, 0x80, 0, 0, // copy trampoline from ROM to 0x8000
+        0xB9, ap.len() as u8, 0, 0, 0, 0xF3, 0xA4,
+        0xC7, 0x05, 0xF0, 0, 0xE0, 0xFE, 0xFF, 1, 0, 0, // enable LAPIC
+        0xC7, 0x05, 0x10, 3, 0xE0, 0xFE, 0, 0, 0, 1, // ICR destination APIC ID 1
+        0xC7, 0x05, 0, 3, 0xE0, 0xFE, 0, 0x45, 0, 0, // INIT to AP
+        0xC7, 0x05, 0, 3, 0xE0, 0xFE, 8, 0x46, 0, 0, // SIPI to vector 8
+        0x80, 0x3D, 0, 0x41, 0, 0, 0xA7, 0x75, 0xF7, // wait for AP
+        0xBB, 0xDE, 0xC0, 0xAD, 0x1B, // EBX = 0x1badc0de
+        0xB0, b'B', 0xE6, 0xE9,
+        0x81, 0xFB, 0xCD, 0xAB, 0x34, 0x12, 0x75, 0xF8, // wait for new EBX
+        0x80, 0x3D, 1, 0x41, 0, 0, 0xA7, 0x75, 0xF7, // wait for AP
+        0xB0, b'D', 0xE6, 0xE9,
+        0xF4, 0xEB, 0xFD, // halt
+    ];
+    let mut bios = pc_test_bios(&enter_protected);
+    bios[0x40..0x40 + bsp.len()].copy_from_slice(&bsp);
+    bios[0x400..0x400 + ap.len()].copy_from_slice(&ap);
+    bios[0xFFD8..0xFFE0].copy_from_slice(&0x00CF_9A00_0000_FFFF_u64.to_le_bytes());
+    bios
 }
 
 #[test]

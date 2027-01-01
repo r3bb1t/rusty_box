@@ -1,4 +1,4 @@
-//! QEMU 11.2 VMState inspection and continuation for the single-vCPU i440FX PC.
+//! QEMU 11.2 VMState inspection and continuation for the i440FX PC.
 //!
 //! Checkpoint inspection decodes portable records. The restore path stages RAM,
 //! checks the source firmware, and installs the corresponding CPU and device
@@ -84,11 +84,12 @@ pub use platform::{
 #[cfg(feature = "alloc")]
 pub use platform::{PcProcessorCapture, PcProcessorCaptureFault};
 pub use pm::{
-    AcpiCpuHotplug, AcpiCpuSelector, AcpiGpeState, AcpiMemorySlotSelector, AcpiPciBusSelector,
-    AcpiPciHotplug, AcpiPciIndex, AcpiPciSlotEvents, AcpiPciSlotMask, AcpiPmRegisters, AcpiPmTicks,
-    AcpiPmTimer, ApmState, I2cAddress, I2cBusState, I2cSelection, PcPmCapture, PiixPmState,
-    PmCaptureFault, PmHotplugController, PmRestoreFault, PmSmbusState, PmSubsection,
-    QemuVirtualClockDeadline, SMBUS_EEPROM_SLOTS, SmbusBlockIndex, SmbusEepromState,
+    AcpiCpuHotplug, AcpiCpuHotplugCommand, AcpiCpuSelector, AcpiCpuSlotState, AcpiGpeState,
+    AcpiMemorySlotSelector, AcpiOstEvent, AcpiOstStatus, AcpiPciBusSelector, AcpiPciHotplug,
+    AcpiPciIndex, AcpiPciSlotEvents, AcpiPciSlotMask, AcpiPmRegisters, AcpiPmTicks, AcpiPmTimer,
+    ApmState, I2cAddress, I2cBusState, I2cSelection, PcPmCapture, PiixPmState, PmCaptureFault,
+    PmHotplugController, PmRestoreFault, PmSmbusState, PmSubsection, QemuVirtualClockDeadline,
+    SMBUS_EEPROM_SLOTS, SmbusBlockIndex, SmbusEepromState,
 };
 pub(crate) use pm::{PiixPmRegisters, SMBUS_EEPROM_BASE, SmbusMigrationLatches};
 pub use registers::{RegisterImageFault, SegmentName};
@@ -120,8 +121,22 @@ pub use serial::{
 };
 pub(crate) use serial::{SerialMigrationLatches, SerialRegisters};
 
-// Stock headless devices, optional COM1, and space to report an unknown header.
-const PC_SECTION_SLOTS: usize = 32 + SMBUS_EEPROM_SLOTS;
+// Stock headless devices, the additional CPU records, optional COM1, and
+// space to report an unknown header.
+const PC_SECTION_SLOTS: usize = 35 + SMBUS_EEPROM_SLOTS;
+
+/// Topology of the source i440FX machine. QEMU takes the number of ACPI CPU
+/// slots from the machine configuration and does not include that count in
+/// the slot array's VMState.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PcCpuTopology {
+    /// One configured CPU slot and one present processor with APIC ID 0.
+    #[default]
+    Single,
+    /// Two configured slots and two present processors, with APIC IDs 0 and 1.
+    /// The reference configuration is `-smp 2,sockets=2,cores=1,threads=1,maxcpus=2`.
+    TwoSockets,
+}
 
 /// Decode a complete stock i440FX checkpoint stream, including its optional
 /// QEMU VM description. The input must be bounded to the saved VMState bytes.
@@ -159,8 +174,20 @@ pub fn inspect_pc_checkpoint<R: SnapRead>(
     source: R,
     scratch: &mut [u8],
 ) -> Result<PcCheckpointInspection, SnapError<DecodeFault<PcStateFault>, R::Error>> {
+    inspect_pc_checkpoint_with_cpu_topology(source, scratch, PcCpuTopology::Single)
+}
+
+/// Inspect the stream using the CPU topology configured on the source machine.
+/// Supply at least one 4 KiB RAM page of scratch space. QEMU stores neither
+/// the ACPI slot count nor the socket and core layout in this VMState record.
+/// Native checkpoint continuation currently accepts the single-CPU profile.
+pub fn inspect_pc_checkpoint_with_cpu_topology<R: SnapRead>(
+    source: R,
+    scratch: &mut [u8],
+    topology: PcCpuTopology,
+) -> Result<PcCheckpointInspection, SnapError<DecodeFault<PcStateFault>, R::Error>> {
     let mut inventory = [None; PC_SECTION_SLOTS];
-    let mut sections = PcCheckpointSections::default();
+    let mut sections = PcCheckpointSections::with_cpu_topology(topology);
     let status = match decode_checkpoint(
         source,
         pc_checkpoint_decode_options(),
@@ -208,6 +235,10 @@ pub enum PcStateFault {
     },
     DuplicateSection {
         section: DeviceSection,
+    },
+    MissingApplicationProcessorSection(PcRequiredSection),
+    CpuHotplugLayout {
+        expected: PcCpuTopology,
     },
     UnsupportedSubsection {
         subsection: DeviceSubsection,
@@ -299,7 +330,7 @@ impl core::error::Error for PcStateFault {
 
 pub type PcStateResult<T, E = core::convert::Infallible> = Result<T, SnapError<PcStateFault, E>>;
 
-/// Mandatory records for an inspected single-CPU QEMU PC stream.
+/// Mandatory records for an inspected QEMU PC stream.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PcRequiredSection {
     Cpu,
@@ -336,6 +367,8 @@ pub struct PcCheckpointSections {
     pub timers: Option<TimerState>,
     pub cpu_common: Option<CpuCommonState>,
     pub cpu: Option<X86CpuState>,
+    /// Processor instance 1 in the two-socket topology.
+    pub application_processor: Option<PcProcessorSections>,
     pub vapic: Option<VapicState>,
     pub i440fx: Option<I440FxState>,
     pub pci_host: Option<PciHostState>,
@@ -365,7 +398,32 @@ pub struct PcCheckpointSections {
     pub global_state: Option<GlobalStateRecord>,
 }
 
+/// The three VMState records for an additional processor.
+#[derive(Debug, Default)]
+pub struct PcProcessorSections {
+    pub local_apic: Option<LocalApicState>,
+    pub cpu_common: Option<CpuCommonState>,
+    pub cpu: Option<X86CpuState>,
+}
+
 impl PcCheckpointSections {
+    /// Prepare an empty decoder for the machine's configured processors.
+    pub fn with_cpu_topology(topology: PcCpuTopology) -> Self {
+        Self {
+            application_processor: (topology == PcCpuTopology::TwoSockets)
+                .then(PcProcessorSections::default),
+            ..Self::default()
+        }
+    }
+
+    pub const fn cpu_topology(&self) -> PcCpuTopology {
+        if self.application_processor.is_some() {
+            PcCpuTopology::TwoSockets
+        } else {
+            PcCpuTopology::Single
+        }
+    }
+
     /// Write a device body for the shared QEMU checkpoint encoder. A restored
     /// IDE body can reference a PIO buffer in its original input stream.
     /// `read_ide_buffer` must read from that same position origin.
@@ -404,6 +462,29 @@ impl PcCheckpointSections {
                     .write_body(target)?;
             }};
         }
+        if let Some(processor) = self
+            .application_processor
+            .as_ref()
+            .filter(|_| section.instance().wire() == 1)
+        {
+            macro_rules! write_processor_record {
+                ($field:ident, $version:literal) => {{
+                    check_version(section, $version, false)?;
+                    processor
+                        .$field
+                        .as_ref()
+                        .ok_or_else(missing)?
+                        .write_body(target)?;
+                    return Ok(());
+                }};
+            }
+            match section.name().as_bytes() {
+                b"apic" => write_processor_record!(local_apic, 3),
+                b"cpu_common" => write_processor_record!(cpu_common, 1),
+                b"cpu" => write_processor_record!(cpu, 12),
+                _ => {}
+            }
+        }
 
         match section.name().as_bytes() {
             b"apic" => write_record!(local_apic, 3),
@@ -425,7 +506,19 @@ impl PcCheckpointSections {
                 state.validate_section(section, slot)?;
                 state.write_body(target)?;
             }
-            b"0000:00:01.3/piix4_pm" => write_record!(pm, 3),
+            b"0000:00:01.3/piix4_pm" => {
+                check_section(section, 3, false)?;
+                let state = self.pm.as_ref().ok_or_else(missing)?;
+                let expected = self.cpu_topology();
+                if state.cpu_hotplug.application_processor.is_some()
+                    != (expected == PcCpuTopology::TwoSockets)
+                {
+                    return Err(SnapError::Rejected(PcStateFault::CpuHotplugLayout {
+                        expected,
+                    }));
+                }
+                state.write_body(target)?;
+            }
             b"0000:00:01.0/PIIX3" => write_record!(piix3, 3),
             b"ioapic" => write_record!(ioapic, 3),
             b"hpet" => write_record!(hpet, 2),
@@ -490,6 +583,25 @@ impl PcCheckpointSections {
     ) -> PcStateResult<(), R::Error> {
         use wire::Wire;
 
+        if let Some(processor) = self
+            .application_processor
+            .as_mut()
+            .filter(|_| section.instance().wire() == 1)
+        {
+            macro_rules! read_processor_record {
+                ($field:ident, $body:ty, $version:literal) => {{
+                    check_version(section, $version, processor.$field.is_some())?;
+                    processor.$field = Some(<$body>::read(source)?);
+                    return Ok(());
+                }};
+            }
+            match section.name().as_bytes() {
+                b"apic" => read_processor_record!(local_apic, LocalApicState, 3),
+                b"cpu_common" => read_processor_record!(cpu_common, CpuCommonState, 1),
+                b"cpu" => read_processor_record!(cpu, X86CpuState, 12),
+                _ => {}
+            }
+        }
         match section.name().as_bytes() {
             b"apic" => {
                 check_section(section, 3, self.local_apic.is_some())?;
@@ -562,7 +674,7 @@ impl PcCheckpointSections {
             }
             b"0000:00:01.3/piix4_pm" => {
                 check_section(section, 3, self.pm.is_some())?;
-                self.pm = Some(PiixPmState::read(source)?);
+                self.pm = Some(PiixPmState::read(source, self.cpu_topology())?);
             }
             b"0000:00:01.0/PIIX3" => {
                 check_section(section, 3, self.piix3.is_some())?;
@@ -694,6 +806,17 @@ impl CheckpointSink for PcCheckpointSections {
         ] {
             if !present {
                 return Err(PcStateFault::MissingRequiredSection(section));
+            }
+        }
+        if let Some(processor) = &self.application_processor {
+            for (present, section) in [
+                (processor.cpu.is_some(), PcRequiredSection::Cpu),
+                (processor.cpu_common.is_some(), PcRequiredSection::CpuCommon),
+                (processor.local_apic.is_some(), PcRequiredSection::LocalApic),
+            ] {
+                if !present {
+                    return Err(PcStateFault::MissingApplicationProcessorSection(section));
+                }
             }
         }
         Ok(())
