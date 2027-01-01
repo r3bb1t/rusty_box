@@ -16,8 +16,9 @@ use crate::iodev::IoPort;
 use crate::iodev::harddrv::{
     ATA_CMD_IDENTIFY, ATA_CMD_IDENTIFY_PACKET, ATA_CMD_PACKET, ATA_CMD_READ_MULTIPLE,
     ATA_CMD_READ_SECTORS, ATA_CMD_READ_SECTORS_EXT, ATA_CMD_WRITE_MULTIPLE, ATA_CMD_WRITE_SECTORS,
-    ATA_CMD_WRITE_SECTORS_EXT, AtaDrive, AtaError, AtaHob, AtaStatus, CONTROLLER_BUFFER_SIZE,
-    DeviceType, MAX_MULTIPLE_SECTORS, PACKET_SIZE, QemuOpticalState, SECTOR_SIZE,
+    ATA_CMD_WRITE_SECTORS_EXT, ATAPI_MECHANISM_STATUS_REPLY, AtaDrive, AtaError, AtaHob, AtaStatus,
+    CONTROLLER_BUFFER_SIZE, DeviceType, MAX_MULTIPLE_SECTORS, PACKET_SIZE, QemuOpticalState,
+    SECTOR_SIZE, SenseKey, atapi_capacity_reply,
 };
 use crate::iodev::pci_ide::{BmDmaChannel, BxPciIde};
 use crate::iodev::qemu_atapi::{AtapiBlockLayout, AtapiPhase, AtapiReadCommand, QemuAtapiReply};
@@ -27,6 +28,8 @@ use crate::qemu_state::PicState;
 
 const CHANNELS: [IdeChannel; 2] = [IdeChannel::Primary, IdeChannel::Secondary];
 const UNITS: [IdeUnit; 2] = [IdeUnit::Master, IdeUnit::Slave];
+const ATAPI_READ_CAPACITY: u8 = 0x25;
+const ATAPI_MECHANISM_STATUS: u8 = 0xBD;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CaptureTransfers {
@@ -130,12 +133,80 @@ enum PendingAtapiDma {
     Reply {
         buffer: [u8; CONTROLLER_BUFFER_SIZE],
     },
+    Replay(AtapiMetadataReply),
 }
 
 struct AtapiDmaContinuation {
     unit: IdeUnit,
     bytes: i32,
     transfer: PendingAtapiDma,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AtapiDmaRecovery {
+    Normal,
+    ResavedMetadata,
+}
+
+/// A metadata reply that QEMU can reproduce without consuming any device state.
+#[derive(Clone, Copy)]
+enum AtapiMetadataReply {
+    Capacity { last_block: u32 },
+    MechanismStatus,
+}
+
+impl AtapiMetadataReply {
+    fn new(command: u8, disk: &AtaDrive, saved: &IdeDriveState) -> Option<Self> {
+        let medium_present =
+            disk.has_optical_medium() && !saved.tray.as_ref().is_some_and(|tray| tray.open);
+        if saved.task.sense_key == SenseKey::UnitAttention as u8
+            || (medium_present && saved.task.media_changed != 0)
+        {
+            return None;
+        }
+        match command {
+            ATAPI_READ_CAPACITY if medium_present => Some(Self::Capacity {
+                last_block: disk.cdrom.max_lba,
+            }),
+            ATAPI_MECHANISM_STATUS => Some(Self::MechanismStatus),
+            _ => None,
+        }
+    }
+
+    fn equivalent(disk: &AtaDrive, saved: &IdeDriveState, bytes: &[u8]) -> Option<Self> {
+        // A QEMU-origin buffered reply has no CDB. A metadata query that
+        // produces the entire saved reply can replay those same bytes without
+        // consuming any of the restored drive state.
+        [ATAPI_READ_CAPACITY, ATAPI_MECHANISM_STATUS]
+            .into_iter()
+            .filter_map(|command| Self::new(command, disk, saved))
+            .find(|reply| reply.bytes() == bytes)
+    }
+
+    fn opcode(self) -> u8 {
+        match self {
+            Self::Capacity { .. } => ATAPI_READ_CAPACITY,
+            Self::MechanismStatus => ATAPI_MECHANISM_STATUS,
+        }
+    }
+
+    fn packet(self, length: i32) -> Option<[u8; PACKET_SIZE]> {
+        let mut packet = [0; PACKET_SIZE];
+        packet[0] = self.opcode();
+        match self {
+            Self::Capacity { .. } if length == 8 => {}
+            Self::MechanismStatus if (0..=8).contains(&length) => packet[9] = length as u8,
+            _ => return None,
+        }
+        Some(packet)
+    }
+
+    fn bytes(self) -> [u8; 8] {
+        match self {
+            Self::Capacity { last_block } => atapi_capacity_reply(last_block),
+            Self::MechanismStatus => ATAPI_MECHANISM_STATUS_REPLY,
+        }
+    }
 }
 
 impl<T: Instrumentation> Emulator<T> {
@@ -362,12 +433,24 @@ impl<T: Instrumentation> Emulator<T> {
                 let disk = &drives.channels[i].drives[unit];
                 let drive = &saved.drives[i][unit];
                 let fault = || SnapError::Rejected(IdeRestoreFault::Recovery { channel, request });
-                if request.is_atapi_dma() {
+                let optical_recovery = if request.is_atapi_dma() {
+                    Some(AtapiDmaRecovery::Normal)
+                } else if disk.device_type == DeviceType::Cdrom
+                    && dma.status() & 1 == 0
+                    && matches!(request.disk_dma_direction(), Some(DiskDmaDirection::Read))
+                {
+                    // QEMU's ATAPI restart leaves dma_cmd at its initial ATA
+                    // read value. A second save can mislabel a pending packet.
+                    Some(AtapiDmaRecovery::ResavedMetadata)
+                } else {
+                    None
+                };
+                if let Some(recovery) = optical_recovery {
                     if request.unit != bus.selected_drive {
                         return Err(fault());
                     }
                     optical_dma[i] = Some(
-                        prepare_atapi_dma(disk, drive, request.unit, &mut read_buffer)?
+                        prepare_atapi_dma(disk, drive, request.unit, recovery, &mut read_buffer)?
                             .ok_or_else(fault)?,
                     );
                 } else {
@@ -475,6 +558,7 @@ impl<T: Instrumentation> Emulator<T> {
             let bus = &mut manager.ide.drives.channels[i];
             bus.drive_select = saved_bus.selected_drive as u8;
             bus.qemu_atapi_reply = atapi_replies[i].take();
+            let has_optical_dma = optical_dma[i].is_some();
             for unit in UNITS {
                 let j = unit as usize;
                 let selected = unit == saved_bus.selected_drive;
@@ -507,10 +591,7 @@ impl<T: Instrumentation> Emulator<T> {
             dma.prd_current = dma.dtpr;
             dma.buffer_top = 0;
             dma.buffer_idx = 0;
-            dma.data_ready = dma_transfers[i].is_some()
-                || saved
-                    .effective_recovery(channel)
-                    .is_some_and(IdeRecovery::is_atapi_dma);
+            dma.data_ready = dma_transfers[i].is_some() || has_optical_dma;
         }
         manager.ide.drives.qemu_mode = true;
         manager.commit_qemu_ide_bar(&mut self.devices, base, saved.config());
@@ -545,7 +626,9 @@ fn capture_dma_wait(
     }
     let task = &disk.controller;
     if disk.device_type == DeviceType::Cdrom && task.current_command == ATA_CMD_PACKET {
-        let Some(pio) = capture_atapi_dma_read(disk) else {
+        let Some(pio) =
+            capture_atapi_dma_read(disk).or_else(|| capture_atapi_dma_reply(disk, saved))
+        else {
             return false;
         };
         let retry = IdeRetryRange {
@@ -641,8 +724,38 @@ fn capture_atapi_dma_read(disk: &AtaDrive) -> Option<IdePioState> {
     }
     let mut pio = live_pio(IdeTransferEnd::AtapiCommand, PACKET_SIZE, 0, 0);
     // QEMU reinstalls this callback by restarting the read command from its CDB.
-    pio.buffer = IdePioSource::OpticalReadPacket(packet);
+    pio.buffer = IdePioSource::OpticalPacket(packet);
     pio.packet_transfer_size = disk.atapi.total_bytes_remaining;
+    Some(pio)
+}
+
+fn capture_atapi_dma_reply(disk: &AtaDrive, saved: &IdeDriveState) -> Option<IdePioState> {
+    let task = &disk.controller;
+    let length = disk.atapi.total_bytes_remaining;
+    if !task.packet_dma
+        || task.features & 3 != 1
+        || !AtapiPhase::Packet.matches(task.sector_count)
+        || task.status != AtaStatus::DRDY | AtaStatus::DSC | AtaStatus::DRQ
+        || task.buffer_index != task.buffer_size
+    {
+        return None;
+    }
+    let bytes = task.buffer.get(..usize::try_from(length).ok()?)?;
+    let reply = if disk.atapi.command == 0 {
+        AtapiMetadataReply::equivalent(disk, saved, bytes)?
+    } else {
+        AtapiMetadataReply::new(disk.atapi.command, disk, saved)?
+    };
+    let packet = reply.packet(length)?;
+    if reply.bytes().get(..bytes.len())? != bytes {
+        return None;
+    }
+    // QEMU reinstalls the DMA callback by replaying the CDB. There is no
+    // live data-port window: the buffer here holds the restart packet. A
+    // QEMU buffered reply instead has its cursor at the end of the CDB.
+    let mut pio = live_pio(IdeTransferEnd::AtapiCommand, 0, 0, 0);
+    pio.buffer = IdePioSource::OpticalPacket(packet);
+    pio.packet_transfer_size = length;
     Some(pio)
 }
 
@@ -896,6 +1009,7 @@ fn prepare_atapi_dma<E>(
     disk: &AtaDrive,
     saved: &IdeDriveState,
     unit: IdeUnit,
+    recovery: AtapiDmaRecovery,
     read_buffer: &mut impl FnMut(StreamOffset, &mut [u8]) -> StreamResult<E>,
 ) -> StreamResult<E, Option<AtapiDmaContinuation>> {
     let Some(pio) = &saved.pio else {
@@ -907,14 +1021,36 @@ fn prepare_atapi_dma<E>(
         || !status.contains(AtaStatus::DRQ)
         || !AtapiPhase::Packet.matches(saved.task.sector_count as u8)
         || pio.callback != IdeTransferEnd::AtapiCommand
-        || pio.buffer_offset().bytes() != PACKET_SIZE as u64
         || pio.remaining().bytes() != 0
         || pio.packet_transfer_size < 0
     {
         return Ok(None);
     }
     let bytes = pio.packet_transfer_size;
-    let transfer = if status.contains(AtaStatus::BSY) {
+    let offset = pio.buffer_offset().bytes();
+    let transfer = if offset == 0 && status == AtaStatus::DRDY | AtaStatus::DSC | AtaStatus::DRQ {
+        if pio.elementary_transfer_size != 0 {
+            return Ok(None);
+        }
+        let mut buffer = [0; PACKET_SIZE];
+        read_buffer(pio.buffer_position(), &mut buffer)?;
+        // After replay QEMU leaves the empty PIO window in place and the
+        // command has replaced the packet with its full eight-byte reply.
+        let from_buffer = AtapiMetadataReply::equivalent(disk, saved, &buffer[..8])
+            .filter(|reply| reply.packet(bytes).is_some());
+        let reply = match recovery {
+            AtapiDmaRecovery::Normal => AtapiMetadataReply::new(buffer[0], disk, saved)
+                .filter(|reply| reply.packet(bytes) == Some(buffer))
+                .or(from_buffer),
+            AtapiDmaRecovery::ResavedMetadata => from_buffer,
+        };
+        let Some(reply) = reply else {
+            return Ok(None);
+        };
+        PendingAtapiDma::Replay(reply)
+    } else if recovery == AtapiDmaRecovery::ResavedMetadata || offset != PACKET_SIZE as u64 {
+        return Ok(None);
+    } else if status.contains(AtaStatus::BSY) {
         // Before BM START the buffer still holds the packet for a disc read.
         let mut cdb = [0; PACKET_SIZE];
         read_buffer(pio.buffer_position(), &mut cdb)?;
@@ -997,6 +1133,11 @@ impl AtapiDmaContinuation {
                 drive.atapi.command = 0;
                 task.buffer = buffer;
                 task.buffer_size = self.bytes as usize;
+            }
+            PendingAtapiDma::Replay(reply) => {
+                drive.atapi.command = reply.opcode();
+                task.buffer_size = self.bytes as usize;
+                task.buffer[..task.buffer_size].copy_from_slice(&reply.bytes()[..task.buffer_size]);
             }
         }
         task.buffer_index = task.buffer_size;

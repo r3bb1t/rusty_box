@@ -1825,19 +1825,25 @@ fn resumes_qemu_atapi_packet_input_and_final_read_bursts() {
     use rusty_box::cpu::CodeBreakpoint;
     use rusty_box::emulator::StopReason;
     use rusty_box::qemu_state::{
-        AtapiRestoreFault, HostedPcResumeFault, IdeRestoreFault, PcCdrom, PcResumeFault,
-        PcResumeInputs, resume_hosted_pc_checkpoint_for_export,
+        AtapiRestoreFault, HostedPcResumeFault, IdeChannel, IdeRestoreFault, PcCdrom,
+        PcResumeFault, PcResumeInputs, PiixIdeState, resume_hosted_pc_checkpoint_for_export,
     };
     use rusty_box_bximage::checkpoint::MediaIdentity;
     use rusty_box_bximage::files::AttachmentOptions;
     use rusty_box_bximage::files::checkpoint::{
-        CheckpointId, CheckpointSource, CheckpointStore, CheckpointView, RuntimeCheckpointRequest,
+        CheckpointId, CheckpointSource, CheckpointStore, CheckpointView, HostedCheckpoint,
+        RuntimeCheckpointRequest,
     };
 
     #[derive(Clone, Copy, Debug)]
     enum SavedAtapi {
         Packet,
         DmaPacket,
+        NativeDmaCapacity,
+        NativeDmaMechanism,
+        QueuedDmaCapacity,
+        QueuedDmaMechanism,
+        ResavedDmaCapacity,
         QueuedDmaRead,
         ShortDmaRead,
         QueuedDmaReply,
@@ -1858,7 +1864,7 @@ fn resumes_qemu_atapi_packet_input_and_final_read_bursts() {
         "-blockdev",
         "driver=raw,node-name=disc,file=discfile,read-only=on",
         "-device",
-        "ide-cd,drive=disc,bus=ide.1,unit=0",
+        "ide-cd,id=optical,drive=disc,bus=ide.1,unit=0",
     ];
     const READY: &[u8] = &[
         0xBA, 0x77, 1, 0xEC, 0x24, 0x88, 0x3C, 8, 0x75, 0xF9, // wait for DRQ
@@ -1884,6 +1890,7 @@ fn resumes_qemu_atapi_packet_input_and_final_read_bursts() {
         0xBA, 0x0A, 0xC0, 0xB0, 4, 0xEE, // clear previous bus-master IRQ
         0xBA, 0x08, 0xC0, 0xB0, 9, 0xEE, // start secondary bus-master read
     ];
+    const DMA_READ_ATA_STATUS: &[u8] = &[0xBA, 0x76, 3, 0xEC, 0xA2, 5, 0x40];
 
     fn send_packet(guest: &mut Vec<u8>, packet: &[u8]) {
         guest.extend([0xBA, 0x70, 1]);
@@ -1909,9 +1916,100 @@ fn resumes_qemu_atapi_packet_input_and_final_read_bursts() {
         ]);
     }
 
+    fn import_fixture<'a>(
+        store: &CheckpointStore,
+        disk: &Path,
+        id: CheckpointId,
+        name: SnapshotName<'a>,
+        scratch: &mut [u8],
+    ) -> (HostedCheckpoint, SnapshotCapture<'a>) {
+        let key = SnapshotKey::Name(name);
+        let entry = files::open_snapshot_reader(disk, key, ViewSize::Saved)
+            .unwrap()
+            .metadata();
+        let capture = SnapshotCapture::new(
+            SnapshotId::new(b"1").unwrap(),
+            name,
+            entry.created(),
+            entry.vm_clock(),
+        );
+        let slot = AtaSlot::PRIMARY_MASTER.checkpoint_slot();
+        let imported = store
+            .import_snapshot(
+                id,
+                &[CheckpointSource {
+                    slot,
+                    medium: MediaIdentity::from_bytes([9; 32]),
+                    path: disk,
+                    view: CheckpointView::Snapshot(key),
+                    access: DiskAccess::ReadWrite,
+                }],
+                slot,
+                capture,
+                scratch,
+            )
+            .unwrap();
+        (imported.open(store, scratch).unwrap(), capture)
+    }
+
+    fn optical_inputs<'a>(
+        bios: &'a [u8],
+        disc: &Path,
+        geometry: DiskGeometry,
+    ) -> PcResumeInputs<'a> {
+        let disc =
+            files::open_attachment(disc, AttachmentOptions::active(DiskAccess::ReadOnly)).unwrap();
+        let mut inputs = PcResumeInputs::new(bios, MemorySize::mib(64), geometry)
+            .with_cdrom(CDROM, PcCdrom::from_image(disc).unwrap());
+        inputs.ips = Ips::new(2_000_000);
+        inputs
+    }
+
+    fn check_metadata_dma(machine: &mut Emulator, expected: [u8; 8]) {
+        machine
+            .step(RunBudget::Instructions(InstructionCount::new(400_000)))
+            .unwrap();
+        let mut reply = [0; 8];
+        machine
+            .mem_read(BxPhyAddress::new(u64::from(BUFFER)), &mut reply)
+            .unwrap();
+        assert_eq!(reply, expected);
+        assert_eq!(
+            machine.mem_read_u8(BxPhyAddress::new(0x4002)).unwrap() & 7,
+            4
+        );
+        assert_eq!(
+            machine.mem_read_u8(BxPhyAddress::new(0x4005)).unwrap() & 0x88,
+            8
+        );
+    }
+
+    fn inspect_optical_fixture(
+        disk: &Path,
+        name: SnapshotName<'_>,
+        scratch: &mut [u8],
+    ) -> PiixIdeState {
+        let mut snapshot =
+            files::open_snapshot_reader(disk, SnapshotKey::Name(name), ViewSize::Saved).unwrap();
+        let mut bytes = vec![0; snapshot.metadata().vm_state_length().bytes() as usize];
+        snapshot
+            .read_vm_state(VmStateOffset::ZERO, &mut bytes)
+            .unwrap();
+        inspect_pc_checkpoint(bytes.as_slice(), scratch)
+            .unwrap()
+            .sections
+            .ide
+            .unwrap()
+    }
+
     for saved in [
         SavedAtapi::Packet,
         SavedAtapi::DmaPacket,
+        SavedAtapi::NativeDmaCapacity,
+        SavedAtapi::NativeDmaMechanism,
+        SavedAtapi::QueuedDmaCapacity,
+        SavedAtapi::QueuedDmaMechanism,
+        SavedAtapi::ResavedDmaCapacity,
         SavedAtapi::QueuedDmaRead,
         SavedAtapi::ShortDmaRead,
         SavedAtapi::QueuedDmaReply,
@@ -1922,7 +2020,10 @@ fn resumes_qemu_atapi_packet_input_and_final_read_bursts() {
     ] {
         let queued = matches!(
             saved,
-            SavedAtapi::QueuedDmaRead
+            SavedAtapi::QueuedDmaCapacity
+                | SavedAtapi::QueuedDmaMechanism
+                | SavedAtapi::ResavedDmaCapacity
+                | SavedAtapi::QueuedDmaRead
                 | SavedAtapi::ShortDmaRead
                 | SavedAtapi::QueuedDmaReply
                 | SavedAtapi::EmptyDmaReply
@@ -1931,8 +2032,23 @@ fn resumes_qemu_atapi_packet_input_and_final_read_bursts() {
         let empty = matches!(saved, SavedAtapi::EmptyDmaReply);
         let inquiry = empty || matches!(saved, SavedAtapi::QueuedDmaReply);
         let tray_open = matches!(saved, SavedAtapi::OpenTray);
-        let dma = queued || matches!(saved, SavedAtapi::DmaPacket);
-        let pending_packet = matches!(saved, SavedAtapi::Packet | SavedAtapi::DmaPacket);
+        let metadata_reply = match saved {
+            SavedAtapi::NativeDmaCapacity
+            | SavedAtapi::QueuedDmaCapacity
+            | SavedAtapi::ResavedDmaCapacity => Some([0, 0, 0, 7, 0, 0, 8, 0]),
+            SavedAtapi::NativeDmaMechanism | SavedAtapi::QueuedDmaMechanism => {
+                Some([0, 0, 0, 0, 0, 1, 0, 0])
+            }
+            _ => None,
+        };
+        let native_metadata = matches!(
+            saved,
+            SavedAtapi::NativeDmaCapacity | SavedAtapi::NativeDmaMechanism
+        );
+        let qemu_resave = matches!(saved, SavedAtapi::ResavedDmaCapacity);
+        let dma = queued || matches!(saved, SavedAtapi::DmaPacket) || native_metadata;
+        let pending_packet =
+            matches!(saved, SavedAtapi::Packet | SavedAtapi::DmaPacket) || native_metadata;
         let missing_cursor = matches!(saved, SavedAtapi::UnsavedCursor);
         let blocks = if pending_packet || queued {
             1
@@ -1945,7 +2061,7 @@ fn resumes_qemu_atapi_packet_input_and_final_read_bursts() {
             0
         } else if inquiry {
             36
-        } else if tray_open {
+        } else if tray_open || metadata_reply.is_some() {
             8
         } else {
             blocks * SECTOR
@@ -1962,6 +2078,18 @@ fn resumes_qemu_atapi_packet_input_and_final_read_bursts() {
             [0x12, 0, 0, 0, bytes as u8, 0, 0, 0, 0, 0, 0, 0]
         } else if tray_open {
             [0x1B, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0] // START STOP UNIT: eject
+        } else if matches!(
+            saved,
+            SavedAtapi::NativeDmaCapacity
+                | SavedAtapi::QueuedDmaCapacity
+                | SavedAtapi::ResavedDmaCapacity
+        ) {
+            [0x25, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] // READ CAPACITY
+        } else if matches!(
+            saved,
+            SavedAtapi::NativeDmaMechanism | SavedAtapi::QueuedDmaMechanism
+        ) {
+            [0xBD, 0, 0, 0, 0, 0, 0, 0, 0, 8, 0, 0] // MECHANISM STATUS
         } else {
             [0x28, 0, 0, 0, 0, 1, 0, 0, blocks as u8, 0, 0, 0] // READ(10) at LBA 1
         };
@@ -2014,6 +2142,10 @@ fn resumes_qemu_atapi_packet_input_and_final_read_bursts() {
             active_address = Some(0xF0000 + guest.len() as u64);
             send_packet(&mut guest, &packet[6..]);
             if dma {
+                if native_metadata {
+                    native_reply = Some(0xF0000 + guest.len() as u64);
+                    guest.extend_from_slice(DMA_READ_ATA_STATUS);
+                }
                 run_dma(&mut guest, false);
             } else {
                 guest.extend_from_slice(READY);
@@ -2034,8 +2166,17 @@ fn resumes_qemu_atapi_packet_input_and_final_read_bursts() {
         } else if queued {
             send_packet(&mut guest, &packet);
             guest.extend_from_slice(GATE);
-            if matches!(saved, SavedAtapi::QueuedDmaRead) {
+            if matches!(saved, SavedAtapi::QueuedDmaRead) || metadata_reply.is_some() {
                 active_address = Some(0xF0000 + guest.len() as u64);
+            }
+            if metadata_reply.is_some() {
+                guest.extend_from_slice(DMA_READ_ATA_STATUS);
+            }
+            if qemu_resave {
+                guest.extend([
+                    0xB0, b'W', 0xE6, 0xE9, // stop QEMU after it has replayed the CDB
+                    0x83, 0xFE, 1, 0x75, 0xFB, // wait for Rusty Box to set SI before START
+                ]);
             }
             run_dma(&mut guest, short);
         } else {
@@ -2072,6 +2213,9 @@ fn resumes_qemu_atapi_packet_input_and_final_read_bursts() {
         qmp.command(r#"{"execute":"cont"}"#);
         debug_marker(temp.path(), b"K");
         qmp.command(r#"{"execute":"stop"}"#);
+        if matches!(saved, SavedAtapi::QueuedDmaMechanism) {
+            qmp.command(r#"{"execute":"blockdev-open-tray","arguments":{"id":"optical"}}"#);
+        }
         qmp.snapshot(SnapshotOperation::Save);
         qmp.quit();
 
@@ -2079,47 +2223,23 @@ fn resumes_qemu_atapi_packet_input_and_final_read_bursts() {
             .stack_size(64 * 1024 * 1024)
             .spawn(move || {
                 let name = SnapshotName::new(SNAPSHOT).unwrap();
-                let key = SnapshotKey::Name(name);
-                let entry = files::open_snapshot_reader(&disk, key, ViewSize::Saved)
-                    .unwrap()
-                    .metadata();
                 let slot = AtaSlot::PRIMARY_MASTER.checkpoint_slot();
                 let store = CheckpointStore::open(&managed).unwrap();
                 let mut scratch = [0; 64 * 1024];
-                let capture = SnapshotCapture::new(
-                    SnapshotId::new(b"1").unwrap(),
-                    name,
-                    entry.created(),
-                    entry.vm_clock(),
-                );
-                let imported = store
-                    .import_snapshot(
-                        CheckpointId::new(1),
-                        &[CheckpointSource {
-                            slot,
-                            medium: MediaIdentity::from_bytes([9; 32]),
-                            path: &disk,
-                            view: CheckpointView::Snapshot(key),
-                            access: DiskAccess::ReadWrite,
-                        }],
-                        slot,
-                        capture,
-                        &mut scratch,
-                    )
-                    .unwrap();
-                let mut checkpoint = imported.open(&store, &mut scratch).unwrap();
+                if matches!(saved, SavedAtapi::QueuedDmaMechanism) {
+                    let state = inspect_optical_fixture(&disk, name, &mut scratch);
+                    let drive = &state.drives[CDROM.channel()][CDROM.drive()];
+                    assert!(drive.tray.as_ref().is_some_and(|tray| tray.open));
+                    assert_eq!(drive.task.media_changed, 1);
+                }
+                let (mut checkpoint, capture) = import_fixture(&store, &disk, CheckpointId::new(1), name, &mut scratch);
                 let geometry = DiskGeometry::decode(EncodedChs {
                     cylinders: 16,
                     heads: 16,
                     sectors_per_track: 63,
                 })
                 .unwrap();
-                let disc =
-                    files::open_attachment(&disc, AttachmentOptions::active(DiskAccess::ReadOnly))
-                        .unwrap();
-                let mut inputs = PcResumeInputs::new(&firmware, MemorySize::mib(64), geometry)
-                    .with_cdrom(CDROM, PcCdrom::from_image(disc).unwrap());
-                inputs.ips = Ips::new(2_000_000);
+                let inputs = optical_inputs(&firmware, &disc, geometry);
                 let resumed = resume_hosted_pc_checkpoint_for_export(&mut checkpoint, temp.path(), inputs, &mut scratch);
                 if missing_cursor {
                     let Err(fault) = resumed else {
@@ -2162,11 +2282,62 @@ fn resumes_qemu_atapi_packet_input_and_final_read_bursts() {
                     let mut qmp = Qmp::launch(&active, "pc.qcow2", 64, OPTICAL);
                     qmp.snapshot(SnapshotOperation::Load);
                     qmp.command(r#"{"execute":"cont"}"#);
+                    if qemu_resave {
+                        debug_marker(&active, b"W");
+                        qmp.command(r#"{"execute":"stop"}"#);
+                        qmp.snapshot_save_as("replayed");
+                        qmp.quit();
+                        let name = SnapshotName::new(b"replayed").unwrap();
+                        let disk = active.join("pc.qcow2");
+                        let state = inspect_optical_fixture(&disk, name, &mut scratch);
+                        assert_eq!(state.effective_recovery(IdeChannel::Secondary).unwrap().flags, 0x28);
+                        let (mut checkpoint, _) = import_fixture(
+                            &store,
+                            &disk,
+                            CheckpointId::new(4),
+                            name,
+                            &mut scratch,
+                        );
+                        let inputs = optical_inputs(&firmware, &active.join("disc.iso"), geometry);
+                        let mut replayed = resume_hosted_pc_checkpoint_for_export(
+                            &mut checkpoint, &active, inputs, &mut scratch,
+                        ).unwrap_or_else(|fault| panic!("QEMU re-save: {fault:?}"));
+                        let machine = replayed.machine_mut();
+                        machine.reg_write(X86Reg::Rsi, 1);
+                        check_metadata_dma(machine, metadata_reply.unwrap());
+                        let machine = native.machine_mut();
+                        machine.set_code_breakpoints(&[]).unwrap();
+                        machine.stop_flag().store(false, std::sync::atomic::Ordering::Relaxed);
+                        machine.reg_write(X86Reg::Rsi, 1);
+                        continue;
+                    }
                     debug_marker(&active, b"R");
                     qmp.command(r#"{"execute":"stop"}"#);
                     qmp.command(&format!(r#"{{"execute":"pmemsave","arguments":{{"val":{BUFFER},"size":{bytes},"filename":"optical.bin"}}}}"#));
-                    assert_eq!(std::fs::read(active.join("optical.bin")).unwrap(), &media[SECTOR..SECTOR + bytes]);
+                    let expected = metadata_reply.as_ref().map_or_else(
+                        || &media[SECTOR..SECTOR + bytes],
+                        |reply| reply.as_slice(),
+                    );
+                    assert_eq!(std::fs::read(active.join("optical.bin")).unwrap(), expected);
+                    let reply_queued = metadata_reply.is_some() && (!pending_packet || index == 1);
+                    if metadata_reply.is_some() {
+                        qmp.command(r#"{"execute":"pmemsave","arguments":{"val":16384,"size":6,"filename":"status.bin"}}"#);
+                        let status = std::fs::read(active.join("status.bin")).unwrap();
+                        assert_eq!(status[0], 0x50, "{saved:?}");
+                        assert_eq!(status[1] & 7, 3, "{saved:?}");
+                        assert_eq!(status[2] & 7, 4, "{saved:?}");
+                        if reply_queued {
+                            assert_eq!(status[5] & 0x88, 8, "{saved:?}");
+                        }
+                    }
                     qmp.quit();
+                    if let Some(expected) = metadata_reply.filter(|_| reply_queued) {
+                        let inputs = optical_inputs(&firmware, &active.join("disc.iso"), geometry);
+                        let mut resumed = resume_hosted_pc_checkpoint_for_export(
+                            &mut exported, &active, inputs, &mut scratch,
+                        ).unwrap();
+                        check_metadata_dma(resumed.machine_mut(), expected);
+                    }
                     let machine = native.machine_mut();
                     machine.set_code_breakpoints(&[]).unwrap();
                     machine.stop_flag().store(false, std::sync::atomic::Ordering::Relaxed);
@@ -2200,6 +2371,8 @@ fn resumes_qemu_atapi_packet_input_and_final_read_bursts() {
                     .unwrap();
                 if empty {
                     assert_eq!(output, [0], "{saved:?}");
+                } else if let Some(expected) = metadata_reply {
+                    assert_eq!(output, expected, "{saved:?}");
                 } else if inquiry {
                     assert_eq!(&output[..2], &[5, 0x80], "{saved:?}");
                     assert_eq!(&output[8..12], b"QEMU", "{saved:?}");

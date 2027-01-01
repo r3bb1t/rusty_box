@@ -223,6 +223,15 @@ pub const PACKET_SIZE: usize = 12;
 // CD-ROM sector size
 pub const CDROM_SECTOR_SIZE: usize = 2048;
 
+pub(crate) const ATAPI_MECHANISM_STATUS_REPLY: [u8; 8] = [0, 0, 0, 0, 0, 1, 0, 0];
+
+pub(crate) fn atapi_capacity_reply(last_block: u32) -> [u8; 8] {
+    let mut reply = [0; 8];
+    reply[..4].copy_from_slice(&last_block.to_be_bytes());
+    reply[4..].copy_from_slice(&(CDROM_SECTOR_SIZE as u32).to_be_bytes());
+    reply
+}
+
 /// Device type
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum DeviceType {
@@ -4423,18 +4432,11 @@ impl BxHardDriveC {
                 // READ CAPACITY
                 let drive = self.channels[channel_num].selected_drive_mut();
                 let ready = drive.cdrom.ready;
-                let cap = drive.cdrom.max_lba;
+                let last_block = drive.cdrom.max_lba;
                 self.init_send_atapi_command(channel_num, atapi_command, 8, 8, false);
                 let drive = self.channels[channel_num].selected_drive_mut();
                 if ready {
-                    drive.controller.buffer[0] = ((cap >> 24) & 0xFF) as u8;
-                    drive.controller.buffer[1] = ((cap >> 16) & 0xFF) as u8;
-                    drive.controller.buffer[2] = ((cap >> 8) & 0xFF) as u8;
-                    drive.controller.buffer[3] = (cap & 0xFF) as u8;
-                    drive.controller.buffer[4] = 0; // block size = 2048
-                    drive.controller.buffer[5] = 0;
-                    drive.controller.buffer[6] = (CDROM_SECTOR_SIZE >> 8) as u8;
-                    drive.controller.buffer[7] = (CDROM_SECTOR_SIZE & 0xFF) as u8;
+                    drive.controller.buffer[..8].copy_from_slice(&atapi_capacity_reply(last_block));
                     self.ready_to_send_atapi(channel_num, irq, pci_ide);
                 } else {
                     self.atapi_cmd_error(channel_num, SenseKey::NotReady, Asc::MediumNotPresent);
@@ -4858,10 +4860,7 @@ impl BxHardDriveC {
                     ((drive.controller.buffer[8] as i32) << 8) | drive.controller.buffer[9] as i32;
                 self.init_send_atapi_command(channel_num, atapi_command, 8, alloc_length, false);
                 let drive = self.channels[channel_num].selected_drive_mut();
-                for i in 0..8 {
-                    drive.controller.buffer[i] = 0;
-                }
-                drive.controller.buffer[5] = 1; // one slot
+                drive.controller.buffer[..8].copy_from_slice(&ATAPI_MECHANISM_STATUS_REPLY);
                 self.ready_to_send_atapi(channel_num, irq, pci_ide);
             }
             0x1A => {

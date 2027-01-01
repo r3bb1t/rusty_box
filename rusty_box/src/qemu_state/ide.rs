@@ -331,7 +331,7 @@ pub enum IdeTransferEnd {
 #[derive(Debug, PartialEq, Eq)]
 enum IdePioSource {
     External(StreamOffset),
-    OpticalReadPacket([u8; crate::iodev::harddrv::PACKET_SIZE]),
+    OpticalPacket([u8; crate::iodev::harddrv::PACKET_SIZE]),
 }
 
 /// Saved program I/O progress. The fixed-size source buffer remains in the
@@ -353,7 +353,7 @@ impl IdePioState {
     pub const fn buffer_position(&self) -> StreamOffset {
         match self.buffer {
             IdePioSource::External(position) => position,
-            IdePioSource::OpticalReadPacket(_) => StreamOffset::new(0),
+            IdePioSource::OpticalPacket(_) => StreamOffset::new(0),
         }
     }
 
@@ -424,7 +424,7 @@ impl IdePioState {
                         &mut scratch[..len],
                     )?;
                 }
-                IdePioSource::OpticalReadPacket(packet) => {
+                IdePioSource::OpticalPacket(packet) => {
                     scratch[..len].fill(0);
                     if at == 0 {
                         scratch[..packet.len()].copy_from_slice(packet);
@@ -606,8 +606,14 @@ impl PiixIdeState {
         [IdeChannel::Primary, IdeChannel::Secondary]
             .into_iter()
             .any(|channel| {
-                self.effective_recovery(channel)
-                    .is_some_and(|retry| retry.disk_dma_direction().is_some())
+                self.effective_recovery(channel).is_some_and(|retry| {
+                    let drive = &self.drives[channel as usize][retry.unit as usize];
+                    retry.disk_dma_direction().is_some()
+                        && !drive
+                            .pio
+                            .as_ref()
+                            .is_some_and(|pio| pio.callback == IdeTransferEnd::AtapiCommand)
+                })
             })
     }
 
