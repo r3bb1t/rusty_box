@@ -735,6 +735,8 @@ pub enum PmRestoreFault {
     DestinationBusy,
     #[error("a PIIX4 PM register window overlaps an occupied port at {0:?}")]
     PortOccupied(IoPort),
+    #[error("a PIIX4 PM register window at {0:?} extends beyond I/O space")]
+    PortWindowRange(IoPort),
     #[error("the saved PIIX4 PCI interrupt pin is asserted")]
     PciInterrupt,
     #[error("the saved {0:?} hotplug controller has state outside the static machine profile")]

@@ -1235,7 +1235,9 @@ impl BxDmaC {
 
         // The pinned PC routes its floppy directly to channel 2. Unconnected
         // channels still report software requests in the status registers.
-        let registers = &self.qemu_registers.as_ref().expect("active QEMU ISA DMA")[0];
+        let Some([registers, _]) = self.qemu_registers.as_ref() else {
+            return false;
+        };
         registers.command & 4 == 0
             && registers.mask & (1 << DMA_CHANNEL) == 0
             && self.s[0].status_reg & (1 << (DMA_CHANNEL + 4)) != 0
@@ -1260,7 +1262,9 @@ impl BxDmaC {
         if !self.qemu_floppy_requested() {
             return;
         }
-        let registers = &mut self.qemu_registers.as_mut().expect("active QEMU ISA DMA")[0];
+        let Some([registers, _]) = self.qemu_registers.as_mut() else {
+            return;
+        };
         let channel = &mut registers.channels[DMA_CHANNEL];
         let count = u32::from(channel.base_count) + 1;
         let range = floppy.dma_range();

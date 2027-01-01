@@ -546,7 +546,9 @@ impl BxAcpiCtrl {
     }
 
     pub(super) fn reset_qemu_pm(&mut self) {
-        let runtime = self.qemu.as_mut().expect("QEMU PM profile is active");
+        let Some(runtime) = self.qemu.as_mut() else {
+            return;
+        };
         let apmc_enabled = self.pci_conf[0x5B] & 2;
         self.pci_conf[0x58..0x5C].copy_from_slice(&[0, 0, 0, apmc_enabled]);
         self.pci_conf[0x40] = 1;
@@ -575,7 +577,9 @@ impl BxAcpiCtrl {
     }
 
     pub(super) fn update_qemu_sci(&mut self, clock: VmClock) {
-        let runtime = self.qemu.as_ref().expect("QEMU PM profile is active");
+        let Some(runtime) = self.qemu.as_ref() else {
+            return;
+        };
         if runtime.time_at(clock.now()) >= self.qemu_overflow_ns() {
             self.pmsts |= PmStatus::TMROF_STS.bits();
         }
@@ -585,10 +589,12 @@ impl BxAcpiCtrl {
 
     pub(super) fn drain_qemu_pm_effects(&mut self, ctx: &mut DeviceCtx<'_>) {
         self.update_qemu_sci(ctx.clock);
+        let Some(runtime) = self.qemu.as_ref() else {
+            return;
+        };
         ctx.irq.set_level(IrqLine(9), self.irq9_level);
         let key = Self::overflow_timer_key();
         if self.overflow_armed() {
-            let runtime = self.qemu.as_ref().expect("QEMU PM profile is active");
             ctx.timers.arm_oneshot_ticks(
                 key,
                 runtime.ticks_until(self.qemu_overflow_ns(), ctx.clock.now()),
@@ -600,7 +606,9 @@ impl BxAcpiCtrl {
 
     pub(super) fn read_qemu_pm(&mut self, port: IoPort, length: u8, clock: VmClock) -> u32 {
         self.update_qemu_sci(clock);
-        let runtime = self.qemu.as_mut().expect("QEMU PM profile is active");
+        let Some(runtime) = self.qemu.as_mut() else {
+            return u32::MAX;
+        };
         let gpe = port.offset_from(QEMU_GPE_BASE) as usize;
         if let Some(bytes) = runtime.gpe.get(gpe..gpe + usize::from(length)) {
             let mut value = [0; 4];
@@ -628,7 +636,9 @@ impl BxAcpiCtrl {
 
     pub(super) fn write_qemu_pm(&mut self, port: IoPort, value: u32, length: u8, clock: VmClock) {
         self.update_qemu_sci(clock);
-        let runtime = self.qemu.as_mut().expect("QEMU PM profile is active");
+        let Some(runtime) = self.qemu.as_mut() else {
+            return;
+        };
         let gpe = port.offset_from(QEMU_GPE_BASE) as usize;
         if let Some(bytes) = runtime.gpe.get_mut(gpe..gpe + usize::from(length)) {
             for (index, (dest, byte)) in bytes.iter_mut().zip(value.to_le_bytes()).enumerate() {

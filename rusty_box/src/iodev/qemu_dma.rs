@@ -122,16 +122,14 @@ impl DescriptorTable {
             mem.read_qemu_dma_ram(BxPhyAddress::new(u64::from(table.next)), &mut prd)
                 .map_err(DmaFault::Memory)?;
             table.next = table.next.wrapping_add(PRD_BYTES as u32);
-            let (address, flags) = prd.split_at(4);
-            let flags = u32::from_le_bytes(flags.try_into().unwrap());
+            let (words, _) = prd.as_chunks::<4>();
+            let flags = u32::from_le_bytes(words[1]);
             let bytes = (flags & 0xFFFE) as usize;
             let bytes = if bytes == 0 { 0x10000 } else { bytes };
             let consumed = bytes.min(needed);
             if consumed != 0 {
                 table.spans[table.len] = Span {
-                    address: BxPhyAddress::new(u64::from(u32::from_le_bytes(
-                        address.try_into().unwrap(),
-                    ))),
+                    address: BxPhyAddress::new(u64::from(u32::from_le_bytes(words[0]))),
                     bytes: consumed,
                 };
                 table.len += 1;

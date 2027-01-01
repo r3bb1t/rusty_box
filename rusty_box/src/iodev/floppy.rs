@@ -839,17 +839,17 @@ impl FloppyController {
                 self.select(p1);
                 let index = self.selected();
                 let [track, head, sector] = self.position();
-                if self.media[index].is_some() {
+                if let Some(medium) = &self.media[index] {
+                    let cylinders = medium.geometry.cylinders;
                     match command {
                         Command::Recalibrate => self.seek(index, 0, 0, 1),
                         Command::Seek => {
-                            let cylinders = self.media[index].as_ref().unwrap().geometry.cylinders;
                             if p2 <= cylinders {
                                 self.seek(index, p2, head, sector);
                             }
                         }
                         Command::RelativeSeek(forward) => {
-                            let limit = self.media[index].as_ref().unwrap().geometry.cylinders - 1;
+                            let limit = cylinders - 1;
                             let next = if forward {
                                 track.saturating_add(p2).min(limit)
                             } else {

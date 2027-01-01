@@ -58,6 +58,8 @@ pub enum IdeRestoreFault {
     DestinationBusy,
     #[error("IDE BAR4 is not an x86 I/O base: {0:#x}")]
     BarEncoding(u32),
+    #[error("IDE BAR4 at {0:#06x} extends beyond I/O space")]
+    BarPortRange(IoPort),
     #[error("IDE BAR4 overlaps I/O port {0:#06x}")]
     BarPortOccupied(IoPort),
     #[error("IDE PCI interrupt pins are asserted")]

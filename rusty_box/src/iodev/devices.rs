@@ -1196,7 +1196,7 @@ impl DeviceManager {
             for offset in 0..BMDMA_PORT_COUNT {
                 let port = base
                     .checked_add(offset)
-                    .expect("aligned BAR4 fits I/O space");
+                    .ok_or(IdeRestoreFault::BarPortRange(base))?;
                 let index = usize::from(port.get());
                 let owned = self.bmdma_ports_base == Some(base)
                     && self.ide.bus_master.bmdma_io_mask(offset as u8) != 0;
@@ -1259,7 +1259,7 @@ impl DeviceManager {
             for offset in 0..width {
                 let port = base
                     .checked_add(offset)
-                    .expect("aligned PIIX4 window fits I/O space");
+                    .ok_or(PmRestoreFault::PortWindowRange(base))?;
                 let index = usize::from(port.get());
                 let overlaps = windows[..window].iter().any(|&(earlier, size)| {
                     earlier.is_some_and(|earlier| port.offset_from(earlier) < size)
@@ -1289,10 +1289,9 @@ impl DeviceManager {
         self.relocate_acpi_pm_ports(io);
         self.relocate_acpi_sm_ports(io);
         for (offset, mask) in [7, 3, 3, 1].into_iter().enumerate() {
-            let port = QEMU_GPE_BASE
-                .checked_add(offset as u16)
-                .expect("fixed GPE I/O window fits");
-            io.register_io_handler(DevSlot::ACPI, port, "ACPI GPE", mask);
+            if let Some(port) = window_port(QEMU_GPE_BASE, offset as u16) {
+                io.register_io_handler(DevSlot::ACPI, port, "ACPI GPE", mask);
+            }
         }
     }
 

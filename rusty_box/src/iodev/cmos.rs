@@ -1656,7 +1656,7 @@ impl BxCmosC {
         self.qemu_refresh_calendar(rtc, now);
         rtc.capture(
             now,
-            *self.ram.first_chunk::<128>().unwrap(),
+            core::array::from_fn(|index| self.ram[index]),
             self.address,
             self.qemu_period_cycles(),
         )

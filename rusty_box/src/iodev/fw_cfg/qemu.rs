@@ -438,8 +438,9 @@ impl BxFwCfg {
     }
 
     fn transfer_qemu_dma(&mut self, wire: [u8; 16], mem: &mut BxMemC) -> bool {
-        let control = u32::from_be_bytes(wire[..4].try_into().unwrap());
-        let count = u32::from_be_bytes(wire[4..8].try_into().unwrap()) as usize;
+        let (words, _) = wire.as_chunks::<4>();
+        let control = u32::from_be_bytes(words[0]);
+        let count = u32::from_be_bytes(words[1]) as usize;
         if control & FW_CFG_DMA_CTL_SELECT != 0 {
             self.cur_entry = (control >> 16) as u16;
             self.cur_offset = 0;
@@ -451,7 +452,8 @@ impl BxFwCfg {
             .unwrap_or(&[]);
         let copied = count.min(data.len());
         if control & FW_CFG_DMA_CTL_READ != 0 {
-            let address = BxPhyAddress::new(u64::from_be_bytes(wire[8..].try_into().unwrap()));
+            let (quadwords, _) = wire.as_chunks::<8>();
+            let address = BxPhyAddress::new(u64::from_be_bytes(quadwords[1]));
             if mem.check_qemu_dma_ram(address, count).is_err()
                 || mem.write_qemu_dma_ram(address, &data[..copied]).is_err()
             {
