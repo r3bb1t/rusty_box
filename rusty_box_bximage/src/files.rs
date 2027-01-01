@@ -941,6 +941,7 @@ fn lock_immutable_qemu(file: &File) -> io::Result<()> {
 /// refuses an existing user that denies sharing it.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn lock_file(file: &File, access: DiskAccess) -> io::Result<()> {
+    use nix::errno::Errno;
     use nix::fcntl::{FcntlArg, fcntl};
     use nix::libc::{F_RDLCK, F_UNLCK, F_WRLCK, SEEK_SET, flock};
 
@@ -964,8 +965,20 @@ fn lock_file(file: &File, access: DiskAccess) -> io::Result<()> {
             l_pid: 0,
         },
     };
-    fcntl(file, FcntlArg::F_OFD_SETLK(&request))
-        .map_err(|errno| io::Error::from_raw_os_error(errno as i32))?;
+    // A concurrent process spawn can briefly retain this image's old open
+    // description between fork and exec, even with close-on-exec set.
+    // Retry only before acquiring the lock, so a denied sharing check never
+    // blocks a peer while this caller is waiting.
+    let acquire = || fcntl(file, FcntlArg::F_OFD_SETLK(&request));
+    let mut result = acquire();
+    for delay_ms in [1, 2, 4, 8, 16] {
+        if !matches!(result, Err(Errno::EAGAIN | Errno::EACCES)) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+        result = acquire();
+    }
+    result.map_err(|errno| io::Error::from_raw_os_error(errno as i32))?;
     if access == DiskAccess::ReadOnly {
         let mut conflict = flock {
             l_start: SHARED_CONSISTENT_READ as _,
