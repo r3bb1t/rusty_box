@@ -191,7 +191,8 @@ impl RuntimeCheckpointStage<'_, '_> {
         }
         disk.flush()
             .map_err(|source| HostedCheckpointError::RuntimeFlush { slot, source })?;
-        let output = new_file(&member_path(self.path, slot))?;
+        let temporary = tempfile::Builder::new().make_in(self.path, new_file)?;
+        let output = temporary.as_file().try_clone()?;
         let options = CreateOptions::new(disk.capacity());
         let staged = flatten_qcow2(disk, FileStore::new(output), options, self.scratch)
             .map_err(|source| HostedCheckpointError::RuntimeCopy { slot, source })?;
@@ -203,6 +204,9 @@ impl RuntimeCheckpointStage<'_, '_> {
         }
         writer.flush()?;
         let generation = file_generation(writer.into_store().file(), self.scratch)?;
+        temporary
+            .persist_noclobber(member_path(self.path, slot))
+            .map_err(|error| error.error)?;
         let binding = identity.with_generation(generation);
         self.members.push(Member {
             source: binding,
@@ -231,8 +235,11 @@ impl RuntimeCheckpointStage<'_, '_> {
                 CheckpointFault::CarrierNotRequired { slot: self.carrier }.into(),
             ));
         }
-        let mut output = new_file(&self.path.join(STATE)).map_err(HostedCheckpointError::from)?;
-        write(&mut RuntimeStateWriter(&mut output)).map_err(RuntimeCheckpointError::Machine)?;
+        let mut temporary = tempfile::Builder::new()
+            .make_in(self.path, new_file)
+            .map_err(HostedCheckpointError::from)?;
+        let output = temporary.as_file_mut();
+        write(&mut RuntimeStateWriter(output)).map_err(RuntimeCheckpointError::Machine)?;
         output.sync_all().map_err(HostedCheckpointError::from)?;
         let length = output
             .metadata()
@@ -244,10 +251,12 @@ impl RuntimeCheckpointStage<'_, '_> {
             StateLength::from_bytes(length),
         )
         .map_err(HostedCheckpointError::from)?;
-        self.state = Some(StoredState::Runtime(
-            self.carrier,
-            file_generation(&output, self.scratch).map_err(HostedCheckpointError::from)?,
-        ));
+        let generation =
+            file_generation(output, self.scratch).map_err(HostedCheckpointError::from)?;
+        temporary
+            .persist_noclobber(self.path.join(STATE))
+            .map_err(|error| HostedCheckpointError::from(error.error))?;
+        self.state = Some(StoredState::Runtime(self.carrier, generation));
         Ok(())
     }
 }

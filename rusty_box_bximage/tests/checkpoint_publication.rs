@@ -6,11 +6,12 @@ use std::path::Path;
 use std::process::Command;
 
 use rusty_box_bximage::checkpoint::{
-    CheckpointDiskIdentity, CheckpointFault, DiskSlot, MediaIdentity, ReadCheckpointState,
-    StateLength, StateOffset,
+    CheckpointDiskIdentity, CheckpointFault, DiskBinding, DiskSlot, MediaIdentity,
+    ReadCheckpointState, StateLength, StateOffset,
 };
 use rusty_box_bximage::disk::{
-    AttachableDisk, Attachment, DiskAccess, GuestCapacity, GuestOffset, ReadDisk, WriteDisk,
+    AttachableDisk, Attachment, AttachmentError, DiskAccess, GuestCapacity, GuestOffset, ReadDisk,
+    StorageStatus, WriteDisk,
 };
 use rusty_box_bximage::files::checkpoint::{
     CaptureRuntimeCheckpoint, CheckpointId, CheckpointSource, CheckpointState, CheckpointStore,
@@ -390,6 +391,30 @@ fn separate_state_and_disk_content_are_checked_on_open() {
 
 #[test]
 fn live_capture_retries_after_state_failure_and_keeps_guest_access_modes() {
+    struct InterruptedRead {
+        capacity: GuestCapacity,
+        fail_next: bool,
+    }
+
+    impl ReadDisk for InterruptedRead {
+        type Error = AttachmentError;
+
+        fn capacity(&self) -> GuestCapacity {
+            self.capacity
+        }
+
+        fn read(&mut self, at: GuestOffset, out: &mut [u8]) -> Result<(), Self::Error> {
+            if std::mem::take(&mut self.fail_next) {
+                return Err(AttachmentError::DeviceRead {
+                    at,
+                    status: StorageStatus::from_code(1),
+                });
+            }
+            out.fill(0x22);
+            Ok(())
+        }
+    }
+
     struct Runtime {
         boot: Attachment,
         data: Attachment,
@@ -404,7 +429,22 @@ fn live_capture_retries_after_state_failure_and_keeps_guest_access_modes() {
             stage: &mut RuntimeCheckpointStage<'_, '_>,
         ) -> Result<(), RuntimeCheckpointError<Self::Error>> {
             let boot = stage.stage_disk(BOOT, &mut self.boot, DiskAccess::ReadWrite)?;
-            let data = stage.stage_disk(DATA, &mut self.data, DiskAccess::ReadOnly)?;
+            let data = match stage.stage_disk(DATA, &mut self.data, DiskAccess::ReadOnly) {
+                Err(HostedCheckpointError::RuntimeCopy { slot: DATA, .. }) => {
+                    stage.stage_disk(DATA, &mut self.data, DiskAccess::ReadOnly)?
+                }
+                result => result?,
+            };
+            if self.state.is_ok() {
+                assert!(matches!(
+                    stage.write_state(|file| {
+                        file.write_all(b"partial")?;
+                        Err(io::Error::from(io::ErrorKind::Interrupted))
+                    }),
+                    Err(RuntimeCheckpointError::Machine(error))
+                        if error.kind() == io::ErrorKind::Interrupted
+                ));
+            }
             stage.write_state(|file| {
                 file.write_all(&boot.encode())?;
                 file.write_all(&data.encode())?;
@@ -420,8 +460,11 @@ fn live_capture_retries_after_state_failure_and_keeps_guest_access_modes() {
     let boot = Attachment::own_writable(AttachableDisk::new(boot)).with_checkpoint_identity(
         CheckpointDiskIdentity::new(BOOT, MediaIdentity::from_bytes([1; 32])),
     );
-    let data = RawDisk::open(SliceStore::new(&[0x22; 512])).unwrap();
-    let data = Attachment::own_read_only(AttachableDisk::new(data)).with_checkpoint_identity(
+    let data = InterruptedRead {
+        capacity: GuestCapacity::from_bytes(512).unwrap(),
+        fail_next: true,
+    };
+    let data = Attachment::own_read_only(data).with_checkpoint_identity(
         CheckpointDiskIdentity::new(DATA, MediaIdentity::from_bytes([2; 32])),
     );
     let mut machine = Runtime {
@@ -468,6 +511,17 @@ fn live_capture_retries_after_state_failure_and_keeps_guest_access_modes() {
             ],
             &mut scratch,
         )
+        .unwrap();
+    let expected_state = [saved.bindings()[0].encode(), saved.bindings()[1].encode()];
+    let mut validated = checkpoint.validate().unwrap().unwrap();
+    validated
+        .inspect(|state| {
+            let mut actual = [0; 2 * DiskBinding::ENCODED_BYTES];
+            assert_eq!(state.length().bytes(), actual.len() as u64);
+            state.read(StateOffset::ZERO, &mut actual)?;
+            assert_eq!(actual.as_slice(), expected_state.as_flattened());
+            Ok::<_, rusty_box_bximage::checkpoint::StateReadError<_>>(())
+        })
         .unwrap();
     assert!(matches!(
         store.open_imported_checkpoint(
