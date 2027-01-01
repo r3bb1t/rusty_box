@@ -940,6 +940,11 @@ impl<'a, T: Instrumentation, E: SliceEngine<T>> Emulator<T, E> {
         self.device_manager.has_reset_request() || self.pc_system.has_reset_request()
     }
 
+    #[cfg(all(feature = "alloc", feature = "qemu-state"))]
+    pub(crate) fn qemu_checkpoint_powered_off(&mut self) -> bool {
+        self.stop_in_force() == Some(StopCause::GuestPowerOff)
+    }
+
     /// Which clock this machine's devices run on. See [`DeviceClock`].
     #[must_use]
     pub fn device_clock(&self) -> DeviceClock {

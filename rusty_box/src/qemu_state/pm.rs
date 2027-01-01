@@ -1,6 +1,6 @@
 //! QEMU 11.2 `hw/i2c/core.c` and `hw/acpi/piix4.c` for stock i440FX.
 
-use rusty_box_core::snap::qemu::SectionReader;
+use rusty_box_core::snap::qemu::{DeviceSection, SectionReader};
 use rusty_box_core::snap::{SnapError, SnapRead, SnapWrite, StreamResult};
 use rusty_box_devices::pci::PciDeviceNumber;
 
@@ -10,7 +10,7 @@ use super::{PcStateFault, PcStateResult, check_subsection, read_subsection, writ
 use crate::cpu::Instrumentation;
 use crate::emulator::Emulator;
 use crate::iodev::IoPort;
-use crate::iodev::acpi::{PmControl, PmEnable, PmStatus};
+use crate::iodev::acpi::{PmControl, PmEnable, PmStatus, SmBusState};
 use crate::pc_system::Repeat;
 
 const PM: &[u8] = b"piix4_pm";
@@ -19,6 +19,9 @@ const CPU_HOTPLUG: &[u8] = b"piix4_pm/cpuhp";
 const PCI_HOTPLUG_BUSES: usize = 256;
 const SMBUS_BLOCK_SIZE: usize = 32;
 const INACTIVE_TIMER: i64 = -1;
+pub(crate) const SMBUS_EEPROM_BASE: u8 = 0x50;
+pub const SMBUS_EEPROM_SLOTS: usize = 8;
+const SMBUS_SLAVE_BUFFER: usize = 34;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct I2cAddress(u8);
@@ -26,6 +29,16 @@ pub struct I2cAddress(u8);
 impl I2cAddress {
     pub const fn get(self) -> u8 {
         self.0
+    }
+}
+
+impl Wire for I2cAddress {
+    fn read<R: SnapRead>(source: &mut SectionReader<R>) -> StreamResult<R::Error, Self> {
+        u8::read(source).map(Self)
+    }
+
+    fn write<W: SnapWrite>(&self, target: &mut W) -> StreamResult<W::Error> {
+        self.0.write(target)
     }
 }
 
@@ -41,6 +54,8 @@ pub enum I2cSelection {
 pub struct I2cBusState(u8);
 
 impl I2cBusState {
+    pub const IDLE: Self = Self(0xFF);
+
     pub const fn selection(self) -> I2cSelection {
         match self.0 {
             0xFF => I2cSelection::Idle,
@@ -128,11 +143,15 @@ wire_state! {
 // QEMU reads VMSTATE_BOOL with C's nonzero truth rule. Retain the original
 // byte so the detached codec can re-emit the record without normalizing it.
 wire_state! {
-    #[derive(Debug, PartialEq, Eq)]
+    #[derive(Clone, Debug, PartialEq, Eq)]
     struct QemuBool { value: u8 }
 }
 
 impl QemuBool {
+    const fn from_bool(value: bool) -> Self {
+        Self { value: value as u8 }
+    }
+
     const fn get(&self) -> bool {
         self.value != 0
     }
@@ -165,6 +184,25 @@ wire_state! {
 }
 
 impl PmSmbusState {
+    pub(crate) fn capture(registers: &SmBusState, latches: SmbusMigrationLatches) -> Self {
+        Self {
+            status: registers.stat,
+            control: registers.ctl,
+            command: registers.cmd,
+            address: registers.addr,
+            data0: registers.data0,
+            data1: registers.data1,
+            index: SmbusBlockIndex(u32::from(registers.index)),
+            data: registers.data,
+            auxiliary_control: latches.auxiliary,
+            block_data: latches.block_data,
+            i2c_enable: QemuBool::from_bool(latches.i2c_enabled),
+            operation_done: QemuBool::from_bool(latches.operation_done),
+            reading_i2c_block: QemuBool::from_bool(false),
+            start_on_status_read: QemuBool::from_bool(latches.deferred),
+        }
+    }
+
     pub(crate) const fn address_byte(&self) -> u8 {
         self.address
     }
@@ -191,6 +229,117 @@ impl PmSmbusState {
 
     pub const fn start_on_status_read(&self) -> bool {
         self.start_on_status_read.get()
+    }
+}
+
+pub(crate) struct SmbusMigrationLatches {
+    pub auxiliary: u8,
+    pub block_data: u8,
+    pub i2c_enabled: bool,
+    pub operation_done: bool,
+    pub deferred: bool,
+}
+
+wire_state! {
+    /// QEMU's i440FX SPD EEPROM migration body, including the backing bytes.
+    #[derive(Clone, Debug, Eq, PartialEq)]
+    pub struct SmbusEepromState {
+        address: I2cAddress,
+        mode: i32,
+        length: i32,
+        slave_buffer: [u8; SMBUS_SLAVE_BUFFER],
+        bytes: [u8; 256],
+        offset: u8,
+        accessed: QemuBool,
+    }
+}
+
+impl SmbusEepromState {
+    pub(crate) fn vacant(slot: usize) -> Self {
+        Self {
+            address: Self::slot_address(slot),
+            mode: 0,
+            length: 0,
+            slave_buffer: [0; SMBUS_SLAVE_BUFFER],
+            bytes: [0; 256],
+            offset: 0,
+            accessed: QemuBool::from_bool(false),
+        }
+    }
+
+    pub const fn address(&self) -> I2cAddress {
+        self.address
+    }
+
+    const fn slot_address(slot: usize) -> I2cAddress {
+        I2cAddress(SMBUS_EEPROM_BASE + slot as u8)
+    }
+
+    pub const fn offset(&self) -> u8 {
+        self.offset
+    }
+
+    pub const fn bytes(&self) -> &[u8; 256] {
+        &self.bytes
+    }
+
+    pub(crate) const fn accessed(&self) -> bool {
+        self.accessed.get()
+    }
+
+    pub(crate) const fn idle(&self) -> bool {
+        self.mode == 0 && self.length == 0
+    }
+
+    pub(crate) fn receive(&mut self) -> u8 {
+        let byte = self.bytes[usize::from(self.offset)];
+        self.offset = self.offset.wrapping_add(1);
+        self.accessed = QemuBool::from_bool(true);
+        byte
+    }
+
+    pub(crate) fn send(&mut self, offset: u8, bytes: &[u8]) {
+        self.offset = offset;
+        self.accessed = QemuBool::from_bool(true);
+        self.slave_buffer[0] = offset;
+        self.slave_buffer[1..1 + bytes.len()].copy_from_slice(bytes);
+        for &byte in bytes {
+            self.bytes[usize::from(self.offset)] = byte;
+            self.offset = self.offset.wrapping_add(1);
+        }
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.bytes.fill(0);
+        self.offset = 0;
+    }
+
+    pub(super) fn read_body<R: SnapRead>(
+        section: &DeviceSection,
+        slot: usize,
+        source: &mut SectionReader<R>,
+    ) -> PcStateResult<Self, R::Error> {
+        let state = Self::read(source)?;
+        state.validate_section(section, slot)?;
+        Ok(state)
+    }
+
+    pub(super) fn validate_section<E>(
+        &self,
+        section: &DeviceSection,
+        slot: usize,
+    ) -> PcStateResult<(), E> {
+        if self.address != Self::slot_address(slot) {
+            return Err(SnapError::Rejected(PcStateFault::SmbusEepromAddress {
+                section: *section,
+                address: self.address(),
+            }));
+        }
+        Ok(())
+    }
+
+    pub fn write_body<W: SnapWrite>(&self, target: &mut W) -> StreamResult<W::Error> {
+        self.write(target)
     }
 }
 
@@ -223,6 +372,16 @@ wire_state! {
 }
 
 impl AcpiPmTimer {
+    pub(crate) const fn capture(threshold: i64, expiry: Option<i64>) -> Self {
+        Self {
+            overflow_threshold: AcpiPmTicks(threshold),
+            expiry: match expiry {
+                Some(expiry) => expiry,
+                None => INACTIVE_TIMER,
+            },
+        }
+    }
+
     /// The scheduled QEMU virtual-clock deadline, if armed.
     pub fn deadline(&self) -> Option<QemuVirtualClockDeadline> {
         u64::try_from(self.expiry)
@@ -445,12 +604,44 @@ pub enum PmRestoreFault {
     SmbusTransfer,
     #[error("the saved PIIX4 SMBus index exceeds the 32-byte buffer: {0:?}")]
     SmbusIndex(SmbusBlockIndex),
+    #[error("the saved PIIX4 SPD EEPROM cannot be restored at {0:?}")]
+    SmbusEeprom(I2cAddress),
     #[error("the saved PIIX4 timer overflow threshold is out of range: {0:?}")]
     TimerThreshold(AcpiPmTicks),
     #[error("the saved PIIX4 timer does not fit the destination clock")]
     TimerDeadline,
     #[error("the destination PIIX4 PM overflow timer is unavailable")]
     TimerOwner,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum PmCaptureFault {
+    #[error("the PIIX4 PM does not have a restored QEMU clock")]
+    Profile,
+    #[error("the PIIX4 PM has pending interrupt, power or reset work")]
+    PendingWork,
+    #[error("the PIIX4 PM overflow timer is unavailable")]
+    TimerOwner,
+    #[error("the PIIX4 PM timer disagrees with the QEMU virtual clock")]
+    TimerDeadline,
+    #[error("the PIIX4 SMBus is in the middle of a slave transfer")]
+    SmbusTransfer,
+}
+
+/// Live state of the PIIX4 PM function and its stock i440FX SMBus.
+pub struct PcPmCapture {
+    pub controller: PiixPmState,
+    pub bus: I2cBusState,
+    pub eeprom: [Option<SmbusEepromState>; SMBUS_EEPROM_SLOTS],
+}
+
+pub(crate) struct PiixPmRegisters {
+    pub config: [u8; 256],
+    pub acpi: AcpiPmRegisters,
+    pub apm: ApmState,
+    pub smbus: PmSmbusState,
+    pub timer: AcpiPmTimer,
+    pub gpe: AcpiGpeState,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -461,6 +652,35 @@ pub enum PmHotplugController {
 }
 
 impl PiixPmState {
+    pub(crate) fn capture(registers: PiixPmRegisters) -> Self {
+        // The native profile and its restore path require idle INTx and hotplug state.
+        Self {
+            pci: ConventionalPciState {
+                config: registers.config,
+                interrupts: [false; 4],
+            },
+            registers: registers.acpi,
+            apm: registers.apm,
+            smbus: registers.smbus,
+            timer: registers.timer,
+            gpe: registers.gpe,
+            pci_hotplug: AcpiPciHotplug {
+                bus_selector: AcpiPciBusSelector(0),
+                events: core::array::from_fn(|_| AcpiPciSlotEvents::default()),
+                acpi_index: AcpiPciIndex(0),
+            },
+            memory_hotplug_selector: AcpiMemorySlotSelector(0),
+            cpu_hotplug: AcpiCpuHotplug {
+                selector: AcpiCpuSelector(0),
+                command: 0,
+                inserting: QemuBool::from_bool(false),
+                removing: QemuBool::from_bool(false),
+                ost_event: 0,
+                ost_status: 0,
+            },
+        }
+    }
+
     fn validate_native(&self, bus: I2cBusState) -> Result<u64, PmRestoreFault> {
         if self.interrupts().into_iter().any(core::convert::identity) {
             return Err(PmRestoreFault::PciInterrupt);
@@ -505,19 +725,63 @@ impl PiixPmState {
 }
 
 impl<T: Instrumentation> Emulator<T> {
-    /// Install PIIX4 PM on a fresh single-CPU QEMU-profile PC. The saved PIC
-    /// and I/O APIC state own the already-latched SCI, so this operation
-    /// restores the PM output level without sending another interrupt.
+    /// Capture a restored single-CPU PC's PM controller at a scheduler boundary.
+    pub fn capture_qemu_pm(&self) -> Result<PcPmCapture, PmCaptureFault> {
+        if self.devices.has_pending_boundary_work() || self.pc_system.has_fired_timers() {
+            return Err(PmCaptureFault::PendingWork);
+        }
+        let manager = &self.device_manager;
+        let handle = manager
+            .acpi
+            .overflow_timer_handle
+            .filter(|handle| *handle != 0 && *handle < self.pc_system.num_timers())
+            .ok_or(PmCaptureFault::TimerOwner)?;
+        let clock = self.pc_system.clock_at(self.pc_system.time_ticks());
+        manager.acpi.capture_qemu_pm(
+            ApmState {
+                control: manager.pci2isa.apmc,
+                status: manager.pci2isa.apms,
+            },
+            clock,
+            self.pc_system
+                .is_timer_active(handle)
+                .then(|| self.pc_system.timer_countdown(handle)),
+        )
+    }
+
+    /// Install PIIX4 PM with factory-zeroed EEPROMs on a single-CPU QEMU PC.
+    /// Use [`Self::restore_qemu_pm_with_eeprom`] if the stream includes SPD records.
     pub fn restore_qemu_pm(
         &mut self,
         saved: &PiixPmState,
         bus: I2cBusState,
         source: QemuVirtualClockDeadline,
     ) -> Result<(), PmRestoreFault> {
+        self.restore_qemu_pm_with_eeprom(saved, bus, source, &[const { None }; SMBUS_EEPROM_SLOTS])
+    }
+
+    /// Install PIIX4 PM and its saved SPD EEPROMs. The restored PIC and I/O APIC
+    /// already own the latched SCI, so installation emits no new interrupt.
+    pub fn restore_qemu_pm_with_eeprom(
+        &mut self,
+        saved: &PiixPmState,
+        bus: I2cBusState,
+        source: QemuVirtualClockDeadline,
+        eeprom: &[Option<SmbusEepromState>; SMBUS_EEPROM_SLOTS],
+    ) -> Result<(), PmRestoreFault> {
         if self.cpu_count() != 1 {
             return Err(PmRestoreFault::CpuTopology);
         }
         let threshold = saved.validate_native(bus)?;
+        for (slot, state) in eeprom
+            .iter()
+            .enumerate()
+            .filter_map(|(slot, state)| state.as_ref().map(|state| (slot, state)))
+        {
+            if !state.idle() || state.address() != SmbusEepromState::slot_address(slot) {
+                return Err(PmRestoreFault::SmbusEeprom(state.address()));
+            }
+        }
         let clock = self.pc_system.clock_at(self.pc_system.time_ticks());
         let pm = saved.pm_io_base();
         let smbus = saved.smbus_io_base();
@@ -547,7 +811,7 @@ impl<T: Instrumentation> Emulator<T> {
         }
         manager
             .acpi
-            .install_qemu_pm(saved, source, clock, threshold);
+            .install_qemu_pm(saved, source, clock, threshold, eeprom);
         manager.pci2isa.apmc = saved.apm.control;
         manager.pci2isa.apms = saved.apm.status;
         manager.commit_qemu_pm_ports(&mut self.devices, pm, smbus);

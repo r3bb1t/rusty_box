@@ -13,7 +13,7 @@ pub use crate::iodev::fw_cfg::{
 };
 
 wire_state! {
-    #[derive(Debug, PartialEq, Eq)]
+    #[derive(Clone, Debug, PartialEq, Eq)]
     pub struct VapicHandlers {
         pub set_tpr: u32,
         pub set_tpr_eax: u32,
@@ -23,7 +23,7 @@ wire_state! {
 }
 
 wire_state! {
-    #[derive(Debug, PartialEq, Eq)]
+    #[derive(Clone, Debug, PartialEq, Eq)]
     pub struct VapicRomState {
         unused_signature: [u8; 8],
         pub virtual_address: u32,
@@ -47,7 +47,7 @@ pub enum VapicMode {
 }
 
 /// Software vAPIC option ROM state (`hw/i386/vapic.c`, `kvm-tpr-opt` v1).
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VapicState {
     pub rom: VapicRomState,
     pub mode: VapicMode,
@@ -474,7 +474,7 @@ const FW_CFG_DMA: &[u8] = b"fw_cfg/dma";
 const FW_CFG_ACPI_MEMORY: &[u8] = b"fw_cfg/acpi_mr";
 
 wire_state! {
-    #[derive(Debug, PartialEq, Eq)]
+    #[derive(Clone, Debug, PartialEq, Eq)]
     pub struct FwCfgAcpiMemory {
         pub table_size: u64,
         pub linker_size: u64,
@@ -483,7 +483,7 @@ wire_state! {
 }
 
 /// Firmware configuration cursor and memory sizes (`hw/nvram/fw_cfg.c`, v2).
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FwCfgState {
     pub entry: u16,
     pub offset: u32,

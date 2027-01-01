@@ -186,6 +186,11 @@ impl FloppyController {
     };
     pub(crate) const RESULT_TIMER_LOCAL: u16 = 0;
 
+    #[cfg(feature = "alloc")]
+    pub(crate) fn has_mounted_media(&self) -> bool {
+        self.media.iter().any(Option::is_some)
+    }
+
     pub(crate) fn new() -> Self {
         Self {
             state: FdcState::default(),

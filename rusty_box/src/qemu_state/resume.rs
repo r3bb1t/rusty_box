@@ -2,6 +2,7 @@
 
 use alloc::boxed::Box;
 use alloc::vec;
+use alloc::vec::Vec;
 
 use rusty_box_bximage::checkpoint::{
     ActivatedCheckpoint, BoundDisk, CheckpointFault, CheckpointSet, DiskSlot, ReadCheckpointState,
@@ -20,6 +21,7 @@ use rusty_box_core::snap::{
     BoundedReader, ByteCount, ItemCount, SnapError, SnapRead, StreamError, StreamOffset,
 };
 
+use super::export::{PcCaptureLayout, PcResumedCheckpoint};
 use super::{
     DmaController, DmaRestoreFault, FwCfgRestoreFault, HpetRestoreFault, IdeRestoreFault,
     IoApicRestoreFault, LocalApicRestoreFault, PC_SECTION_SLOTS, PcCdrom, PcCheckpointSections,
@@ -264,11 +266,22 @@ pub fn resume_pc_checkpoint<D: ReadCheckpointState>(
 /// processor, a VM-clock RTC, and up to four IDE hard disks. Supply each
 /// verified attachment or byte-identical runtime fork in any order.
 pub fn resume_pc_checkpoint_with_disks<D: ReadCheckpointState>(
-    mut checkpoint: CheckpointSet<'_, D>,
+    checkpoint: CheckpointSet<'_, D>,
     disks: impl IntoIterator<Item = BoundDisk<Attachment>>,
     inputs: PcResumeInputs<'_>,
     scratch: &mut [u8],
 ) -> Result<Box<Emulator>, PcResumeFault<D::Error>> {
+    resume_pc_checkpoint_for_export(checkpoint, disks, inputs, scratch)
+        .map(PcResumedCheckpoint::into_machine)
+}
+
+/// Resume verified IDE attachments and retain the information needed to export to QEMU.
+pub fn resume_pc_checkpoint_for_export<D: ReadCheckpointState>(
+    mut checkpoint: CheckpointSet<'_, D>,
+    disks: impl IntoIterator<Item = BoundDisk<Attachment>>,
+    inputs: PcResumeInputs<'_>,
+    scratch: &mut [u8],
+) -> Result<PcResumedCheckpoint, PcResumeFault<D::Error>> {
     inputs.require_slots(&checkpoint)?;
     let disks = bind_runtime_disks(&checkpoint, disks)?;
     let prepared = checkpoint.inspect(|carrier| load_pc_checkpoint(carrier, inputs, scratch))?;
@@ -329,6 +342,17 @@ mod hosted {
         inputs: PcResumeInputs<'_>,
         scratch: &mut [u8],
     ) -> Result<Box<Emulator>, HostedPcResumeFault> {
+        resume_hosted_pc_checkpoint_for_export(checkpoint, fork_directory, inputs, scratch)
+            .map(PcResumedCheckpoint::into_machine)
+    }
+
+    /// Resume on private disk forks and retain the information needed to export to QEMU.
+    pub fn resume_hosted_pc_checkpoint_for_export(
+        checkpoint: &mut HostedCheckpoint,
+        fork_directory: &Path,
+        inputs: PcResumeInputs<'_>,
+        scratch: &mut [u8],
+    ) -> Result<PcResumedCheckpoint, HostedPcResumeFault> {
         let mut set = checkpoint_set(checkpoint)?;
         inputs.require_slots(&set)?;
         let prepared = set.inspect(|carrier| load_pc_checkpoint(carrier, inputs, scratch))?;
@@ -348,7 +372,9 @@ mod hosted {
 }
 
 #[cfg(feature = "std")]
-pub use hosted::{HostedPcResumeFault, resume_hosted_pc_checkpoint};
+pub use hosted::{
+    HostedPcResumeFault, resume_hosted_pc_checkpoint, resume_hosted_pc_checkpoint_for_export,
+};
 
 fn load_pc_checkpoint<D: ReadCheckpointState>(
     carrier: &mut StateCarrier<'_, D>,
@@ -409,13 +435,14 @@ fn load_pc_checkpoint<D: ReadCheckpointState>(
         option_pages: PageCoverage::new(OPTION_ROM_BYTES),
         firmware: inputs.firmware,
         state: PcCheckpointSections::default(),
+        blocks: Vec::new(),
     };
     let source = BoundedReader::new(
         ByteCount::new(carrier.length().bytes()),
         |at: StreamOffset, out: &mut [u8]| carrier.read(StateOffset::from_bytes(at.bytes()), out),
     );
     let mut sections = [None; PC_SECTION_SLOTS];
-    decode_checkpoint(
+    let inventory = decode_checkpoint(
         source,
         pc_checkpoint_decode_options(),
         scratch,
@@ -423,11 +450,18 @@ fn load_pc_checkpoint<D: ReadCheckpointState>(
         &mut sink,
     )
     .map_err(PcResumeFault::Stream)?;
+    let layout = PcCaptureLayout {
+        ram: sink.blocks,
+        ram_id: inventory.prefix().ram_section().id(),
+        devices: inventory.sections().iter().flatten().copied().collect(),
+        firmware: sink.firmware.capture_pages(),
+    };
     Ok(PreparedPc {
         machine: sink.machine,
         state: sink.state,
         firmware: sink.firmware,
         disk_geometry: inputs.disk_geometry,
+        layout,
     })
 }
 
@@ -485,6 +519,7 @@ struct PcLoad<'a> {
     option_pages: PageCoverage,
     firmware: PcFirmwareMemory,
     state: PcCheckpointSections,
+    blocks: Vec<RamBlock>,
 }
 
 impl CheckpointSink for PcLoad<'_> {
@@ -501,7 +536,9 @@ impl CheckpointSink for PcLoad<'_> {
             _ => Err(PcLoadFault::UnsupportedRamBlock {
                 name: *block.name(),
             }),
-        }
+        }?;
+        self.blocks.push(block);
+        Ok(())
     }
 
     fn ram_page(&mut self, page: RamPage<'_>) -> Result<(), PcLoadFault> {
@@ -580,6 +617,7 @@ struct PreparedPc {
     state: PcCheckpointSections,
     firmware: PcFirmwareMemory,
     disk_geometry: PcIdeGeometry,
+    layout: PcCaptureLayout,
 }
 
 impl PreparedPc {
@@ -587,7 +625,7 @@ impl PreparedPc {
         self,
         checkpoint: CheckpointSet<'_, D>,
         disks: RuntimeIdeDisks,
-    ) -> Result<Box<Emulator>, PcResumeFault<D::Error>> {
+    ) -> Result<PcResumedCheckpoint, PcResumeFault<D::Error>> {
         let prepared = checkpoint.prepare(|carrier| self.install(carrier, disks))?;
         Ok(prepared.activate(ActivatedCheckpoint::into_machine))
     }
@@ -596,7 +634,7 @@ impl PreparedPc {
         self,
         carrier: &mut StateCarrier<'_, D>,
         disks: RuntimeIdeDisks,
-    ) -> Result<Box<Emulator>, PcResumeFault<D::Error>> {
+    ) -> Result<PcResumedCheckpoint, PcResumeFault<D::Error>> {
         use PcRequiredSection as Required;
 
         let Self {
@@ -604,6 +642,7 @@ impl PreparedPc {
             state,
             firmware,
             disk_geometry,
+            layout,
         } = self;
         if let Some(global) = state.global_state.map(|record| record.state()) {
             let normal_run_state = matches!(
@@ -623,12 +662,14 @@ impl PreparedPc {
         }
         if state
             .vapic
+            .as_ref()
             .is_some_and(|vapic| vapic.mode != VapicMode::Inactive)
         {
             return Err(PcResumeFault::Vapic);
         }
         if state
             .vmmouse
+            .as_ref()
             .is_some_and(|mouse| mouse.queued_words() != 0 || mouse.status != u16::MAX)
         {
             return Err(PcResumeFault::VmMouse);
@@ -679,10 +720,11 @@ impl PreparedPc {
             state.acpi_build.as_ref(),
             firmware,
         )?;
-        machine.restore_qemu_pm(
+        machine.restore_qemu_pm_with_eeprom(
             need(&state.pm, Required::PiixPm)?,
             *need(&state.i2c, Required::I2c)?,
             QemuVirtualClockDeadline::from_nanoseconds(now),
+            &state.smbus_eeprom,
         )?;
         for (slot, disk) in AtaSlot::ALL.into_iter().zip(disks) {
             if let Some(disk) = disk {
@@ -720,7 +762,11 @@ impl PreparedPc {
             need(&state.pckbd, Required::Pckbd)?,
             need(&state.port92, Required::Port92)?,
         )?;
-        Ok(machine)
+        Ok(PcResumedCheckpoint {
+            machine,
+            source: state,
+            layout,
+        })
     }
 }
 

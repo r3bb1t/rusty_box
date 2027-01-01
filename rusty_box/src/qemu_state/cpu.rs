@@ -14,7 +14,7 @@ const MISC_ENABLE: &[u8] = b"cpu/msr_ia32_misc_enable";
 const FEATURE_CONTROL: &[u8] = b"cpu/msr_ia32_feature_control";
 
 wire_state! {
-    #[derive(Debug, PartialEq, Eq, Default)]
+    #[derive(Clone, Debug, PartialEq, Eq, Default)]
     pub struct X87Register {
         pub significand: u64,
         pub sign_exponent: u16,
@@ -22,7 +22,7 @@ wire_state! {
 }
 
 wire_state! {
-    #[derive(Debug, PartialEq, Eq)]
+    #[derive(Clone, Debug, PartialEq, Eq)]
     pub struct FloatingPointState {
         pub control: u16,
         pub status: u16,
@@ -46,7 +46,7 @@ impl FloatingPointState {
 }
 
 wire_state! {
-    #[derive(Debug, PartialEq, Eq, Default)]
+    #[derive(Clone, Debug, PartialEq, Eq, Default)]
     pub struct SegmentCache {
         pub selector: u32,
         pub base: u64,
@@ -56,7 +56,7 @@ wire_state! {
 }
 
 wire_state! {
-    #[derive(Debug, PartialEq, Eq)]
+    #[derive(Clone, Debug, PartialEq, Eq)]
     pub struct SegmentState {
         pub es: SegmentCache,
         pub cs: SegmentCache,
@@ -72,7 +72,7 @@ wire_state! {
 }
 
 wire_state! {
-    #[derive(Debug, PartialEq, Eq)]
+    #[derive(Clone, Debug, PartialEq, Eq)]
     pub struct ControlState {
         pub cr0: u64,
         pub cr2: u64,
@@ -82,7 +82,7 @@ wire_state! {
 }
 
 wire_state! {
-    #[derive(Debug, PartialEq, Eq)]
+    #[derive(Clone, Debug, PartialEq, Eq)]
     pub struct SystemCallState {
         pub efer: u64,
         pub star: u64,
@@ -94,7 +94,7 @@ wire_state! {
 }
 
 wire_state! {
-    #[derive(Debug, PartialEq, Eq)]
+    #[derive(Clone, Debug, PartialEq, Eq)]
     pub struct SvmState {
         pub host_save_address: u64,
         pub vmcb_address: u64,
@@ -110,7 +110,7 @@ wire_state! {
 }
 
 wire_state! {
-    #[derive(Debug, PartialEq, Eq, Default)]
+    #[derive(Clone, Debug, PartialEq, Eq, Default)]
     pub struct MtrrPair {
         pub base: u64,
         pub mask: u64,
@@ -118,7 +118,7 @@ wire_state! {
 }
 
 wire_state! {
-    #[derive(Debug, PartialEq, Eq)]
+    #[derive(Clone, Debug, PartialEq, Eq)]
     pub struct MtrrState {
         pub fixed: [u64; 11],
         pub default_type: u64,
@@ -127,7 +127,7 @@ wire_state! {
 }
 
 wire_state! {
-    #[derive(Debug, PartialEq, Eq)]
+    #[derive(Clone, Debug, PartialEq, Eq)]
     pub struct InterruptState {
         pub injected_vector: i32,
         pub processor_state: u32,
@@ -142,7 +142,7 @@ wire_state! {
 }
 
 wire_state! {
-    #[derive(Debug, PartialEq, Eq)]
+    #[derive(Clone, Debug, PartialEq, Eq)]
     pub struct MachineCheckState {
         pub capabilities: u64,
         pub status: u64,
@@ -152,7 +152,7 @@ wire_state! {
 }
 
 wire_state! {
-    #[derive(Debug, PartialEq, Eq)]
+    #[derive(Clone, Debug, PartialEq, Eq)]
     pub struct ParavirtualClock {
         pub system_time_msr: u64,
         pub wall_clock_msr: u64,
@@ -160,7 +160,7 @@ wire_state! {
 }
 
 wire_state! {
-    #[derive(Debug, PartialEq, Eq)]
+    #[derive(Clone, Debug, PartialEq, Eq)]
     pub struct ExtendedState {
         pub xcr0: u64,
         pub state_bitmap: u64,
@@ -171,7 +171,7 @@ wire_state! {
 
 wire_state! {
     /// Fixed v12 body emitted by `qemu-system-x86_64`.
-    #[derive(Debug, PartialEq, Eq)]
+    #[derive(Clone, Debug, PartialEq, Eq)]
     pub struct X86CpuBody {
         /// Architectural register numbering (RAX, RCX, RDX, RBX, RSP, RBP,
         /// RSI, RDI, followed by R8 through R15).
@@ -206,7 +206,7 @@ wire_state! {
 }
 
 wire_state! {
-    #[derive(Debug, PartialEq, Eq)]
+    #[derive(Clone, Debug, PartialEq, Eq)]
     pub struct X87Environment {
         pub opcode: u16,
         pub instruction_pointer: u64,
@@ -215,7 +215,7 @@ wire_state! {
 }
 
 /// A v12 boot processor body and its supported optional subsections.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct X86CpuState {
     pub body: X86CpuBody,
     pub poll_control: Option<u64>,

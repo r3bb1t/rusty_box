@@ -247,6 +247,44 @@ pub struct BxMemC {
 }
 
 impl BxMemC {
+    #[cfg(all(feature = "qemu-state", feature = "alloc"))]
+    pub(crate) fn read_qemu_ram_page(
+        &mut self,
+        offset: rusty_box_core::snap::qemu::ram::RamPageOffset,
+        page: &mut [u8],
+    ) -> Result<()> {
+        if self.read_ram_with_mask(BxPhyAddress::new(offset.bytes()), page, A20Mask::OPEN)?
+            != page.len()
+        {
+            return Err(MemoryError::RamImageOutOfRange.into());
+        }
+        Ok(())
+    }
+
+    #[cfg(all(feature = "qemu-state", feature = "alloc"))]
+    pub(crate) fn read_qemu_rom_page(
+        &mut self,
+        option_rom: bool,
+        offset: rusty_box_core::snap::qemu::ram::RamPageOffset,
+        page: &mut [u8],
+    ) -> Result<()> {
+        use memory_rusty_box::{BIOSROMSZ, EXROMSIZE};
+
+        let bios_start = self.bios_rom_addr as usize & (BIOSROMSZ - 1);
+        let rom = self.inherited_memory_stub.rom();
+        let region = if option_rom {
+            &rom[BIOSROMSZ..BIOSROMSZ + EXROMSIZE]
+        } else {
+            &rom[bios_start..BIOSROMSZ]
+        };
+        let bytes = region
+            .get(usize::try_from(offset.bytes())?..)
+            .and_then(|tail| tail.get(..page.len()))
+            .ok_or(MemoryError::RomAddressOutOfRange)?;
+        page.copy_from_slice(bytes);
+        Ok(())
+    }
+
     /// Apply A20 masking to an address
     #[inline]
     pub fn a20_addr(&self, addr: BxPhyAddress) -> BxPhyAddress {

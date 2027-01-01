@@ -110,6 +110,18 @@ pub struct GlobalStateRecord {
 }
 
 impl GlobalStateRecord {
+    #[cfg(feature = "alloc")]
+    pub(super) fn paused(mut self) -> Self {
+        use rusty_box_core::snap::qemu::global_state::RunState;
+
+        const NAME: &[u8] = b"paused\0";
+        self.state.run_state = RunState::Paused;
+        self.wire[..4].copy_from_slice(&(NAME.len() as u32).to_be_bytes());
+        self.wire[4..36].fill(0);
+        self.wire[4..4 + NAME.len()].copy_from_slice(NAME);
+        self
+    }
+
     pub(super) fn read<R: SnapRead>(
         section: &DeviceSection,
         source: &mut SectionReader<R>,

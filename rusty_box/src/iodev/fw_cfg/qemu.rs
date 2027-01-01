@@ -252,7 +252,29 @@ pub struct PcFirmwareMemory {
     catalog: Option<PcFirmwareCatalog>,
 }
 
+pub(crate) struct PcFirmwarePages([Option<Vec<u8>>; 3]);
+
+impl PcFirmwarePages {
+    pub(crate) fn read(&self, block: &RamBlock, offset: RamPageOffset, page: &mut [u8]) -> bool {
+        let source = PcFirmwareRegion::from_ram_name(block.name().as_bytes())
+            .and_then(|region| self.0[region.index()].as_ref())
+            .and_then(|data| data.get(offset.bytes() as usize..))
+            .and_then(|tail| tail.get(..page.len()));
+        match source {
+            Some(bytes) => {
+                page.copy_from_slice(bytes);
+                true
+            }
+            None => false,
+        }
+    }
+}
+
 impl PcFirmwareMemory {
+    pub(crate) fn capture_pages(&self) -> PcFirmwarePages {
+        PcFirmwarePages(self.regions.clone())
+    }
+
     pub fn with_catalog(mut self, catalog: PcFirmwareCatalog) -> Self {
         self.catalog = Some(catalog);
         self

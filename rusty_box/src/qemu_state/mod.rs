@@ -9,6 +9,8 @@ mod wire;
 mod chipset;
 mod cpu;
 mod dma;
+#[cfg(feature = "alloc")]
+mod export;
 mod fdc;
 mod hpet;
 mod ide;
@@ -42,6 +44,12 @@ pub use cpu::{
     X86CpuState, X87Environment, X87Register,
 };
 pub use dma::{DmaChannelState, DmaController, DmaRestoreFault, DmaState};
+#[cfg(feature = "std")]
+pub use export::HostedPcCaptureFault;
+#[cfg(feature = "alloc")]
+pub use export::{
+    PcCaptureFault, PcCaptureSourceFault, PcCheckpointExportFault, PcResumedCheckpoint,
+};
 pub use fdc::{FdcDirection, FdcDriveState, FdcFault, FdcPhase, FdcResultTimer, FdcState};
 pub use hpet::{
     HpetCaptureFault, HpetComparatorIndex, HpetComparatorState, HpetRestoreFault, HpetState,
@@ -78,16 +86,20 @@ pub use platform::{PcProcessorCapture, PcProcessorCaptureFault};
 pub use pm::{
     AcpiCpuHotplug, AcpiCpuSelector, AcpiGpeState, AcpiMemorySlotSelector, AcpiPciBusSelector,
     AcpiPciHotplug, AcpiPciIndex, AcpiPciSlotEvents, AcpiPciSlotMask, AcpiPmRegisters, AcpiPmTicks,
-    AcpiPmTimer, ApmState, I2cAddress, I2cBusState, I2cSelection, PiixPmState, PmHotplugController,
-    PmRestoreFault, PmSmbusState, PmSubsection, QemuVirtualClockDeadline, SmbusBlockIndex,
+    AcpiPmTimer, ApmState, I2cAddress, I2cBusState, I2cSelection, PcPmCapture, PiixPmState,
+    PmCaptureFault, PmHotplugController, PmRestoreFault, PmSmbusState, PmSubsection,
+    QemuVirtualClockDeadline, SMBUS_EEPROM_SLOTS, SmbusBlockIndex, SmbusEepromState,
 };
+pub(crate) use pm::{PiixPmRegisters, SMBUS_EEPROM_BASE, SmbusMigrationLatches};
 pub use registers::{RegisterImageFault, SegmentName};
 #[cfg(feature = "std")]
-pub use resume::{HostedPcResumeFault, resume_hosted_pc_checkpoint};
+pub use resume::{
+    HostedPcResumeFault, resume_hosted_pc_checkpoint, resume_hosted_pc_checkpoint_for_export,
+};
 #[cfg(feature = "alloc")]
 pub use resume::{
     PcIdeGeometry, PcLoadFault, PcMemoryRegion, PcResumeFault, PcResumeInputs,
-    resume_pc_checkpoint, resume_pc_checkpoint_with_disks,
+    resume_pc_checkpoint, resume_pc_checkpoint_for_export, resume_pc_checkpoint_with_disks,
 };
 pub(crate) use rtc::{QemuRtcRuntime, RTC_NANOS_PER_SECOND};
 pub use rtc::{
@@ -109,7 +121,7 @@ pub use serial::{
 pub(crate) use serial::{SerialMigrationLatches, SerialRegisters};
 
 // Stock headless devices, optional COM1, and space to report an unknown header.
-const PC_SECTION_SLOTS: usize = 32;
+const PC_SECTION_SLOTS: usize = 32 + SMBUS_EEPROM_SLOTS;
 
 /// Decode a complete stock i440FX checkpoint stream, including its optional
 /// QEMU VM description. The input must be bounded to the saved VMState bytes.
@@ -251,6 +263,10 @@ pub enum PcStateFault {
     PmTimerDeadline {
         found: i64,
     },
+    SmbusEepromAddress {
+        section: DeviceSection,
+        address: I2cAddress,
+    },
     HpetComparatorCount {
         found: u8,
     },
@@ -332,6 +348,7 @@ pub struct PcCheckpointSections {
     pub ide: Option<PiixIdeState>,
     pub i2c: Option<I2cBusState>,
     pub pm: Option<PiixPmState>,
+    pub smbus_eeprom: [Option<SmbusEepromState>; SMBUS_EEPROM_SLOTS],
     pub piix3: Option<Piix3State>,
     pub pic: [Option<PicState>; 2],
     pub ioapic: Option<IoApicState>,
@@ -386,6 +403,13 @@ impl PcCheckpointSections {
             b"fdc" => write_record!(fdc, 2),
             b"mc146818rtc" => write_record!(rtc, 3),
             b"i2c_bus" => write_record!(i2c, 1),
+            b"smbus-eeprom" => {
+                let slot = smbus_eeprom_slot(section)?;
+                check_version(section, 1, false)?;
+                let state = self.smbus_eeprom[slot].as_ref().ok_or_else(missing)?;
+                state.validate_section(section, slot)?;
+                state.write_body(target)?;
+            }
             b"0000:00:01.3/piix4_pm" => write_record!(pm, 3),
             b"0000:00:01.0/PIIX3" => write_record!(piix3, 3),
             b"ioapic" => write_record!(ioapic, 3),
@@ -516,6 +540,11 @@ impl PcCheckpointSections {
                 check_section(section, 1, self.i2c.is_some())?;
                 self.i2c = Some(I2cBusState::read(source)?);
             }
+            b"smbus-eeprom" => {
+                let slot = smbus_eeprom_slot(section)?;
+                check_version(section, 1, self.smbus_eeprom[slot].is_some())?;
+                self.smbus_eeprom[slot] = Some(SmbusEepromState::read_body(section, slot, source)?);
+            }
             b"0000:00:01.3/piix4_pm" => {
                 check_section(section, 3, self.pm.is_some())?;
                 self.pm = Some(PiixPmState::read(source)?);
@@ -590,6 +619,16 @@ impl PcCheckpointSections {
         }
         Ok(())
     }
+}
+
+fn smbus_eeprom_slot<E>(section: &DeviceSection) -> PcStateResult<usize, E> {
+    let slot = section.instance().wire() as usize;
+    if slot >= SMBUS_EEPROM_SLOTS {
+        return Err(SnapError::Rejected(PcStateFault::SectionInstance {
+            section: *section,
+        }));
+    }
+    Ok(slot)
 }
 
 fn dma_controller<E>(section: &DeviceSection) -> PcStateResult<DmaController, E> {

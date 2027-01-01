@@ -100,6 +100,10 @@ impl Write for RuntimeStateWriter<'_> {
 }
 
 impl RuntimeCheckpointStage<'_, '_> {
+    pub const fn carrier_slot(&self) -> DiskSlot {
+        self.carrier
+    }
+
     /// Flush and copy a disk's current guest bytes into a new generation.
     /// The attachment's live identity and generation proof are left intact.
     pub fn stage_disk(

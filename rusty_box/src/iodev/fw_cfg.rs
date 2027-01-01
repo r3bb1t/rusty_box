@@ -14,6 +14,8 @@ use crate::memory::BxMemC;
 #[cfg(all(feature = "qemu-state", feature = "alloc"))]
 mod qemu;
 #[cfg(all(feature = "qemu-state", feature = "alloc"))]
+pub(crate) use qemu::PcFirmwarePages;
+#[cfg(all(feature = "qemu-state", feature = "alloc"))]
 pub use qemu::{
     FwCfgRestoreFault, PcFirmwareCatalog, PcFirmwareFileName, PcFirmwareMemory, PcFirmwareRegion,
     PcFwCfgSelector,
