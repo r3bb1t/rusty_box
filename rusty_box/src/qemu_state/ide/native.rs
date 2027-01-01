@@ -1,4 +1,4 @@
-//! Activate buffered disk reads on the existing ATA and PIIX bus-master models.
+//! Activate buffered disk transfers on the ATA and PIIX bus-master models.
 
 use rusty_box_core::snap::{SnapError, StreamOffset, StreamResult};
 use rusty_box_devices::api::IrqLine;
@@ -8,8 +8,9 @@ use crate::cpu::Instrumentation;
 use crate::emulator::Emulator;
 use crate::iodev::IoPort;
 use crate::iodev::harddrv::{
-    ATA_CMD_READ_MULTIPLE, ATA_CMD_READ_SECTORS, ATA_CMD_READ_SECTORS_EXT, AtaDrive, AtaError,
-    AtaHob, AtaStatus, CONTROLLER_BUFFER_SIZE, DeviceType, MAX_MULTIPLE_SECTORS, SECTOR_SIZE,
+    ATA_CMD_READ_MULTIPLE, ATA_CMD_READ_SECTORS, ATA_CMD_READ_SECTORS_EXT, ATA_CMD_WRITE_MULTIPLE,
+    ATA_CMD_WRITE_SECTORS, ATA_CMD_WRITE_SECTORS_EXT, AtaDrive, AtaError, AtaHob, AtaStatus,
+    CONTROLLER_BUFFER_SIZE, DeviceType, MAX_MULTIPLE_SECTORS, SECTOR_SIZE,
 };
 use crate::iodev::pci_ide::BxPciIde;
 use crate::qemu_state::PicState;
@@ -41,7 +42,7 @@ pub enum IdeRestoreFault {
     Transfer { channel: IdeChannel, unit: IdeUnit },
 }
 
-struct ReadContinuation {
+struct PioContinuation {
     offset: usize,
     end: usize,
     command: u8,
@@ -51,13 +52,13 @@ struct ReadContinuation {
 
 impl<T: Instrumentation> Emulator<T> {
     /// Activate the saved PIIX IDE task files, idle bus-master channels and
-    /// buffered ATA disk reads on this interpreter machine. Attach the
+    /// buffered ATA disk transfers on this interpreter machine. Attach the
     /// checkpoint's disk generations before calling. The interrupt fabric
     /// must already hold the ATA input levels in `slave_pic`.
     ///
-    /// The supported transfers are LBA disk reads with up to the native
-    /// controller's 16 sectors per DRQ. Reads use exact bytes from the
-    /// checkpoint before continuing on the attached disk. The callback must
+    /// The supported transfers are LBA disk reads and writes with up to the
+    /// controller's 16 sectors per DRQ. The saved buffer is restored before
+    /// the transfer continues on the attached disk. The callback must
     /// read the same source, using the stream origin from IDE decode. An
     /// error leaves the existing controller and BAR4 mapping intact.
     pub fn restore_qemu_ide<E>(
@@ -96,7 +97,7 @@ impl<T: Instrumentation> Emulator<T> {
             .validate_qemu_ide_bar(&self.devices, base)
             .map_err(SnapError::Rejected)?;
 
-        let mut reads = [None, None];
+        let mut transfers = [None, None];
         let mut irq_levels = [false; 2];
         for channel in CHANNELS {
             let i = channel as usize;
@@ -130,11 +131,18 @@ impl<T: Instrumentation> Emulator<T> {
                         unit,
                     }))?;
                 if let Some(pio) = &drive.pio {
-                    let mut read = prepare_read(disk, drive, bus.selected_drive == unit).ok_or(
-                        SnapError::Rejected(IdeRestoreFault::Transfer { channel, unit }),
-                    )?;
-                    read_buffer(pio.buffer_position(), &mut read.buffer[..read.end])?;
-                    reads[i] = Some(read);
+                    let mut transfer =
+                        prepare_transfer(disk, drive, bus.selected_drive == unit).ok_or(
+                            SnapError::Rejected(IdeRestoreFault::Transfer { channel, unit }),
+                        )?;
+                    let saved_bytes = match pio.callback {
+                        IdeTransferEnd::SectorWrite => transfer.offset,
+                        _ => transfer.end,
+                    };
+                    if saved_bytes != 0 {
+                        read_buffer(pio.buffer_position(), &mut transfer.buffer[..saved_bytes])?;
+                    }
+                    transfers[i] = Some(transfer);
                 }
             }
         }
@@ -147,13 +155,13 @@ impl<T: Instrumentation> Emulator<T> {
             for unit in UNITS {
                 let j = unit as usize;
                 let selected = unit == saved_bus.selected_drive;
-                let read = if selected { reads[i].take() } else { None };
+                let transfer = if selected { transfers[i].take() } else { None };
                 install_drive(
                     &mut bus.drives[j],
                     &saved.drives[i][j],
                     saved_bus.control,
                     selected && irq_levels[i],
-                    read,
+                    transfer,
                 );
             }
 
@@ -208,11 +216,11 @@ fn validate_drive(disk: &AtaDrive, saved: &IdeDriveState) -> bool {
     }
 }
 
-fn prepare_read(
+fn prepare_transfer(
     disk: &AtaDrive,
     saved: &IdeDriveState,
     selected: bool,
-) -> Option<ReadContinuation> {
+) -> Option<PioContinuation> {
     let pio = saved.pio.as_ref()?;
     let task = &saved.task;
     let scheduled = usize::try_from(pio.requested_sectors).ok()?;
@@ -220,7 +228,6 @@ fn prepare_read(
     let end = offset.checked_add(usize::try_from(pio.remaining().bytes()).ok()?)?;
     let batch = end / SECTOR_SIZE;
     if !selected
-        || pio.callback != IdeTransferEnd::SectorRead
         || task.select & 0x40 == 0
         || pio.elementary_transfer_size != 0
         || pio.packet_transfer_size != 0
@@ -230,7 +237,6 @@ fn prepare_read(
         || offset % 2 != 0
         || end % SECTOR_SIZE != 0
         || batch > scheduled
-        || (batch < scheduled && task.sector_count != 0)
         || (task.lba48 == 0 && task.sector_count > 256)
     {
         return None;
@@ -247,16 +253,41 @@ fn prepare_read(
         u32::from(task.select & 0xF)
     };
     let lba = u64::from(low) | (u64::from(high) << 24);
-    if lba < batch as u64 || lba + u64::from(task.sector_count) > disk.geometry.total_sectors {
+    let remaining = u64::from(task.sector_count);
+    if lba + remaining > disk.geometry.total_sectors {
         return None;
     }
-    let command = match (scheduled > 1, task.lba48 != 0) {
-        (false, false) => ATA_CMD_READ_SECTORS,
-        (false, true) => ATA_CMD_READ_SECTORS_EXT,
-        (true, false) => ATA_CMD_READ_MULTIPLE,
-        (true, true) => 0x29, // READ MULTIPLE EXT
+    let multiple = scheduled > 1;
+    let extended = task.lba48 != 0;
+    let command = match pio.callback {
+        IdeTransferEnd::SectorRead => {
+            // QEMU advances the task file as soon as a read fills the buffer.
+            if lba < batch as u64 || (batch < scheduled && remaining != 0) {
+                return None;
+            }
+            match (multiple, extended) {
+                (false, false) => ATA_CMD_READ_SECTORS,
+                (false, true) => ATA_CMD_READ_SECTORS_EXT,
+                (true, false) => ATA_CMD_READ_MULTIPLE,
+                (true, true) => 0x29, // READ MULTIPLE EXT
+            }
+        }
+        IdeTransferEnd::SectorWrite => {
+            // QEMU advances the task file only after committing the buffer.
+            let address_limit = if extended { 1 << 48 } else { 1 << 28 };
+            if batch as u64 != remaining.min(scheduled as u64) || lba + remaining > address_limit {
+                return None;
+            }
+            match (multiple, extended) {
+                (false, false) => ATA_CMD_WRITE_SECTORS,
+                (false, true) => ATA_CMD_WRITE_SECTORS_EXT,
+                (true, false) => ATA_CMD_WRITE_MULTIPLE,
+                (true, true) => 0x39, // WRITE MULTIPLE EXT
+            }
+        }
+        _ => return None,
     };
-    Some(ReadContinuation {
+    Some(PioContinuation {
         offset,
         end,
         command,
@@ -270,7 +301,7 @@ fn install_drive(
     saved: &IdeDriveState,
     control: u8,
     irq: bool,
-    read: Option<ReadContinuation>,
+    transfer: Option<PioContinuation>,
 ) {
     let task = &saved.task;
     let ata = &mut disk.controller;
@@ -298,15 +329,67 @@ fn install_drive(
     ata.packet_dma = false;
     ata.drq_index = 0;
     ata.index_pulse_count = 0;
-    if let Some(read) = read {
-        ata.buffer[..read.end].copy_from_slice(&read.buffer[..read.end]);
-        ata.buffer_index = read.offset;
-        ata.buffer_size = read.end;
-        ata.current_command = read.command;
-        disk.next_lsector = read.next_sector;
+    if let Some(transfer) = transfer {
+        ata.buffer[..transfer.end].copy_from_slice(&transfer.buffer[..transfer.end]);
+        ata.buffer_index = transfer.offset;
+        ata.buffer_size = transfer.end;
+        ata.current_command = transfer.command;
+        disk.next_lsector = transfer.next_sector;
     } else {
         ata.buffer_index = 0;
         ata.buffer_size = 0;
         ata.current_command = 0;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{IdePioState, IdeTaskFile};
+    use super::*;
+    use crate::iodev::harddrv::DriveGeometry;
+
+    #[test]
+    fn rejects_a_buffered_lba28_write_that_would_wrap() {
+        let disk = AtaDrive::create_disk(DriveGeometry::from_chs(1 << 20, 16, 63));
+        let mut saved = IdeDriveState {
+            task: IdeTaskFile {
+                feature: 0,
+                error: 0,
+                sector_count: 2,
+                sector: 0xFF,
+                cylinder_low: 0xFF,
+                cylinder_high: 0xFF,
+                high_feature: 0,
+                high_sector: 0,
+                high_sector_count: 0,
+                high_cylinder_low: 0,
+                high_cylinder_high: 0,
+                select: 0xEF,
+                status: AtaStatus::DRQ.bits(),
+                lba48: 0,
+                sense_key: 0,
+                additional_sense: 0,
+                media_changed: 0,
+            },
+            pio: Some(IdePioState {
+                buffer: StreamOffset::new(0),
+                offset: 2,
+                remaining: (2 * SECTOR_SIZE - 2) as u32,
+                requested_sectors: 2,
+                callback: IdeTransferEnd::SectorWrite,
+                elementary_transfer_size: 0,
+                packet_transfer_size: 0,
+            }),
+            multiple_sectors: 2,
+            identify_flag: 0,
+            identify: None,
+            chs: None,
+            reset_reverts: None,
+            tray: None,
+            media_events: None,
+        };
+        assert!(prepare_transfer(&disk, &saved, true).is_none());
+        saved.task.sector = 0xFE;
+        assert!(prepare_transfer(&disk, &saved, true).is_some());
     }
 }

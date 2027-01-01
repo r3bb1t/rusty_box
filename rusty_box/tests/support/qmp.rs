@@ -122,6 +122,18 @@ impl Qmp {
     }
 
     pub fn snapshot(&mut self, operation: SnapshotOperation) {
+        self.snapshot_with_devices(operation, "carrier", &["carrier"]);
+    }
+
+    pub fn snapshot_with_devices(
+        &mut self,
+        operation: SnapshotOperation,
+        state: &str,
+        devices: &[&str],
+    ) {
+        for name in devices.iter().copied().chain([state]) {
+            assert!(!name.is_empty() && name.bytes().all(|byte| byte.is_ascii_alphanumeric()));
+        }
         let execute = match operation {
             SnapshotOperation::Save => "snapshot-save",
             SnapshotOperation::Load => "snapshot-load",
@@ -129,7 +141,7 @@ impl Qmp {
         let deadline = Instant::now() + TIMEOUT;
         self.command_until(
             &format!(
-                r#"{{"execute":"{execute}","arguments":{{"job-id":"{CHECKPOINT}","tag":"{CHECKPOINT}","vmstate":"carrier","devices":["carrier"]}}}}"#
+                r#"{{"execute":"{execute}","arguments":{{"job-id":"{CHECKPOINT}","tag":"{CHECKPOINT}","vmstate":{state:?},"devices":{devices:?}}}}}"#
             ),
             deadline,
         );

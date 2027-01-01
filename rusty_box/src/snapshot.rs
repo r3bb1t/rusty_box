@@ -18,7 +18,7 @@ pub type PcSnapshotError = SnapError<io::Error>;
 
 #[cfg(feature = "std")]
 use rusty_box_bximage::{
-    checkpoint::{CheckpointFault, DiskBinding, DiskSlot},
+    checkpoint::{CheckpointFault, DiskBinding},
     disk::DiskAccess,
     files::checkpoint::{CaptureRuntimeCheckpoint, RuntimeCheckpointError, RuntimeCheckpointStage},
 };
@@ -69,14 +69,6 @@ const SNAPSHOT_MAGIC: &[u8; 8] = b"RBXSNAP1";
 pub(crate) const SNAPSHOT_V3_VERSION: u32 = 12;
 #[cfg(feature = "std")]
 const BOUND_SNAPSHOT_VERSION: u32 = 13;
-#[cfg(feature = "std")]
-const CHECKPOINT_ATA_SLOTS: [AtaSlot; 4] = [
-    AtaSlot::PRIMARY_MASTER,
-    AtaSlot::PRIMARY_SLAVE,
-    AtaSlot::SECONDARY_MASTER,
-    AtaSlot::SECONDARY_SLAVE,
-];
-
 #[cfg(feature = "std")]
 #[derive(Clone, Copy)]
 struct BoundAtaDisk {
@@ -768,7 +760,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation, E: SliceEngine<T>> Emulato
     fn write_bound_snapshot<W: Write>(
         &mut self,
         writer: &mut W,
-        disks: [Option<BoundAtaDisk>; CHECKPOINT_ATA_SLOTS.len()],
+        disks: [Option<BoundAtaDisk>; AtaSlot::ALL.len()],
     ) -> Result<(), PcSnapshotError> {
         let mut sink = IoSink::new(writer);
         sink.write_bytes(SNAPSHOT_MAGIC)?;
@@ -898,8 +890,8 @@ impl<T: crate::cpu::instrumentation::Instrumentation, E: SliceEngine<T>> Emulato
         let disks = self.bound_snapshot_disks()?;
         let mut source = IoSource::new(reader);
         Self::read_snapshot_header(&mut source, BOUND_SNAPSHOT_VERSION)?;
-        for (index, (slot, disk)) in CHECKPOINT_ATA_SLOTS.into_iter().zip(disks).enumerate() {
-            let disk_slot = DiskSlot::new(index as u16);
+        for (slot, disk) in AtaSlot::ALL.into_iter().zip(disks) {
+            let disk_slot = slot.checkpoint_slot();
             match (source.read_bool()?, disk) {
                 (true, Some(disk)) => {
                     let mut binding = [0; DiskBinding::ENCODED_BYTES];
@@ -1011,7 +1003,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation, E: SliceEngine<T>> Emulato
 
     fn check_snapshot_attachments(&self) -> Result<(), PcSnapshotError> {
         self.check_snapshot_mappings()?;
-        for slot in CHECKPOINT_ATA_SLOTS {
+        for slot in AtaSlot::ALL {
             if self.device_manager.ide.drives.channels[slot.channel()].drives[slot.drive()]
                 .uses_image_attachment()
             {
@@ -1023,11 +1015,10 @@ impl<T: crate::cpu::instrumentation::Instrumentation, E: SliceEngine<T>> Emulato
 
     fn bound_snapshot_disks(
         &self,
-    ) -> Result<[Option<BoundAtaDisk>; CHECKPOINT_ATA_SLOTS.len()], PcSnapshotError> {
+    ) -> Result<[Option<BoundAtaDisk>; AtaSlot::ALL.len()], PcSnapshotError> {
         self.check_snapshot_mappings()?;
-        let mut disks: [Option<BoundAtaDisk>; CHECKPOINT_ATA_SLOTS.len()] =
-            [None; CHECKPOINT_ATA_SLOTS.len()];
-        for (index, slot) in CHECKPOINT_ATA_SLOTS.into_iter().enumerate() {
+        let mut disks: [Option<BoundAtaDisk>; AtaSlot::ALL.len()] = [None; AtaSlot::ALL.len()];
+        for (index, slot) in AtaSlot::ALL.into_iter().enumerate() {
             let drive =
                 &self.device_manager.ide.drives.channels[slot.channel()].drives[slot.drive()];
             if drive.uses_legacy_disk_file() {
@@ -1039,7 +1030,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation, E: SliceEngine<T>> Emulato
             let binding = disk
                 .checkpoint_binding()
                 .ok_or(SnapError::Rejected(PcSnapshotFault::UnboundDisk { slot }))?;
-            if binding.slot() != DiskSlot::new(index as u16) {
+            if binding.slot() != slot.checkpoint_slot() {
                 return Err(SnapError::Rejected(PcSnapshotFault::DiskBinding(
                     CheckpointFault::UnexpectedDisk {
                         slot: binding.slot(),
@@ -1503,8 +1494,8 @@ impl<T: crate::cpu::instrumentation::Instrumentation, E: SliceEngine<T>> Capture
     ) -> Result<(), RuntimeCheckpointError<Self::Error>> {
         self.check_snapshot_mappings()
             .map_err(RuntimeCheckpointError::Machine)?;
-        let mut captured = [None; CHECKPOINT_ATA_SLOTS.len()];
-        for (index, slot) in CHECKPOINT_ATA_SLOTS.into_iter().enumerate() {
+        let mut captured = [None; AtaSlot::ALL.len()];
+        for (index, slot) in AtaSlot::ALL.into_iter().enumerate() {
             let drive =
                 &mut self.device_manager.ide.drives.channels[slot.channel()].drives[slot.drive()];
             if drive.uses_legacy_disk_file() {
@@ -1514,7 +1505,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation, E: SliceEngine<T>> Capture
             }
             if let Some(disk) = drive.image_attachment_mut() {
                 let access = disk.access();
-                let binding = stage.stage_disk(DiskSlot::new(index as u16), disk, access)?;
+                let binding = stage.stage_disk(slot.checkpoint_slot(), disk, access)?;
                 captured[index] = Some(BoundAtaDisk { binding, access });
             }
         }
@@ -1622,7 +1613,7 @@ mod tests {
                 }
             };
             let binding = DiskBinding::new(
-                DiskSlot::new(0),
+                AtaSlot::PRIMARY_MASTER.checkpoint_slot(),
                 MediaIdentity::from_bytes([7; 32]),
                 DiskGeneration::from_bytes([generation; 32]),
             );

@@ -38,24 +38,78 @@ use crate::memory::memory_rusty_box::BX_PCI_HOLE_START;
 const PAGE_BYTES: usize = RamPageSize::Kib4.bytes();
 const BIOS_MAX_BYTES: usize = 4 * 1024 * 1024;
 const OPTION_ROM_BYTES: usize = 128 * 1024;
-const PRIMARY_DISK: DiskSlot = DiskSlot::new(0);
+
+/// Geometry for the populated sockets on an i440FX IDE controller.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PcIdeGeometry {
+    slots: [Option<DiskGeometry>; AtaSlot::ALL.len()],
+}
+
+impl PcIdeGeometry {
+    pub const fn new() -> Self {
+        Self {
+            slots: [None; AtaSlot::ALL.len()],
+        }
+    }
+
+    pub const fn with_disk(mut self, slot: AtaSlot, geometry: DiskGeometry) -> Self {
+        self.slots[slot.index()] = Some(geometry);
+        self
+    }
+
+    pub const fn geometry(self, slot: AtaSlot) -> Option<DiskGeometry> {
+        self.slots[slot.index()]
+    }
+
+    fn require_slots<D: ReadCheckpointState>(
+        &self,
+        checkpoint: &CheckpointSet<'_, D>,
+    ) -> Result<(), PcResumeFault<D::Error>> {
+        for binding in checkpoint.disk_bindings() {
+            let slot = ata_slot(binding.slot())?;
+            if self.geometry(slot).is_none() {
+                return Err(PcResumeFault::MissingGeometry { slot });
+            }
+        }
+        for slot in AtaSlot::ALL {
+            if self.geometry(slot).is_some()
+                && !checkpoint
+                    .disk_bindings()
+                    .any(|disk| disk.slot() == slot.checkpoint_slot())
+            {
+                return Err(PcResumeFault::UnexpectedGeometry { slot });
+            }
+        }
+        Ok(())
+    }
+}
+
+impl From<DiskGeometry> for PcIdeGeometry {
+    fn from(geometry: DiskGeometry) -> Self {
+        Self::new().with_disk(AtaSlot::PRIMARY_MASTER, geometry)
+    }
+}
 
 /// The source BIOS, memory and ATA geometry for a headless i440FX PC.
 /// The checkpoint restores the RAM contents and checks the BIOS byte for byte.
 pub struct PcResumeInputs<'a> {
     pub bios: &'a [u8],
     pub memory: MemorySize,
-    pub disk_geometry: DiskGeometry,
+    pub disk_geometry: PcIdeGeometry,
     pub ips: Ips,
     pub firmware: PcFirmwareMemory,
 }
 
 impl<'a> PcResumeInputs<'a> {
-    pub fn new(bios: &'a [u8], memory: MemorySize, disk_geometry: DiskGeometry) -> Self {
+    pub fn new(
+        bios: &'a [u8],
+        memory: MemorySize,
+        disk_geometry: impl Into<PcIdeGeometry>,
+    ) -> Self {
         Self {
             bios,
             memory,
-            disk_geometry,
+            disk_geometry: disk_geometry.into(),
             ips: Ips::BOCHS_DEFAULT,
             firmware: PcFirmwareMemory::default(),
         }
@@ -103,8 +157,12 @@ pub enum PcLoadFault {
 pub enum PcResumeFault<E> {
     #[error(transparent)]
     Disk(#[from] CheckpointFault),
-    #[error("the PC's primary master disk is in slot zero, found {found:?}")]
+    #[error("checkpoint disk slot {found:?} has no corresponding PC IDE socket")]
     DiskSlot { found: DiskSlot },
+    #[error("missing geometry for checkpoint disk at {slot:?}")]
+    MissingGeometry { slot: AtaSlot },
+    #[error("geometry was supplied for empty IDE socket {slot:?}")]
+    UnexpectedGeometry { slot: AtaSlot },
     #[error("PC resume needs between 1 MiB and 3 GiB of page-aligned RAM, found {found:?}")]
     MemorySize { found: ByteCount },
     #[error("PC resume needs a BIOS in 64 KiB units up to 4 MiB, found {found:?}")]
@@ -168,33 +226,53 @@ pub enum PcResumeFault<E> {
     Serial(#[from] PcSerialRestoreFault),
 }
 
-/// Restore a headless `pc-i440fx-11.2` checkpoint with one `qemu64` TCG
-/// processor, a VM-clock RTC, and a single drive on the primary IDE bus.
-/// The disk must be the verified generation or a byte-identical runtime fork.
-/// The returned machine owns that attachment and is ready to step.
+/// Restore a checkpoint with a single IDE disk. The returned machine owns
+/// the attachment and is ready to step.
 pub fn resume_pc_checkpoint<D: ReadCheckpointState>(
-    mut checkpoint: CheckpointSet<'_, D>,
+    checkpoint: CheckpointSet<'_, D>,
     disk: BoundDisk<Attachment>,
     inputs: PcResumeInputs<'_>,
     scratch: &mut [u8],
 ) -> Result<Box<Emulator>, PcResumeFault<D::Error>> {
-    require_disk(&checkpoint, &disk)?;
-    let prepared = checkpoint.inspect(|carrier| load_pc_checkpoint(carrier, inputs, scratch))?;
-    prepared.activate(checkpoint, disk)
+    resume_pc_checkpoint_with_disks(checkpoint, [disk], inputs, scratch)
 }
 
-fn require_disk<D: ReadCheckpointState>(
+/// Restore a headless `pc-i440fx-11.2` checkpoint with one `qemu64` TCG
+/// processor, a VM-clock RTC, and up to four IDE hard disks. Supply each
+/// verified attachment or byte-identical runtime fork in any order.
+pub fn resume_pc_checkpoint_with_disks<D: ReadCheckpointState>(
+    mut checkpoint: CheckpointSet<'_, D>,
+    disks: impl IntoIterator<Item = BoundDisk<Attachment>>,
+    inputs: PcResumeInputs<'_>,
+    scratch: &mut [u8],
+) -> Result<Box<Emulator>, PcResumeFault<D::Error>> {
+    inputs.disk_geometry.require_slots(&checkpoint)?;
+    let disks = bind_runtime_disks(&checkpoint, disks)?;
+    let prepared = checkpoint.inspect(|carrier| load_pc_checkpoint(carrier, inputs, scratch))?;
+    prepared.activate(checkpoint, disks)
+}
+
+fn ata_slot<E>(found: DiskSlot) -> Result<AtaSlot, PcResumeFault<E>> {
+    AtaSlot::from_checkpoint_slot(found).ok_or(PcResumeFault::DiskSlot { found })
+}
+
+type RuntimeIdeDisks = [Option<BoundDisk<Attachment>>; AtaSlot::ALL.len()];
+
+fn bind_runtime_disks<D: ReadCheckpointState>(
     checkpoint: &CheckpointSet<'_, D>,
-    disk: &BoundDisk<Attachment>,
-) -> Result<(), PcResumeFault<D::Error>> {
-    let binding = disk.binding();
-    if binding.slot() != PRIMARY_DISK {
-        return Err(PcResumeFault::DiskSlot {
-            found: binding.slot(),
-        });
+    disks: impl IntoIterator<Item = BoundDisk<Attachment>>,
+) -> Result<RuntimeIdeDisks, PcResumeFault<D::Error>> {
+    let mut by_slot = [const { None }; AtaSlot::ALL.len()];
+    for disk in disks {
+        let slot = disk.binding().slot();
+        let target = &mut by_slot[ata_slot(slot)?.index()];
+        if target.is_some() {
+            return Err(CheckpointFault::DuplicateOpenedSlot { slot }.into());
+        }
+        *target = Some(disk);
     }
-    checkpoint.require_single_disk(binding)?;
-    Ok(())
+    checkpoint.require_runtime_disks(by_slot.iter().flatten().map(BoundDisk::binding))?;
+    Ok(by_slot)
 }
 
 #[cfg(feature = "std")]
@@ -202,8 +280,7 @@ mod hosted {
     use std::path::Path;
 
     use rusty_box_bximage::files::checkpoint::{
-        CheckpointDiskCount, HostedCheckpoint, HostedCheckpointDisk, HostedCheckpointError,
-        HostedStateError,
+        HostedCheckpoint, HostedCheckpointDisk, HostedCheckpointError, HostedStateError,
     };
 
     use super::*;
@@ -214,8 +291,6 @@ mod hosted {
         Store(#[from] HostedCheckpointError),
         #[error(transparent)]
         Disk(#[from] CheckpointFault),
-        #[error("a PC checkpoint must have exactly one disk, found {0:?}")]
-        DiskCount(CheckpointDiskCount),
         #[error("the PC checkpoint has no machine state")]
         MissingState,
         #[error(transparent)]
@@ -223,32 +298,21 @@ mod hosted {
     }
 
     /// Stage RAM and decode the PC under its checkpoint leases, then attach a
-    /// private runtime fork. The source QCOW2 snapshot remains available.
+    /// private runtime fork for each IDE disk. The state carrier can be any
+    /// occupied IDE socket and the source QCOW2 snapshots remain available.
     pub fn resume_hosted_pc_checkpoint(
         checkpoint: &mut HostedCheckpoint,
         fork_directory: &Path,
         inputs: PcResumeInputs<'_>,
         scratch: &mut [u8],
     ) -> Result<Box<Emulator>, HostedPcResumeFault> {
-        let count = checkpoint.disk_count();
-        if count.get() != 1 {
-            return Err(HostedPcResumeFault::DiskCount(count));
-        }
-        let slot = checkpoint
-            .state_owner()
-            .ok_or(HostedPcResumeFault::MissingState)?;
-        if slot != PRIMARY_DISK {
-            return Err(PcResumeFault::DiskSlot { found: slot }.into());
-        }
-        let prepared = checkpoint_set(checkpoint)?
-            .inspect(|carrier| load_pc_checkpoint(carrier, inputs, scratch))?;
-        let mut disks = checkpoint
-            .fork_for_runtime(fork_directory, scratch)?
-            .into_iter();
-        let disk = disks.next().ok_or(CheckpointFault::MissingDisk { slot })?;
+        let mut set = checkpoint_set(checkpoint)?;
+        inputs.disk_geometry.require_slots(&set)?;
+        let prepared = set.inspect(|carrier| load_pc_checkpoint(carrier, inputs, scratch))?;
+        let disks = checkpoint.fork_for_runtime(fork_directory, scratch)?;
         let set = checkpoint_set(checkpoint)?;
-        require_disk(&set, &disk)?;
-        Ok(prepared.activate(set, disk)?)
+        let disks = bind_runtime_disks(&set, disks)?;
+        Ok(prepared.activate(set, disks)?)
     }
 
     fn checkpoint_set(
@@ -483,24 +547,23 @@ struct PreparedPc {
     machine: Box<Emulator>,
     state: PcCheckpointSections,
     firmware: PcFirmwareMemory,
-    disk_geometry: DiskGeometry,
+    disk_geometry: PcIdeGeometry,
 }
 
 impl PreparedPc {
     fn activate<D: ReadCheckpointState>(
         self,
         checkpoint: CheckpointSet<'_, D>,
-        disk: BoundDisk<Attachment>,
+        disks: RuntimeIdeDisks,
     ) -> Result<Box<Emulator>, PcResumeFault<D::Error>> {
-        let prepared =
-            checkpoint.prepare(|carrier| self.install(carrier, disk.into_attachment()))?;
+        let prepared = checkpoint.prepare(|carrier| self.install(carrier, disks))?;
         Ok(prepared.activate(ActivatedCheckpoint::into_machine))
     }
 
     fn install<D: ReadCheckpointState>(
         self,
         carrier: &mut StateCarrier<'_, D>,
-        disk: Attachment,
+        disks: RuntimeIdeDisks,
     ) -> Result<Box<Emulator>, PcResumeFault<D::Error>> {
         use PcRequiredSection as Required;
 
@@ -582,7 +645,14 @@ impl PreparedPc {
             *need(&state.i2c, Required::I2c)?,
             QemuVirtualClockDeadline::from_nanoseconds(now),
         )?;
-        machine.attach_disk_image(AtaSlot::PRIMARY_MASTER, disk, disk_geometry);
+        for (slot, disk) in AtaSlot::ALL.into_iter().zip(disks) {
+            if let Some(disk) = disk {
+                let geometry = disk_geometry
+                    .geometry(slot)
+                    .ok_or(PcResumeFault::MissingGeometry { slot })?;
+                machine.attach_disk_image(slot, disk.into_attachment(), geometry);
+            }
+        }
         machine
             .restore_qemu_ide(need(&state.ide, Required::Ide)?, slave, |at, out| {
                 carrier

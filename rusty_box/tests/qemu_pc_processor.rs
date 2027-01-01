@@ -1286,6 +1286,326 @@ fn resumes_a_qemu_pc_snapshot_on_the_native_machine() {
 }
 
 #[test]
+fn resumes_all_four_ide_disks_from_a_secondary_slave_qemu_checkpoint() {
+    resume_four_disk_qemu_checkpoint(SavedPioWrite::Sectors);
+}
+
+#[test]
+fn resumes_qemu_write_multiple_ext_with_a_short_final_batch() {
+    resume_four_disk_qemu_checkpoint(SavedPioWrite::MultipleExt);
+}
+
+#[derive(Clone, Copy)]
+enum SavedPioWrite {
+    Sectors,
+    MultipleExt,
+}
+
+fn resume_four_disk_qemu_checkpoint(write: SavedPioWrite) {
+    use rusty_box::qemu_state::{
+        HostedPcResumeFault, PcIdeGeometry, PcResumeFault, PcResumeInputs,
+        resume_hosted_pc_checkpoint,
+    };
+    use rusty_box_bximage::checkpoint::MediaIdentity;
+    use rusty_box_bximage::disk::ReadDisk;
+    use rusty_box_bximage::files::checkpoint::{
+        CheckpointId, CheckpointSource, CheckpointStore, CheckpointView,
+    };
+
+    const DISKS: [&str; 4] = ["pc.qcow2", "peer1.qcow2", "peer2.qcow2", "peer3.qcow2"];
+    const NODES: [&str; 4] = ["carrier", "peer1", "peer2", "peer3"];
+    const WRITE_MULTIPLE_EXT: u8 = 0x39;
+    const QEMU_IDE: &[&str] = &[
+        "-rtc",
+        "base=2024-01-02T03:04:05,clock=vm",
+        "-blockdev",
+        "driver=file,node-name=storage1,filename=peer1.qcow2",
+        "-blockdev",
+        "driver=qcow2,node-name=peer1,file=storage1",
+        "-device",
+        "ide-hd,drive=peer1,bus=ide.0,unit=1",
+        "-blockdev",
+        "driver=file,node-name=storage2,filename=peer2.qcow2",
+        "-blockdev",
+        "driver=qcow2,node-name=peer2,file=storage2",
+        "-device",
+        "ide-hd,drive=peer2,bus=ide.1,unit=0",
+        "-blockdev",
+        "driver=file,node-name=storage3,filename=peer3.qcow2",
+        "-blockdev",
+        "driver=qcow2,node-name=peer3,file=storage3",
+        "-device",
+        "ide-hd,drive=peer3,bus=ide.1,unit=1",
+    ];
+
+    fn port(slot: AtaSlot, register: u8) -> [u8; 2] {
+        [if slot.channel() == 0 { 0xF0 } else { 0x70 } + register, 1]
+    }
+
+    fn issue_sectors(guest: &mut Vec<u8>, slot: AtaSlot, command: u8, lba: u8, sectors: u8) {
+        let [select, high] = port(slot, 6);
+        let [count, _] = port(slot, 2);
+        let [status, _] = port(slot, 7);
+        let [data, _] = port(slot, 0);
+        let drive_head = 0xE0 | (slot.drive() as u8) << 4;
+        guest.extend([0xBA, select, high, 0xB0, drive_head, 0xEE]);
+        if command == WRITE_MULTIPLE_EXT {
+            guest.extend([
+                0xBA, count, high, 0x30, 0xC0, 0xEE, // high sector count
+                0x42, 0xEE, 0x42, 0xEE, 0x42, 0xEE, // high LBA bytes
+            ]);
+        }
+        guest.extend([
+            0xBA, count, high, 0xB0, sectors, 0xEE, // sector count
+            0x42, 0xB0, lba, 0xEE, 0x42, 0x30, 0xC0, 0xEE, 0x42, 0xEE, // LBA
+            0xBA, status, high, 0xB0, command, 0xEE,
+        ]);
+        wait_for_pio(guest);
+        guest.extend([0xBA, data, high]);
+    }
+
+    fn wait_for_pio(guest: &mut Vec<u8>) {
+        guest.extend([0xEC, 0x24, 0x88, 0x3C, 8, 0x75, 0xF9]);
+    }
+
+    fn drain_sector(guest: &mut Vec<u8>, remaining: u8) {
+        guest.extend([0xBF, 0, 0x50, 0xB9, remaining, 0, 0xF3, 0x6D]);
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let paths = DISKS.map(|file| temp.path().join(file));
+    for (index, path) in paths.iter().enumerate() {
+        let capacity = GuestCapacity::from_bytes(8 * 1024 * 1024).unwrap();
+        files::create(path, CreateOptions::new(capacity)).unwrap();
+        let FileImage::Qcow2(mut disk) = files::open(path, DiskAccess::ReadWrite).unwrap() else {
+            panic!("expected a QCOW2 disk");
+        };
+        let first = 0xA100 + index as u16;
+        let second = 0xB200 + index as u16;
+        let mut sector = [0; 512];
+        sector[..2].copy_from_slice(&first.to_le_bytes());
+        sector[2..4].copy_from_slice(&second.to_le_bytes());
+        disk.write(GuestOffset::from_bytes(512), &sector).unwrap();
+        disk.flush().unwrap();
+    }
+
+    let reader = AtaSlot::PRIMARY_MASTER;
+    let writer = AtaSlot::SECONDARY_SLAVE;
+    let [_, writer_high] = port(writer, 0);
+    let [status, _] = port(writer, 7);
+    let mut guest = vec![0xFA, 0xFC]; // CLI; CLD
+    issue_sectors(&mut guest, reader, 0x20, 1, 1);
+    guest.push(0xED); // consume one word before the snapshot
+    let (command, sectors, first_batch_tail) = match write {
+        SavedPioWrite::Sectors => (0x30, 2, 254_u16),
+        SavedPioWrite::MultipleExt => {
+            let [select, _] = port(writer, 6);
+            let [count, _] = port(writer, 2);
+            guest.extend([0xBA, select, writer_high, 0xB0, 0xF0, 0xEE]);
+            guest.extend([0xBA, count, writer_high, 0xB0, 2, 0xEE]);
+            guest.extend([0xBA, status, writer_high, 0xB0, 0xC6, 0xEE]); // SET MULTIPLE MODE
+            (WRITE_MULTIPLE_EXT, 3, 510)
+        }
+    };
+    issue_sectors(&mut guest, writer, command, 2, sectors);
+    guest.extend([0xB8, 0x03, 0xC0, 0xEF]); // buffer one word before the snapshot
+    guest.extend([
+        0xC7, 0x06, 0x1A, 0x42, 0xFF, 0xFF, // sentinel for the untouched sector readback
+        0x66, 0xBB, 0xEE, 0xCA, 0xAD, 0x0B, // mov ebx, 0x0badcaee
+        0xB0, b'K', 0xE6, 0xE9, // signal the host
+        0x66, 0x81, 0xFB, 0xEF, 0xBE, 0xAD, 0xDE, 0x75, 0xF7, // wait for host to change EBX
+    ]);
+    let [data, high] = port(reader, 0);
+    guest.extend([
+        0xBA, data, high, 0xEF, // a write to the read buffer is ignored
+        0xED, 0xA3, 0x10, 0x42,
+    ]);
+    drain_sector(&mut guest, 254);
+    let [data, high] = port(writer, 0);
+    let [sector, _] = port(writer, 3);
+    let [status, _] = port(writer, 7);
+    guest.extend([
+        0xBA, sector, high, 0xB0, 7, 0xEE, // cannot redirect the pending write
+        0xBA, status, high, 0xB0, 0xEC, 0xEE, // cannot replace the pending command
+        0xBA, data, high, 0xED, 0xEE, // a word read and byte write are ignored
+    ]);
+    drain_sector(&mut guest, 1); // REP INSW cannot consume the write buffer either
+    let [words_low, words_high] = first_batch_tail.to_le_bytes();
+    guest.extend([
+        0xBA, data, high, 0xB8, 0x03, 0xD0, // fill the rest of the buffered sector
+        0xB9, words_low, words_high, 0xEF, 0xE2, 0xFD, // out dx, ax; loop
+        0x66, 0xEF, // ignore a dword with only one word left in the buffer
+        0xEF, 0xBA, status, high,
+    ]);
+    wait_for_pio(&mut guest);
+    guest.extend([
+        0xBA, data, high, 0xB8, 0x03, 0xE0, // fill the last sector
+        0xB9, 0, 1, 0xEF, 0xE2, 0xFD, 0xB9, 0, 1, 0xEF, 0xE2,
+        0xFD, // extra writes after DRQ clears are ignored
+    ]);
+    for (index, slot) in AtaSlot::ALL.into_iter().enumerate() {
+        issue_sectors(&mut guest, slot, 0x20, 1, 1);
+        guest.extend([0xED, 0xA3, index as u8 * 2, 0x42]);
+        drain_sector(&mut guest, 255);
+    }
+    issue_sectors(&mut guest, writer, 0x20, 2, 1);
+    guest.extend([0xED, 0xA3, 0x14, 0x42, 0xED, 0xA3, 0x16, 0x42]);
+    drain_sector(&mut guest, 254);
+    issue_sectors(&mut guest, writer, 0x20, 1 + sectors, 1);
+    guest.extend([0xED, 0xA3, 0x18, 0x42]);
+    drain_sector(&mut guest, 255);
+    issue_sectors(&mut guest, writer, 0x20, 2 + sectors, 1);
+    guest.extend([0xED, 0xA3, 0x1A, 0x42]);
+    drain_sector(&mut guest, 255);
+    if matches!(write, SavedPioWrite::MultipleExt) {
+        issue_sectors(&mut guest, writer, 0x20, 3, 1);
+        guest.extend([0xED, 0xA3, 0x1C, 0x42]);
+        drain_sector(&mut guest, 255);
+    }
+    guest.extend([0xF4, 0xEB, 0xFD]);
+
+    let mut firmware = vec![0; 2 * 65536];
+    firmware.extend_from_slice(&pc_test_bios(&guest));
+    std::fs::write(temp.path().join("bios.bin"), &firmware).unwrap();
+    let mut qmp = Qmp::launch(temp.path(), DISKS[0], 64, QEMU_IDE);
+    qmp.command(r#"{"execute":"cont"}"#);
+    debug_marker(temp.path(), b"K");
+    qmp.command(r#"{"execute":"stop"}"#);
+    qmp.snapshot_with_devices(SnapshotOperation::Save, NODES[3], &NODES);
+    qmp.quit();
+
+    thread::Builder::new()
+        .stack_size(64 * 1024 * 1024)
+        .spawn(move || {
+            let name = SnapshotName::new(SNAPSHOT).unwrap();
+            let key = SnapshotKey::Name(name);
+            let entry = files::open_snapshot_reader(&paths[3], key, ViewSize::Saved)
+                .unwrap()
+                .metadata();
+            let state_slot = writer.checkpoint_slot();
+            let sources = [2, 0, 3, 1].map(|index| CheckpointSource {
+                slot: AtaSlot::ALL[index].checkpoint_slot(),
+                medium: MediaIdentity::from_bytes([index as u8; 32]),
+                path: &paths[index],
+                view: CheckpointView::Snapshot(key),
+                access: DiskAccess::ReadWrite,
+            });
+            let capture = SnapshotCapture::new(
+                SnapshotId::new(b"1").unwrap(),
+                name,
+                entry.created(),
+                entry.vm_clock(),
+            );
+            let managed = temp.path().join("checkpoints");
+            std::fs::create_dir(&managed).unwrap();
+            let store = CheckpointStore::open(&managed).unwrap();
+            let mut scratch = [0; 64 * 1024];
+            let imported = store
+                .import_snapshot(
+                    CheckpointId::new(1),
+                    &sources,
+                    state_slot,
+                    capture,
+                    &mut scratch,
+                )
+                .unwrap();
+            let mut checkpoint = imported.open(&store, &mut scratch).unwrap();
+            let geometry = DiskGeometry::decode(EncodedChs {
+                cylinders: 16,
+                heads: 16,
+                sectors_per_track: 63,
+            })
+            .unwrap();
+            let missing = resume_hosted_pc_checkpoint(
+                &mut checkpoint,
+                &temp.path().join("missing-fork-directory"),
+                PcResumeInputs::new(&firmware, MemorySize::mib(64), geometry),
+                &mut scratch,
+            );
+            assert!(matches!(
+                missing,
+                Err(HostedPcResumeFault::Machine(
+                    PcResumeFault::MissingGeometry { .. }
+                ))
+            ));
+
+            let geometries = AtaSlot::ALL
+                .into_iter()
+                .fold(PcIdeGeometry::new(), |layout, slot| {
+                    layout.with_disk(slot, geometry)
+                });
+            let mut machine = resume_hosted_pc_checkpoint(
+                &mut checkpoint,
+                temp.path(),
+                PcResumeInputs::new(&firmware, MemorySize::mib(64), geometries),
+                &mut scratch,
+            )
+            .unwrap();
+            assert_eq!(machine.reg_read(X86Reg::Rbx), CPU_VALUE);
+            machine.reg_write(X86Reg::Rbx, REPLACEMENT);
+            // Idle drives can each take a full-stroke seek on their first read.
+            let result = machine
+                .step(RunBudget::Instructions(InstructionCount::new(1_000_000)))
+                .unwrap();
+            assert!(!result.is_terminal(), "{result:?}");
+            for (at, word) in [
+                (0x4210, 0xB200),
+                (0x4214, 0xC003),
+                (0x4216, 0xD003),
+                (0x4218, 0xE003),
+                (0x421A, 0),
+            ] {
+                assert_eq!(
+                    machine.mem_read_u16_le(BxPhyAddress::new(at)).unwrap(),
+                    word
+                );
+            }
+            if matches!(write, SavedPioWrite::MultipleExt) {
+                assert_eq!(
+                    machine.mem_read_u16_le(BxPhyAddress::new(0x421C)).unwrap(),
+                    0xD003
+                );
+            }
+            for (index, slot) in AtaSlot::ALL.into_iter().enumerate() {
+                let error = machine.take_disk_error(slot);
+                assert_eq!(
+                    machine
+                        .mem_read_u16_le(BxPhyAddress::new(0x4200 + index as u64 * 2))
+                        .unwrap(),
+                    0xA100 + index as u16,
+                    "disk {slot:?}, CS:IP {:x?}, ATA backend error {error:?}, run {result:?}",
+                    machine.get_cs_rip()
+                );
+            }
+
+            let exported = temp.path().join("exported");
+            std::fs::create_dir(&exported).unwrap();
+            std::fs::write(exported.join("bios.bin"), &firmware).unwrap();
+            for (file, slot) in DISKS.into_iter().zip(AtaSlot::ALL) {
+                checkpoint
+                    .export_qcow2_member(slot.checkpoint_slot(), &exported.join(file), &mut scratch)
+                    .unwrap();
+            }
+            let mut saved = files::open_snapshot(&exported.join(DISKS[3]), key).unwrap();
+            let mut sectors = [0xFF; 2048];
+            saved
+                .read(GuestOffset::from_bytes(1024), &mut sectors)
+                .unwrap();
+            assert_eq!(
+                sectors, [0; 2048],
+                "runtime writes leaked into the saved disk"
+            );
+            drop(saved);
+            let mut qmp = Qmp::launch(&exported, DISKS[0], 64, QEMU_IDE);
+            qmp.snapshot_with_devices(SnapshotOperation::Load, NODES[3], &NODES);
+            qmp.quit();
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
 fn qemu_pc_processor_round_trip_and_resume() {
     let original = tempfile::tempdir().unwrap();
     let firmware = bios();

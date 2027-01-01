@@ -12,6 +12,7 @@
 
 // Only the alloc-gated `build` names the interpreter; a no-alloc host places
 // its machine itself and takes the default engine with it.
+use rusty_box_bximage::checkpoint::DiskSlot;
 use rusty_box_bximage::disk::Attachment;
 
 #[cfg(feature = "alloc")]
@@ -53,6 +54,13 @@ pub struct AtaSlot {
 }
 
 impl AtaSlot {
+    /// The four sockets in checkpoint slot order.
+    pub const ALL: [Self; 4] = [
+        Self::PRIMARY_MASTER,
+        Self::PRIMARY_SLAVE,
+        Self::SECONDARY_MASTER,
+        Self::SECONDARY_SLAVE,
+    ];
     /// `ata0-master` — the primary channel's first drive.
     pub const PRIMARY_MASTER: Self = Self {
         channel: 0,
@@ -73,6 +81,19 @@ impl AtaSlot {
         channel: 1,
         drive: 1,
     };
+
+    pub const fn checkpoint_slot(self) -> DiskSlot {
+        DiskSlot::new(self.index() as u16)
+    }
+
+    pub const fn from_checkpoint_slot(slot: DiskSlot) -> Option<Self> {
+        let index = slot.index() as usize;
+        if index < Self::ALL.len() {
+            Some(Self::ALL[index])
+        } else {
+            None
+        }
+    }
 
     /// The slot on `channel` holding `drive`, or `None` when the controller
     /// has no such socket — the ATA subsystem models two channels of two
@@ -97,7 +118,7 @@ impl AtaSlot {
         self.drive as usize
     }
 
-    const fn index(self) -> usize {
+    pub(crate) const fn index(self) -> usize {
         (self.channel as usize) * 2 + self.drive as usize
     }
 

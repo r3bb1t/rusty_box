@@ -75,7 +75,8 @@ pub use registers::{RegisterImageFault, SegmentName};
 pub use resume::{HostedPcResumeFault, resume_hosted_pc_checkpoint};
 #[cfg(feature = "alloc")]
 pub use resume::{
-    PcLoadFault, PcMemoryRegion, PcResumeFault, PcResumeInputs, resume_pc_checkpoint,
+    PcIdeGeometry, PcLoadFault, PcMemoryRegion, PcResumeFault, PcResumeInputs,
+    resume_pc_checkpoint, resume_pc_checkpoint_with_disks,
 };
 pub(crate) use rtc::{QemuRtcRuntime, RTC_NANOS_PER_SECOND};
 pub use rtc::{

@@ -96,6 +96,35 @@ fn all_generations_must_match_before_a_machine_can_prepare() {
 }
 
 #[test]
+fn runtime_disks_must_match_each_verified_slot() {
+    let boot = binding(BOOT, 1, 4);
+    let data = binding(DATA, 2, 4);
+    let mut disks = [
+        BoundDisk::new(boot, MemoryState(b"")),
+        BoundDisk::new(data, MemoryState(b"vm state")),
+    ];
+    let set = CheckpointSet::validate(&[boot, data], DATA, &mut disks).unwrap();
+
+    assert_eq!(set.require_runtime_disks([data, boot].into_iter()), Ok(()));
+    assert_eq!(
+        set.require_runtime_disks([data].into_iter()),
+        Err(CheckpointFault::MissingDisk { slot: BOOT })
+    );
+    assert_eq!(
+        set.require_runtime_disks([boot, boot].into_iter()),
+        Err(CheckpointFault::DuplicateOpenedSlot { slot: BOOT })
+    );
+    assert!(matches!(
+        set.require_runtime_disks([data, binding(BOOT, 1, 3)].into_iter()),
+        Err(CheckpointFault::GenerationMismatch { slot: BOOT, .. })
+    ));
+    assert!(matches!(
+        set.require_runtime_disks([binding(BOOT, 2, 4), data].into_iter()),
+        Err(CheckpointFault::MediumMismatch { slot: BOOT, .. })
+    ));
+}
+
+#[test]
 fn peers_with_no_state_are_still_required_and_extra_state_is_refused() {
     let boot = binding(BOOT, 1, 4);
     let data = binding(DATA, 2, 4);

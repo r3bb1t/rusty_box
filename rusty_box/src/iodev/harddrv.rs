@@ -207,6 +207,13 @@ pub const ATA_CMD_SET_MULTIPLE: u8 = 0xC6;
 pub const ATA_CMD_IDENTIFY: u8 = 0xEC;
 pub const ATA_CMD_SET_FEATURES: u8 = 0xEF;
 
+fn is_pio_disk_write(command: u8) -> bool {
+    matches!(
+        command,
+        ATA_CMD_WRITE_SECTORS | ATA_CMD_WRITE_SECTORS_EXT | ATA_CMD_WRITE_MULTIPLE | 0x39
+    )
+}
+
 // ATAPI commands
 pub const ATA_CMD_DEVICE_RESET: u8 = 0x08;
 pub const ATA_CMD_PACKET: u8 = 0xA0;
@@ -2810,6 +2817,9 @@ impl BxHardDriveC {
                     return 0;
                 }
                 let current_command = drive.controller.current_command;
+                if qemu_mode && is_pio_disk_write(current_command) {
+                    return 0;
+                }
                 // QEMU consumes one word for an INB, as required by the
                 // pre-GRUB Solaris bootloader. Only its low byte is returned.
                 let bytes = if qemu_mode && io_len == 1 {
@@ -3086,6 +3096,7 @@ impl BxHardDriveC {
             None => return 0,
         };
 
+        let qemu_mode = self.qemu_mode();
         let selected = self.channels[channel_num].drive_select;
         let drive = &mut self.channels[channel_num].drives[selected as usize];
 
@@ -3097,6 +3108,9 @@ impl BxHardDriveC {
         }
 
         let current_command = drive.controller.current_command;
+        if qemu_mode && is_pio_disk_write(current_command) {
+            return 0;
+        }
         let mut total_copied = 0;
         let mut need_raise_irq = false;
         let mut need_abort_cmd: Option<u8> = None;
@@ -3360,6 +3374,7 @@ impl BxHardDriveC {
             None => return,
         };
 
+        let qemu_mode = self.qemu_mode();
         let channel = &mut self.channels[channel_num];
         let base = channel.ioaddr1;
         let offset = if port == ATA_PRIMARY_CONTROL_PORT || port == ATA_SECONDARY_CONTROL_PORT {
@@ -3367,13 +3382,23 @@ impl BxHardDriveC {
         } else {
             port.offset_from(base)
         };
+        if qemu_mode
+            && (ATA_ERROR..ATA_STATUS).contains(&offset)
+            && channel
+                .selected_drive()
+                .controller
+                .status
+                .intersects(AtaStatus::BSY | AtaStatus::DRQ)
+        {
+            return;
+        }
 
         // Bochs harddrv.cc write(): "A write to any Command Block register
         // clears the HOB bit" — cleared unconditionally at the top of write()
         // for EVERY command-block port including the data register (0x00-0x07),
         // i.e. all except ATA_ALT_STATUS (0x206, the device-control port, whose
         // own write then re-derives read_hob from value bit 7).
-        if (0..=7).contains(&offset) {
+        if (0..=7).contains(&offset) && !(qemu_mode && offset == ATA_DATA) {
             for drive in &mut channel.drives {
                 drive.controller.control &= !0x80u8;
             }
@@ -3392,6 +3417,16 @@ impl BxHardDriveC {
                 if idx + bytes > drive.controller.buffer.len() {
                     return;
                 }
+                let command = drive.controller.current_command;
+                // QEMU accepts only full data-port words during an active PIO write.
+                if qemu_mode
+                    && (io_len == 1
+                        || !drive.controller.status.contains(AtaStatus::DRQ)
+                        || !(is_pio_disk_write(command) || command == ATA_CMD_PACKET)
+                        || idx + bytes > drive.controller.buffer_size)
+                {
+                    return;
+                }
 
                 // Write bytes to buffer (little-endian)
                 for b in 0..bytes {
@@ -3401,19 +3436,13 @@ impl BxHardDriveC {
 
                 // Check if buffer completely written
                 if drive.controller.buffer_index >= drive.controller.buffer_size {
-                    let current_command = drive.controller.current_command;
-                    match current_command {
-                        ATA_CMD_WRITE_SECTORS
-                        | ATA_CMD_WRITE_SECTORS_EXT
-                        | ATA_CMD_WRITE_MULTIPLE
-                        | 0x39 => {
+                    match command {
+                        command if is_pio_disk_write(command) => {
                             // Bochs harddrv.cc
                             // Write sector(s) to disk
                             if drive.transfer_for_guest(ImageTransfer::Write) {
                                 // Recalculate buffer_size for WRITE MULTIPLE
-                                if current_command == ATA_CMD_WRITE_MULTIPLE
-                                    || current_command == 0x39
-                                {
+                                if command == ATA_CMD_WRITE_MULTIPLE || command == 0x39 {
                                     let ms = drive.controller.multiple_sectors as u32;
                                     if drive.controller.num_sectors > ms {
                                         drive.controller.buffer_size = ms as usize * SECTOR_SIZE;
@@ -3450,7 +3479,7 @@ impl BxHardDriveC {
                                 // polling for the write-completion IRQ is not left
                                 // hung. (Was a manual register poke with no IRQ.)
                                 tracing::error!("ATA: ide_write_sector failed");
-                                self.command_aborted(channel_num, current_command, irq, pci_ide);
+                                self.command_aborted(channel_num, command, irq, pci_ide);
                             }
                         }
                         ATA_CMD_PACKET => {
@@ -3460,10 +3489,7 @@ impl BxHardDriveC {
                         }
                         _ => {
                             // Unknown command writing data — shouldn't happen
-                            tracing::warn!(
-                                "ATA: data write for unknown command {:#04x}",
-                                current_command
-                            );
+                            tracing::warn!("ATA: data write for unknown command {:#04x}", command);
                         }
                     }
                 }
@@ -3547,11 +3573,14 @@ impl BxHardDriveC {
                     irq.lower(IrqLine(line));
                 }
 
-                // Bochs harddrv.cc: check BSY before executing command
                 let drive = channel.selected_drive();
-                if drive.controller.status.contains(AtaStatus::BSY) {
+                let busy = drive.controller.status.contains(AtaStatus::BSY);
+                let qemu_disk_transfer = qemu_mode
+                    && drive.device_type == DeviceType::Disk
+                    && drive.controller.status.contains(AtaStatus::DRQ);
+                if busy || qemu_disk_transfer {
                     tracing::trace!(
-                        "ATA ch{}: command {:#04x} sent while BSY, ignoring",
+                        "ATA ch{}: command {:#04x} sent during an active command, ignoring",
                         channel_num,
                         value
                     );

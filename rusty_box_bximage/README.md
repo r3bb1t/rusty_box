@@ -10,7 +10,7 @@ The default build uses `no_std` with caller-owned storage and scratch. `ReadStor
 
 Use the optional `luks` feature for read-only access to supported QEMU LUKS images with a supplied passphrase. The optional `zstd-encoder` feature provides a hosted Zstandard encoder. A freestanding caller can supply a codec through the typed compression interface.
 
-The pinned interoperability workflow exercises these interfaces against QEMU 11.2.0. Saved QEMU VM state can be preserved and inspected separately from the disk view. CPU and device state continuation inside Rusty Box is still pending. [QEMU interoperability workflow](../.github/workflows/qemu-interop.yml)
+The pinned interoperability workflow exercises these interfaces against QEMU 11.2.0. Saved QEMU VM state can be preserved and inspected separately from the disk view. Native continuation is available for the i440FX and Arm `virt` profiles described below. [QEMU interoperability workflow](../.github/workflows/qemu-interop.yml)
 
 ## Flat images, and when they are sparse
 
@@ -239,12 +239,17 @@ Reopen by checkpoint ID and disk identities with `open_runtime_checkpoint`,
 and attach the private disk forks before restoring the saved native state.
 
 For a headless QEMU 11.2.0 `pc-i440fx-11.2` snapshot with one `qemu64` TCG
-CPU, a VM-clock RTC, and one primary-master IDE disk, use
+CPU, a VM-clock RTC, and up to four IDE hard disks, use
 `rusty_box::qemu_state::resume_hosted_pc_checkpoint` with an imported
 checkpoint. `PcResumeInputs::new` takes the original BIOS, guest memory
-size, and disk geometry. The resume path loads RAM, checks the BIOS against
-the snapshot, and attaches a private fork of the saved disk. The returned
-interpreter machine is ready to step. Supply configuration-specific firmware
+size, and disk geometry. A single `DiskGeometry` configures the primary
+master. Use `PcIdeGeometry::with_disk` for each populated socket in any
+other layout and `AtaSlot::checkpoint_slot` to identify the corresponding
+disk in the checkpoint. Any populated socket can carry the saved VM state.
+The resume path loads RAM, checks the BIOS against the snapshot, and
+attaches private forks of the saved disks. The returned interpreter
+machine is ready to step, including buffered LBA PIO reads and writes.
+Supply configuration-specific firmware
 files via `PcFirmwareMemory::with_catalog`. The `qemu-state` and `std`
 features enable this hosted entry point.
 

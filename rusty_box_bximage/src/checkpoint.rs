@@ -254,6 +254,11 @@ pub(crate) fn validate_disk_bindings(
     count: usize,
     binding: impl Fn(usize) -> DiskBinding,
 ) -> Result<(), CheckpointFault> {
+    validate_required_bindings(required)?;
+    match_runtime_bindings(required.iter().copied(), (0..count).map(&binding))
+}
+
+fn validate_required_bindings(required: &[DiskBinding]) -> Result<(), CheckpointFault> {
     for (index, entry) in required.iter().enumerate() {
         for earlier in &required[..index] {
             if earlier.slot == entry.slot {
@@ -268,22 +273,31 @@ pub(crate) fn validate_disk_bindings(
             }
         }
     }
+    Ok(())
+}
 
-    for index in 0..count {
-        let found = binding(index);
+fn match_runtime_bindings(
+    required: impl Iterator<Item = DiskBinding> + Clone,
+    actual: impl Iterator<Item = DiskBinding> + Clone,
+) -> Result<(), CheckpointFault> {
+    for (index, found) in actual.clone().enumerate() {
         let slot = found.slot;
-        if (0..index).any(|earlier| binding(earlier).slot == slot) {
+        if actual
+            .clone()
+            .take(index)
+            .any(|earlier| earlier.slot == slot)
+        {
             return Err(CheckpointFault::DuplicateOpenedSlot { slot });
         }
         let expected = required
-            .iter()
+            .clone()
             .find(|entry| entry.slot == slot)
             .ok_or(CheckpointFault::UnexpectedDisk { slot })?;
         expected.require_match(found)?;
     }
 
     for entry in required {
-        if !(0..count).any(|index| binding(index).slot == entry.slot) {
+        if !actual.clone().any(|disk| disk.slot == entry.slot) {
             return Err(CheckpointFault::MissingDisk { slot: entry.slot });
         }
     }
@@ -367,6 +381,20 @@ impl<'a, D: ReadCheckpointState> CheckpointSet<'a, D> {
             disk: &mut self.disks[self.carrier].disk,
             length: self.length,
         })
+    }
+
+    /// The verified disk generation in each checkpoint slot, including peers.
+    pub fn disk_bindings(&self) -> impl ExactSizeIterator<Item = DiskBinding> + Clone + '_ {
+        self.disks.iter().map(BoundDisk::binding)
+    }
+
+    /// Require one runtime attachment per saved disk, with the same slot,
+    /// medium and generation. The order of the attachments does not matter.
+    pub fn require_runtime_disks(
+        &self,
+        actual: impl Iterator<Item = DiskBinding> + Clone,
+    ) -> Result<(), CheckpointFault> {
+        match_runtime_bindings(self.disk_bindings(), actual)
     }
 
     /// Validate the runtime attachment for a machine with just its carrier disk.
