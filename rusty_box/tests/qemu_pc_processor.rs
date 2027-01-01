@@ -1657,10 +1657,12 @@ fn resumes_qemu_ata_dma_reads_and_writes() {
         ata_disk_fixture(&disk, GuestCapacity::from_bytes(8 * 1024 * 1024).unwrap());
         let mut qmp = if io_error {
             let operation = if writes_disk { "write" } else { "read" };
+            // Keep the source fault active until capture. A pending IDE
+            // startup callback can retry the request before QEMU stops.
             let fault = format!(
                 "driver=blkdebug,node-name=fault,image=carrier,\
                 inject-error.0.event=none,inject-error.0.iotype={operation},\
-                inject-error.0.sector=1,inject-error.0.errno=5,inject-error.0.once=on"
+                inject-error.0.sector=1,inject-error.0.errno=5"
             );
             Qmp::launch_with_disks(
                 temp.path(),
@@ -1695,9 +1697,27 @@ fn resumes_qemu_ata_dma_reads_and_writes() {
             .spawn(move || {
                 let name = SnapshotName::new(SNAPSHOT).unwrap();
                 let key = SnapshotKey::Name(name);
-                let entry = files::open_snapshot_reader(&disk, key, ViewSize::Saved)
-                    .unwrap()
-                    .metadata();
+                let mut saved_disk = files::open_snapshot_reader(&disk, key, ViewSize::Saved).unwrap();
+                let entry = saved_disk.metadata();
+                if io_error {
+                    let mut bytes = vec![0; entry.vm_state_length().bytes() as usize];
+                    saved_disk.read_vm_state(VmStateOffset::ZERO, &mut bytes).unwrap();
+                    let inspection = inspect_pc_checkpoint(bytes.as_slice(), &mut [0; 4096]).unwrap();
+                    assert_eq!(inspection.status, PcCheckpointInspectionStatus::Complete);
+                    let ide = inspection.sections.ide.unwrap();
+                    let flags = if writes_disk { 0x08 } else { 0x28 };
+                    assert!(
+                        ide.effective_recovery(IdeChannel::Primary).is_some_and(|recovery| {
+                            recovery.flags == flags
+                                && recovery.sector == 1
+                                && recovery.sector_count == 1
+                                && recovery.unit == IdeUnit::Master
+                        }),
+                        "{saved:?}, primary DMA {:?}, bus {:?}, ATA task file {:?}",
+                        ide.dma[0], ide.bus[0], ide.drives[0][0].task,
+                    );
+                }
+                drop(saved_disk);
                 let slot = AtaSlot::PRIMARY_MASTER.checkpoint_slot();
                 let store = CheckpointStore::open(&managed).unwrap();
                 let mut scratch = [0; 64 * 1024];
