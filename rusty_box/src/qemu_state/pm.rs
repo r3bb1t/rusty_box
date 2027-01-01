@@ -7,8 +7,11 @@ use rusty_box_devices::pci::PciDeviceNumber;
 use super::chipset::{ConventionalPciState, PciIdentity, write_conventional_pci};
 use super::wire::Wire;
 use super::{PcStateFault, PcStateResult, check_subsection, read_subsection, write_subsection};
+use crate::cpu::Instrumentation;
+use crate::emulator::Emulator;
 use crate::iodev::IoPort;
 use crate::iodev::acpi::{PmControl, PmEnable, PmStatus};
+use crate::pc_system::Repeat;
 
 const PM: &[u8] = b"piix4_pm";
 const MEMORY_HOTPLUG: &[u8] = b"piix4_pm/memhp";
@@ -162,6 +165,10 @@ wire_state! {
 }
 
 impl PmSmbusState {
+    pub(crate) const fn address_byte(&self) -> u8 {
+        self.address
+    }
+
     pub const fn target_address(&self) -> I2cAddress {
         I2cAddress(self.address >> 1)
     }
@@ -198,7 +205,7 @@ pm_scalar!(
 pub struct QemuVirtualClockDeadline(u64);
 
 impl QemuVirtualClockDeadline {
-    pub(super) const fn from_nanoseconds(nanoseconds: u64) -> Self {
+    pub const fn from_nanoseconds(nanoseconds: u64) -> Self {
         Self(nanoseconds)
     }
 
@@ -417,5 +424,133 @@ impl PiixPmState {
         self.pci_hotplug.write(target)?;
         write_subsection(target, MEMORY_HOTPLUG, 1, &self.memory_hotplug_selector)?;
         write_subsection(target, CPU_HOTPLUG, 1, &self.cpu_hotplug)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum PmRestoreFault {
+    #[error("the QEMU PIIX4 profile requires one processor")]
+    CpuTopology,
+    #[error("the PIIX4 PM destination already has mapped windows or deferred device work")]
+    DestinationBusy,
+    #[error("a PIIX4 PM register window overlaps an occupied port at {0:?}")]
+    PortOccupied(IoPort),
+    #[error("the saved PIIX4 PCI interrupt pin is asserted")]
+    PciInterrupt,
+    #[error("the saved {0:?} hotplug controller has state outside the static machine profile")]
+    Hotplug(PmHotplugController),
+    #[error("the saved PIIX4 SMBus has an unfinished slave transfer: {0:?}")]
+    I2cTransfer(I2cSelection),
+    #[error("the saved PIIX4 SMBus has an unfinished byte-by-byte operation")]
+    SmbusTransfer,
+    #[error("the saved PIIX4 SMBus index exceeds the 32-byte buffer: {0:?}")]
+    SmbusIndex(SmbusBlockIndex),
+    #[error("the saved PIIX4 timer overflow threshold is out of range: {0:?}")]
+    TimerThreshold(AcpiPmTicks),
+    #[error("the saved PIIX4 timer does not fit the destination clock")]
+    TimerDeadline,
+    #[error("the destination PIIX4 PM overflow timer is unavailable")]
+    TimerOwner,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PmHotplugController {
+    Cpu,
+    Memory,
+    Pci,
+}
+
+impl PiixPmState {
+    fn validate_native(&self, bus: I2cBusState) -> Result<u64, PmRestoreFault> {
+        if self.interrupts().into_iter().any(core::convert::identity) {
+            return Err(PmRestoreFault::PciInterrupt);
+        }
+        if self.pci_hotplug.bus_selector.get() != 0
+            || self.pci_hotplug.acpi_index.get() != 0
+            || self
+                .pci_hotplug
+                .events
+                .iter()
+                .any(|event| event.inserted.bits() != 0 || event.eject_requested.bits() != 0)
+        {
+            return Err(PmRestoreFault::Hotplug(PmHotplugController::Pci));
+        }
+        if self.memory_hotplug_selector.get() != 0 {
+            return Err(PmRestoreFault::Hotplug(PmHotplugController::Memory));
+        }
+        if self.cpu_hotplug.selector.get() != 0
+            || self.cpu_hotplug.inserting()
+            || self.cpu_hotplug.removing()
+            || self.cpu_hotplug.command != 0
+            || self.cpu_hotplug.ost_event != 0
+            || self.cpu_hotplug.ost_status != 0
+        {
+            return Err(PmRestoreFault::Hotplug(PmHotplugController::Cpu));
+        }
+        let selection = bus.selection();
+        if selection != I2cSelection::Idle {
+            return Err(PmRestoreFault::I2cTransfer(selection));
+        }
+        if self.smbus.reading_i2c_block()
+            || (self.smbus.status & 1 != 0 && !self.smbus.start_on_status_read())
+        {
+            return Err(PmRestoreFault::SmbusTransfer);
+        }
+        if self.smbus.index.get() > SMBUS_BLOCK_SIZE as u32 {
+            return Err(PmRestoreFault::SmbusIndex(self.smbus.index));
+        }
+        u64::try_from(self.timer.overflow_threshold.ticks())
+            .map_err(|_| PmRestoreFault::TimerThreshold(self.timer.overflow_threshold))
+    }
+}
+
+impl<T: Instrumentation> Emulator<T> {
+    /// Install PIIX4 PM on a fresh single-CPU QEMU-profile PC. The saved PIC
+    /// and I/O APIC state own the already-latched SCI, so this operation
+    /// restores the PM output level without sending another interrupt.
+    pub fn restore_qemu_pm(
+        &mut self,
+        saved: &PiixPmState,
+        bus: I2cBusState,
+        source: QemuVirtualClockDeadline,
+    ) -> Result<(), PmRestoreFault> {
+        if self.cpu_count() != 1 {
+            return Err(PmRestoreFault::CpuTopology);
+        }
+        let threshold = saved.validate_native(bus)?;
+        let clock = self.pc_system.clock_at(self.pc_system.time_ticks());
+        let pm = saved.pm_io_base();
+        let smbus = saved.smbus_io_base();
+        let manager = &mut self.device_manager;
+        manager.validate_qemu_pm_ports(&self.devices, pm, smbus)?;
+        let handle = manager
+            .acpi
+            .overflow_timer_handle
+            .ok_or(PmRestoreFault::TimerOwner)?;
+        if manager.acpi.has_realtime_clock() || self.pc_system.is_timer_active(handle) {
+            return Err(PmRestoreFault::DestinationBusy);
+        }
+        if let Some(deadline) = saved.timer.deadline() {
+            let delay_ns = deadline.nanoseconds().saturating_sub(source.nanoseconds());
+            let ticks = u64::try_from(
+                (u128::from(delay_ns) * u128::from(clock.rate().get())).div_ceil(1_000_000_000),
+            )
+            .map_err(|_| PmRestoreFault::TimerDeadline)?;
+            let deadline = clock
+                .now()
+                .ticks()
+                .checked_add(ticks.max(1))
+                .ok_or(PmRestoreFault::TimerDeadline)?;
+            self.pc_system
+                .activate_timer_at_ticks(handle, deadline, Repeat::Once)
+                .map_err(|_| PmRestoreFault::TimerOwner)?;
+        }
+        manager
+            .acpi
+            .install_qemu_pm(saved, source, clock, threshold);
+        manager.pci2isa.apmc = saved.apm.control;
+        manager.pci2isa.apms = saved.apm.status;
+        manager.commit_qemu_pm_ports(&mut self.devices, pm, smbus);
+        Ok(())
     }
 }

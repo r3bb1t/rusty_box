@@ -169,6 +169,8 @@ const BMDMA_PORT_COUNT: u16 = 16;
 const ACPI_PM_PORT_COUNT: u16 = 64;
 /// How many ports the PIIX4 SMBus window spans.
 const ACPI_SM_PORT_COUNT: u16 = 16;
+#[cfg(feature = "qemu-state")]
+const QEMU_ACPI_SM_PORT_COUNT: u16 = 64;
 
 /// The first port of the I/O window a base address register names, or `None`
 /// while it names none: a BAR of zero is unprogrammed, which is what Bochs's
@@ -993,8 +995,8 @@ impl DeviceManager {
         let Some(base) = bar_ports(self.acpi.sm_base) else {
             return;
         };
-        // Register 16 ports at SM base — Bochs acpi.cc
-        for offset in 0..ACPI_SM_PORT_COUNT {
+        // Bochs registers 16 ports. QEMU decodes the full 64-port SMB window.
+        for offset in 0..self.acpi_sm_port_count() {
             let mask = self.acpi.sm_io_mask(offset as u8);
             if mask != 0 {
                 if let Some(port) = window_port(base, offset) {
@@ -1004,6 +1006,14 @@ impl DeviceManager {
         }
         self.acpi.sm_ports_registered = true;
         self.sm_ports_base = Some(base);
+    }
+
+    fn acpi_sm_port_count(&self) -> u16 {
+        #[cfg(feature = "qemu-state")]
+        if self.acpi.uses_qemu_pm() {
+            return QEMU_ACPI_SM_PORT_COUNT;
+        }
+        ACPI_SM_PORT_COUNT
     }
 
     /// Register PCI bus I/O handlers.
@@ -1206,6 +1216,74 @@ impl DeviceManager {
         self.register_pci_ide_bmdma_ports(io);
     }
 
+    #[cfg(feature = "qemu-state")]
+    pub(crate) fn validate_qemu_pm_ports(
+        &self,
+        io: &BxDevicesC,
+        pm: Option<IoPort>,
+        smbus: Option<IoPort>,
+    ) -> core::result::Result<(), crate::qemu_state::PmRestoreFault> {
+        use super::acpi::{QEMU_GPE_BASE, QEMU_GPE_PORT_COUNT};
+        use crate::qemu_state::PmRestoreFault;
+
+        if self.acpi.uses_qemu_pm()
+            || self.pm_ports_base.is_some()
+            || self.sm_ports_base.is_some()
+            || self
+                .pending
+                .intersects(PendingPlatformWork::ACPI_PM_PORTS | PendingPlatformWork::ACPI_SM_PORTS)
+        {
+            return Err(PmRestoreFault::DestinationBusy);
+        }
+        let windows = [
+            (pm, ACPI_PM_PORT_COUNT),
+            (smbus, QEMU_ACPI_SM_PORT_COUNT),
+            (Some(QEMU_GPE_BASE), QEMU_GPE_PORT_COUNT),
+        ];
+        for (window, &(base, width)) in windows.iter().enumerate() {
+            let Some(base) = base else {
+                continue;
+            };
+            for offset in 0..width {
+                let port = base
+                    .checked_add(offset)
+                    .expect("aligned PIIX4 window fits I/O space");
+                let index = usize::from(port.get());
+                let overlaps = windows[..window].iter().any(|&(earlier, size)| {
+                    earlier.is_some_and(|earlier| port.offset_from(earlier) < size)
+                });
+                if overlaps
+                    || io.read_handlers[index].slot != DevSlot::NONE
+                    || io.write_handlers[index].slot != DevSlot::NONE
+                {
+                    return Err(PmRestoreFault::PortOccupied(port));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "qemu-state")]
+    pub(crate) fn commit_qemu_pm_ports(
+        &mut self,
+        io: &mut BxDevicesC,
+        pm: Option<IoPort>,
+        smbus: Option<IoPort>,
+    ) {
+        use super::acpi::QEMU_GPE_BASE;
+
+        self.acpi.pm_base = pm.map_or(0, |port| u32::from(port.get()));
+        self.acpi.sm_base = smbus.map_or(0, |port| u32::from(port.get()));
+        self.relocate_acpi_pm_ports(io);
+        self.relocate_acpi_sm_ports(io);
+        for (offset, mask) in [7, 3, 3, 1].into_iter().enumerate() {
+            let port = QEMU_GPE_BASE
+                .checked_add(offset as u16)
+                .expect("fixed GPE I/O window fits");
+            io.register_io_handler(DevSlot::ACPI, port, "ACPI GPE", mask);
+        }
+    }
+
     fn relocate_acpi_pm_ports(&mut self, io: &mut BxDevicesC) {
         let old_base = self.pm_ports_base;
         let new_base = bar_ports(self.acpi.pm_base);
@@ -1235,7 +1313,7 @@ impl DeviceManager {
             return;
         }
         if let Some(old_base) = old_base {
-            for offset in 0..ACPI_SM_PORT_COUNT {
+            for offset in 0..self.acpi_sm_port_count() {
                 if self.acpi.sm_io_mask(offset as u8) != 0 {
                     if let Some(port) = window_port(old_base, offset) {
                         io.unregister_io_handler(port);
@@ -1978,6 +2056,13 @@ impl DeviceManager {
                         }
                     }
                     BxAcpiCtrl::DEVFUNC => {
+                        #[cfg(feature = "qemu-state")]
+                        let effects = if self.acpi.uses_qemu_pm() {
+                            Some(self.acpi.pci_write(write.offset, write.value))
+                        } else {
+                            pci_config_write(&mut self.acpi, write)
+                        };
+                        #[cfg(not(feature = "qemu-state"))]
                         let effects = pci_config_write(&mut self.acpi, write);
                         if let Some(effects) = effects {
                             if effects.pm_base_changed {

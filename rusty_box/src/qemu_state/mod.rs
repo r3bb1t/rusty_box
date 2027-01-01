@@ -1,8 +1,8 @@
-//! Selected QEMU 11.2 VMState sections for the single-vCPU x86-64 i440FX PC.
+//! QEMU 11.2 VMState inspection and continuation for the single-vCPU i440FX PC.
 //!
-//! The CPU, interrupt, clock, chipset and ISA DMA records are detached from
-//! live emulators. A complete checkpoint also requires machine configuration,
-//! RAM and the remaining device state.
+//! Checkpoint inspection decodes portable records. The restore path stages RAM,
+//! checks the source firmware, and installs the corresponding CPU and device
+//! state on a native machine with its verified disk generation.
 
 #[macro_use]
 mod wire;
@@ -20,13 +20,21 @@ mod pit;
 mod platform;
 mod pm;
 mod registers;
+#[cfg(feature = "alloc")]
+mod resume;
 mod rtc;
+mod serial;
 
 use core::fmt;
 
 pub use chipset::{
     FwCfgAcpiMemory, FwCfgState, I440FxState, PciBusState, PciChipsetRestoreFault, PciChipsetState,
     PciHostState, Piix3State, VapicHandlers, VapicMode, VapicRomState, VapicState,
+};
+#[cfg(feature = "alloc")]
+pub use chipset::{
+    FwCfgRestoreFault, PcFirmwareCatalog, PcFirmwareFileName, PcFirmwareMemory, PcFirmwareRegion,
+    PcFwCfgSelector,
 };
 pub use cpu::{
     ControlState, ExtendedState, FloatingPointState, InterruptState, MachineCheckState, MtrrPair,
@@ -35,7 +43,7 @@ pub use cpu::{
 };
 pub use dma::{DmaChannelState, DmaController, DmaRestoreFault, DmaState};
 pub use fdc::{FdcDirection, FdcDriveState, FdcFault, FdcPhase, FdcResultTimer, FdcState};
-pub use hpet::{HpetComparatorState, HpetRestoreFault, HpetState, HpetTicks};
+pub use hpet::{HpetComparatorIndex, HpetComparatorState, HpetRestoreFault, HpetState, HpetTicks};
 pub use ide::{
     IdeBusError, IdeBusState, IdeChannel, IdeChs, IdeDmaProgress, IdeDmaState, IdeDriveState,
     IdeFault, IdeMediaEvents, IdePioState, IdeRecovery, IdeRestoreFault, IdeRetryRange,
@@ -50,17 +58,25 @@ pub use pc_platform::{AcpiBuildState, GlobalStateRecord, VmMouseFault, VmMouseSt
 pub use pic::{PicController, PicRestoreFault, PicState};
 pub(crate) use pit::QemuPitRuntime;
 pub use pit::{PcSpeakerState, PitChannelState, PitFault, PitInstant, PitRestoreFault, PitState};
+#[cfg(feature = "alloc")]
+pub(crate) use platform::PcCpuRuntime;
 pub use platform::{
     ApicSipi, CpuCommonState, LocalApicBody, LocalApicRegister, LocalApicRestoreFault,
-    LocalApicState, TimerState,
+    LocalApicState, PcCpuRuntimeFault, TimerState,
 };
 pub use pm::{
     AcpiCpuHotplug, AcpiCpuSelector, AcpiGpeState, AcpiMemorySlotSelector, AcpiPciBusSelector,
     AcpiPciHotplug, AcpiPciIndex, AcpiPciSlotEvents, AcpiPciSlotMask, AcpiPmRegisters, AcpiPmTicks,
-    AcpiPmTimer, ApmState, I2cAddress, I2cBusState, I2cSelection, PiixPmState, PmSmbusState,
-    PmSubsection, QemuVirtualClockDeadline, SmbusBlockIndex,
+    AcpiPmTimer, ApmState, I2cAddress, I2cBusState, I2cSelection, PiixPmState, PmHotplugController,
+    PmRestoreFault, PmSmbusState, PmSubsection, QemuVirtualClockDeadline, SmbusBlockIndex,
 };
 pub use registers::{RegisterImageFault, SegmentName};
+#[cfg(feature = "std")]
+pub use resume::{HostedPcResumeFault, resume_hosted_pc_checkpoint};
+#[cfg(feature = "alloc")]
+pub use resume::{
+    PcLoadFault, PcMemoryRegion, PcResumeFault, PcResumeInputs, resume_pc_checkpoint,
+};
 pub(crate) use rtc::{QemuRtcRuntime, RTC_NANOS_PER_SECOND};
 pub use rtc::{
     RtcClockInstant, RtcClockProjection, RtcInterpolationFault, RtcRestoreFault, RtcState, RtcTimer,
@@ -73,6 +89,12 @@ use rusty_box_core::snap::qemu::{
     DeviceSubsection, FramingFault, MigrationSectionVersion, SectionReader, decode_checkpoint,
 };
 use rusty_box_core::snap::{ByteCount, SnapError, SnapRead, SnapWrite};
+pub use serial::{
+    PcSerialFault, PcSerialField, PcSerialRestoreFault, PcSerialState, PcSerialTimer,
+};
+
+// Stock headless devices, optional COM1, and space to report an unknown header.
+const PC_SECTION_SLOTS: usize = 32;
 
 /// Decode a complete stock i440FX checkpoint stream, including its optional
 /// QEMU VM description. The input must be bounded to the saved VMState bytes.
@@ -110,9 +132,7 @@ pub fn inspect_pc_checkpoint<R: SnapRead>(
     source: R,
     scratch: &mut [u8],
 ) -> Result<PcCheckpointInspection, SnapError<DecodeFault<PcStateFault>, R::Error>> {
-    // The supported PC has up to 30 full device sections, counting the two
-    // DMA and two PIC instances. Leave room to recognize an unknown header.
-    let mut inventory = [None; 31];
+    let mut inventory = [None; PC_SECTION_SLOTS];
     let mut sections = PcCheckpointSections::default();
     let status = match decode_checkpoint(
         source,
@@ -195,6 +215,7 @@ pub enum PcStateFault {
     },
     Fdc(FdcFault),
     VmMouse(VmMouseFault),
+    Serial(PcSerialFault),
     GlobalState(GlobalStateFault),
     RtcIndex {
         found: u8,
@@ -233,6 +254,7 @@ impl core::error::Error for PcStateFault {
         match self {
             Self::Framing(fault) => Some(fault),
             Self::GlobalState(fault) => Some(fault),
+            Self::Serial(fault) => Some(fault),
             _ => None,
         }
     }
@@ -247,6 +269,26 @@ pub enum PcRequiredSection {
     CpuCommon,
     LocalApic,
     Timer,
+    I440Fx,
+    PciHost,
+    PciBus,
+    Piix3,
+    FwCfg,
+    Dma(DmaController),
+    Fdc,
+    Rtc,
+    Ide,
+    I2c,
+    PiixPm,
+    Pic(PicController),
+    IoApic,
+    Hpet,
+    Pit,
+    PcSpeaker,
+    Ps2Keyboard,
+    Ps2Mouse,
+    Pckbd,
+    Port92,
 }
 
 /// Decoded records for inspecting a QEMU PC checkpoint. Inspection leaves
@@ -279,6 +321,7 @@ pub struct PcCheckpointSections {
     pub ps2_mouse: Option<Ps2MouseState>,
     pub pckbd: Option<PckbdState>,
     pub port92: Option<Port92State>,
+    pub serial: Option<PcSerialState>,
     pub vmmouse: Option<VmMouseState>,
     pub acpi_build: Option<AcpiBuildState>,
     pub global_state: Option<GlobalStateRecord>,
@@ -419,6 +462,14 @@ impl PcCheckpointSections {
             b"port92" => {
                 check_section(section, 1, self.port92.is_some())?;
                 self.port92 = Some(Port92State::read(source)?);
+            }
+            b"serial" => {
+                if self.serial.is_some() {
+                    return Err(SnapError::Rejected(PcStateFault::DuplicateSection {
+                        section: *section,
+                    }));
+                }
+                self.serial = Some(PcSerialState::read(section, source)?);
             }
             b"vmmouse" => {
                 check_section(section, 0, self.vmmouse.is_some())?;

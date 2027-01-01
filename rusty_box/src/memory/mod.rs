@@ -472,6 +472,25 @@ impl BxMemoryStubC {
     }
 }
 impl BxMemC {
+    /// Restore the bytes from QEMU's `pc.rom` block into the option ROM window.
+    #[cfg(all(feature = "qemu-state", feature = "alloc"))]
+    pub(crate) fn restore_qemu_option_rom(
+        &mut self,
+        offset: rusty_box_core::snap::qemu::ram::RamPageOffset,
+        data: &[u8],
+    ) -> Result<()> {
+        use memory_rusty_box::{BIOSROMSZ, EXROMSIZE};
+
+        let offset = usize::try_from(offset.bytes())?;
+        let rom = &mut self.inherited_memory_stub.rom()[BIOSROMSZ..BIOSROMSZ + EXROMSIZE];
+        let target = rom
+            .get_mut(offset..)
+            .and_then(|tail| tail.get_mut(..data.len()))
+            .ok_or(MemoryError::RomAddressOutOfRange)?;
+        target.copy_from_slice(data);
+        Ok(())
+    }
+
     /// Copy RAM through the checked, block-resident backing store. This bypasses
     /// device handlers just like Bochs's physical DMA RAM path.
     pub(crate) fn read_ram(&mut self, addr: BxPhyAddress, out: &mut [u8]) -> Result<usize> {
@@ -532,7 +551,7 @@ impl BxMemC {
         self.write_ram_with_mask(addr, data, self.a20_mask())
     }
 
-    fn write_ram_with_mask(
+    pub(crate) fn write_ram_with_mask(
         &mut self,
         addr: BxPhyAddress,
         data: &[u8],

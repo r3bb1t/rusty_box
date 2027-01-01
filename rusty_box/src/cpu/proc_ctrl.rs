@@ -1363,6 +1363,10 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     pub(super) fn rdmsr_value(&mut self, msr: u32) -> crate::cpu::Result<u64> {
         use super::decoder::features::X86Feature;
         use super::msr::*;
+        #[cfg(feature = "qemu-state")]
+        if let Some(value) = self.read_qemu_profile_msr(msr) {
+            return Ok(value);
+        }
         // Bochs msr.cc reserves 0x800..=0x8FF for the x2APIC only on a model
         // that has one; without the extension the range is ordinary MSR space
         // and the table below answers it.
@@ -1733,6 +1737,11 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
     pub(super) fn wrmsr_value(&mut self, msr: u32, val: u64) -> crate::cpu::Result<()> {
         use super::decoder::features::X86Feature;
         use super::msr::*;
+        #[cfg(feature = "qemu-state")]
+        if self.write_qemu_profile_msr(msr, val).is_some() {
+            // On TCG, writes to unsupported MCE controls are ignored.
+            return Ok(());
+        }
         // The read's rule, for the same reason (Bochs msr.cc).
         if self.bx_cpuid_support_isa_extension(X86Feature::IsaX2apic)
             && (0x800..=0x8FF).contains(&msr)

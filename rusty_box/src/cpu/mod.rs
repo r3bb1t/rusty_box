@@ -121,6 +121,8 @@ pub(super) mod pf_diag;
 pub(super) mod proc_ctrl;
 pub(super) mod protect_ctrl;
 pub(super) mod protected_interrupts;
+#[cfg(feature = "qemu-state")]
+mod qemu_runtime;
 pub(super) mod rdrand;
 pub(super) mod rusty_box;
 pub(super) mod segment_ctrl_pro;

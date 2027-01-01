@@ -11,6 +11,14 @@
 use super::IoPort;
 use crate::config::BxPhyAddress;
 use crate::memory::BxMemC;
+#[cfg(all(feature = "qemu-state", feature = "alloc"))]
+mod qemu;
+#[cfg(all(feature = "qemu-state", feature = "alloc"))]
+pub use qemu::{
+    FwCfgRestoreFault, PcFirmwareCatalog, PcFirmwareFileName, PcFirmwareMemory, PcFirmwareRegion,
+    PcFwCfgSelector,
+};
+
 #[cfg(feature = "std")]
 use crate::snapshot::{
     SnapError, SnapRead, SnapResult, SnapWrite, bounds, checked_snapshot_len_add,
@@ -200,6 +208,8 @@ pub struct BxFwCfg {
     file_dir_len: usize,
     /// Number of files added.
     file_count: u16,
+    #[cfg(all(feature = "qemu-state", feature = "alloc"))]
+    qemu_catalog: Option<qemu::RestoredCatalog>,
 }
 
 impl core::fmt::Debug for BxFwCfg {
@@ -233,6 +243,8 @@ impl BxFwCfg {
             file_dir: [0u8; FW_CFG_FILE_DIRECTORY_SIZE],
             file_dir_len: 0,
             file_count: 0,
+            #[cfg(all(feature = "qemu-state", feature = "alloc"))]
+            qemu_catalog: None,
         }
     }
 
@@ -308,6 +320,11 @@ impl BxFwCfg {
         self.cur_entry = FW_CFG_INVALID;
         self.cur_offset = 0;
         self.dma_addr = 0;
+        #[cfg(all(feature = "qemu-state", feature = "alloc"))]
+        if self.qemu_catalog.is_some() {
+            // QEMU selects the signature entry on reset.
+            self.cur_entry = FW_CFG_SIGNATURE;
+        }
     }
 
     /// Number of bytes emitted by the PLATFORM fw_cfg component body.
@@ -453,11 +470,23 @@ impl BxFwCfg {
                 crate::snapshot::FwCfgSnapshotFault::FileCountDoesNotFitU16,
             ))
         })?;
+        #[cfg(feature = "qemu-state")]
+        {
+            self.qemu_catalog = None;
+        }
         Ok(())
     }
 
     #[cfg(feature = "std")]
     fn validate_snapshot_v3_state(&self) -> SnapResult<()> {
+        #[cfg(feature = "qemu-state")]
+        if self.qemu_catalog.is_some() {
+            return Err(SnapError::Rejected(
+                crate::snapshot::PcSnapshotFault::FwCfg(
+                    crate::snapshot::FwCfgSnapshotFault::QemuCatalog,
+                ),
+            ));
+        }
         let slot_count = usize::from(self.slot_count);
         let file_count = usize::from(self.file_count);
         if slot_count > FW_CFG_MAX_ENTRIES
@@ -509,6 +538,18 @@ impl BxFwCfg {
         })
     }
 
+    fn selected_data(&self) -> Option<&[u8]> {
+        if self.cur_entry == FW_CFG_INVALID {
+            return None;
+        }
+        #[cfg(all(feature = "qemu-state", feature = "alloc"))]
+        if let Some(catalog) = &self.qemu_catalog {
+            let selector = PcFwCfgSelector::from_wire(self.cur_entry & !FW_CFG_WRITE_CHANNEL);
+            return catalog.entry(self, selector);
+        }
+        self.get_entry_data(self.cur_entry & FW_CFG_ENTRY_MASK)
+    }
+
     // ─── I/O Port Handlers ──────────────────────────────────────────────
 
     /// Handle a read from fw_cfg I/O ports.
@@ -516,7 +557,7 @@ impl BxFwCfg {
     /// - 0x510: selector port — returns 0
     /// - 0x511: data port — returns next byte from current entry
     /// - 0x514-0x51B: DMA signature bytes
-    pub fn read_port(&self, port: IoPort, _io_len: u8) -> u32 {
+    pub fn read_port(&self, port: IoPort, io_len: u8) -> u32 {
         match port {
             FW_CFG_IO_BASE => 0,
             FW_CFG_DATA_PORT => {
@@ -527,29 +568,17 @@ impl BxFwCfg {
                 // can't mutate. The mutable path is provided via read_port_mut.
                 0
             }
-            _ => match dma_port_offset(port) {
-                // DMA signature: return byte at offset within the 8-byte signature
-                Some(offset) => {
-                    let offset = u32::from(offset);
-                    let sig = FW_CFG_DMA_SIGNATURE;
-                    ((sig >> (offset * 8)) & 0xFF) as u32
-                }
-                None => 0,
-            },
+            _ => dma_port_offset(port).map_or(0, |offset| self.dma_signature(offset, io_len)),
         }
     }
 
     /// Mutable read from data port (0x511). Advances cur_offset.
     /// Called when the dispatch can provide &mut self.
-    pub fn read_port_mut(&mut self, port: IoPort, _io_len: u8) -> u32 {
+    pub fn read_port_mut(&mut self, port: IoPort, io_len: u8) -> u32 {
         match port {
             FW_CFG_IO_BASE => 0,
             FW_CFG_DATA_PORT => {
-                if self.cur_entry == FW_CFG_INVALID {
-                    return 0;
-                }
-                let key = self.cur_entry & FW_CFG_ENTRY_MASK;
-                if let Some(data) = self.get_entry_data(key) {
+                if let Some(data) = self.selected_data() {
                     if (self.cur_offset as usize) < data.len() {
                         let val = data[self.cur_offset as usize] as u32;
                         self.cur_offset += 1;
@@ -558,14 +587,23 @@ impl BxFwCfg {
                 }
                 0
             }
-            _ => match dma_port_offset(port) {
-                Some(offset) => {
-                    let offset = u32::from(offset);
-                    ((FW_CFG_DMA_SIGNATURE >> (offset * 8)) & 0xFF) as u32
-                }
-                None => 0,
-            },
+            _ => dma_port_offset(port).map_or(0, |offset| self.dma_signature(offset, io_len)),
         }
+    }
+
+    fn dma_signature(&self, offset: u16, _io_len: u8) -> u32 {
+        #[cfg(all(feature = "qemu-state", feature = "alloc"))]
+        if self.qemu_catalog.is_some() {
+            let count = usize::from(_io_len).min(4);
+            let start = usize::from(offset);
+            let signature = FW_CFG_DMA_SIGNATURE.to_be_bytes();
+            let mut bytes = [0; 4];
+            if let Some(source) = signature.get(start..start + count) {
+                bytes[..count].copy_from_slice(source);
+            }
+            return u32::from_le_bytes(bytes);
+        }
+        ((FW_CFG_DMA_SIGNATURE >> (u32::from(offset) * 8)) & 0xFF) as u32
     }
 
     /// Handle a write to fw_cfg I/O ports.
@@ -625,6 +663,12 @@ impl BxFwCfg {
     /// `dma_addr` so a partial re-write cannot replay it.
     fn trigger_dma(&mut self, mem: &mut BxMemC) {
         let addr = self.dma_addr;
+        #[cfg(all(feature = "qemu-state", feature = "alloc"))]
+        if self.qemu_catalog.is_some() {
+            self.dma_addr = 0;
+            self.process_qemu_dma(BxPhyAddress::new(addr), mem);
+            return;
+        }
         self.process_dma(BxPhyAddress::new(addr), mem);
         self.dma_addr = 0;
     }
@@ -677,10 +721,9 @@ impl BxFwCfg {
         }
 
         if control & FW_CFG_DMA_CTL_READ != 0 {
-            let key = self.cur_entry & FW_CFG_ENTRY_MASK;
             let entry_offset = self.cur_offset as usize;
             let mut success = false;
-            if let Some(data) = self.get_entry_data(key) {
+            if let Some(data) = self.selected_data() {
                 let available = data.len().saturating_sub(entry_offset);
                 let requested = available.min(length as usize);
                 let committed = match mem

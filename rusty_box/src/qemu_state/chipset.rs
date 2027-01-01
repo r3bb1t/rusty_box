@@ -6,6 +6,11 @@ use super::{PcStateFault, PcStateResult, check_subsection, read_subsection, writ
 use crate::cpu::Instrumentation;
 use crate::emulator::{Emulator, SliceEngine};
 use crate::iodev::devices::PciConfigAddress;
+#[cfg(feature = "alloc")]
+pub use crate::iodev::fw_cfg::{
+    FwCfgRestoreFault, PcFirmwareCatalog, PcFirmwareFileName, PcFirmwareMemory, PcFirmwareRegion,
+    PcFwCfgSelector,
+};
 
 wire_state! {
     #[derive(Debug, PartialEq, Eq)]
@@ -531,6 +536,19 @@ impl FwCfgState {
             write_subsection(target, FW_CFG_ACPI_MEMORY, 1, memory)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(feature = "alloc")]
+impl<T: Instrumentation, E: SliceEngine<T>> Emulator<T, E> {
+    /// Restore the saved fw_cfg cursor, DMA address and ACPI firmware regions.
+    pub fn restore_qemu_fw_cfg(
+        &mut self,
+        saved: &FwCfgState,
+        acpi: Option<&super::AcpiBuildState>,
+        memory: PcFirmwareMemory,
+    ) -> Result<(), FwCfgRestoreFault> {
+        self.device_manager.fw_cfg.restore_qemu(saved, acpi, memory)
     }
 }
 

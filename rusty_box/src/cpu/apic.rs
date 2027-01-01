@@ -17,6 +17,11 @@ use crate::snapshot::{
     checked_snapshot_len_mul,
 };
 
+#[cfg(feature = "qemu-state")]
+mod qemu_timer;
+#[cfg(feature = "qemu-state")]
+use qemu_timer::QemuLapicTimer;
+
 // ─── Constants ────────────────────────────────────────────────────────────────
 
 /// Edge-triggered interrupt mode (Bochs: APIC_EDGE_TRIGGERED)
@@ -66,6 +71,8 @@ pub enum LocalApicRestoreFault {
     },
     StartupSequence,
     TimerState,
+    TimerClock,
+    TimerOwner,
     NativeWorkPending,
     NativeExtensions,
 }
@@ -118,8 +125,29 @@ impl<T: super::Instrumentation> super::BxCpuC<T> {
         &mut self,
         state: &crate::qemu_state::LocalApicState,
     ) -> Result<(), LocalApicRestoreFault> {
-        self.lapic.check_qemu_boundary()?;
-        Self::validate_qemu_local_apic(state)?;
+        self.restore_qemu_local_apic_state(state, None)
+    }
+
+    #[cfg(feature = "qemu-state")]
+    pub(crate) fn restore_qemu_local_apic_at(
+        &mut self,
+        state: &crate::qemu_state::LocalApicState,
+        source_nanos: u64,
+        clock: rusty_box_core::time::VmClock,
+    ) -> Result<(), LocalApicRestoreFault> {
+        let timer = QemuLapicTimer::new(&state.body, source_nanos, clock)?;
+        self.restore_qemu_local_apic_state(state, Some(timer))
+    }
+
+    #[cfg(feature = "qemu-state")]
+    fn restore_qemu_local_apic_state(
+        &mut self,
+        state: &crate::qemu_state::LocalApicState,
+        timer: Option<QemuLapicTimer>,
+    ) -> Result<(), LocalApicRestoreFault> {
+        self.lapic.check_qemu_boundary(false)?;
+        Self::validate_qemu_local_apic(state, timer.is_some())?;
+        let activation = timer.map(|timer| timer.activation()).transpose()?.flatten();
         if !self.try_set_apic_base(u64::from(state.body.base)) {
             return Err(LocalApicRestoreFault::BaseConflict);
         }
@@ -144,6 +172,10 @@ impl<T: super::Instrumentation> super::BxCpuC<T> {
         lapic.icr_hi = body.interrupt_command[1];
         lapic.timer_divconf = body.divide_configuration;
         lapic.timer_divide_factor = 1 << body.count_shift;
+        lapic.timer_initial = body.initial_count;
+        lapic.qemu_timer = timer;
+        lapic.timer_activate_request = activation;
+        lapic.timer_active = activation.is_some();
         lapic.service_local_apic();
 
         self.clear_event(Self::BX_EVENT_PENDING_LAPIC_INTR);
@@ -158,7 +190,7 @@ impl<T: super::Instrumentation> super::BxCpuC<T> {
         use crate::qemu_state::{LocalApicBody, LocalApicState};
 
         let lapic = &self.lapic;
-        lapic.check_qemu_boundary()?;
+        lapic.check_qemu_boundary(lapic.qemu_timer.is_some())?;
         if !lapic.uses_qemu_profile() {
             return Err(LocalApicRestoreFault::NativeProfile);
         }
@@ -168,6 +200,9 @@ impl<T: super::Instrumentation> super::BxCpuC<T> {
                 bits: self.msr.apicbase,
             });
         }
+        let (load, next, expiry) = lapic
+            .qemu_timer
+            .map_or((0, 0, -1), QemuLapicTimer::saved_times);
         let state = LocalApicState {
             body: LocalApicBody {
                 base: self.msr.apicbase as u32,
@@ -186,20 +221,21 @@ impl<T: super::Instrumentation> super::BxCpuC<T> {
                 interrupt_command: [lapic.icr_lo, lapic.icr_hi],
                 divide_configuration: lapic.timer_divconf,
                 count_shift: lapic.timer_divide_factor.trailing_zeros() as i32,
-                initial_count: 0,
-                initial_count_load_time: 0,
-                next_time: 0,
-                timer_expiry: -1,
+                initial_count: lapic.timer_initial,
+                initial_count_load_time: load,
+                next_time: next,
+                timer_expiry: expiry,
             },
             sipi: None,
         };
-        Self::validate_qemu_local_apic(&state)?;
+        Self::validate_qemu_local_apic(&state, lapic.qemu_timer.is_some())?;
         Ok(state)
     }
 
     #[cfg(feature = "qemu-state")]
     fn validate_qemu_local_apic(
         state: &crate::qemu_state::LocalApicState,
+        clocked: bool,
     ) -> Result<(), LocalApicRestoreFault> {
         use LocalApicRegister as Reg;
 
@@ -207,10 +243,11 @@ impl<T: super::Instrumentation> super::BxCpuC<T> {
         if state.sipi.is_some() {
             return Err(LocalApicRestoreFault::StartupSequence);
         }
-        if body.timer_expiry != -1
-            || body.initial_count != 0
-            || body.initial_count_load_time != 0
-            || body.next_time != 0
+        if !clocked
+            && (body.timer_expiry != -1
+                || body.initial_count != 0
+                || body.initial_count_load_time != 0
+                || body.next_time != 0)
         {
             return Err(LocalApicRestoreFault::TimerState);
         }
@@ -717,6 +754,9 @@ pub struct BxLocalApic {
     /// Last sampled level of the PIC wire to LINT0.
     #[cfg(feature = "qemu-state")]
     lint0_asserted: bool,
+    /// QEMU's local timer uses virtual nanoseconds before its APIC divider.
+    #[cfg(feature = "qemu-state")]
+    qemu_timer: Option<QemuLapicTimer>,
     /// Initial timer count (reload value for periodic mode)
     timer_initial: u32,
     /// Current timer count
@@ -867,6 +907,8 @@ impl Default for BxLocalApic {
             lvt: [LvtBits::MASKED; LVT_ENTRY_COUNT], // all masked
             #[cfg(feature = "qemu-state")]
             lint0_asserted: false,
+            #[cfg(feature = "qemu-state")]
+            qemu_timer: None,
             timer_initial: 0,
             timer_current: 0,
             ticks_initial: 0,
@@ -917,7 +959,7 @@ impl BxLocalApic {
     }
 
     #[cfg(feature = "qemu-state")]
-    fn check_qemu_boundary(&self) -> Result<(), LocalApicRestoreFault> {
+    fn check_qemu_boundary(&self, allow_timer: bool) -> Result<(), LocalApicRestoreFault> {
         if self.bus_cpu_count != 1
             || self.apic_id != 0
             || !self.xapic
@@ -928,8 +970,7 @@ impl BxLocalApic {
         if self.has_scheduler_work() {
             return Err(LocalApicRestoreFault::NativeWorkPending);
         }
-        if self.timer_active
-            || self.timer_initial != 0
+        if (!allow_timer && (self.timer_active || self.timer_initial != 0))
             || self.vmx_timer_active
             || self.mwaitx_timer_active
         {
@@ -1403,6 +1444,15 @@ impl BxLocalApic {
             // We use live_ticks() with the passed CPU tick clock for accuracy
             // within CPU batches (critical for kernel timer calibration loops).
             0x390 => {
+                #[cfg(feature = "qemu-state")]
+                if let Some(timer) = self.qemu_timer {
+                    return timer.current_count(
+                        self.live_ticks(cpu_ticks),
+                        self.timer_initial,
+                        self.timer_divide_factor,
+                        self.lvt[LocalVectorTableEntry::Timer as usize],
+                    );
+                }
                 let timervec = self.lvt[LocalVectorTableEntry::Timer as usize];
                 if timervec.contains(LvtBits::TIMER_TSC_DEADLINE) {
                     // TSC-deadline mode: current count always reads 0
@@ -1518,6 +1568,10 @@ impl BxLocalApic {
             }
             0x320 | 0x330 | 0x340 | 0x350 | 0x360 | 0x370 => {
                 self.set_lvt_entry(apic_reg, value);
+                #[cfg(feature = "qemu-state")]
+                if apic_reg == 0x320 && self.qemu_timer.is_some() {
+                    self.rearm_qemu_timer(current_ticks);
+                }
             }
             // LVT CMCI (apic.cc)
             0x2F0 => {
@@ -2376,6 +2430,11 @@ impl BxLocalApic {
         }
 
         // Check timer mode (apic.cc)
+        #[cfg(feature = "qemu-state")]
+        if self.qemu_timer.is_some() {
+            self.rearm_qemu_timer(current_ticks);
+            return;
+        }
         if timervec.contains(LvtBits::TIMER_PERIODIC) {
             // Periodic mode — reload timer values
             self.timer_current = self.timer_initial;
@@ -2413,6 +2472,13 @@ impl BxLocalApic {
 
     pub(crate) fn set_initial_timer_count(&mut self, value: u32, current_ticks: u64) {
         self.diag_set_initial_count += 1;
+        #[cfg(feature = "qemu-state")]
+        if let Some(timer) = self.qemu_timer.as_mut() {
+            self.timer_initial = value;
+            timer.reload(current_ticks);
+            self.rearm_qemu_timer(current_ticks);
+            return;
+        }
         let timervec = self.lvt[LocalVectorTableEntry::Timer as usize];
         let mode = match timervec.timer_mode_field() {
             0 => "one-shot",
@@ -2473,6 +2539,15 @@ impl BxLocalApic {
     /// Bochs: get_current_timer_count (apic.cc)
     pub(crate) fn get_current_timer_count(&mut self, current_ticks: u64) -> u32 {
         let timervec = self.lvt[LocalVectorTableEntry::Timer as usize];
+        #[cfg(feature = "qemu-state")]
+        if let Some(timer) = self.qemu_timer {
+            return timer.current_count(
+                current_ticks,
+                self.timer_initial,
+                self.timer_divide_factor,
+                timervec,
+            );
+        }
 
         // In TSC-deadline mode, current timer count always reads 0 (apic.cc)
         if timervec.contains(LvtBits::TIMER_TSC_DEADLINE) {
@@ -2629,6 +2704,9 @@ impl BxLocalApic {
         #[cfg(feature = "qemu-state")]
         {
             self.lint0_asserted = false;
+            if let Some(timer) = self.qemu_timer.as_mut() {
+                timer.reset();
+            }
         }
 
         for i in 0..8 {

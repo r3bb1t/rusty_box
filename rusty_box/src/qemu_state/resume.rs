@@ -1,0 +1,622 @@
+//! Stage a QEMU PC checkpoint as a native interpreter machine.
+
+use alloc::boxed::Box;
+use alloc::vec;
+
+use rusty_box_bximage::checkpoint::{
+    ActivatedCheckpoint, BoundDisk, CheckpointFault, CheckpointSet, DiskSlot, ReadCheckpointState,
+    StateCarrier, StateOffset, StateReadError,
+};
+use rusty_box_bximage::disk::Attachment;
+use rusty_box_core::snap::qemu::global_state::{GlobalState, RunState, Suspension};
+use rusty_box_core::snap::qemu::ram::{
+    RamBlock, RamBlockName, RamPage, RamPageOffset, RamPageSize,
+};
+use rusty_box_core::snap::qemu::{
+    CheckpointInventory, CheckpointSink, DecodeFault, DeviceSection, SectionReader,
+    decode_checkpoint,
+};
+use rusty_box_core::snap::{
+    BoundedReader, ByteCount, ItemCount, SnapError, SnapRead, StreamError, StreamOffset,
+};
+
+use super::{
+    DmaController, DmaRestoreFault, FwCfgRestoreFault, HpetRestoreFault, IdeRestoreFault,
+    IoApicRestoreFault, LocalApicRestoreFault, PC_SECTION_SLOTS, PcCheckpointSections,
+    PcCpuRuntimeFault, PcFirmwareMemory, PcInputRestoreFault, PcRequiredSection,
+    PcSerialRestoreFault, PcStateFault, PciChipsetRestoreFault, PicController, PicRestoreFault,
+    PitInstant, PitRestoreFault, PmRestoreFault, QemuVirtualClockDeadline, RegisterImageFault,
+    RtcClockInstant, RtcRestoreFault, VapicMode, pc_checkpoint_decode_options, qemu64_cpu_model,
+};
+use crate::Emulator;
+use crate::config::{A20Mask, BxPhyAddress};
+use crate::cpu::arch_state::ArchStateError;
+use crate::emulator::{AtaSlot, DiskGeometry, EmulatorConfig, Ips, MachineBuilder, MemorySize};
+use crate::iodev::floppy::{FloppyClockInstant, FloppyFault};
+use crate::memory::memory_rusty_box::BX_PCI_HOLE_START;
+
+const PAGE_BYTES: usize = RamPageSize::Kib4.bytes();
+const BIOS_MAX_BYTES: usize = 4 * 1024 * 1024;
+const OPTION_ROM_BYTES: usize = 128 * 1024;
+const PRIMARY_DISK: DiskSlot = DiskSlot::new(0);
+
+/// The source BIOS, memory and ATA geometry for a headless i440FX PC.
+/// The checkpoint restores the RAM contents and checks the BIOS byte for byte.
+pub struct PcResumeInputs<'a> {
+    pub bios: &'a [u8],
+    pub memory: MemorySize,
+    pub disk_geometry: DiskGeometry,
+    pub ips: Ips,
+    pub firmware: PcFirmwareMemory,
+}
+
+impl<'a> PcResumeInputs<'a> {
+    pub fn new(bios: &'a [u8], memory: MemorySize, disk_geometry: DiskGeometry) -> Self {
+        Self {
+            bios,
+            memory,
+            disk_geometry,
+            ips: Ips::BOCHS_DEFAULT,
+            firmware: PcFirmwareMemory::default(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PcMemoryRegion {
+    Ram,
+    Bios,
+    OptionRom,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum PcLoadFault {
+    #[error(transparent)]
+    State(#[from] PcStateFault),
+    #[error(transparent)]
+    Firmware(#[from] FwCfgRestoreFault),
+    #[error("unmapped QEMU RAM block {name:?}")]
+    UnsupportedRamBlock { name: RamBlockName },
+    #[error("{region:?} block length {found:?} differs from the configured {expected:?}")]
+    RegionSize {
+        region: PcMemoryRegion,
+        expected: ByteCount,
+        found: ByteCount,
+    },
+    #[error("{region:?} is missing {missing:?} saved pages")]
+    MissingPages {
+        region: PcMemoryRegion,
+        missing: ItemCount,
+    },
+    #[error("the source BIOS differs at page {offset:?}")]
+    BiosMismatch { offset: RamPageOffset },
+    #[error("could not stage {region:?} page at {offset:?}")]
+    Memory {
+        region: PcMemoryRegion,
+        offset: RamPageOffset,
+        #[source]
+        source: crate::error::Error,
+    },
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum PcResumeFault<E> {
+    #[error(transparent)]
+    Disk(#[from] CheckpointFault),
+    #[error("the PC's primary master disk is in slot zero, found {found:?}")]
+    DiskSlot { found: DiskSlot },
+    #[error("PC resume needs between 1 MiB and 3 GiB of page-aligned RAM, found {found:?}")]
+    MemorySize { found: ByteCount },
+    #[error("PC resume needs a BIOS in 64 KiB units up to 4 MiB, found {found:?}")]
+    BiosSize { found: ByteCount },
+    #[error("PC resume needs a nonzero emulated instruction rate")]
+    InstructionRate,
+    #[error("PC resume needs {required:?} of scratch space, found {supplied:?}")]
+    Scratch {
+        required: ByteCount,
+        supplied: ByteCount,
+    },
+    #[error("could not build the destination PC")]
+    Build(#[source] crate::error::Error),
+    #[error("could not load the QEMU PC VMState stream")]
+    Stream(#[source] SnapError<DecodeFault<PcLoadFault>, StateReadError<E>>),
+    #[error(transparent)]
+    MissingSection(#[from] PcStateFault),
+    #[error("the source PC run state cannot be resumed: {0:?}")]
+    RunState(GlobalState),
+    #[error("the source PC uses active VMware mouse state")]
+    VmMouse,
+    #[error("the source PC uses active vAPIC firmware state")]
+    Vapic,
+    #[error("the source PC has a negative virtual clock sample")]
+    VirtualClock,
+    #[error(transparent)]
+    Registers(#[from] RegisterImageFault),
+    #[error(transparent)]
+    Architecture(#[from] ArchStateError),
+    #[error(transparent)]
+    Processor(#[from] PcCpuRuntimeFault),
+    #[error(transparent)]
+    Chipset(#[from] PciChipsetRestoreFault),
+    #[error("could not commit the PCI RAM mapping")]
+    Mapping(#[source] crate::cpu::CpuError),
+    #[error(transparent)]
+    Firmware(#[from] FwCfgRestoreFault),
+    #[error(transparent)]
+    Dma(#[from] DmaRestoreFault),
+    #[error(transparent)]
+    Floppy(#[from] FloppyFault),
+    #[error(transparent)]
+    Rtc(#[from] RtcRestoreFault),
+    #[error("could not restore the QEMU IDE controller")]
+    Ide(#[source] SnapError<IdeRestoreFault, StateReadError<E>>),
+    #[error(transparent)]
+    Power(#[from] PmRestoreFault),
+    #[error(transparent)]
+    Pic(#[from] PicRestoreFault),
+    #[error(transparent)]
+    IoApic(#[from] IoApicRestoreFault),
+    #[error(transparent)]
+    LocalApic(#[from] LocalApicRestoreFault),
+    #[error(transparent)]
+    Hpet(#[from] HpetRestoreFault),
+    #[error(transparent)]
+    Pit(#[from] PitRestoreFault),
+    #[error(transparent)]
+    Input(#[from] PcInputRestoreFault),
+    #[error(transparent)]
+    Serial(#[from] PcSerialRestoreFault),
+}
+
+/// Restore a headless `pc-i440fx-11.2` checkpoint with one `qemu64` TCG
+/// processor, a VM-clock RTC, and a single drive on the primary IDE bus.
+/// The disk must be the verified generation or a byte-identical runtime fork.
+/// The returned machine owns that attachment and is ready to step.
+pub fn resume_pc_checkpoint<D: ReadCheckpointState>(
+    mut checkpoint: CheckpointSet<'_, D>,
+    disk: BoundDisk<Attachment>,
+    inputs: PcResumeInputs<'_>,
+    scratch: &mut [u8],
+) -> Result<Box<Emulator>, PcResumeFault<D::Error>> {
+    require_disk(&checkpoint, &disk)?;
+    let prepared = checkpoint.inspect(|carrier| load_pc_checkpoint(carrier, inputs, scratch))?;
+    prepared.activate(checkpoint, disk)
+}
+
+fn require_disk<D: ReadCheckpointState>(
+    checkpoint: &CheckpointSet<'_, D>,
+    disk: &BoundDisk<Attachment>,
+) -> Result<(), PcResumeFault<D::Error>> {
+    let binding = disk.binding();
+    if binding.slot() != PRIMARY_DISK {
+        return Err(PcResumeFault::DiskSlot {
+            found: binding.slot(),
+        });
+    }
+    checkpoint.require_single_disk(binding)?;
+    Ok(())
+}
+
+#[cfg(feature = "std")]
+mod hosted {
+    use std::path::Path;
+
+    use rusty_box_bximage::files::checkpoint::{
+        CheckpointDiskCount, HostedCheckpoint, HostedCheckpointDisk, HostedCheckpointError,
+        HostedStateError,
+    };
+
+    use super::*;
+
+    #[derive(Debug, thiserror::Error)]
+    pub enum HostedPcResumeFault {
+        #[error(transparent)]
+        Store(#[from] HostedCheckpointError),
+        #[error(transparent)]
+        Disk(#[from] CheckpointFault),
+        #[error("a PC checkpoint must have exactly one disk, found {0:?}")]
+        DiskCount(CheckpointDiskCount),
+        #[error("the PC checkpoint has no machine state")]
+        MissingState,
+        #[error(transparent)]
+        Machine(#[from] PcResumeFault<HostedStateError>),
+    }
+
+    /// Stage RAM and decode the PC under its checkpoint leases, then attach a
+    /// private runtime fork. The source QCOW2 snapshot remains available.
+    pub fn resume_hosted_pc_checkpoint(
+        checkpoint: &mut HostedCheckpoint,
+        fork_directory: &Path,
+        inputs: PcResumeInputs<'_>,
+        scratch: &mut [u8],
+    ) -> Result<Box<Emulator>, HostedPcResumeFault> {
+        let count = checkpoint.disk_count();
+        if count.get() != 1 {
+            return Err(HostedPcResumeFault::DiskCount(count));
+        }
+        let slot = checkpoint
+            .state_owner()
+            .ok_or(HostedPcResumeFault::MissingState)?;
+        if slot != PRIMARY_DISK {
+            return Err(PcResumeFault::DiskSlot { found: slot }.into());
+        }
+        let prepared = checkpoint_set(checkpoint)?
+            .inspect(|carrier| load_pc_checkpoint(carrier, inputs, scratch))?;
+        let mut disks = checkpoint
+            .fork_for_runtime(fork_directory, scratch)?
+            .into_iter();
+        let disk = disks.next().ok_or(CheckpointFault::MissingDisk { slot })?;
+        let set = checkpoint_set(checkpoint)?;
+        require_disk(&set, &disk)?;
+        Ok(prepared.activate(set, disk)?)
+    }
+
+    fn checkpoint_set(
+        checkpoint: &mut HostedCheckpoint,
+    ) -> Result<CheckpointSet<'_, HostedCheckpointDisk>, HostedPcResumeFault> {
+        checkpoint
+            .validate()?
+            .ok_or(HostedPcResumeFault::MissingState)
+    }
+}
+
+#[cfg(feature = "std")]
+pub use hosted::{HostedPcResumeFault, resume_hosted_pc_checkpoint};
+
+fn load_pc_checkpoint<D: ReadCheckpointState>(
+    carrier: &mut StateCarrier<'_, D>,
+    inputs: PcResumeInputs<'_>,
+    scratch: &mut [u8],
+) -> Result<PreparedPc, PcResumeFault<D::Error>> {
+    if scratch.len() < PAGE_BYTES {
+        return Err(PcResumeFault::Scratch {
+            required: ByteCount::new(PAGE_BYTES as u64),
+            supplied: ByteCount::new(scratch.len() as u64),
+        });
+    }
+    let bytes = inputs.memory.guest_bytes();
+    if !(1024 * 1024..=BX_PCI_HOLE_START.get() as usize).contains(&bytes)
+        || !bytes.is_multiple_of(PAGE_BYTES)
+    {
+        return Err(PcResumeFault::MemorySize {
+            found: ByteCount::new(bytes as u64),
+        });
+    }
+    if !(65536..=BIOS_MAX_BYTES).contains(&inputs.bios.len())
+        || !inputs.bios.len().is_multiple_of(65536)
+    {
+        return Err(PcResumeFault::BiosSize {
+            found: ByteCount::new(inputs.bios.len() as u64),
+        });
+    }
+    if inputs.ips.per_second() == 0 {
+        return Err(PcResumeFault::InstructionRate);
+    }
+    let config = EmulatorConfig {
+        memory: inputs.memory,
+        ips: inputs.ips,
+        ..EmulatorConfig::default()
+    };
+    let mut machine = MachineBuilder::new(config)
+        .cpu_model(qemu64_cpu_model)
+        .bios(inputs.bios)
+        .build()
+        .map_err(PcResumeFault::Build)?;
+    machine
+        .service_scheduler_boundary(0)
+        .map_err(PcResumeFault::Mapping)?;
+    let mut sink = PcLoad {
+        machine,
+        bios: inputs.bios,
+        ram_pages: PageCoverage::new(bytes),
+        bios_pages: PageCoverage::new(inputs.bios.len()),
+        option_pages: PageCoverage::new(OPTION_ROM_BYTES),
+        firmware: inputs.firmware,
+        state: PcCheckpointSections::default(),
+    };
+    let source = BoundedReader::new(
+        ByteCount::new(carrier.length().bytes()),
+        |at: StreamOffset, out: &mut [u8]| carrier.read(StateOffset::from_bytes(at.bytes()), out),
+    );
+    let mut sections = [None; PC_SECTION_SLOTS];
+    decode_checkpoint(
+        source,
+        pc_checkpoint_decode_options(),
+        scratch,
+        &mut sections,
+        &mut sink,
+    )
+    .map_err(PcResumeFault::Stream)?;
+    Ok(PreparedPc {
+        machine: sink.machine,
+        state: sink.state,
+        firmware: sink.firmware,
+        disk_geometry: inputs.disk_geometry,
+    })
+}
+
+struct PageCoverage {
+    seen: Box<[bool]>,
+    remaining: usize,
+}
+
+impl PageCoverage {
+    fn new(bytes: usize) -> Self {
+        let count = bytes / PAGE_BYTES;
+        Self {
+            seen: vec![false; count].into_boxed_slice(),
+            remaining: count,
+        }
+    }
+
+    fn check_size(&self, region: PcMemoryRegion, block: RamBlock) -> Result<(), PcLoadFault> {
+        let expected = ByteCount::new((self.seen.len() * PAGE_BYTES) as u64);
+        if block.length() != expected {
+            return Err(PcLoadFault::RegionSize {
+                region,
+                expected,
+                found: block.length(),
+            });
+        }
+        Ok(())
+    }
+
+    fn mark(&mut self, offset: RamPageOffset) {
+        // Addresses in these three blocks have already been checked by the
+        // RAM decoder against the registered length and fixed page size.
+        let seen = &mut self.seen[offset.bytes() as usize / PAGE_BYTES];
+        if !core::mem::replace(seen, true) {
+            self.remaining -= 1;
+        }
+    }
+
+    fn require_complete(&self, region: PcMemoryRegion) -> Result<(), PcLoadFault> {
+        if self.remaining == 0 {
+            return Ok(());
+        }
+        Err(PcLoadFault::MissingPages {
+            region,
+            missing: ItemCount::new(self.remaining),
+        })
+    }
+}
+
+struct PcLoad<'a> {
+    machine: Box<Emulator>,
+    bios: &'a [u8],
+    ram_pages: PageCoverage,
+    bios_pages: PageCoverage,
+    option_pages: PageCoverage,
+    firmware: PcFirmwareMemory,
+    state: PcCheckpointSections,
+}
+
+impl CheckpointSink for PcLoad<'_> {
+    type Fault = PcLoadFault;
+
+    fn ram_block(&mut self, block: RamBlock) -> Result<(), PcLoadFault> {
+        match block.name().as_bytes() {
+            b"pc.ram" => self.ram_pages.check_size(PcMemoryRegion::Ram, block),
+            b"pc.bios" => self.bios_pages.check_size(PcMemoryRegion::Bios, block),
+            b"pc.rom" => self
+                .option_pages
+                .check_size(PcMemoryRegion::OptionRom, block),
+            _ if self.firmware.register(block)? => Ok(()),
+            _ => Err(PcLoadFault::UnsupportedRamBlock {
+                name: *block.name(),
+            }),
+        }
+    }
+
+    fn ram_page(&mut self, page: RamPage<'_>) -> Result<(), PcLoadFault> {
+        let offset = page.offset();
+        match page.name().as_bytes() {
+            b"pc.ram" => {
+                let region = PcMemoryRegion::Ram;
+                let written = self
+                    .machine
+                    .memory
+                    .write_ram_with_mask(
+                        BxPhyAddress::new(offset.bytes()),
+                        page.data(),
+                        A20Mask::OPEN,
+                    )
+                    .map_err(|source| PcLoadFault::Memory {
+                        region,
+                        offset,
+                        source,
+                    })?;
+                if written != page.data().len() {
+                    return Err(PcLoadFault::Memory {
+                        region,
+                        offset,
+                        source: crate::memory::MemoryError::RamImageOutOfRange.into(),
+                    });
+                }
+                self.ram_pages.mark(offset);
+            }
+            b"pc.bios" => {
+                let start = offset.bytes() as usize;
+                if self.bios[start..start + page.data().len()] != *page.data() {
+                    return Err(PcLoadFault::BiosMismatch { offset });
+                }
+                self.bios_pages.mark(offset);
+            }
+            b"pc.rom" => {
+                self.machine
+                    .memory
+                    .restore_qemu_option_rom(offset, page.data())
+                    .map_err(|source| PcLoadFault::Memory {
+                        region: PcMemoryRegion::OptionRom,
+                        offset,
+                        source,
+                    })?;
+                self.option_pages.mark(offset);
+            }
+            _ if self.firmware.load(page)? => {}
+            _ => return Err(PcLoadFault::UnsupportedRamBlock { name: *page.name() }),
+        }
+        Ok(())
+    }
+
+    fn complete_section<R: SnapRead>(
+        &mut self,
+        section: &DeviceSection,
+        source: &mut SectionReader<R>,
+    ) -> Result<(), SnapError<PcLoadFault, R::Error>> {
+        self.state
+            .complete_section(section, source)
+            .map_err(|error| error.map_fault(PcLoadFault::State))
+    }
+
+    fn finish(&mut self, inventory: &CheckpointInventory<'_>) -> Result<(), PcLoadFault> {
+        self.ram_pages.require_complete(PcMemoryRegion::Ram)?;
+        self.bios_pages.require_complete(PcMemoryRegion::Bios)?;
+        self.option_pages
+            .require_complete(PcMemoryRegion::OptionRom)?;
+        self.state.finish(inventory)?;
+        Ok(())
+    }
+}
+
+struct PreparedPc {
+    machine: Box<Emulator>,
+    state: PcCheckpointSections,
+    firmware: PcFirmwareMemory,
+    disk_geometry: DiskGeometry,
+}
+
+impl PreparedPc {
+    fn activate<D: ReadCheckpointState>(
+        self,
+        checkpoint: CheckpointSet<'_, D>,
+        disk: BoundDisk<Attachment>,
+    ) -> Result<Box<Emulator>, PcResumeFault<D::Error>> {
+        let prepared =
+            checkpoint.prepare(|carrier| self.install(carrier, disk.into_attachment()))?;
+        Ok(prepared.activate(ActivatedCheckpoint::into_machine))
+    }
+
+    fn install<D: ReadCheckpointState>(
+        self,
+        carrier: &mut StateCarrier<'_, D>,
+        disk: Attachment,
+    ) -> Result<Box<Emulator>, PcResumeFault<D::Error>> {
+        use PcRequiredSection as Required;
+
+        let Self {
+            mut machine,
+            state,
+            firmware,
+            disk_geometry,
+        } = self;
+        if let Some(global) = state.global_state.map(|record| record.state()) {
+            if !matches!(
+                global.run_state,
+                RunState::Paused | RunState::Running | RunState::SaveVm
+            ) || global.suspension == Suspension::Suspended
+            {
+                return Err(PcResumeFault::RunState(global));
+            }
+        }
+        if state
+            .vapic
+            .is_some_and(|vapic| vapic.mode != VapicMode::Inactive)
+        {
+            return Err(PcResumeFault::Vapic);
+        }
+        if state
+            .vmmouse
+            .is_some_and(|mouse| mouse.queued_words() != 0 || mouse.status != u16::MAX)
+        {
+            return Err(PcResumeFault::VmMouse);
+        }
+
+        let timers = need(&state.timers, Required::Timer)?;
+        let now =
+            u64::try_from(timers.virtual_clock_offset).map_err(|_| PcResumeFault::VirtualClock)?;
+        let cpu = need(&state.cpu, Required::Cpu)?;
+        let apic = need(&state.local_apic, Required::LocalApic)?;
+        let registers = cpu.architectural_registers(apic)?;
+        let [dma8, dma16] = &state.dma;
+        let [master, slave] = &state.pic;
+        let slave = need(slave, Required::Pic(PicController::Slave))?;
+
+        machine.restore_qemu_chipset(
+            need(&state.i440fx, Required::I440Fx)?,
+            need(&state.pci_host, Required::PciHost)?,
+            need(&state.pci_bus, Required::PciBus)?,
+            need(&state.piix3, Required::Piix3)?,
+        )?;
+        machine
+            .service_scheduler_boundary(0)
+            .map_err(PcResumeFault::Mapping)?;
+        machine.restore_qemu_dma(
+            need(dma8, Required::Dma(DmaController::EightBit))?,
+            need(dma16, Required::Dma(DmaController::SixteenBit))?,
+        )?;
+        machine.restore_qemu_fdc(
+            need(&state.fdc, Required::Fdc)?,
+            FloppyClockInstant::from_nanoseconds(now),
+        )?;
+        machine.restore_qemu_rtc(
+            need(&state.rtc, Required::Rtc)?,
+            RtcClockInstant::from_nanoseconds(now),
+        )?;
+        machine.restore_qemu_pit(
+            need(&state.pit, Required::Pit)?,
+            *need(&state.pc_speaker, Required::PcSpeaker)?,
+            PitInstant::from_nanoseconds(now),
+        )?;
+        machine.restore_qemu_hpet(
+            need(&state.hpet, Required::Hpet)?,
+            QemuVirtualClockDeadline::from_nanoseconds(now),
+        )?;
+        machine.restore_qemu_fw_cfg(
+            need(&state.fw_cfg, Required::FwCfg)?,
+            state.acpi_build.as_ref(),
+            firmware,
+        )?;
+        machine.restore_qemu_pm(
+            need(&state.pm, Required::PiixPm)?,
+            *need(&state.i2c, Required::I2c)?,
+            QemuVirtualClockDeadline::from_nanoseconds(now),
+        )?;
+        machine.attach_disk_image(AtaSlot::PRIMARY_MASTER, disk, disk_geometry);
+        machine
+            .restore_qemu_ide(need(&state.ide, Required::Ide)?, slave, |at, out| {
+                carrier
+                    .read(StateOffset::from_bytes(at.bytes()), out)
+                    .map_err(|source| StreamError::Read {
+                        at: Some(at),
+                        source,
+                    })
+            })
+            .map_err(PcResumeFault::Ide)?;
+        machine.restore_qemu_pic(need(master, Required::Pic(PicController::Master))?, slave)?;
+        machine.restore_qemu_ioapic(need(&state.ioapic, Required::IoApic)?)?;
+        if let Some(serial) = &state.serial {
+            machine.restore_qemu_serial(serial, QemuVirtualClockDeadline::from_nanoseconds(now))?;
+        }
+        machine.restore_qemu_local_apic_with_clock(apic, timers)?;
+        machine.cpu_mut().import_arch_state(&registers)?;
+        machine.restore_qemu_cpu_runtime(
+            cpu,
+            need(&state.cpu_common, Required::CpuCommon)?,
+            timers,
+        )?;
+        machine.restore_qemu_pc_input(
+            need(&state.ps2_keyboard, Required::Ps2Keyboard)?,
+            need(&state.ps2_mouse, Required::Ps2Mouse)?,
+            need(&state.pckbd, Required::Pckbd)?,
+            need(&state.port92, Required::Port92)?,
+        )?;
+        Ok(machine)
+    }
+}
+
+fn need<T>(value: &Option<T>, section: PcRequiredSection) -> Result<&T, PcStateFault> {
+    value
+        .as_ref()
+        .ok_or(PcStateFault::MissingRequiredSection(section))
+}

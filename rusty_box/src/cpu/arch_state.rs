@@ -476,6 +476,8 @@ pub enum ArchStateError {
     SegmentPresentWithoutAttributes { index: usize },
 }
 
+impl core::error::Error for ArchStateError {}
+
 impl core::fmt::Display for ArchStateError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {

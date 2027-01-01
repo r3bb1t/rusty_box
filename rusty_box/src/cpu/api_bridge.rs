@@ -693,6 +693,10 @@ impl<T: crate::cpu::instrumentation::Instrumentation> BxCpuC<T> {
     pub(crate) fn has_msr(&self, index: u32) -> bool {
         use super::decoder::features::X86Feature as F;
         use super::msr::*;
+        #[cfg(feature = "qemu-state")]
+        if self.read_qemu_profile_msr(index).is_some() {
+            return true;
+        }
         if index < BX_MSR_MAX_INDEX {
             return match msr_descriptor(index) {
                 Some(descriptor) => self.bx_cpuid_support_isa_extension(descriptor.feature),
@@ -733,6 +737,10 @@ impl<T: crate::cpu::instrumentation::Instrumentation> BxCpuC<T> {
     /// machine's API reaches.
     pub fn read_msr_for_api(&self, msr: u32) -> super::Result<u64> {
         use super::msr::*;
+        #[cfg(feature = "qemu-state")]
+        if let Some(value) = self.read_qemu_profile_msr(msr) {
+            return Ok(value);
+        }
         if !self.has_msr(msr) {
             return Self::msr_refused(msr, super::MsrRefusal::Absent);
         }
@@ -776,6 +784,10 @@ impl<T: crate::cpu::instrumentation::Instrumentation> BxCpuC<T> {
     pub fn write_msr_for_api(&mut self, msr: u32, val: u64) -> super::Result<()> {
         use super::MsrRefusal;
         use super::msr::*;
+        #[cfg(feature = "qemu-state")]
+        if let Some(result) = self.write_qemu_profile_msr(msr, val) {
+            return result.map_err(|reason| super::CpuError::MsrRefused { msr, reason });
+        }
         if !self.has_msr(msr) {
             return Self::msr_refused(msr, MsrRefusal::Absent);
         }

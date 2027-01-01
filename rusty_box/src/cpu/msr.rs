@@ -330,5 +330,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> BxCpuC<T> {
         // Bochs zeroes the configurable MSR array here (BX_MSR_MAX_INDEX entries).
         // Our MSR struct fields are initialized via Default, so no additional work needed.
         // The configurable MSR path in reset() handles re-zeroing.
+        #[cfg(feature = "qemu-state")]
+        self.init_qemu_profile_msrs();
     }
 }

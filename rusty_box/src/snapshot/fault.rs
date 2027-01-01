@@ -195,6 +195,7 @@ impl core::error::Error for PcSnapshotFault {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AcpiSnapshotFault {
+    QemuProfile,
     ImmutablePCIIdentityDiffers,
     PMBaseMalformedOrDoesNotMatchPCIBAR,
     SMBusBaseMalformedOrDoesNotMatchPCIBAR,
@@ -215,6 +216,7 @@ pub enum AcpiSnapshotFault {
 impl core::fmt::Display for AcpiSnapshotFault {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
+            Self::QemuProfile => f.write_str("QEMU ACPI state requires the QEMU checkpoint format"),
             Self::ImmutablePCIIdentityDiffers => f.write_str("ACPI immutable PCI identity differs"),
             Self::PMBaseMalformedOrDoesNotMatchPCIBAR => {
                 f.write_str("ACPI PM base is malformed or does not match its PCI BAR")
@@ -955,6 +957,7 @@ impl core::error::Error for DmaSnapshotFault {}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FwCfgSnapshotFault {
+    QemuCatalog,
     SlotCountDoesNotFitU64,
     DataPoolLengthDoesNotFitU64,
     FileDirectoryLengthDoesNotFitU64,
@@ -999,6 +1002,9 @@ pub enum FwCfgSnapshotFault {
 impl core::fmt::Display for FwCfgSnapshotFault {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
+            Self::QemuCatalog => {
+                f.write_str("a QEMU firmware catalog requires the QEMU checkpoint format")
+            }
             Self::SlotCountDoesNotFitU64 => f.write_str("slot count does not fit u64"),
             Self::DataPoolLengthDoesNotFitU64 => f.write_str("data-pool length does not fit u64"),
             Self::FileDirectoryLengthDoesNotFitU64 => {
@@ -1912,6 +1918,7 @@ impl core::error::Error for PitSnapshotFault {}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SerialSnapshotFault {
+    QemuProfile,
     CountExceedsImplementationBound,
     CountDoesNotFitU32,
     RingLengthExceedsLiveCapacity,
@@ -1939,6 +1946,9 @@ pub enum SerialSnapshotFault {
 impl core::fmt::Display for SerialSnapshotFault {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
+            Self::QemuProfile => {
+                f.write_str("QEMU serial state requires the QEMU checkpoint format")
+            }
             Self::CountExceedsImplementationBound => {
                 f.write_str("serial snapshot count exceeds implementation bound")
             }

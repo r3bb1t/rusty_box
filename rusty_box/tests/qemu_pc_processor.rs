@@ -875,7 +875,6 @@ fn bios() -> Vec<u8> {
         0xE4, 0x71, 0x3C, 0xA5, // in al, 0x71; cmp al, 0xa5
         0x75, 0x0C + RESUME_READBACK_EXTRA, // jne halt
     ];
-    let mut bios = vec![0; 65536];
     let mut guest = Vec::new();
     guest.extend_from_slice(IOAPIC_START);
     guest.extend_from_slice(ATA_START);
@@ -888,7 +887,12 @@ fn bios() -> Vec<u8> {
     guest.extend_from_slice(PM_READBACK);
     guest.extend_from_slice(PIT_READBACK);
     guest.extend_from_slice(&[0xB0, b'R', 0xE6, 0xE9, 0xF4, 0xEB, 0xFD]);
-    bios[..guest.len()].copy_from_slice(&guest);
+    pc_test_bios(&guest)
+}
+
+fn pc_test_bios(guest: &[u8]) -> Vec<u8> {
+    let mut bios = vec![0; 65536];
+    bios[..guest.len()].copy_from_slice(guest);
     bios[0xFFC0..0xFFC6].copy_from_slice(&[0x17, 0, 0xD0, 0xFF, 0x0F, 0]);
     bios[0xFFD8..0xFFE0].copy_from_slice(&[0xFF, 0xFF, 0, 0, 0x0F, 0x9A, 0, 0]);
     bios[0xFFE0..0xFFE8].copy_from_slice(&[0xFF, 0xFF, 0, 0, 0, 0x92, 0xCF, 0]);
@@ -1082,6 +1086,203 @@ impl ReadCheckpointState for SavedBytes<'_> {
         out.copy_from_slice(&self.0[start..start + out.len()]);
         Ok(())
     }
+}
+
+#[test]
+fn resumes_a_qemu_pc_snapshot_on_the_native_machine() {
+    use rusty_box::qemu_state::{PcResumeInputs, resume_hosted_pc_checkpoint};
+    use rusty_box_bximage::checkpoint::{DiskSlot, MediaIdentity};
+    use rusty_box_bximage::files::checkpoint::{
+        CheckpointId, CheckpointSource, CheckpointStore, CheckpointView,
+    };
+
+    const START_HPET: &[u8] = &[
+        0x66, 0xBB, 0, 0, 0xD0, 0xFE, // HPET MMIO base
+        0x64, 0x67, 0x66, 0xC7, 0x83, 0, 1, 0, 0, 0x48, 1, 0, 0, // periodic 32-bit timer
+        0x64, 0x67, 0x66, 0xC7, 0x83, 8, 1, 0, 0, 0, 0xC2, 0xEB,
+        0x0B, // two-second comparator
+        0x64, 0x67, 0x66, 0xC7, 0x43, 0x10, 1, 0, 0, 0, // enable HPET
+    ];
+    const BEFORE: &[u8] = &[
+        0xBA, 0xFF, 0x03, 0xB0, 0xA7, 0xEE, // write COM1 scratch register
+        0xBA, 0x10, 0x05, 0x31, 0xC0, 0xEF, 0x42, 0xEC, // consume Q from fw_cfg
+        0xB0, 0x38, 0xE6, 0x70, 0xB0, 0x5A, 0xE6, 0x71, // select and set CMOS byte
+        0x66, 0xC7, 0x06, 0x00, 0x40, 0x91, 0x9E, 0x27, 0x5C, // save the nonce to RAM
+        0x66, 0xBB, 0xEE, 0xCA, 0xAD, 0x0B, // mov ebx, 0x0badcaee
+        0xB0, b'K', 0xE6, 0xE9, // notify the host
+        0x66, 0x81, 0xFB, 0xEF, 0xBE, 0xAD, 0xDE, 0x75, 0xF7, // wait for host to change EBX
+    ];
+    const AFTER: &[u8] = &[
+        0x66, 0xA1, 0x00, 0x40, 0x66, 0xA3, 0x08, 0x40, // copy the retained nonce
+        0xBA, 0x11, 0x05, 0xEC, 0xA2, 0x10, 0x40, // next fw_cfg byte
+        0xE4, 0x71, 0xA2, 0x11, 0x40, // CMOS data at the restored selector
+        0xBA, 0xFF, 0x03, 0xEC, 0xA2, 0x12, 0x40, // read back the UART scratch register
+        0x66, 0xBB, 0, 0, 0xD0, 0xFE, // HPET MMIO base
+        0x64, 0x67, 0x66, 0x8B, 0x83, 0xF0, 0, 0, 0, 0x66, 0xA3, 0x14, 0x40, // save counter
+    ];
+    let temp = tempfile::tempdir().unwrap();
+    let original_disk = temp.path().join("pc.qcow2");
+    let managed = temp.path().join("checkpoints");
+    std::fs::create_dir(&managed).unwrap();
+    let program = [
+        &IOAPIC_START[..IOAPIC_START.len() - 4], // retain the flat FS cache for MMIO
+        START_HPET,
+        ATA_START,
+        PM_START,
+        PIT_START,
+        BEFORE,
+        AFTER,
+        ATA_HOB_READBACK,
+        ATA_READ_NEXT,
+        PM_READBACK,
+        PIT_READBACK,
+        &[0xF4, 0xEB, 0xFD],
+    ]
+    .concat();
+    let mut firmware = vec![0; 2 * 65536];
+    firmware.extend_from_slice(&pc_test_bios(&program));
+    std::fs::write(temp.path().join("bios.bin"), &firmware).unwrap();
+    ata_disk_fixture(
+        &original_disk,
+        GuestCapacity::from_bytes(8 * 1024 * 1024).unwrap(),
+    );
+    let mut qmp = Qmp::launch(
+        temp.path(),
+        "pc.qcow2",
+        64,
+        &[
+            "-rtc",
+            "base=2024-01-02T03:04:05,clock=vm",
+            "-serial",
+            "null",
+        ],
+    );
+    qmp.command(r#"{"execute":"cont"}"#);
+    debug_marker(temp.path(), b"K");
+    qmp.powerdown();
+    qmp.command(r#"{"execute":"stop"}"#);
+    qmp.snapshot(SnapshotOperation::Save);
+    qmp.quit();
+
+    thread::Builder::new()
+        .stack_size(64 * 1024 * 1024)
+        .spawn(move || {
+            let name = SnapshotName::new(SNAPSHOT).unwrap();
+            let key = SnapshotKey::Name(name);
+            let saved = files::open_snapshot_reader(&original_disk, key, ViewSize::Saved).unwrap();
+            let entry = saved.metadata();
+            drop(saved);
+            let mut scratch = [0; 64 * 1024];
+            let store = CheckpointStore::open(&managed).unwrap();
+            let slot = DiskSlot::new(0);
+            let inputs = [CheckpointSource {
+                slot,
+                medium: MediaIdentity::from_bytes([9; 32]),
+                path: &original_disk,
+                view: CheckpointView::Snapshot(key),
+                access: DiskAccess::ReadWrite,
+            }];
+            let capture = SnapshotCapture::new(
+                SnapshotId::new(b"1").unwrap(),
+                name,
+                entry.created(),
+                entry.vm_clock(),
+            );
+            let imported = store
+                .import_snapshot(CheckpointId::new(1), &inputs, slot, capture, &mut scratch)
+                .unwrap();
+            let mut checkpoint = imported.open(&store, &mut scratch).unwrap();
+            let geometry = DiskGeometry::decode(EncodedChs {
+                cylinders: 16,
+                heads: 16,
+                sectors_per_track: 63,
+            })
+            .unwrap();
+
+            let mut wrong_bios = firmware.clone();
+            wrong_bios[0xF000] = 0xC3;
+            let Err(rejected) = resume_hosted_pc_checkpoint(
+                &mut checkpoint,
+                &temp.path().join("missing-fork-directory"),
+                PcResumeInputs::new(&wrong_bios, MemorySize::mib(64), geometry),
+                &mut scratch,
+            ) else {
+                panic!("the mismatched BIOS was accepted");
+            };
+            assert!(
+                matches!(
+                    rejected,
+                    rusty_box::qemu_state::HostedPcResumeFault::Machine(
+                        rusty_box::qemu_state::PcResumeFault::Stream(SnapError::Rejected(
+                            DecodeFault::Destination(
+                                rusty_box::qemu_state::PcLoadFault::BiosMismatch { .. }
+                            )
+                        ))
+                    )
+                ),
+                "{rejected:?}"
+            );
+
+            let mut machine = resume_hosted_pc_checkpoint(
+                &mut checkpoint,
+                temp.path(),
+                PcResumeInputs::new(&firmware, MemorySize::mib(64), geometry),
+                &mut scratch,
+            )
+            .unwrap();
+            assert_eq!(machine.reg_read(X86Reg::Rbx), CPU_VALUE);
+            assert_eq!(machine.cpu().read_msr_for_api(0x179).unwrap(), 0x0100_010A);
+            assert_eq!(machine.cpu().read_msr_for_api(0x400).unwrap(), u64::MAX);
+            assert_eq!(
+                machine.mem_read_u32_le(BxPhyAddress::new(0x4000)).unwrap(),
+                NONCE
+            );
+            machine.reg_write(X86Reg::Rbx, REPLACEMENT);
+            let result = machine
+                .step(RunBudget::Instructions(InstructionCount::new(150_000)))
+                .unwrap();
+            assert!(!result.is_terminal(), "{result:?}");
+            assert_eq!(
+                machine.mem_read_u32_le(BxPhyAddress::new(0x4008)).unwrap(),
+                NONCE
+            );
+            assert_eq!(
+                machine.mem_read_u16_le(BxPhyAddress::new(0x4010)).unwrap(),
+                u16::from_le_bytes([b'E', 0x5A])
+            );
+            assert_eq!(
+                machine.mem_read_u8(BxPhyAddress::new(0x4012)).unwrap(),
+                0xA7
+            );
+            assert_ne!(
+                machine.mem_read_u32_le(BxPhyAddress::new(0x4014)).unwrap(),
+                0
+            );
+            let mut ata = [0; 8];
+            machine
+                .mem_read(BxPhyAddress::new(ATA_RESULT_ADDRESS), &mut ata)
+                .unwrap();
+            assert_eq!(&ata[..2], &ATA_FIRST.to_le_bytes());
+            assert_eq!(ata[2], ATA_SECOND as u8);
+            assert_eq!(&ata[6..8], &ATA_THIRD.to_le_bytes());
+            let mut hob = [0; 5];
+            machine
+                .mem_read(BxPhyAddress::new(0x4130), &mut hob)
+                .unwrap();
+            assert_eq!(hob, ATA_HOB);
+            let mut pm = [0; 8];
+            machine
+                .mem_read(BxPhyAddress::new(0x4120), &mut pm)
+                .unwrap();
+            assert_eq!(pm, [0, 5, 1, 0, 0x5C, 0x37, 1, 2]);
+            assert_eq!(
+                machine.mem_read_u8(BxPhyAddress::new(0x4162)).unwrap() & 0x13,
+                0x02
+            );
+        })
+        .unwrap()
+        .join()
+        .unwrap();
 }
 
 #[test]

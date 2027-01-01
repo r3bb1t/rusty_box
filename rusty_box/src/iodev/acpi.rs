@@ -25,6 +25,8 @@ use rusty_box_devices::pci::{
 };
 
 use super::IoPort;
+#[cfg(feature = "qemu-state")]
+mod qemu;
 #[cfg(feature = "std")]
 use crate::snapshot::{
     SNAPSHOT_SECTION_VERSION, SnapError, SnapRead, SnapResult, SnapWrite, bounds,
@@ -123,6 +125,11 @@ const ACPI_PM_IOMASK: [u8; 64] = [
 /// Bochs acpi.cc
 const ACPI_SM_IOMASK: [u8; 16] = [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 0, 2, 0, 0, 0];
 
+#[cfg(feature = "qemu-state")]
+pub(super) const QEMU_GPE_BASE: IoPort = IoPort::new(0xAFE0);
+#[cfg(feature = "qemu-state")]
+pub(super) const QEMU_GPE_PORT_COUNT: u16 = 4;
+
 // ─── SMBus state ─────────────────────────────────────────────────────────────
 
 /// SMBus host controller state (Bochs acpi.h)
@@ -185,6 +192,8 @@ pub struct BxAcpiCtrl {
     /// Elapsed time supplied by the caller when external timing is enabled.
     /// A hardware reset leaves the reading alone.
     realtime: Option<RealtimeClock>,
+    #[cfg(feature = "qemu-state")]
+    qemu: Option<qemu::QemuPmRuntime>,
 
     /// IRQ 9 level (SCI) — the emulator loop syncs this to the PIC.
     pub irq9_level: bool,
@@ -331,6 +340,12 @@ impl BxAcpiCtrl {
         const PM_ENABLE_MASK: u16 = 0x0521;
         const PM_CONTROL_MASK: u16 = 0x3C07;
 
+        #[cfg(feature = "qemu-state")]
+        if self.uses_qemu_pm() {
+            return Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Acpi(
+                crate::snapshot::AcpiSnapshotFault::QemuProfile,
+            )));
+        }
         if devfunc != self.devfunc {
             return Err(SnapError::Rejected(crate::snapshot::PcSnapshotFault::Acpi(
                 crate::snapshot::AcpiSnapshotFault::PCIDeviceFunctionDiffersFromLiveConfiguration,
@@ -619,6 +634,8 @@ impl BxAcpiCtrl {
             smbus: SmBusState::default(),
             pci_conf: [0; PCI_CONF_SIZE],
             realtime: None,
+            #[cfg(feature = "qemu-state")]
+            qemu: None,
             irq9_level: false,
             smi_request_pending: false,
             soft_off_pending: false,
@@ -667,6 +684,11 @@ impl BxAcpiCtrl {
     }
 
     pub fn reset(&mut self) {
+        #[cfg(feature = "qemu-state")]
+        if self.uses_qemu_pm() {
+            self.reset_qemu_pm();
+            return;
+        }
         // PCI command/status (acpi.cc)
         self.pci_conf[0x04] = 0x00;
         self.pci_conf[0x05] = 0x00;
@@ -802,6 +824,11 @@ impl BxAcpiCtrl {
         self.realtime.map(|clock| clock.usec())
     }
 
+    #[cfg(feature = "qemu-state")]
+    pub(crate) const fn has_realtime_clock(&self) -> bool {
+        self.realtime.is_some()
+    }
+
     /// The PM clock, in microseconds — Bochs acpi.cc
     /// `bx_virt_timer.time_usec(is_realtime)`: supplied time under `sync=realtime`, otherwise the machine clock `clock` reads.
     #[inline]
@@ -832,6 +859,11 @@ impl BxAcpiCtrl {
     /// Update SCI interrupt level based on current status and enable.
     /// Bochs: pm_update_sci() (acpi.cc)
     fn pm_update_sci(&mut self, clock: VmClock) {
+        #[cfg(feature = "qemu-state")]
+        if self.uses_qemu_pm() {
+            self.update_qemu_sci(clock);
+            return;
+        }
         let pmsts = self.get_pmsts(clock);
         // SCI fires if any enabled status bit is set
         // Bochs acpi.cc: (pmsts & pmen) & (RTC_EN | PWRBTN_EN | GBL_EN | TMROF_EN)
@@ -934,6 +966,10 @@ impl BxAcpiCtrl {
     /// the behaviour a real machine has, and the reason this cannot be a
     /// "power off" verb.
     pub(crate) fn press_power_button(&mut self, clock: VmClock) {
+        #[cfg(feature = "qemu-state")]
+        if self.uses_qemu_pm() && self.pmen & PmEnable::PWRBTN_EN.bits() == 0 {
+            return;
+        }
         self.pmsts |= PmStatus::PWRBTN_STS.bits();
         self.pm_update_sci(clock);
     }
@@ -953,6 +989,11 @@ impl BxAcpiCtrl {
             self.pmcntrl &= !PmControl::SCI_EN.bits();
         }
 
+        #[cfg(feature = "qemu-state")]
+        if self.uses_qemu_pm() && matches!(value, ACPI_ENABLE | ACPI_DISABLE) {
+            return;
+        }
+
         if (self.pci_conf[0x5B] & 0x02) != 0 {
             self.smi_request_pending = true;
         }
@@ -963,6 +1004,10 @@ impl BxAcpiCtrl {
     /// Read from PM or SMBus register space.
     /// Bochs: read_handler() / read() (acpi.cc)
     pub fn read(&mut self, port: IoPort, io_len: u8, clock: VmClock) -> u32 {
+        #[cfg(feature = "qemu-state")]
+        if self.uses_qemu_pm() {
+            return self.read_qemu_pm(port, io_len, clock);
+        }
         let address = port.get();
         let mut value: u32 = 0xFFFF_FFFF;
 
@@ -1061,6 +1106,11 @@ impl BxAcpiCtrl {
     /// Write to PM or SMBus register space.
     /// Bochs: write_handler() / write() (acpi.cc)
     pub fn write(&mut self, port: IoPort, value: u32, io_len: u8, clock: VmClock) {
+        #[cfg(feature = "qemu-state")]
+        if self.uses_qemu_pm() {
+            self.write_qemu_pm(port, value, io_len, clock);
+            return;
+        }
         let address = port.get();
         if self.pm_base != 0 && (address as u32 & 0xFFC0) == self.pm_base {
             // PM register space
@@ -1204,6 +1254,10 @@ impl rusty_box_devices::pci::PciDevice for BxAcpiCtrl {
     /// Write to PCI configuration space.
     /// Bochs: pci_write_handler() (acpi.cc)
     fn pci_write(&mut self, offset: ConfigOffset, value: ConfigValue) -> AcpiWriteEffects {
+        #[cfg(feature = "qemu-state")]
+        if self.uses_qemu_pm() {
+            return self.write_qemu_pm_pci_config(offset, value);
+        }
         let address = offset.get();
         let io_len = value.width().bytes();
         let value = value.bits();
@@ -1323,6 +1377,14 @@ impl BxAcpiCtrl {
 
     /// Get the I/O access mask for a PM register offset.
     pub fn pm_io_mask(&self, offset: u8) -> u8 {
+        #[cfg(feature = "qemu-state")]
+        if self.uses_qemu_pm() {
+            return match offset {
+                0 | 2 | 4 | 10 => 0x3,
+                8 => 0x7,
+                _ => 0x1,
+            };
+        }
         if (offset as usize) < ACPI_PM_IOMASK.len() {
             ACPI_PM_IOMASK[offset as usize]
         } else {
@@ -1332,6 +1394,10 @@ impl BxAcpiCtrl {
 
     /// Get the I/O access mask for a SMBus register offset.
     pub fn sm_io_mask(&self, offset: u8) -> u8 {
+        #[cfg(feature = "qemu-state")]
+        if self.uses_qemu_pm() {
+            return 1;
+        }
         if (offset as usize) < ACPI_SM_IOMASK.len() {
             ACPI_SM_IOMASK[offset as usize]
         } else {
@@ -1370,6 +1436,11 @@ impl rusty_box_devices::api::PioDevice for BxAcpiCtrl {
         ctx: &mut rusty_box_devices::api::DeviceCtx<'_>,
     ) -> u32 {
         let value = self.read(port, len.bytes(), ctx.clock);
+        #[cfg(feature = "qemu-state")]
+        if self.uses_qemu_pm() {
+            self.drain_qemu_pm_effects(ctx);
+            return value;
+        }
         let delay = self.overflow_delay_usec(ctx.clock);
         self.drain_effects(ctx, delay);
         value
@@ -1383,6 +1454,11 @@ impl rusty_box_devices::api::PioDevice for BxAcpiCtrl {
         ctx: &mut rusty_box_devices::api::DeviceCtx<'_>,
     ) {
         self.write(port, value, len.bytes(), ctx.clock);
+        #[cfg(feature = "qemu-state")]
+        if self.uses_qemu_pm() {
+            self.drain_qemu_pm_effects(ctx);
+            return;
+        }
         let delay = self.overflow_delay_usec(ctx.clock);
         self.drain_effects(ctx, delay);
     }
@@ -1398,6 +1474,11 @@ impl rusty_box_devices::api::TimedDevice for BxAcpiCtrl {
         fires: u32,
         ctx: &mut rusty_box_devices::api::DeviceCtx<'_>,
     ) {
+        #[cfg(feature = "qemu-state")]
+        if self.uses_qemu_pm() {
+            self.drain_qemu_pm_effects(ctx);
+            return;
+        }
         let mut delay = None;
         for _ in 0..fires {
             delay = self.overflow_timer(ctx.clock);

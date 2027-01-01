@@ -445,12 +445,15 @@ impl<T: crate::cpu::instrumentation::Instrumentation> BxCpuC<T> {
             self.msr.mtrr_deftype = 0;
         }
 
-        // All configurable MSRs do not change on INIT
-        {
-            self.msrs
-                .iter_mut()
-                .for_each(|msr| *msr = Default::default());
+        // All configurable MSRs do not change on INIT.
+        #[cfg(feature = "qemu-state")]
+        if self.cpuid.uses_model_cpuid() {
+            self.reset_qemu_profile_msrs();
+        } else {
+            self.msrs.fill(Default::default());
         }
+        #[cfg(not(feature = "qemu-state"))]
+        self.msrs.fill(Default::default());
 
         self.ext = false;
         self.last_exception_type = -1; // BX_ET_NONE

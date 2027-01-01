@@ -239,6 +239,8 @@ struct SerialPort {
     /// where wordlen_sel + 7 = total bits (start + data + stop).
     /// Default: 87 usec at 115200 baud, 8-bit word (Bochs serial.cc).
     databyte_usec: u32,
+    #[cfg(feature = "qemu-state")]
+    qemu_uart: bool,
 
     // Each configured UART owns one FIFO-timeout timer and one TX-shift timer.
     // The handles survive reset because the pc-system registration does too.
@@ -304,6 +306,8 @@ impl SerialPort {
             // Bochs serial.cc: default 115200 baud, 87 usec/byte
             baudrate: 115200,
             databyte_usec: 87,
+            #[cfg(feature = "qemu-state")]
+            qemu_uart: false,
 
             fifo_timer_handle: None,
             fifo_timeout_delay_usec: None,
@@ -319,6 +323,51 @@ impl SerialPort {
         s.modem_status.cts = true;
         s.modem_status.dsr = true;
         s
+    }
+
+    const fn uses_qemu_uart(&self) -> bool {
+        #[cfg(feature = "qemu-state")]
+        {
+            self.qemu_uart
+        }
+        #[cfg(not(feature = "qemu-state"))]
+        {
+            false
+        }
+    }
+
+    fn interrupt_identification(&self) -> u8 {
+        let source = if self.ls_interrupt {
+            0x06
+        } else if self.fifo_interrupt {
+            0x0C
+        } else if self.rx_interrupt {
+            0x04
+        } else if self.tx_interrupt {
+            0x02
+        } else if self.ms_interrupt {
+            0x00
+        } else {
+            0x01
+        };
+        source | if self.fifo_cntl.enable { 0xC0 } else { 0 }
+    }
+
+    fn update_qemu_baud_rate(&mut self) {
+        let divisor = u16::from_le_bytes([self.divisor_lsb, self.divisor_msb]);
+        let frame_bits = u64::from(self.line_cntl.wordlen_sel)
+            + 7
+            + u64::from(self.line_cntl.stopbits)
+            + u64::from(self.line_cntl.parity_enable);
+        (self.baudrate, self.databyte_usec) = if divisor == 0 {
+            (3_500, (frame_bits * 1_000_000).div_ceil(3_500) as u32)
+        } else {
+            let baudbase = u64::from(UART_CLOCK_HZ / 16);
+            (
+                (baudbase / u64::from(divisor)) as u32,
+                (frame_bits * 1_000_000 * u64::from(divisor)).div_ceil(baudbase) as u32,
+            )
+        };
     }
 }
 
@@ -519,6 +568,13 @@ fn validate_fifo_timeout_state(
 
 #[cfg(feature = "std")]
 fn validate_serial_port_for_snapshot(port: &SerialPort) -> SnapResult<()> {
+    if port.uses_qemu_uart() {
+        return Err(SnapError::Rejected(
+            crate::snapshot::PcSnapshotFault::Serial(
+                crate::snapshot::SerialSnapshotFault::QemuProfile,
+            ),
+        ));
+    }
     validate_serial_ring_len(&port.rx_fifo)?;
     validate_serial_ring_len(&port.tx_fifo)?;
     validate_serial_ring_len(&port.tx_output)?;
@@ -909,6 +965,10 @@ impl SerialPortSnapshot {
     }
 
     fn apply_to(self, port: &mut SerialPort) {
+        #[cfg(feature = "qemu-state")]
+        {
+            port.qemu_uart = false;
+        }
         port.ls_interrupt = self.ls_interrupt;
         port.ms_interrupt = self.ms_interrupt;
         port.rx_interrupt = self.rx_interrupt;
@@ -990,6 +1050,155 @@ impl Default for BxSerialC {
     }
 }
 
+#[cfg(feature = "qemu-state")]
+impl<T: crate::cpu::Instrumentation> crate::emulator::Emulator<T> {
+    /// Restore the headless QEMU COM1 UART after restoring PIC state. Host
+    /// transmitter retries and modem polling require the source backend.
+    pub fn restore_qemu_serial(
+        &mut self,
+        saved: &crate::qemu_state::PcSerialState,
+        source_clock: crate::qemu_state::QemuVirtualClockDeadline,
+    ) -> Result<(), crate::qemu_state::PcSerialRestoreFault> {
+        use crate::pc_system::Repeat;
+        use crate::qemu_state::PcSerialRestoreFault as Fault;
+
+        let serial = &mut self.device_manager.serial;
+        if serial.num_ports != 1 {
+            return Err(Fault::Topology);
+        }
+        let live = &serial.ports[0];
+        let fifo_timer = live.fifo_timer_handle.ok_or(Fault::Timer)?;
+        if live.fifo_timer_request_pending
+            || live.tx_timer_request_pending
+            || !live.rx_fifo.is_empty()
+            || live.line_status.rxdata_ready
+            || !live.tx_output.is_empty()
+            || serial.pending_irq_raise[0]
+            || serial.pending_irq_lower[0]
+            || self.pc_system.is_timer_active(fifo_timer)
+            || live
+                .tx_timer_handle
+                .is_some_and(|timer| self.pc_system.is_timer_active(timer))
+        {
+            return Err(Fault::DestinationBusy);
+        }
+        if saved.transmit_pending() {
+            return Err(Fault::TransmitPending);
+        }
+        if saved.modem_polling() {
+            return Err(Fault::ModemPoll);
+        }
+
+        let r = saved.registers;
+        if r.enable & 0xF0 != 0 || r.modem_control & 0xE0 != 0 || saved.fifo_control & !0xC9 != 0 {
+            return Err(Fault::Registers);
+        }
+        let bit = |value: u8, mask: u8| value & mask != 0;
+        let mut uart = SerialPort::new(0);
+        uart.qemu_uart = true;
+        uart.fifo_timer_handle = Some(fifo_timer);
+        uart.tx_timer_handle = live.tx_timer_handle;
+        uart.rxbuffer = r.receive;
+        uart.scratch = r.scratch;
+        [uart.divisor_lsb, uart.divisor_msb] = r.divisor.to_le_bytes();
+        uart.int_enable = IntEnable {
+            rxdata_enable: bit(r.enable, 0x01),
+            txhold_enable: bit(r.enable, 0x02),
+            rxlstat_enable: bit(r.enable, 0x04),
+            modstat_enable: bit(r.enable, 0x08),
+        };
+        uart.fifo_cntl = FifoControl {
+            enable: bit(saved.fifo_control, 0x01),
+            rxtrigger: saved.fifo_control >> 6,
+        };
+        uart.line_cntl = LineControl {
+            wordlen_sel: r.line_control & 3,
+            stopbits: bit(r.line_control, 0x04),
+            parity_enable: bit(r.line_control, 0x08),
+            evenparity_sel: bit(r.line_control, 0x10),
+            stick_parity: bit(r.line_control, 0x20),
+            break_cntl: bit(r.line_control, 0x40),
+            dlab: bit(r.line_control, 0x80),
+        };
+        uart.modem_cntl = ModemControl {
+            dtr: bit(r.modem_control, 0x01),
+            rts: bit(r.modem_control, 0x02),
+            out1: bit(r.modem_control, 0x04),
+            out2: bit(r.modem_control, 0x08),
+            local_loopback: bit(r.modem_control, 0x10),
+        };
+        uart.line_status = LineStatus {
+            rxdata_ready: bit(r.line_status, 0x01),
+            overrun_error: bit(r.line_status, 0x02),
+            parity_error: bit(r.line_status, 0x04),
+            framing_error: bit(r.line_status, 0x08),
+            break_int: bit(r.line_status, 0x10),
+            fifo_error: bit(r.line_status, 0x80),
+            ..LineStatus::default()
+        };
+        uart.modem_status = ModemStatus {
+            delta_cts: bit(r.modem_status, 0x01),
+            delta_dsr: bit(r.modem_status, 0x02),
+            ri_trailedge: bit(r.modem_status, 0x04),
+            delta_dcd: bit(r.modem_status, 0x08),
+            cts: bit(r.modem_status, 0x10),
+            dsr: bit(r.modem_status, 0x20),
+            ri: bit(r.modem_status, 0x40),
+            dcd: bit(r.modem_status, 0x80),
+        };
+        uart.update_qemu_baud_rate();
+        for byte in saved.received_bytes() {
+            uart.rx_fifo.push_back(byte);
+        }
+        let buffered = !uart.rx_fifo.is_empty();
+        let timed_out = saved.receive_timeout_pending();
+        if (buffered && !uart.fifo_cntl.enable)
+            || (uart.fifo_cntl.enable && uart.line_status.rxdata_ready != buffered)
+            || (timed_out && !buffered)
+        {
+            return Err(Fault::ReceiveState);
+        }
+
+        let line_error = r.line_status & 0x1E != 0;
+        let modem_changed = r.modem_status & 0x0F != 0;
+        let at_trigger = !uart.fifo_cntl.enable
+            || uart.rx_fifo.len()
+                >= usize::from(RX_FIFO_TRIGGERS[uart.fifo_cntl.rxtrigger as usize]);
+        let rx_ready = uart.line_status.rxdata_ready && at_trigger;
+        uart.ls_interrupt = line_error && uart.int_enable.rxlstat_enable;
+        uart.ls_ipending = line_error && !uart.int_enable.rxlstat_enable;
+        uart.ms_interrupt = modem_changed && uart.int_enable.modstat_enable;
+        uart.ms_ipending = modem_changed && !uart.int_enable.modstat_enable;
+        uart.rx_interrupt = rx_ready && uart.int_enable.rxdata_enable;
+        uart.rx_ipending = rx_ready && !uart.int_enable.rxdata_enable;
+        uart.tx_interrupt = saved.transmit_interrupt_pending() && uart.int_enable.txhold_enable;
+        uart.fifo_interrupt = timed_out && uart.int_enable.rxdata_enable;
+        uart.fifo_ipending = timed_out && !uart.int_enable.rxdata_enable;
+        let expected = uart.interrupt_identification();
+        if expected != r.identify {
+            return Err(Fault::InterruptIdentity {
+                expected,
+                found: r.identify,
+            });
+        }
+        if (expected & 1 == 0) != self.device_manager.irq().pic().irq_line_level(COM_IRQS[0]) {
+            return Err(Fault::IrqLevel);
+        }
+        if let Some(deadline) = saved.receive_timeout_deadline().filter(|_| buffered) {
+            let nanoseconds = deadline
+                .nanoseconds()
+                .saturating_sub(source_clock.nanoseconds())
+                .max(1);
+            self.pc_system
+                .activate_timer_nsec(fifo_timer, nanoseconds, Repeat::Once)
+                .map_err(|_| Fault::Timer)?;
+            uart.fifo_timeout_delay_usec = Some(nanoseconds.div_ceil(1_000));
+        }
+        self.device_manager.serial.ports[0] = uart;
+        Ok(())
+    }
+}
+
 impl BxSerialC {
     pub fn new(num_ports: usize) -> Self {
         let num_ports = num_ports.min(SERIAL_PORT_COUNT);
@@ -1031,7 +1240,7 @@ impl BxSerialC {
         if port_index >= self.num_ports {
             return None;
         }
-        let level = s.modem_cntl.out2
+        let level = (s.uses_qemu_uart() || s.modem_cntl.out2)
             && (s.ls_interrupt
                 || s.ms_interrupt
                 || s.rx_interrupt
@@ -1117,7 +1326,7 @@ impl BxSerialC {
             was_armed
                 && port.fifo_cntl.enable
                 && !port.rx_fifo.is_empty()
-                && port.rx_fifo.len() < trigger
+                && (port.uses_qemu_uart() || port.rx_fifo.len() < trigger)
         };
 
         if should_assert {
@@ -1302,7 +1511,7 @@ impl BxSerialC {
         // then a freshly received byte before the next drain) nets HIGH, as in
         // Bochs — not the reverse. The PIC's raise/lower are already idempotent
         // (edge-latched on IRR), so emitting only the final edge is exact.
-        if gen_int && s.modem_cntl.out2 {
+        if gen_int && (s.uses_qemu_uart() || s.modem_cntl.out2) {
             self.pending_irq_raise[port_idx] = true;
             self.pending_irq_lower[port_idx] = false;
         }
@@ -1332,6 +1541,12 @@ impl BxSerialC {
             if self.ports[port_idx].rx_fifo.len() >= FIFO_SIZE {
                 self.ports[port_idx].line_status.overrun_error = true;
                 self.raise_interrupt(port_idx, IntSource::RxLstat);
+                return;
+            }
+
+            if self.ports[port_idx].uses_qemu_uart() {
+                self.ports[port_idx].rx_fifo.push_back(data);
+                self.update_qemu_receive_fifo(port_idx, false);
                 return;
             }
 
@@ -1379,6 +1594,40 @@ impl BxSerialC {
         self.ports[port_idx].rxbuffer = data;
         self.ports[port_idx].line_status.rxdata_ready = true;
         self.raise_interrupt(port_idx, IntSource::RxData);
+    }
+
+    fn update_qemu_receive_fifo(&mut self, port_index: usize, clear_timeout: bool) {
+        let port = &mut self.ports[port_index];
+        let ready = port.fifo_cntl.enable && !port.rx_fifo.is_empty();
+        port.line_status.rxdata_ready = ready;
+        if clear_timeout {
+            port.fifo_interrupt = false;
+            port.fifo_ipending = false;
+        }
+        if !ready {
+            port.line_status.break_int = false;
+        }
+        port.fifo_timeout_delay_usec = ready.then(|| u64::from(port.databyte_usec) * 4);
+        port.fifo_timer_request_pending = true;
+        self.sync_qemu_receive_irq(port_index);
+    }
+
+    fn sync_qemu_receive_irq(&mut self, port_index: usize) {
+        let port = &mut self.ports[port_index];
+        let trigger = usize::from(RX_FIFO_TRIGGERS[port.fifo_cntl.rxtrigger as usize]);
+        let ready = port.line_status.rxdata_ready
+            && (!port.fifo_cntl.enable || port.rx_fifo.len() >= trigger);
+        port.rx_interrupt = ready && port.int_enable.rxdata_enable;
+        port.rx_ipending = ready && !port.int_enable.rxdata_enable;
+        self.sync_qemu_irq(port_index);
+    }
+
+    fn sync_qemu_irq(&mut self, port_index: usize) {
+        if self.ports[port_index].interrupt_identification() & 1 == 0 {
+            self.raise_interrupt(port_index, IntSource::Ier);
+        } else {
+            self.lower_interrupt(port_index);
+        }
     }
 
     /// Whether a port's receiver takes one more host byte now.
@@ -1445,6 +1694,20 @@ impl BxSerialC {
             REG_RBR_THR => {
                 if self.ports[port_idx].line_cntl.dlab {
                     self.ports[port_idx].divisor_lsb as u32
+                } else if self.ports[port_idx].uses_qemu_uart() {
+                    let port = &mut self.ports[port_idx];
+                    let data = if port.fifo_cntl.enable {
+                        let data = port.rx_fifo.pop_front().unwrap_or(0);
+                        self.update_qemu_receive_fifo(port_idx, true);
+                        data
+                    } else {
+                        port.line_status.rxdata_ready = false;
+                        port.line_status.break_int = false;
+                        let data = port.rxbuffer;
+                        self.sync_qemu_receive_irq(port_idx);
+                        data
+                    };
+                    u32::from(data)
                 } else {
                     let data = if self.ports[port_idx].fifo_cntl.enable {
                         // Any receive-data read cancels the outstanding timeout;
@@ -1495,24 +1758,11 @@ impl BxSerialC {
 
             REG_IIR_FCR => {
                 let s = &self.ports[port_idx];
-                let (ipending, int_id) = if s.ls_interrupt {
-                    (false, 0x03u8)
-                } else if s.fifo_interrupt {
-                    (false, 0x06)
-                } else if s.rx_interrupt {
-                    (false, 0x02)
-                } else if s.tx_interrupt {
-                    (false, 0x01)
-                } else if s.ms_interrupt {
-                    (false, 0x00)
-                } else {
-                    (true, 0x00)
-                };
-                let fifo_bits = if s.fifo_cntl.enable { 0xC0u8 } else { 0x00 };
-                let iir_val = (if ipending { 1u8 } else { 0 }) | ((int_id & 0x07) << 1) | fifo_bits;
-
-                self.ports[port_idx].tx_interrupt = false;
-                self.lower_interrupt(port_idx);
+                let iir_val = s.interrupt_identification();
+                if !s.uses_qemu_uart() || iir_val & 0x0F == 0x02 {
+                    self.ports[port_idx].tx_interrupt = false;
+                    self.lower_interrupt(port_idx);
+                }
                 iir_val as u32
             }
 
@@ -1593,17 +1843,29 @@ impl BxSerialC {
                 // (+ ls_interrupt/ls_ipending); parity_error and fifo_error persist.
                 let s = &mut self.ports[port_idx];
                 s.line_status.overrun_error = false;
-                s.line_status.framing_error = false;
                 s.line_status.break_int = false;
-                s.ls_interrupt = false;
-                s.ls_ipending = false;
-
-                self.lower_interrupt(port_idx);
+                if s.uses_qemu_uart() {
+                    let error = s.line_status.parity_error || s.line_status.framing_error;
+                    s.ls_interrupt = error && s.int_enable.rxlstat_enable;
+                    s.ls_ipending = error && !s.int_enable.rxlstat_enable;
+                    self.sync_qemu_irq(port_idx);
+                } else {
+                    s.line_status.framing_error = false;
+                    s.ls_interrupt = false;
+                    s.ls_ipending = false;
+                    self.lower_interrupt(port_idx);
+                }
                 val as u32
             }
 
             REG_MSR => {
                 let s = &self.ports[port_idx];
+                if s.uses_qemu_uart() && s.modem_cntl.local_loopback {
+                    return (u32::from(s.modem_cntl.rts) << 4)
+                        | (u32::from(s.modem_cntl.dtr) << 5)
+                        | (u32::from(s.modem_cntl.out1) << 6)
+                        | (u32::from(s.modem_cntl.out2) << 7);
+                }
                 let mut val = 0u8;
                 if s.modem_status.delta_cts {
                     val |= 0x01;
@@ -1666,6 +1928,9 @@ impl BxSerialC {
                 if s.line_cntl.dlab {
                     // DLAB=1: write Divisor Latch LSB
                     s.divisor_lsb = val;
+                    if s.uses_qemu_uart() {
+                        s.update_qemu_baud_rate();
+                    }
                 } else {
                     // DLAB=0: write THR
                     let bitmask: u8 = 0xFF >> (3u8.saturating_sub(s.line_cntl.wordlen_sel));
@@ -1735,6 +2000,9 @@ impl BxSerialC {
                 if s.line_cntl.dlab {
                     // DLAB=1: write Divisor Latch MSB
                     s.divisor_msb = val;
+                    if s.uses_qemu_uart() {
+                        s.update_qemu_baud_rate();
+                    }
                 } else {
                     // DLAB=0: write IER
                     let new_rxdata = (val & 0x01) != 0;
@@ -1834,6 +2102,24 @@ impl BxSerialC {
                 let s = &mut self.ports[port_idx];
                 let new_enable = (val & 0x01) != 0;
 
+                if s.uses_qemu_uart() {
+                    let toggled = s.fifo_cntl.enable != new_enable;
+                    s.fifo_cntl.enable = new_enable;
+                    s.fifo_cntl.rxtrigger = val >> 6;
+                    if toggled || val & 0x04 != 0 {
+                        s.tx_fifo.clear();
+                        s.line_status.thr_empty = true;
+                        s.tx_interrupt = s.int_enable.txhold_enable;
+                    }
+                    if toggled || val & 0x02 != 0 {
+                        s.rx_fifo.clear();
+                        self.update_qemu_receive_fifo(port_idx, true);
+                    } else {
+                        self.sync_qemu_receive_irq(port_idx);
+                    }
+                    return;
+                }
+
                 if new_enable && !s.fifo_cntl.enable {
                     // Enabling FIFOs
                     s.fifo_cntl.enable = true;
@@ -1886,7 +2172,9 @@ impl BxSerialC {
 
                 // When DLAB transitions from 1→0, recalculate baud rate and
                 // databyte_usec (Bochs serial.cc).
-                if check_dlab {
+                if self.ports[port_idx].uses_qemu_uart() {
+                    self.ports[port_idx].update_qemu_baud_rate();
+                } else if check_dlab {
                     let s = &mut self.ports[port_idx];
                     if let Some((new_baudrate, databyte_usec)) = serial_timing_from_registers(
                         s.divisor_lsb,

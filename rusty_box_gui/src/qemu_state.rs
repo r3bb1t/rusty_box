@@ -1,7 +1,10 @@
 //! Inspection and hosted restoration of QEMU checkpoints.
 
 use rusty_box::qemu_state::PcStateFault;
-pub use rusty_box::qemu_state::{PcCheckpointInspection, PcCheckpointInspectionStatus};
+pub use rusty_box::qemu_state::{
+    HostedPcResumeFault, PcCheckpointInspection, PcCheckpointInspectionStatus, PcResumeInputs,
+    resume_hosted_pc_checkpoint,
+};
 use rusty_box_aarch64::qemu_state::{ArmCheckpointFault, ArmCheckpointInspection};
 pub use rusty_box_aarch64::qemu_state::{
     ArmResumeInputs, ArmResumedCheckpoint, HostedArmCaptureFault, HostedArmCheckpointDisk,

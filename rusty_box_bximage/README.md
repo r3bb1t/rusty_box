@@ -238,6 +238,16 @@ current disks and machine state through an exclusive machine borrow.
 Reopen by checkpoint ID and disk identities with `open_runtime_checkpoint`,
 and attach the private disk forks before restoring the saved native state.
 
+For a headless QEMU 11.2.0 `pc-i440fx-11.2` snapshot with one `qemu64` TCG
+CPU, a VM-clock RTC, and one primary-master IDE disk, use
+`rusty_box::qemu_state::resume_hosted_pc_checkpoint` with an imported
+checkpoint. `PcResumeInputs::new` takes the original BIOS, guest memory
+size, and disk geometry. The resume path loads RAM, checks the BIOS against
+the snapshot, and attaches a private fork of the saved disk. The returned
+interpreter machine is ready to step. Supply configuration-specific firmware
+files via `PcFirmwareMemory::with_catalog`. The `qemu-state` and `std`
+features enable this hosted entry point.
+
 For QEMU 11.2.0 Arm `virt-11.2`, the Arm crate's `qemu-state`
 feature supports a native continuation path for the one-CPU Cortex-A57
 TCG profile with GICv2 and a single virtio-mmio block device. Import the

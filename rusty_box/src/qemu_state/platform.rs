@@ -1,6 +1,8 @@
 use rusty_box_core::snap::qemu::SectionReader;
 use rusty_box_core::snap::{SnapError, SnapRead, SnapWrite, StreamResult};
 
+#[cfg(feature = "alloc")]
+use super::X86CpuState;
 use super::wire::Wire;
 use super::{PcStateFault, PcStateResult, check_subsection, read_subsection, write_subsection};
 pub use crate::cpu::apic::{LocalApicRegister, LocalApicRestoreFault};
@@ -47,6 +49,158 @@ pub struct CpuCommonState {
     pub interrupt_request: u32,
     pub exception_index: Option<i32>,
     pub crash_occurred: Option<bool>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum PcCpuRuntimeFault {
+    #[error("the destination must have one QEMU 11.2 qemu64 processor")]
+    NativeProfile,
+    #[error("the saved A20 address mask is invalid: {mask:#x}")]
+    A20Mask { mask: i32 },
+    #[error("the saved HALT state is invalid: {halted}")]
+    HaltState { halted: u32 },
+    #[error("the saved processor has a pending exception {vector}")]
+    Exception { vector: i32 },
+    #[error("the saved processor has crashed")]
+    Crashed,
+    #[error("the saved processor has interrupt requests outside the supported profile: {bits:#x}")]
+    InterruptRequest { bits: u32 },
+    #[error("the saved CPU interrupt level disagrees with the restored interrupt controllers")]
+    InterruptLevel,
+    #[error("the saved processor has live SMM, nested virtualization, or extended execution state")]
+    ExecutionMode,
+    #[error("the saved processor has accelerator-specific interrupt or clock state")]
+    AcceleratorState,
+    #[error("the saved machine-check capability is outside the qemu64 profile: {capabilities:#x}")]
+    MachineCheckCapabilities { capabilities: u64 },
+    #[error("the saved MTRR default type is wider than 32 bits: {bits:#x}")]
+    MtrrDefaultType { bits: u64 },
+    #[error("the saved TSC_AUX is wider than 32 bits: {bits:#x}")]
+    TscAux { bits: u64 },
+}
+
+/// The QEMU-only execution state that architectural register import omits.
+#[cfg(feature = "alloc")]
+pub(crate) struct PcCpuRuntime<'a> {
+    pub(crate) source: &'a X86CpuState,
+    pub(crate) tsc: u64,
+    pub(crate) a20_open: bool,
+    pub(crate) halted: bool,
+    pub(crate) irq_shadow: bool,
+    pub(crate) nmi_masked: bool,
+    pub(crate) nmi_pending: bool,
+    pub(crate) smi_pending: bool,
+    pub(crate) interrupt_poll_pending: bool,
+    pub(crate) pic_or_apic_asserted: bool,
+    pub(crate) mtrr_default_type: u32,
+    pub(crate) tsc_aux: u32,
+}
+
+#[cfg(feature = "alloc")]
+impl<'a> PcCpuRuntime<'a> {
+    fn prepare(
+        source: &'a X86CpuState,
+        common: &CpuCommonState,
+        timers: &TimerState,
+    ) -> Result<Self, PcCpuRuntimeFault> {
+        // QEMU 11.2 include/exec/cpu-interrupt.h and target/i386/cpu.h.
+        const CPU_INTERRUPT_HARD: u32 = 0x0002;
+        const CPU_INTERRUPT_SMI: u32 = 0x0040;
+        const CPU_INTERRUPT_NMI: u32 = 0x0200;
+        const CPU_INTERRUPT_POLL: u32 = 0x0010;
+        const CPU_INTERRUPT_INTERNAL: u32 = 0x0001 | 0x0004 | CPU_INTERRUPT_POLL;
+        const HF_INHIBIT_IRQ: u32 = 1 << 3;
+        const HF_SMM_OR_NESTED_GUEST: u32 = (1 << 19) | (1 << 21);
+        const HF2_GIF: u32 = 1 << 0;
+        const HF2_NMI: u32 = 1 << 2;
+        const HF2_VGIF: u32 = 1 << 8;
+        const A20_CLOSED: i32 = !(1 << 20);
+
+        let a20_open = match source.body.a20_mask {
+            -1 => true,
+            A20_CLOSED => false,
+            mask => return Err(PcCpuRuntimeFault::A20Mask { mask }),
+        };
+        let halted = match common.halted {
+            0 => false,
+            1 => true,
+            halted => return Err(PcCpuRuntimeFault::HaltState { halted }),
+        };
+        if let Some(vector) = common.exception_index.filter(|&vector| vector != -1) {
+            return Err(PcCpuRuntimeFault::Exception { vector });
+        }
+        if common.crash_occurred == Some(true) {
+            return Err(PcCpuRuntimeFault::Crashed);
+        }
+        let requests = common.interrupt_request;
+        let unsupported = requests
+            & !(CPU_INTERRUPT_HARD
+                | CPU_INTERRUPT_SMI
+                | CPU_INTERRUPT_NMI
+                | CPU_INTERRUPT_INTERNAL);
+        if unsupported != 0 {
+            return Err(PcCpuRuntimeFault::InterruptRequest { bits: unsupported });
+        }
+        if source.body.hidden_flags & HF_SMM_OR_NESTED_GUEST != 0
+            || source.body.hidden_flags2 & HF2_GIF == 0
+            || source.body.hidden_flags2 & !(HF2_GIF | HF2_NMI | HF2_VGIF) != 0
+            || source.body.extended.xcr0 != 1
+            || source.body.extended.state_bitmap & !3 != 0
+            || source
+                .body
+                .extended
+                .ymm_upper
+                .iter()
+                .any(|&lanes| lanes != [0; 2])
+        {
+            return Err(PcCpuRuntimeFault::ExecutionMode);
+        }
+        let interrupts = &source.body.interrupts;
+        if interrupts.injected_vector != -1
+            || interrupts.processor_state != 0
+            || interrupts.tsc != 0
+            || interrupts.exception_vector != -1
+            || interrupts.software_interrupt != 0
+            || interrupts.nmi_injected != 0
+            || interrupts.nmi_pending != 0
+            || interrupts.has_error_code != 0
+            || interrupts.startup_vector != 0
+            || source.body.paravirtual_clock.system_time_msr != 0
+            || source.body.paravirtual_clock.wall_clock_msr != 0
+            || source.poll_control.is_some_and(|value| value != 0)
+            || source.tsc_adjust.is_some_and(|value| value != 0)
+            || source.tsc_deadline.is_some_and(|value| value != 0)
+            || source.feature_control.is_some_and(|value| value != 0)
+        {
+            return Err(PcCpuRuntimeFault::AcceleratorState);
+        }
+        let mtrr_default_type = u32::try_from(source.body.mtrr.default_type).map_err(|_| {
+            PcCpuRuntimeFault::MtrrDefaultType {
+                bits: source.body.mtrr.default_type,
+            }
+        })?;
+        let tsc_aux =
+            u32::try_from(source.body.tsc_aux).map_err(|_| PcCpuRuntimeFault::TscAux {
+                bits: source.body.tsc_aux,
+            })?;
+
+        Ok(Self {
+            source,
+            // Outside icount, QEMU's TCG RDTSC reads the cpu-timers tick
+            // counter plus the CPU's TSC offset. The env.tsc field is for KVM.
+            tsc: timers.cpu_ticks_offset as u64,
+            a20_open,
+            halted,
+            irq_shadow: source.body.hidden_flags & HF_INHIBIT_IRQ != 0,
+            nmi_masked: source.body.hidden_flags2 & HF2_NMI != 0,
+            nmi_pending: requests & CPU_INTERRUPT_NMI != 0,
+            smi_pending: requests & CPU_INTERRUPT_SMI != 0,
+            interrupt_poll_pending: requests & CPU_INTERRUPT_POLL != 0,
+            pic_or_apic_asserted: requests & CPU_INTERRUPT_HARD != 0,
+            mtrr_default_type,
+            tsc_aux,
+        })
+    }
 }
 
 impl CpuCommonState {
@@ -189,6 +343,27 @@ impl LocalApicState {
 }
 
 impl<T: crate::cpu::Instrumentation> crate::Emulator<T> {
+    /// Install the remainder of a freshly imported qemu64 CPU after its
+    /// architectural registers and interrupt controllers.
+    #[cfg(feature = "alloc")]
+    pub(crate) fn restore_qemu_cpu_runtime(
+        &mut self,
+        state: &X86CpuState,
+        common: &CpuCommonState,
+        timers: &TimerState,
+    ) -> Result<(), PcCpuRuntimeFault> {
+        if self.cpu_count() != 1 {
+            return Err(PcCpuRuntimeFault::NativeProfile);
+        }
+        let state = PcCpuRuntime::prepare(state, common, timers)?;
+        let ticks = self.pc_system.time_ticks();
+        self.cpu_mut_at(0).install_qemu_runtime(&state, ticks)?;
+        self.pc_system.set_enable_a20(state.a20_open);
+        self.memory.set_a20_mask(self.pc_system.a20_mask());
+        self.rebuild_cpu_masks_from_scan();
+        Ok(())
+    }
+
     /// Activate QEMU's saved local interrupt controller on the sole CPU.
     pub fn restore_qemu_local_apic(
         &mut self,
@@ -201,6 +376,38 @@ impl<T: crate::cpu::Instrumentation> crate::Emulator<T> {
         let cpu = self.cpu_mut_at(0);
         state.restore_into(cpu)?;
         cpu.lapic.restore_qemu_lint0_level(pic_asserted);
+        cpu.set_legacy_intr_level(pic_asserted);
+        self.rebuild_cpu_masks_from_scan();
+        Ok(())
+    }
+
+    /// Install the saved local APIC and translate its virtual nanosecond
+    /// timer deadlines to this machine's scheduler.
+    pub fn restore_qemu_local_apic_with_clock(
+        &mut self,
+        state: &LocalApicState,
+        timers: &TimerState,
+    ) -> Result<(), LocalApicRestoreFault> {
+        if self.cpu_count() != 1 {
+            return Err(LocalApicRestoreFault::NativeProfile);
+        }
+        if !self
+            .cpu_ref(0)
+            .lapic
+            .timer_handle
+            .is_some_and(|handle| handle != 0 && handle < self.pc_system.num_timers())
+        {
+            return Err(LocalApicRestoreFault::TimerOwner);
+        }
+        let source = u64::try_from(timers.virtual_clock_offset)
+            .map_err(|_| LocalApicRestoreFault::TimerClock)?;
+        let clock = self.pc_system.clock_at(self.pc_system.time_ticks());
+        let pic_asserted = self.device_manager.irq().int_pin_asserted();
+        let cpu = self.cpu_mut_at(0);
+        cpu.restore_qemu_local_apic_at(state, source, clock)?;
+        cpu.lapic.restore_qemu_lint0_level(pic_asserted);
+        cpu.set_legacy_intr_level(pic_asserted);
+        self.rebuild_cpu_masks_from_scan();
         Ok(())
     }
 
