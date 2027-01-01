@@ -265,6 +265,7 @@ impl PcResumedCheckpoint {
             .map(|_| machine.capture_qemu_serial())
             .transpose()?;
         Ok(PcCheckpointSections {
+            topology: Some(source.cpu_topology()),
             local_apic: Some(processor.local_apic),
             timers: Some(processor.timers),
             cpu_common: Some(processor.common),

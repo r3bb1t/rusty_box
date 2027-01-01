@@ -41,7 +41,7 @@ pub enum CpuError {
     CpuId(#[from] super::cpuid::CpuIdError),
 
     #[cfg(feature = "qemu-state")]
-    #[error("qemu64 needs one or two single-core sockets, found {0:?}")]
+    #[error("qemu64 needs a supported layout with one or two logical processors, found {0:?}")]
     QemuCpuTopology(crate::params::CpuTopology),
 
     #[cfg(feature = "qemu-state")]

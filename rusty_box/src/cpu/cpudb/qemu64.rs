@@ -1,9 +1,10 @@
-//! One `qemu64` processor on QEMU 11.2 TCG `pc-i440fx-11.2`.
+//! The `qemu64` CPU model on QEMU 11.2 TCG `pc-i440fx-11.2`.
 
 use crate::cpu::Result;
 use crate::cpu::cpuid::{BxCpuIdTrait, SVMExtensions, VMXExtensions};
 use crate::cpu::decoder::BX_ISA_EXTENSIONS_ARRAY_SIZE;
 use crate::cpu::decoder::features::X86Feature as Isa;
+use crate::params::CpuTopology;
 
 #[derive(Debug)]
 pub struct Qemu64 {
@@ -82,6 +83,18 @@ impl BxCpuIdTrait for Qemu64 {
     }
 
     fn get_cpuid_leaf(&self, leaf: u32, subleaf: u32) -> (u32, u32, u32, u32) {
+        self.cpuid_for_processor(leaf, subleaf, CpuTopology::default(), 0)
+    }
+}
+
+impl Qemu64 {
+    pub(crate) fn cpuid_for_processor(
+        &self,
+        leaf: u32,
+        subleaf: u32,
+        topology: CpuTopology,
+        apic_id: u32,
+    ) -> (u32, u32, u32, u32) {
         // QEMU target/i386/cpu.c `cpu_x86_cpuid` applies a separate limit
         // to each range. The pinned maximum basic leaf reports zero for every
         // subleaf because qemu64 has no XSAVE capability.
@@ -92,17 +105,29 @@ impl BxCpuIdTrait for Qemu64 {
             _ => 0,
         };
         let leaf = if leaf <= limit { leaf } else { MAX_BASIC_LEAF };
+        let package_count = topology.package_logical_count();
+        let smt_width = apic_field_width(topology.n_threads());
+        let package_width = smt_width + apic_field_width(topology.n_cores());
         match leaf {
             0 => (MAX_BASIC_LEAF, VENDOR_EBX, VENDOR_ECX, VENDOR_EDX),
-            1 => (VERSION, 0x0000_0800, 0x8000_2001, 0x078B_FBFD),
+            1 => {
+                const HTT: u32 = 1 << 28;
+                let mut ebx = (apic_id << 24) | 0x0800;
+                let mut edx = 0x078B_FBFD;
+                if package_count > 1 {
+                    ebx |= package_count.min(255) << 16;
+                    edx |= HTT;
+                }
+                (VERSION, ebx, 0x8000_2001, edx)
+            }
             5 => (0, 0, 3, 0),
             0xB => {
-                let (count, level_type) = match subleaf {
-                    0 => (1, 1),
-                    1 => (1, 2),
-                    _ => (0, 0),
+                let (width, count, level_type) = match subleaf {
+                    0 => (smt_width, topology.n_threads(), 1),
+                    1 => (package_width, package_count, 2),
+                    _ => (0, 0, 0),
                 };
-                (0, count, (level_type << 8) | (subleaf & 0xFF), 0)
+                (width, count, (level_type << 8) | (subleaf & 0xFF), apic_id)
             }
             0x4000_0000 => (
                 MAX_HYPERVISOR_LEAF,
@@ -111,7 +136,11 @@ impl BxCpuIdTrait for Qemu64 {
                 u32::from_le_bytes(*b"GTCG"),
             ),
             0x8000_0000 => (MAX_EXTENDED_LEAF, VENDOR_EBX, VENDOR_ECX, VENDOR_EDX),
-            0x8000_0001 => (VERSION, 0, 0x0000_0005, 0x2193_FBFD),
+            0x8000_0001 => {
+                const CMP_LEGACY: u32 = 1 << 1;
+                let ecx = 0x0000_0005 | if package_count > 1 { CMP_LEGACY } else { 0 };
+                (VERSION, 0, ecx, 0x2193_FBFD)
+            }
             0x8000_0002..=0x8000_0004 => {
                 let (words, _) = BRAND.as_chunks::<4>();
                 let offset = 4 * (leaf - 0x8000_0002) as usize;
@@ -124,9 +153,21 @@ impl BxCpuIdTrait for Qemu64 {
             }
             0x8000_0005 => (0x01FF_01FF, 0x01FF_01FF, 0x4002_0140, 0x4002_0140),
             0x8000_0006 => (0, 0x4200_4200, 0x0200_8140, 0x0080_8140),
-            0x8000_0008 => (0x3028, 0, 0, 0),
+            0x8000_0008 => {
+                let ecx = if package_count > 1 {
+                    (package_width << 12) | (package_count - 1)
+                } else {
+                    0
+                };
+                (0x3028, 0, ecx, 0)
+            }
             0x8000_000A => (1, 16, 0, 0),
             _ => (0, 0, 0, 0),
         }
     }
+}
+
+/// QEMU's `apicid_bitwidth_for_count` allocates zero bits to a singleton.
+fn apic_field_width(count: u32) -> u32 {
+    u32::BITS - count.saturating_sub(1).leading_zeros()
 }

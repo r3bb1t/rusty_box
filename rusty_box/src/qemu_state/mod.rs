@@ -136,6 +136,12 @@ pub enum PcCpuTopology {
     /// Two configured slots and two present processors, with APIC IDs 0 and 1.
     /// The reference configuration is `-smp 2,sockets=2,cores=1,threads=1,maxcpus=2`.
     TwoSockets,
+    /// Two single-threaded cores in one socket.
+    /// The reference configuration is `-smp 2,sockets=1,cores=2,threads=1,maxcpus=2`.
+    TwoCores,
+    /// Two hardware threads on one core.
+    /// The reference configuration is `-smp 2,sockets=1,cores=1,threads=2,maxcpus=2`.
+    TwoThreads,
 }
 
 impl PcCpuTopology {
@@ -147,16 +153,25 @@ impl PcCpuTopology {
         ) {
             (1, 1, 1) => Some(Self::Single),
             (2, 1, 1) => Some(Self::TwoSockets),
+            (1, 2, 1) => Some(Self::TwoCores),
+            (1, 1, 2) => Some(Self::TwoThreads),
             _ => None,
         }
     }
 
-    #[cfg(feature = "alloc")]
-    const fn sockets(self) -> u32 {
+    pub const fn as_native(self) -> crate::params::CpuTopology {
+        use crate::params::CpuTopology;
+
         match self {
-            Self::Single => 1,
-            Self::TwoSockets => 2,
+            Self::Single => CpuTopology::new_unchecked(1, 1, 1),
+            Self::TwoSockets => CpuTopology::new_unchecked(2, 1, 1),
+            Self::TwoCores => CpuTopology::new_unchecked(1, 2, 1),
+            Self::TwoThreads => CpuTopology::new_unchecked(1, 1, 2),
         }
+    }
+
+    const fn has_application_processor(self) -> bool {
+        !matches!(self, Self::Single)
     }
 }
 
@@ -241,8 +256,8 @@ pub fn inspect_pc_checkpoint_with_cpu_topology<R: SnapRead>(
     Ok(PcCheckpointInspection { sections, status })
 }
 
-/// Select the CPUID and ISA reference model for the single `qemu64`
-/// processor exposed by QEMU 11.2 TCG on `pc-i440fx-11.2`. Complete PC
+/// Select the CPUID and ISA reference model for `qemu64` processors
+/// exposed by QEMU 11.2 TCG on `pc-i440fx-11.2`. Complete PC
 /// checkpoint continuation also requires the machine-check MSRs, firmware,
 /// memory map, device state and clock configuration.
 pub const fn qemu64_cpu_model() -> crate::cpu::CpuModel {
@@ -400,11 +415,13 @@ pub enum PcRequiredSection {
 /// RAM staging and device installation to the caller.
 #[derive(Debug, Default)]
 pub struct PcCheckpointSections {
+    /// The configured layout. With no explicit layout, an application record implies two sockets.
+    pub topology: Option<PcCpuTopology>,
     pub local_apic: Option<LocalApicState>,
     pub timers: Option<TimerState>,
     pub cpu_common: Option<CpuCommonState>,
     pub cpu: Option<X86CpuState>,
-    /// Processor instance 1 in the two-socket topology.
+    /// Processor instance 1 when the machine has two logical processors.
     pub application_processor: Option<PcProcessorSections>,
     pub vapic: Option<VapicState>,
     pub i440fx: Option<I440FxState>,
@@ -447,17 +464,19 @@ impl PcCheckpointSections {
     /// Prepare an empty decoder for the machine's configured processors.
     pub fn with_cpu_topology(topology: PcCpuTopology) -> Self {
         Self {
-            application_processor: (topology == PcCpuTopology::TwoSockets)
+            topology: Some(topology),
+            application_processor: topology
+                .has_application_processor()
                 .then(PcProcessorSections::default),
             ..Self::default()
         }
     }
 
     pub const fn cpu_topology(&self) -> PcCpuTopology {
-        if self.application_processor.is_some() {
-            PcCpuTopology::TwoSockets
-        } else {
-            PcCpuTopology::Single
+        match self.topology {
+            Some(topology) => topology,
+            None if self.application_processor.is_some() => PcCpuTopology::TwoSockets,
+            None => PcCpuTopology::Single,
         }
     }
 
@@ -499,11 +518,9 @@ impl PcCheckpointSections {
                     .write_body(target)?;
             }};
         }
-        if let Some(processor) = self
-            .application_processor
-            .as_ref()
-            .filter(|_| section.instance().wire() == 1)
-        {
+        if let Some(processor) = self.application_processor.as_ref().filter(|_| {
+            self.cpu_topology().has_application_processor() && section.instance().wire() == 1
+        }) {
             macro_rules! write_processor_record {
                 ($field:ident, $version:literal) => {{
                     check_version(section, $version, false)?;
@@ -548,7 +565,7 @@ impl PcCheckpointSections {
                 let state = self.pm.as_ref().ok_or_else(missing)?;
                 let expected = self.cpu_topology();
                 if state.cpu_hotplug.application_processor.is_some()
-                    != (expected == PcCpuTopology::TwoSockets)
+                    != expected.has_application_processor()
                 {
                     return Err(SnapError::Rejected(PcStateFault::CpuHotplugLayout {
                         expected,
@@ -620,15 +637,20 @@ impl PcCheckpointSections {
     ) -> PcStateResult<(), R::Error> {
         use wire::Wire;
 
-        if let Some(processor) = self
-            .application_processor
-            .as_mut()
-            .filter(|_| section.instance().wire() == 1)
-        {
+        let application_instance =
+            self.cpu_topology().has_application_processor() && section.instance().wire() == 1;
+        if application_instance {
             macro_rules! read_processor_record {
                 ($field:ident, $body:ty, $version:literal) => {{
-                    check_version(section, $version, processor.$field.is_some())?;
-                    processor.$field = Some(<$body>::read(source)?);
+                    let exists = self
+                        .application_processor
+                        .as_ref()
+                        .is_some_and(|processor| processor.$field.is_some());
+                    check_version(section, $version, exists)?;
+                    let record = <$body>::read(source)?;
+                    self.application_processor
+                        .get_or_insert_with(PcProcessorSections::default)
+                        .$field = Some(record);
                     return Ok(());
                 }};
             }
@@ -845,7 +867,10 @@ impl CheckpointSink for PcCheckpointSections {
                 return Err(PcStateFault::MissingRequiredSection(section));
             }
         }
-        if let Some(processor) = &self.application_processor {
+        if self.cpu_topology().has_application_processor() {
+            let processor = self.application_processor.as_ref().ok_or(
+                PcStateFault::MissingApplicationProcessorSection(PcRequiredSection::Cpu),
+            )?;
             for (present, section) in [
                 (processor.cpu.is_some(), PcRequiredSection::Cpu),
                 (processor.cpu_common.is_some(), PcRequiredSection::CpuCommon),

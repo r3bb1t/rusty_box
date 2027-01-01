@@ -1245,19 +1245,20 @@ impl<T: crate::cpu::instrumentation::Instrumentation> crate::cpu::exec_ctx::Exec
 
         let function = self.eax();
         let sub_function = self.ecx();
-        let leaf = self.cpuid.get_cpuid_leaf(function, sub_function);
-        let (eax, mut ebx, ecx, mut edx) = if self.cpuid.uses_model_cpuid() {
-            leaf
-        } else {
-            self.bochs_cpuid_leaf(function, sub_function, leaf)
+        let (eax, ebx, ecx, mut edx) = match &self.cpuid {
+            #[cfg(feature = "qemu-state")]
+            super::CpuModel::Qemu64(model) => model.cpuid_for_processor(
+                function,
+                sub_function,
+                self.cpu_topology(),
+                self.bx_cpuid,
+            ),
+            model => self.bochs_cpuid_leaf(
+                function,
+                sub_function,
+                model.get_cpuid_leaf(function, sub_function),
+            ),
         };
-        if self.cpuid.uses_model_cpuid() {
-            match function {
-                CPUID_LEAF_FEATURE_INFO => ebx |= self.bx_cpuid << CPUID_LEAF1_APIC_ID_SHIFT,
-                CPUID_LEAF_EXTENDED_TOPOLOGY => edx = self.bx_cpuid,
-                _ => {}
-            }
-        }
         // Bochs cpuid.cc and QEMU hw/intc/apic.c `apic_set_base`: a
         // globally disabled local APIC clears the standard feature bit.
         if function == CPUID_LEAF_FEATURE_INFO

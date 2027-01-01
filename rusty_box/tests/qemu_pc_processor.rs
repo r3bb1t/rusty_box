@@ -919,6 +919,33 @@ fn launch_processor_qemu(directory: &Path) -> Qmp {
 
 #[test]
 fn qemu64_cpuid_matches_guest_execution() {
+    compare_qemu64_cpuid(
+        Default::default(),
+        &["-rtc", "base=2024-01-02T03:04:05,clock=vm"],
+    );
+}
+
+#[test]
+fn qemu64_two_core_cpuid_matches_guest_execution() {
+    compare_qemu64_cpuid(
+        rusty_box::params::BxParams::default()
+            .with_topology(1, 2, 1)
+            .unwrap(),
+        TWO_CORE_OPTIONS,
+    );
+}
+
+#[test]
+fn qemu64_two_thread_cpuid_matches_guest_execution() {
+    compare_qemu64_cpuid(
+        rusty_box::params::BxParams::default()
+            .with_topology(1, 1, 2)
+            .unwrap(),
+        TWO_THREAD_OPTIONS,
+    );
+}
+
+fn compare_qemu64_cpuid(cpu_params: rusty_box::params::BxParams, qemu_options: &[&str]) {
     const RESULTS: u16 = 0x4000;
     let queries: Vec<_> = (0_u32..=0xE)
         .chain(0x4000_0000..=0x4000_0002)
@@ -960,7 +987,7 @@ fn qemu64_cpuid_matches_guest_execution() {
     )
     .unwrap();
     std::fs::write(original.path().join("bios.bin"), &firmware).unwrap();
-    let mut qmp = launch_processor_qemu(original.path());
+    let mut qmp = Qmp::launch(original.path(), "pc.qcow2", 64, qemu_options);
     qmp.command(r#"{"execute":"cont"}"#);
     debug_marker(original.path(), b"P");
     qmp.command(r#"{"execute":"stop"}"#);
@@ -980,6 +1007,7 @@ fn qemu64_cpuid_matches_guest_execution() {
         .spawn(move || {
             let config = EmulatorConfig {
                 memory: MemorySize::mib(64),
+                cpu_params,
                 ..EmulatorConfig::default()
             };
             let mut machine = MachineBuilder::new(config)
@@ -2867,9 +2895,23 @@ fn resume_four_disk_qemu_checkpoint(saved_pio: SavedPio) {
         .unwrap();
 }
 
-const TWO_PROCESSOR_OPTIONS: &[&str] = &[
+const TWO_SOCKET_OPTIONS: &[&str] = &[
     "-smp",
     "2,sockets=2,cores=1,threads=1,maxcpus=2",
+    "-rtc",
+    "base=2024-01-02T03:04:05,clock=vm",
+];
+
+const TWO_CORE_OPTIONS: &[&str] = &[
+    "-smp",
+    "2,sockets=1,cores=2,threads=1,maxcpus=2",
+    "-rtc",
+    "base=2024-01-02T03:04:05,clock=vm",
+];
+
+const TWO_THREAD_OPTIONS: &[&str] = &[
+    "-smp",
+    "2,sockets=1,cores=1,threads=2,maxcpus=2",
     "-rtc",
     "base=2024-01-02T03:04:05,clock=vm",
 ];
@@ -2880,12 +2922,16 @@ enum TwoProcessorCheckpoint {
     Running,
 }
 
-fn save_two_processor_fixture(directory: &Path, boundary: TwoProcessorCheckpoint) -> Vec<u8> {
+fn save_two_processor_fixture(
+    directory: &Path,
+    boundary: TwoProcessorCheckpoint,
+    qemu_options: &[&str],
+) -> Vec<u8> {
     let bios = two_processor_bios(boundary);
     let disk = directory.join("pc.qcow2");
     ata_disk_fixture(&disk, GuestCapacity::from_bytes(8 * 1024 * 1024).unwrap());
     std::fs::write(directory.join("bios.bin"), &bios).unwrap();
-    let mut qemu = Qmp::launch(directory, "pc.qcow2", 32, TWO_PROCESSOR_OPTIONS);
+    let mut qemu = Qmp::launch(directory, "pc.qcow2", 32, qemu_options);
     qemu.command(r#"{"execute":"cont"}"#);
     debug_marker(
         directory,
@@ -2902,15 +2948,50 @@ fn save_two_processor_fixture(directory: &Path, boundary: TwoProcessorCheckpoint
 
 #[test]
 fn resumes_and_exports_two_qemu_i440fx_processors() {
-    round_trip_two_qemu_processors(TwoProcessorCheckpoint::Running);
+    round_trip_two_qemu_processors(
+        TwoProcessorCheckpoint::Running,
+        PcCpuTopology::TwoSockets,
+        TWO_SOCKET_OPTIONS,
+        [1, 0, 1],
+    );
 }
 
 #[test]
 fn resumes_and_exports_an_application_processor_waiting_for_sipi() {
-    round_trip_two_qemu_processors(TwoProcessorCheckpoint::WaitingForSipi);
+    round_trip_two_qemu_processors(
+        TwoProcessorCheckpoint::WaitingForSipi,
+        PcCpuTopology::TwoSockets,
+        TWO_SOCKET_OPTIONS,
+        [1, 0, 1],
+    );
 }
 
-fn round_trip_two_qemu_processors(boundary: TwoProcessorCheckpoint) {
+#[test]
+fn resumes_and_exports_two_cores_in_one_qemu_socket() {
+    round_trip_two_qemu_processors(
+        TwoProcessorCheckpoint::Running,
+        PcCpuTopology::TwoCores,
+        TWO_CORE_OPTIONS,
+        [2, 1, 1],
+    );
+}
+
+#[test]
+fn resumes_and_exports_two_threads_on_one_qemu_core() {
+    round_trip_two_qemu_processors(
+        TwoProcessorCheckpoint::Running,
+        PcCpuTopology::TwoThreads,
+        TWO_THREAD_OPTIONS,
+        [2, 1, 2],
+    );
+}
+
+fn round_trip_two_qemu_processors(
+    boundary: TwoProcessorCheckpoint,
+    topology: PcCpuTopology,
+    qemu_options: &[&str],
+    expected_ap_topology: [u8; 3],
+) {
     use rusty_box::cpu::arch_state::VcpuArchState;
     use rusty_box::qemu_state::{PcResumeInputs, resume_hosted_pc_checkpoint_for_export};
     use rusty_box_bximage::checkpoint::MediaIdentity;
@@ -2919,7 +3000,7 @@ fn round_trip_two_qemu_processors(boundary: TwoProcessorCheckpoint) {
     };
 
     let directory = tempfile::tempdir().unwrap();
-    let bios = save_two_processor_fixture(directory.path(), boundary);
+    let bios = save_two_processor_fixture(directory.path(), boundary, qemu_options);
     let disk = directory.path().join("pc.qcow2");
     let name = SnapshotName::new(SNAPSHOT).unwrap();
     let key = SnapshotKey::Name(name);
@@ -2957,8 +3038,8 @@ fn round_trip_two_qemu_processors(boundary: TwoProcessorCheckpoint) {
         sectors_per_track: 63,
     })
     .unwrap();
-    let inputs = PcResumeInputs::new(&bios, MemorySize::mib(32), geometry)
-        .with_cpu_topology(PcCpuTopology::TwoSockets);
+    let inputs =
+        PcResumeInputs::new(&bios, MemorySize::mib(32), geometry).with_cpu_topology(topology);
     let mut resumed = resume_hosted_pc_checkpoint_for_export(
         &mut checkpoint,
         directory.path(),
@@ -3028,7 +3109,10 @@ fn round_trip_two_qemu_processors(boundary: TwoProcessorCheckpoint) {
             .read_vm_state(VmStateOffset::ZERO, &mut state)
             .unwrap();
         let mut probe = Probe {
-            decoded: PcCheckpointSections::with_cpu_topology(PcCpuTopology::TwoSockets),
+            decoded: PcCheckpointSections {
+                topology: Some(topology),
+                ..PcCheckpointSections::default()
+            },
             ..Probe::default()
         };
         decode(&state, &mut probe).unwrap();
@@ -3055,8 +3139,13 @@ fn round_trip_two_qemu_processors(boundary: TwoProcessorCheckpoint) {
         .mem_read(BxPhyAddress::new(0x4101), &mut markers)
         .unwrap();
     assert_eq!(markers, [0xA7, 0xA7, 1, 1, 0, 0xC5, 0x5C]);
+    let mut ap_topology = [0; 3];
+    machine
+        .mem_read(BxPhyAddress::new(0x410C), &mut ap_topology)
+        .unwrap();
+    assert_eq!(ap_topology, expected_ap_topology);
 
-    let mut qemu = Qmp::launch(destination.path(), "pc.qcow2", 32, TWO_PROCESSOR_OPTIONS);
+    let mut qemu = Qmp::launch(destination.path(), "pc.qcow2", 32, qemu_options);
     qemu.snapshot(SnapshotOperation::Load);
     qemu.command(r#"{"execute":"cont"}"#);
     debug_marker(
@@ -3079,13 +3168,24 @@ fn round_trip_two_qemu_processors(boundary: TwoProcessorCheckpoint) {
         std::fs::read(destination.path().join("phase-counts.bin")).unwrap(),
         [1, 1]
     );
+    qemu.command(
+        r#"{"execute":"pmemsave","arguments":{"val":16652,"size":3,"filename":"ap-topology.bin"}}"#,
+    );
+    assert_eq!(
+        std::fs::read(destination.path().join("ap-topology.bin")).unwrap(),
+        expected_ap_topology
+    );
     qemu.quit();
 }
 
 #[test]
 fn decodes_and_reencodes_two_qemu_i440fx_processors() {
     let directory = tempfile::tempdir().unwrap();
-    let bios = save_two_processor_fixture(directory.path(), TwoProcessorCheckpoint::Running);
+    let bios = save_two_processor_fixture(
+        directory.path(),
+        TwoProcessorCheckpoint::Running,
+        TWO_SOCKET_OPTIONS,
+    );
     let disk = directory.path().join("pc.qcow2");
     let capacity = GuestCapacity::from_bytes(8 * 1024 * 1024).unwrap();
 
@@ -3129,10 +3229,14 @@ fn decodes_and_reencodes_two_qemu_i440fx_processors() {
     );
 
     let mut probe = Probe {
-        decoded: PcCheckpointSections::with_cpu_topology(topology),
+        decoded: PcCheckpointSections {
+            application_processor: Some(Default::default()),
+            ..PcCheckpointSections::default()
+        },
         ..Probe::default()
     };
     decode(&bytes, &mut probe).unwrap();
+    assert_eq!(probe.decoded.cpu_topology(), topology);
     for (name, version) in [(b"apic".as_slice(), 3), (b"cpu_common", 1), (b"cpu", 12)] {
         let instances: Vec<_> = probe
             .sections
@@ -3205,7 +3309,7 @@ fn decodes_and_reencodes_two_qemu_i440fx_processors() {
         .unwrap();
     drop(image);
 
-    let mut qemu = Qmp::launch(destination.path(), "pc.qcow2", 32, TWO_PROCESSOR_OPTIONS);
+    let mut qemu = Qmp::launch(destination.path(), "pc.qcow2", 32, TWO_SOCKET_OPTIONS);
     qemu.snapshot(SnapshotOperation::Load);
     qemu.snapshot_save_as("reloaded");
     qemu.command(r#"{"execute":"cont"}"#);
@@ -3265,6 +3369,10 @@ fn two_processor_bios(boundary: TwoProcessorCheckpoint) -> Vec<u8> {
         0xFE, 0x06, 0x0A, 0x41, // count AP entries into phase two
         0x80, 0x3E, 9, 0x41, 1, 0x75, 0xF9, // wait at the second gate
         0x66, 0x81, 0xFB, 0x44, 0x33, 0x22, 0x11, 0x75, 0xF7, // verify EBX
+        0x66, 0xB8, 0x0B, 0, 0, 0, 0x66, 0xB9, 1, 0, 0, 0, 0x0F, 0xA2, // CPUID(0xB, 1)
+        0x88, 0x1E, 0x0C, 0x41, 0xA2, 0x0D, 0x41, // record logical count and package shift
+        0x66, 0xB8, 0x0B, 0, 0, 0, 0x66, 0x31, 0xC9, 0x0F, 0xA2, // CPUID(0xB, 0)
+        0x88, 0x1E, 0x0E, 0x41, // record threads per core
         0xB0, b'C', 0xE6, 0xE9,
         0xC6, 0x06, 1, 0x41, 0xA7, // wake BSP polling the byte at 0x4101
         0xF4, 0xEB, 0xFD, // halt
@@ -3616,7 +3724,7 @@ fn qemu_pc_processor_round_trip_and_resume() {
         .build()
         .unwrap();
     let smp = rusty_box::params::BxParams::default()
-        .with_topology(1, 2, 1)
+        .with_topology(1, 3, 1)
         .unwrap();
     let unsupported_topology = smp.cpu_topology();
     assert!(matches!(

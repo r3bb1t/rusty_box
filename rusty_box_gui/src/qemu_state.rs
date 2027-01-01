@@ -3,7 +3,8 @@
 use rusty_box::qemu_state::PcStateFault;
 pub use rusty_box::qemu_state::{
     HostedPcResumeFault, PcCdrom, PcCdromFault, PcCheckpointInspection,
-    PcCheckpointInspectionStatus, PcIdeGeometry, PcResumeInputs, resume_hosted_pc_checkpoint,
+    PcCheckpointInspectionStatus, PcCpuTopology, PcIdeGeometry, PcResumeInputs,
+    resume_hosted_pc_checkpoint,
 };
 use rusty_box_aarch64::qemu_state::{ArmCheckpointFault, ArmCheckpointInspection};
 pub use rusty_box_aarch64::qemu_state::{
@@ -45,6 +46,15 @@ pub fn inspect_pc_checkpoint<D: ReadCheckpointState>(
     checkpoint: &mut CheckpointSet<'_, D>,
     scratch: &mut [u8],
 ) -> Result<PcCheckpointInspection, MachineInspectionError<PcStateFault, D::Error>> {
+    inspect_pc_checkpoint_with_cpu_topology(checkpoint, scratch, PcCpuTopology::Single)
+}
+
+/// Inspect PC state using the CPU layout configured on the source machine.
+pub fn inspect_pc_checkpoint_with_cpu_topology<D: ReadCheckpointState>(
+    checkpoint: &mut CheckpointSet<'_, D>,
+    scratch: &mut [u8],
+    topology: PcCpuTopology,
+) -> Result<PcCheckpointInspection, MachineInspectionError<PcStateFault, D::Error>> {
     checkpoint.inspect(|carrier| {
         let reader = BoundedReader::new(
             ByteCount::new(carrier.length().bytes()),
@@ -52,7 +62,7 @@ pub fn inspect_pc_checkpoint<D: ReadCheckpointState>(
                 carrier.read(StateOffset::from_bytes(offset.bytes()), out)
             },
         );
-        rusty_box::qemu_state::inspect_pc_checkpoint(reader, scratch)
+        rusty_box::qemu_state::inspect_pc_checkpoint_with_cpu_topology(reader, scratch, topology)
     })
 }
 

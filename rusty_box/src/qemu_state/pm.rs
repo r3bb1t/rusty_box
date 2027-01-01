@@ -693,7 +693,7 @@ impl PiixPmState {
                 }
                 CPU_HOTPLUG if cpu_hotplug.is_none() => {
                     let mut state = AcpiCpuHotplug::read(source)?;
-                    if topology == PcCpuTopology::TwoSockets {
+                    if topology.has_application_processor() {
                         state.application_processor = Some(AcpiCpuSlotState::read(source)?);
                     }
                     cpu_hotplug = Some(state);
@@ -842,8 +842,7 @@ impl PiixPmState {
     }
 
     fn validate_native(&self, topology: PcCpuTopology) -> Result<u64, PmRestoreFault> {
-        if self.cpu_hotplug.application_processor.is_some()
-            != (topology == PcCpuTopology::TwoSockets)
+        if self.cpu_hotplug.application_processor.is_some() != topology.has_application_processor()
         {
             return Err(PmRestoreFault::CpuTopology);
         }
@@ -910,7 +909,7 @@ impl<T: Instrumentation> Emulator<T> {
                 .is_timer_active(handle)
                 .then(|| self.pc_system.timer_countdown(handle)),
         )?;
-        if topology == PcCpuTopology::TwoSockets {
+        if topology.has_application_processor() {
             captured.controller.cpu_hotplug.application_processor = Some(AcpiCpuSlotState::IDLE);
         }
         Ok(captured)

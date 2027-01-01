@@ -129,7 +129,8 @@ impl<'a> PcResumeInputs<'a> {
         }
     }
 
-    /// Configure the source machine's CPU and ACPI slot layout.
+    /// Configure the source machine's CPU and ACPI slot layout. The VMState
+    /// stream has the same processor records for all two-processor layouts.
     pub const fn with_cpu_topology(mut self, topology: PcCpuTopology) -> Self {
         self.cpu_topology = topology;
         self
@@ -280,8 +281,8 @@ pub fn resume_pc_checkpoint<D: ReadCheckpointState>(
     resume_pc_checkpoint_with_disks(checkpoint, [disk], inputs, scratch)
 }
 
-/// Restore a headless `pc-i440fx-11.2` checkpoint with one or two single-core
-/// `qemu64` TCG sockets, a VM-clock RTC, up to four IDE hard disks, and optional
+/// Restore a headless `pc-i440fx-11.2` checkpoint with one or two
+/// `qemu64` TCG logical processors, a VM-clock RTC, up to four IDE hard disks, and optional
 /// floppy checkpoint peers. Supply each verified attachment or byte-identical
 /// runtime fork in any order.
 pub fn resume_pc_checkpoint_with_disks<D: ReadCheckpointState>(
@@ -438,11 +439,16 @@ fn load_pc_checkpoint<D: ReadCheckpointState>(
     if inputs.ips.per_second() == 0 {
         return Err(PcResumeFault::InstructionRate);
     }
+    let topology = inputs.cpu_topology.as_native();
     let config = EmulatorConfig {
         memory: inputs.memory,
         ips: inputs.ips,
         cpu_params: crate::params::BxParams::default()
-            .with_topology(inputs.cpu_topology.sockets(), 1, 1)
+            .with_topology(
+                topology.n_processors(),
+                topology.n_cores(),
+                topology.n_threads(),
+            )
             .map_err(PcResumeFault::CpuTopology)?,
         ..EmulatorConfig::default()
     };
