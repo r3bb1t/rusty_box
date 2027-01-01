@@ -28,6 +28,7 @@ mod rtc;
 mod serial;
 
 use core::fmt;
+use core::num::NonZeroU32;
 
 pub use chipset::{
     FwCfgAcpiMemory, FwCfgState, I440FxState, PciBusState, PciChipsetRestoreFault, PciChipsetState,
@@ -91,7 +92,9 @@ pub use pm::{
     PmHotplugController, PmRestoreFault, PmSmbusState, PmSubsection, QemuVirtualClockDeadline,
     SMBUS_EEPROM_SLOTS, SmbusBlockIndex, SmbusEepromState,
 };
-pub(crate) use pm::{PiixPmRegisters, SMBUS_EEPROM_BASE, SmbusMigrationLatches};
+pub(crate) use pm::{
+    PiixPmRegisters, QemuCpuSlotController, SMBUS_EEPROM_BASE, SmbusMigrationLatches,
+};
 pub use registers::{RegisterImageFault, SegmentName};
 #[cfg(feature = "std")]
 pub use resume::{
@@ -127,7 +130,7 @@ const EXTRA_APPLICATION_PROCESSORS: usize = MAX_PC_PROCESSORS - 2;
 // and space to report an unknown header.
 const PC_SECTION_SLOTS: usize = 32 + 3 * (MAX_PC_PROCESSORS - 1) + SMBUS_EEPROM_SLOTS;
 
-use crate::params::CpuTopology;
+use crate::params::{BxParams, CpuTopology};
 
 /// Topology of the source i440FX machine. QEMU takes the number of ACPI CPU
 /// slots from the machine configuration and does not include that count in
@@ -149,15 +152,36 @@ pub enum PcCpuTopology {
     /// A fixed layout with three or four present processors. QEMU's
     /// `maxcpus` equals the number of present processors in this profile.
     Fixed(PcFixedCpuTopology),
+    /// Some slots at the end of the layout are empty. Present processors
+    /// occupy a consecutive range of APIC IDs starting at zero.
+    Reserved(PcReservedCpuTopology),
 }
 
 /// CPU topology qualified by the static i440FX checkpoint profile.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PcFixedCpuTopology(CpuTopology);
 
+/// A qualified i440FX layout with reserved CPU slots.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PcReservedCpuTopology {
+    layout: CpuTopology,
+    present: NonZeroU32,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
-#[error("unsupported fixed QEMU PC CPU topology {0:?}")]
+#[error("unsupported QEMU PC CPU topology {0:?}")]
 pub struct UnsupportedPcCpuTopology(pub CpuTopology);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum PcCpuPopulationFault {
+    #[error(transparent)]
+    Layout(#[from] UnsupportedPcCpuTopology),
+    #[error("{present} present QEMU processors exceed the {} configured slots", configured.slot_count())]
+    PresentExceedsSlots {
+        present: NonZeroU32,
+        configured: PcCpuTopology,
+    },
+}
 
 impl TryFrom<CpuTopology> for PcCpuTopology {
     type Error = UnsupportedPcCpuTopology;
@@ -168,6 +192,35 @@ impl TryFrom<CpuTopology> for PcCpuTopology {
 }
 
 impl PcCpuTopology {
+    /// Qualify the source socket, core and thread layout and its present CPU
+    /// count. The layout describes `maxcpus`, including any trailing empty
+    /// slots. Present CPUs must start at APIC ID zero and have no gaps.
+    /// For `-smp 2,sockets=1,cores=4,threads=1,maxcpus=4`, supply
+    /// `CpuTopology::new_unchecked(1, 4, 1)` and a present count of two.
+    pub fn from_layout(
+        layout: CpuTopology,
+        present: NonZeroU32,
+    ) -> Result<Self, PcCpuPopulationFault> {
+        let full = Self::try_from(layout)?;
+        match present.get().cmp(&layout.cpu_count()) {
+            core::cmp::Ordering::Less => {
+                Ok(Self::Reserved(PcReservedCpuTopology { layout, present }))
+            }
+            core::cmp::Ordering::Equal => Ok(full),
+            core::cmp::Ordering::Greater => Err(PcCpuPopulationFault::PresentExceedsSlots {
+                present,
+                configured: full,
+            }),
+        }
+    }
+
+    fn from_params(params: &BxParams) -> Option<Self> {
+        match params.reserved_population() {
+            Some(present) => Self::from_layout(params.cpu_topology(), present).ok(),
+            None => Self::from_native(params.cpu_topology()),
+        }
+    }
+
     pub(crate) fn from_native(topology: CpuTopology) -> Option<Self> {
         match (
             topology.n_processors(),
@@ -190,6 +243,7 @@ impl PcCpuTopology {
         }
     }
 
+    /// The configured socket, core and thread layout, including empty slots.
     pub const fn as_native(self) -> CpuTopology {
         match self {
             Self::Single => CpuTopology::new_unchecked(1, 1, 1),
@@ -197,10 +251,28 @@ impl PcCpuTopology {
             Self::TwoCores => CpuTopology::new_unchecked(1, 2, 1),
             Self::TwoThreads => CpuTopology::new_unchecked(1, 1, 2),
             Self::Fixed(topology) => topology.0,
+            Self::Reserved(topology) => topology.layout,
         }
     }
 
+    #[cfg(feature = "alloc")]
+    pub(crate) const fn reserved_population(self) -> Option<NonZeroU32> {
+        match self {
+            Self::Reserved(topology) => Some(topology.present),
+            _ => None,
+        }
+    }
+
+    /// Number of present processors with CPU and local APIC records.
     pub const fn processor_count(self) -> usize {
+        match self {
+            Self::Reserved(topology) => topology.present.get() as usize,
+            _ => self.slot_count(),
+        }
+    }
+
+    /// Number of configured ACPI CPU slots, including empty ones.
+    pub const fn slot_count(self) -> usize {
         self.as_native().cpu_count() as usize
     }
 

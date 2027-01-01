@@ -1159,7 +1159,7 @@ impl<'a, T: Instrumentation, E: SliceEngine<T>> Emulator<T, E> {
         }
         let topology = config.cpu_params.cpu_topology();
         let mut cpu = BxCpuBuilder::new_with_model(model).build_with_tracer(tracer)?;
-        cpu.configure_smp(0, topology);
+        cpu.configure_smp_population(0, topology, requested);
         cpu.set_smp_quantum(config.smp_quantum);
         cpu.set_cpuid_freq(config.cpuid_freq, config.ips.per_second());
         Self::new_from_parts(config, cpu_store::OwnedCpus::new(alloc::vec![cpu]))
@@ -1189,7 +1189,7 @@ impl<'a, T: Instrumentation, E: SliceEngine<T>> Emulator<T, E> {
         let topology = config.cpu_params.cpu_topology();
         let cpu_count = config.cpu_params.cpu_count();
         let mut cpu = build_cpu()?;
-        cpu.configure_smp(0, topology);
+        cpu.configure_smp_population(0, topology, cpu_count);
         cpu.set_smp_quantum(config.smp_quantum);
         cpu.set_cpuid_freq(config.cpuid_freq, config.ips.per_second());
 
@@ -1197,7 +1197,7 @@ impl<'a, T: Instrumentation, E: SliceEngine<T>> Emulator<T, E> {
         cpus.push(cpu);
         for cpu_id in 1..cpu_count {
             let mut ap_cpu = build_cpu()?;
-            ap_cpu.configure_smp(cpu_id, topology);
+            ap_cpu.configure_smp_population(cpu_id, topology, cpu_count);
             ap_cpu.set_smp_quantum(config.smp_quantum);
             ap_cpu.set_cpuid_freq(config.cpuid_freq, config.ips.per_second());
             cpus.push(ap_cpu);
@@ -1282,8 +1282,8 @@ impl<'a, T: Instrumentation, E: SliceEngine<T>> Emulator<T, E> {
         E: Default,
     {
         let topology = config.cpu_params.cpu_topology();
-        let configured_cpu_count = config.cpu_params.cpu_count() as usize;
-        if cpus.len() < configured_cpu_count {
+        let cpu_count = config.cpu_params.cpu_count();
+        if cpus.len() < cpu_count as usize {
             return Err(crate::cpu::CpuError::UnsupportedCpuOperation {
                 operation: "no-alloc SMP requires caller-provided CPU storage",
             }
@@ -1295,12 +1295,13 @@ impl<'a, T: Instrumentation, E: SliceEngine<T>> Emulator<T, E> {
         devices.set_port_e9_hack(config.port_e9_hack);
         let device_manager = DeviceManager::new();
         let pc_system = BxPcSystemC::new();
-        for (index, slot) in cpus.iter_mut().take(configured_cpu_count).enumerate() {
-            slot.configure_smp(index as u32, topology);
+        let cpus = &mut cpus[..cpu_count as usize];
+        for (index, slot) in cpus.iter_mut().enumerate() {
+            slot.configure_smp_population(index as u32, topology, cpu_count);
             slot.set_smp_quantum(config.smp_quantum);
             slot.set_cpuid_freq(config.cpuid_freq, config.ips.per_second());
         }
-        let cpus = cpu_store::BorrowedCpus::new(&mut cpus[..configured_cpu_count]);
+        let cpus = cpu_store::BorrowedCpus::new(cpus);
         let ptr = storage.as_mut_ptr();
         // SAFETY: `storage` is an exclusive borrow of an allocation sized and
         // aligned for `Self`, and every field below is written before the
@@ -1493,7 +1494,11 @@ impl<'a, T: Instrumentation, E: SliceEngine<T>> Emulator<T, E> {
             let ram_size = self.config.memory.guest_bytes() as u64;
             let cpu_count = self.config.cpu_params.cpu_count();
             self.device_manager.irq.ioapic_mut().set_id(cpu_count);
-            self.device_manager.fw_cfg.init(ram_size, cpu_count);
+            self.device_manager.fw_cfg.init_with_cpu_limit(
+                ram_size,
+                cpu_count,
+                self.config.cpu_params.cpu_topology().cpu_count(),
+            );
             #[cfg(feature = "alloc")]
             {
                 let acpi = AcpiTableGenerator::generate(ram_size, cpu_count);

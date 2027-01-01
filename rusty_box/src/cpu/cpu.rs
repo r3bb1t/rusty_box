@@ -1126,10 +1126,19 @@ impl<T: crate::cpu::instrumentation::Instrumentation> BxCpuC<T> {
 
     #[inline]
     pub fn configure_smp(&mut self, cpu_id: u32, topology: CpuTopology) {
+        self.configure_smp_population(cpu_id, topology, topology.cpu_count());
+    }
+
+    pub(crate) fn configure_smp_population(
+        &mut self,
+        cpu_id: u32,
+        topology: CpuTopology,
+        present: u32,
+    ) {
         self.bx_cpuid = cpu_id;
         self.cpu_topology = topology;
         self.lapic.set_id(cpu_id);
-        self.lapic.set_bus_cpu_count(topology.cpu_count());
+        self.lapic.set_bus_cpu_count(present);
         if self.smp_trace_quantum == 0 {
             // Bochs config.cc BXPN_SMP_QUANTUM default.
             self.smp_trace_quantum = 16;

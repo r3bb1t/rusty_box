@@ -1221,7 +1221,7 @@ impl BxLocalApic {
         }
     }
 
-    /// Set the APIC bus CPU count from the emulator topology.
+    /// Set the number of present processors on the APIC bus.
     #[inline]
     pub(crate) fn set_bus_cpu_count(&mut self, cpu_count: u32) {
         self.bus_cpu_count = cpu_count.max(1);
@@ -1275,8 +1275,11 @@ impl BxLocalApic {
         ipi
     }
 
-    pub(crate) fn record_tx_accept_error(&mut self) {
-        self.shadow_error_status |= APIC_ERR_TX_ACCEPT_ERR;
+    pub(crate) fn record_unaccepted_ipi(&mut self) {
+        // QEMU's APIC bus silently drops delivery when no APIC matches.
+        if !self.uses_qemu_profile() {
+            self.shadow_error_status |= APIC_ERR_TX_ACCEPT_ERR;
+        }
     }
 
     fn enqueue_pending_cpu_event(&mut self, event: LocalApicCpuEvent) {
@@ -1900,7 +1903,7 @@ impl BxLocalApic {
                 let logical_dest = (lo_cmd >> 11) & 1 != 0;
                 if logical_dest {
                     if dest == 0 && delivery_mode != ApicDeliveryMode::LowPriority as u8 {
-                        self.shadow_error_status |= APIC_ERR_TX_ACCEPT_ERR;
+                        self.record_unaccepted_ipi();
                     } else {
                         let local_match = dest != 0 && self.match_logical_addr(dest);
                         let low_priority = delivery_mode == ApicDeliveryMode::LowPriority as u8;
@@ -1911,7 +1914,7 @@ impl BxLocalApic {
                             {
                                 self.deliver(vector, delivery_mode, trig_mode);
                             } else {
-                                self.shadow_error_status |= APIC_ERR_TX_ACCEPT_ERR;
+                                self.record_unaccepted_ipi();
                             }
                         } else {
                             if local_match && !low_priority {
@@ -1929,7 +1932,7 @@ impl BxLocalApic {
                 } else if delivery_mode == ApicDeliveryMode::LowPriority as u8 {
                     // Bochs apic_bus_deliver_interrupt rejects lowest-priority
                     // delivery in physical destination mode.
-                    self.shadow_error_status |= APIC_ERR_TX_ACCEPT_ERR;
+                    self.record_unaccepted_ipi();
                 } else if (dest & APIC_BUS_ID_MASK) == APIC_BUS_ID_MASK {
                     self.deliver(vector, delivery_mode, trig_mode);
                     self.enqueue_pending_ipi(PendingIpi {
@@ -1945,7 +1948,7 @@ impl BxLocalApic {
                     // Bochs can reject a missing physical APIC ID synchronously
                     // from send_ipi(); keep ESR-visible TX accept errors at the
                     // ICR write boundary for impossible CPU IDs.
-                    self.shadow_error_status |= APIC_ERR_TX_ACCEPT_ERR;
+                    self.record_unaccepted_ipi();
                 } else {
                     self.enqueue_pending_ipi(PendingIpi {
                         dest,

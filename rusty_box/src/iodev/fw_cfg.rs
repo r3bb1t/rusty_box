@@ -256,6 +256,10 @@ impl BxFwCfg {
     /// and all Linux kernel boot entries (zeroed). ACPI tables are added separately
     /// via [`Self::add_acpi_tables`].
     pub fn init(&mut self, ram_size: u64, num_cpus: u32) {
+        self.init_with_cpu_limit(ram_size, num_cpus, num_cpus);
+    }
+
+    pub(crate) fn init_with_cpu_limit(&mut self, ram_size: u64, num_cpus: u32, max_cpus: u32) {
         // Signature: "QEMU"
         self.add_bytes(FW_CFG_SIGNATURE, b"QEMU");
 
@@ -270,7 +274,7 @@ impl BxFwCfg {
 
         // CPU count
         self.add_bytes(FW_CFG_NB_CPUS, &(num_cpus as u16).to_le_bytes());
-        self.add_bytes(FW_CFG_MAX_CPUS, &(num_cpus as u16).to_le_bytes());
+        self.add_bytes(FW_CFG_MAX_CPUS, &(max_cpus as u16).to_le_bytes());
 
         // x86-specific: IRQ0 connected to IOAPIC pin 2
         self.add_bytes(FW_CFG_IRQ0_OVERRIDE, &1u32.to_le_bytes());

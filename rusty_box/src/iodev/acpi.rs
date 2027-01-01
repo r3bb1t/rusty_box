@@ -27,6 +27,9 @@ use rusty_box_devices::pci::{
 use super::IoPort;
 #[cfg(feature = "qemu-state")]
 mod qemu;
+#[cfg(feature = "qemu-state")]
+pub(crate) use qemu::QemuPmRuntime;
+
 #[cfg(feature = "std")]
 use crate::snapshot::{
     SNAPSHOT_SECTION_VERSION, SnapError, SnapRead, SnapResult, SnapWrite, bounds,
@@ -129,6 +132,10 @@ const ACPI_SM_IOMASK: [u8; 16] = [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 0, 2, 0, 0, 0
 pub(super) const QEMU_GPE_BASE: IoPort = IoPort::new(0xAFE0);
 #[cfg(feature = "qemu-state")]
 pub(super) const QEMU_GPE_PORT_COUNT: u16 = 4;
+#[cfg(feature = "qemu-state")]
+pub(super) const QEMU_CPU_HOTPLUG_BASE: IoPort = IoPort::new(0xAF00);
+#[cfg(feature = "qemu-state")]
+pub(super) const QEMU_CPU_HOTPLUG_PORT_COUNT: u16 = 12;
 
 // ─── SMBus state ─────────────────────────────────────────────────────────────
 

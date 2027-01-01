@@ -7,12 +7,13 @@ use rusty_box_devices::pci::PciDeviceNumber;
 use super::chipset::{ConventionalPciState, PciIdentity, write_conventional_pci};
 use super::wire::Wire;
 use super::{
-    PcCpuTopology, PcStateFault, PcStateResult, check_subsection, read_subsection, write_subsection,
+    PcCpuTopology, PcProcessor, PcStateFault, PcStateResult, check_subsection, read_subsection,
+    write_subsection,
 };
 use crate::cpu::Instrumentation;
 use crate::emulator::Emulator;
 use crate::iodev::IoPort;
-use crate::iodev::acpi::{PmControl, PmEnable, PmStatus, SmBusState};
+use crate::iodev::acpi::{PmControl, PmEnable, PmStatus, QemuPmRuntime, SmBusState};
 use crate::pc_system::Repeat;
 
 const PM: &[u8] = b"piix4_pm";
@@ -530,7 +531,7 @@ impl AcpiOstStatus {
 
 wire_state! {
     /// QEMU ACPI state for one configured processor slot.
-    #[derive(Debug, PartialEq, Eq)]
+    #[derive(Clone, Debug, PartialEq, Eq)]
     pub struct AcpiCpuSlotState {
         inserting: QemuBool,
         removing: QemuBool,
@@ -540,13 +541,6 @@ wire_state! {
 }
 
 impl AcpiCpuSlotState {
-    const IDLE: Self = Self {
-        inserting: QemuBool::from_bool(false),
-        removing: QemuBool::from_bool(false),
-        ost_event: AcpiOstEvent(0),
-        ost_status: AcpiOstStatus(0),
-    };
-
     pub const fn inserting(&self) -> bool {
         self.inserting.get()
     }
@@ -554,17 +548,10 @@ impl AcpiCpuSlotState {
     pub const fn removing(&self) -> bool {
         self.removing.get()
     }
-
-    fn is_idle(&self) -> bool {
-        !self.inserting()
-            && !self.removing()
-            && self.ost_event.get() == 0
-            && self.ost_status.get() == 0
-    }
 }
 
 /// QEMU ACPI CPU-hotplug state. The stream omits the configured CPU slot count.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AcpiCpuHotplug {
     pub selector: AcpiCpuSelector,
     pub command: AcpiCpuHotplugCommand,
@@ -576,6 +563,131 @@ pub struct AcpiCpuHotplug {
     /// ACPI slots starting at processor instance 2.
     pub additional_application_processors:
         [Option<AcpiCpuSlotState>; super::EXTRA_APPLICATION_PROCESSORS],
+}
+
+const CPU_SELECTOR: u16 = 0;
+const CPU_FLAGS: u16 = 4;
+const CPU_COMMAND: u16 = 5;
+const CPU_DATA: u16 = 8;
+const CPU_EVENT_ACKNOWLEDGE: u32 = 0x06;
+const CPU_EJECT_REQUEST: u32 = 0x18;
+
+/// Slot discovery and _OST reporting for QEMU's PIIX4 CPU controller.
+#[derive(Debug)]
+pub(crate) struct QemuCpuSlotController {
+    topology: PcCpuTopology,
+    state: AcpiCpuHotplug,
+    removal_requested: Option<PcProcessor>,
+}
+
+impl QemuCpuSlotController {
+    pub(crate) fn new(topology: PcCpuTopology, state: &AcpiCpuHotplug) -> Self {
+        Self {
+            topology,
+            state: state.clone(),
+            removal_requested: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn idle_for_test(topology: PcCpuTopology) -> Self {
+        let mut state = AcpiCpuHotplug {
+            selector: AcpiCpuSelector(0),
+            command: AcpiCpuHotplugCommand::GET_NEXT_EVENT,
+            inserting: QemuBool::from_bool(false),
+            removing: QemuBool::from_bool(false),
+            ost_event: AcpiOstEvent(0),
+            ost_status: AcpiOstStatus(0),
+            application_processor: None,
+            additional_application_processors: [const { None };
+                super::EXTRA_APPLICATION_PROCESSORS],
+        };
+        for slot in state
+            .application_slots_mut()
+            .take(topology.slot_count() - 1)
+        {
+            *slot = Some(AcpiCpuSlotState {
+                inserting: QemuBool::from_bool(false),
+                removing: QemuBool::from_bool(false),
+                ost_event: AcpiOstEvent(0),
+                ost_status: AcpiOstStatus(0),
+            });
+        }
+        Self::new(topology, &state)
+    }
+
+    pub(crate) fn read(&self, offset: u16) -> u32 {
+        let selected = self.state.selector.get();
+        if selected as usize >= self.topology.slot_count() {
+            return 0;
+        }
+        match offset {
+            CPU_FLAGS => u32::from((selected as usize) < self.topology.processor_count()),
+            // APIC IDs equal slot indices in the supported layouts. Both
+            // operations return zero in the upper 32-bit data register.
+            CPU_DATA => match self.state.command {
+                AcpiCpuHotplugCommand::GET_CPU_ID | AcpiCpuHotplugCommand::GET_NEXT_EVENT => {
+                    selected
+                }
+                _ => 0,
+            },
+            _ => 0,
+        }
+    }
+
+    pub(crate) fn write(&mut self, offset: u16, value: u32) {
+        if offset == CPU_SELECTOR {
+            self.state.selector = AcpiCpuSelector(value);
+            return;
+        }
+        let selected = self.state.selector.get() as usize;
+        if selected >= self.topology.slot_count() {
+            return;
+        }
+        match offset {
+            CPU_COMMAND if value <= u32::from(AcpiCpuHotplugCommand::GET_CPU_ID.get()) => {
+                self.state.command = AcpiCpuHotplugCommand(value as u8);
+            }
+            CPU_FLAGS
+                if (1..self.topology.processor_count()).contains(&selected)
+                    && value & CPU_EVENT_ACKNOWLEDGE == 0
+                    && value & CPU_EJECT_REQUEST != 0 =>
+            {
+                self.removal_requested = PcProcessor::from_index(selected);
+            }
+            CPU_DATA => self.report_ost(selected, value),
+            _ => {}
+        }
+    }
+
+    fn report_ost(&mut self, selected: usize, value: u32) {
+        let command = self.state.command;
+        let (event, status) = if selected == 0 {
+            (&mut self.state.ost_event, &mut self.state.ost_status)
+        } else {
+            let Some(slot) = self
+                .state
+                .application_slots_mut()
+                .nth(selected - 1)
+                .and_then(Option::as_mut)
+            else {
+                return;
+            };
+            (&mut slot.ost_event, &mut slot.ost_status)
+        };
+        match command {
+            AcpiCpuHotplugCommand::REPORT_OST_EVENT => *event = AcpiOstEvent(value),
+            AcpiCpuHotplugCommand::REPORT_OST_STATUS => *status = AcpiOstStatus(value),
+            _ => {}
+        }
+    }
+
+    pub(crate) fn capture(&self) -> Result<AcpiCpuHotplug, PmCaptureFault> {
+        if let Some(processor) = self.removal_requested {
+            return Err(PmCaptureFault::CpuRemoval { processor });
+        }
+        Ok(self.state.clone())
+    }
 }
 
 impl Wire for AcpiCpuHotplug {
@@ -624,7 +736,7 @@ impl AcpiCpuHotplug {
     pub(super) fn matches_topology(&self, topology: PcCpuTopology) -> bool {
         self.application_slots()
             .enumerate()
-            .all(|(ordinal, slot)| slot.is_some() == (ordinal + 1 < topology.processor_count()))
+            .all(|(ordinal, slot)| slot.is_some() == (ordinal + 1 < topology.slot_count()))
     }
 
     pub const fn inserting(&self) -> bool {
@@ -716,7 +828,7 @@ impl PiixPmState {
                     let mut state = AcpiCpuHotplug::read(source)?;
                     for slot in state
                         .application_slots_mut()
-                        .take(topology.processor_count() - 1)
+                        .take(topology.slot_count() - 1)
                     {
                         *slot = Some(AcpiCpuSlotState::read(source)?);
                     }
@@ -807,6 +919,8 @@ pub enum PmRestoreFault {
 pub enum PmCaptureFault {
     #[error("the destination CPU topology has no QEMU PIIX4 slot layout")]
     CpuTopology,
+    #[error("the guest requested ejection of QEMU processor {processor:?}")]
+    CpuRemoval { processor: PcProcessor },
     #[error("the PIIX4 PM does not have a restored QEMU clock")]
     Profile,
     #[error("the PIIX4 PM has pending interrupt, power or reset work")]
@@ -843,8 +957,8 @@ pub enum PmHotplugController {
 }
 
 impl PiixPmState {
-    pub(crate) fn capture(registers: PiixPmRegisters) -> Self {
-        // The native profile and its restore path require idle INTx and hotplug state.
+    pub(crate) fn capture(registers: PiixPmRegisters, cpu_hotplug: AcpiCpuHotplug) -> Self {
+        // The native profile requires idle INTx and PCI and memory hotplug state.
         Self {
             pci: ConventionalPciState {
                 config: registers.config,
@@ -861,17 +975,7 @@ impl PiixPmState {
                 acpi_index: AcpiPciIndex(0),
             },
             memory_hotplug_selector: AcpiMemorySlotSelector(0),
-            cpu_hotplug: AcpiCpuHotplug {
-                selector: AcpiCpuSelector(0),
-                command: AcpiCpuHotplugCommand::GET_NEXT_EVENT,
-                inserting: QemuBool::from_bool(false),
-                removing: QemuBool::from_bool(false),
-                ost_event: AcpiOstEvent(0),
-                ost_status: AcpiOstStatus(0),
-                application_processor: None,
-                additional_application_processors: [const { None };
-                    super::EXTRA_APPLICATION_PROCESSORS],
-            },
+            cpu_hotplug,
         }
     }
 
@@ -895,17 +999,13 @@ impl PiixPmState {
         if self.memory_hotplug_selector.get() != 0 {
             return Err(PmRestoreFault::Hotplug(PmHotplugController::Memory));
         }
-        if self.cpu_hotplug.selector.get() != 0
-            || self.cpu_hotplug.inserting()
+        if self.cpu_hotplug.inserting()
             || self.cpu_hotplug.removing()
-            || self.cpu_hotplug.command != AcpiCpuHotplugCommand::GET_NEXT_EVENT
-            || self.cpu_hotplug.ost_event.get() != 0
-            || self.cpu_hotplug.ost_status.get() != 0
             || self
                 .cpu_hotplug
                 .application_slots()
                 .flatten()
-                .any(|slot| !slot.is_idle())
+                .any(|slot| slot.inserting() || slot.removing())
         {
             return Err(PmRestoreFault::Hotplug(PmHotplugController::Cpu));
         }
@@ -920,7 +1020,7 @@ impl PiixPmState {
 impl<T: Instrumentation> Emulator<T> {
     /// Capture a restored PC's PM controller at a scheduler boundary.
     pub fn capture_qemu_pm(&self) -> Result<PcPmCapture, PmCaptureFault> {
-        let topology = PcCpuTopology::from_native(self.config().cpu_params.cpu_topology())
+        let topology = PcCpuTopology::from_params(&self.config().cpu_params)
             .ok_or(PmCaptureFault::CpuTopology)?;
         if self.devices.has_pending_boundary_work() || self.pc_system.has_fired_timers() {
             return Err(PmCaptureFault::PendingWork);
@@ -932,7 +1032,7 @@ impl<T: Instrumentation> Emulator<T> {
             .filter(|handle| *handle != 0 && *handle < self.pc_system.num_timers())
             .ok_or(PmCaptureFault::TimerOwner)?;
         let clock = self.pc_system.clock_at(self.pc_system.time_ticks());
-        let mut captured = manager.acpi.capture_qemu_pm(
+        let captured = manager.acpi.capture_qemu_pm(
             ApmState {
                 control: manager.pci2isa.apmc,
                 status: manager.pci2isa.apms,
@@ -942,13 +1042,8 @@ impl<T: Instrumentation> Emulator<T> {
                 .is_timer_active(handle)
                 .then(|| self.pc_system.timer_countdown(handle)),
         )?;
-        for slot in captured
-            .controller
-            .cpu_hotplug
-            .application_slots_mut()
-            .take(topology.processor_count() - 1)
-        {
-            *slot = Some(AcpiCpuSlotState::IDLE);
+        if !captured.controller.cpu_hotplug.matches_topology(topology) {
+            return Err(PmCaptureFault::CpuTopology);
         }
         Ok(captured)
     }
@@ -973,7 +1068,7 @@ impl<T: Instrumentation> Emulator<T> {
         source: QemuVirtualClockDeadline,
         eeprom: &[Option<SmbusEepromState>; SMBUS_EEPROM_SLOTS],
     ) -> Result<(), PmRestoreFault> {
-        let topology = PcCpuTopology::from_native(self.config().cpu_params.cpu_topology())
+        let topology = PcCpuTopology::from_params(&self.config().cpu_params)
             .ok_or(PmRestoreFault::CpuTopology)?;
         let threshold = saved.validate_native(topology)?;
         let active_eeprom = match bus.selection() {
@@ -1027,9 +1122,8 @@ impl<T: Instrumentation> Emulator<T> {
                 .activate_timer_at_ticks(handle, deadline, Repeat::Once)
                 .map_err(|_| PmRestoreFault::TimerOwner)?;
         }
-        manager
-            .acpi
-            .install_qemu_pm(saved, source, clock, threshold, active_eeprom, eeprom);
+        let runtime = QemuPmRuntime::new(saved, source, clock, active_eeprom, eeprom, topology);
+        manager.acpi.install_qemu_pm(saved, threshold, runtime);
         manager.pci2isa.apmc = saved.apm.control;
         manager.pci2isa.apms = saved.apm.status;
         manager.commit_qemu_pm_ports(&mut self.devices, pm, smbus);

@@ -1235,7 +1235,9 @@ impl DeviceManager {
         pm: Option<IoPort>,
         smbus: Option<IoPort>,
     ) -> core::result::Result<(), crate::qemu_state::PmRestoreFault> {
-        use super::acpi::{QEMU_GPE_BASE, QEMU_GPE_PORT_COUNT};
+        use super::acpi::{
+            QEMU_CPU_HOTPLUG_BASE, QEMU_CPU_HOTPLUG_PORT_COUNT, QEMU_GPE_BASE, QEMU_GPE_PORT_COUNT,
+        };
         use crate::qemu_state::PmRestoreFault;
 
         if self.acpi.uses_qemu_pm()
@@ -1251,6 +1253,7 @@ impl DeviceManager {
             (pm, ACPI_PM_PORT_COUNT),
             (smbus, QEMU_ACPI_SM_PORT_COUNT),
             (Some(QEMU_GPE_BASE), QEMU_GPE_PORT_COUNT),
+            (Some(QEMU_CPU_HOTPLUG_BASE), QEMU_CPU_HOTPLUG_PORT_COUNT),
         ];
         for (window, &(base, width)) in windows.iter().enumerate() {
             let Some(base) = base else {
@@ -1282,7 +1285,7 @@ impl DeviceManager {
         pm: Option<IoPort>,
         smbus: Option<IoPort>,
     ) {
-        use super::acpi::QEMU_GPE_BASE;
+        use super::acpi::{QEMU_CPU_HOTPLUG_BASE, QEMU_CPU_HOTPLUG_PORT_COUNT, QEMU_GPE_BASE};
 
         self.acpi.pm_base = pm.map_or(0, |port| u32::from(port.get()));
         self.acpi.sm_base = smbus.map_or(0, |port| u32::from(port.get()));
@@ -1291,6 +1294,11 @@ impl DeviceManager {
         for (offset, mask) in [7, 3, 3, 1].into_iter().enumerate() {
             if let Some(port) = window_port(QEMU_GPE_BASE, offset as u16) {
                 io.register_io_handler(DevSlot::ACPI, port, "ACPI GPE", mask);
+            }
+        }
+        for offset in 0..QEMU_CPU_HOTPLUG_PORT_COUNT {
+            if let Some(port) = window_port(QEMU_CPU_HOTPLUG_BASE, offset) {
+                io.register_io_handler(DevSlot::ACPI, port, "ACPI CPU hotplug", 7);
             }
         }
     }

@@ -1,5 +1,7 @@
 #![allow(unused_assignments, dead_code)]
 
+use core::num::NonZeroU32;
+
 use crate::cpu::decoder::features::X86Feature;
 
 const MAX_FEATURES: usize = 64;
@@ -143,9 +145,8 @@ pub enum OnTripleFault {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BxParams {
-    pub(crate) cpu_nthreads: u32,
-    pub(crate) cpu_ncores: u32,
-    pub(crate) cpu_nprocessors: u32,
+    cpu_topology: CpuTopology,
+    reserved_population: Option<NonZeroU32>,
 
     pub(crate) cpu_include_features: FeatureList,
     pub(crate) cpu_exclude_features: FeatureList,
@@ -158,9 +159,8 @@ pub struct BxParams {
 impl Default for BxParams {
     fn default() -> Self {
         Self {
-            cpu_nthreads: 1,
-            cpu_ncores: 1,
-            cpu_nprocessors: 1,
+            cpu_topology: CpuTopology::default(),
+            reserved_population: None,
             cpu_include_features: FeatureList::new(),
             cpu_exclude_features: FeatureList::new(),
             cpu_on_triple_fault: None,
@@ -188,10 +188,18 @@ impl BxParams {
             });
         }
 
-        self.cpu_nprocessors = n_processors;
-        self.cpu_ncores = n_cores;
-        self.cpu_nthreads = n_threads;
+        self.cpu_topology = CpuTopology::new_unchecked(n_processors, n_cores, n_threads);
+        self.reserved_population = None;
         Ok(self)
+    }
+
+    #[cfg(all(feature = "alloc", feature = "qemu-state"))]
+    pub(crate) fn for_qemu_pc(topology: crate::qemu_state::PcCpuTopology) -> Self {
+        Self {
+            cpu_topology: topology.as_native(),
+            reserved_population: topology.reserved_population(),
+            ..Self::default()
+        }
     }
 
     #[inline]
@@ -240,13 +248,20 @@ impl BxParams {
         self.cpu_on_triple_fault.unwrap_or(OnTripleFault::ShutDown)
     }
 
+    /// The configured CPU layout, including any reserved slots.
     pub fn cpu_topology(&self) -> CpuTopology {
-        CpuTopology::new_unchecked(self.cpu_nprocessors, self.cpu_ncores, self.cpu_nthreads)
+        self.cpu_topology
     }
 
+    /// The number of present processors.
     #[inline]
     pub fn cpu_count(&self) -> u32 {
-        self.cpu_topology().cpu_count()
+        self.reserved_population
+            .map_or_else(|| self.cpu_topology.cpu_count(), NonZeroU32::get)
+    }
+
+    pub(crate) const fn reserved_population(&self) -> Option<NonZeroU32> {
+        self.reserved_population
     }
 }
 

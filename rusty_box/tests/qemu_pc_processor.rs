@@ -3261,6 +3261,30 @@ fn resumes_and_exports_all_four_qemu_processors() {
 }
 
 #[test]
+fn resumes_and_exports_qemu_processors_with_empty_slots() {
+    let options = [
+        "-smp",
+        "2,sockets=1,cores=4,threads=1,maxcpus=4",
+        "-rtc",
+        "base=2024-01-02T03:04:05,clock=vm",
+    ];
+    let layout = rusty_box::params::CpuTopology::new_unchecked(1, 4, 1);
+    round_trip_qemu_multicore(layout, &options, 2);
+}
+
+#[test]
+fn resumes_and_exports_a_qemu_bsp_with_empty_slots() {
+    let options = [
+        "-smp",
+        "1,sockets=1,cores=3,threads=1,maxcpus=3",
+        "-rtc",
+        "base=2024-01-02T03:04:05,clock=vm",
+    ];
+    let layout = rusty_box::params::CpuTopology::new_unchecked(1, 3, 1);
+    round_trip_qemu_multicore(layout, &options, 1);
+}
+
+#[test]
 fn resumes_and_exports_three_qemu_processors() {
     let topology = rusty_box::params::CpuTopology::new_unchecked(1, 3, 1);
     round_trip_qemu_multicore(topology, THREE_CORE_OPTIONS, 3);
@@ -3287,9 +3311,10 @@ fn round_trip_qemu_multicore(
 
     const INITIAL: [u32; 4] = [0x5CA1_0000, 0x5CA1_0001, 0x5CA1_0002, 0x5CA1_0003];
     const UPDATED: [u32; 4] = [0x93A1_0000, 0x93A1_0001, 0x93A1_0002, 0x93A1_0003];
-    let topology = PcCpuTopology::try_from(source_layout).unwrap();
+    let present = core::num::NonZeroU32::new(u32::from(processor_count)).unwrap();
+    let topology = PcCpuTopology::from_layout(source_layout, present).unwrap();
     let directory = tempfile::tempdir().unwrap();
-    let bios = multi_processor_bios(processor_count);
+    let bios = multi_processor_bios(processor_count, topology.slot_count() as u8);
     save_processor_fixture(directory.path(), &bios, qemu_options, b"B");
     let count = usize::from(processor_count);
     let mut scratch = vec![0; 65536];
@@ -3316,6 +3341,13 @@ fn round_trip_qemu_multicore(
         .mem_read(BxPhyAddress::new(0x4120), &mut entries)
         .unwrap();
     assert_eq!(entries, vec![1; count]);
+    if topology.slot_count() > count {
+        let mut slot_probe = [0; 3];
+        machine
+            .mem_read(BxPhyAddress::new(0x4153), &mut slot_probe)
+            .unwrap();
+        assert_eq!(slot_probe, [processor_count, 0, 1]);
+    }
     machine.mem_write(BxPhyAddress::new(0x4111), &[1]).unwrap();
 
     let destination = tempfile::tempdir().unwrap();
@@ -3333,6 +3365,7 @@ fn round_trip_qemu_multicore(
         inspect_pc_checkpoint_with_cpu_topology(state.as_slice(), &mut scratch, topology).unwrap();
     assert_eq!(inspection.status, PcCheckpointInspectionStatus::Complete);
     let sections = inspection.sections;
+    assert_eq!(sections.cpu_topology(), topology);
     assert_eq!(
         sections.cpu.as_ref().unwrap().body.general[5],
         u64::from(UPDATED[0])
@@ -3350,13 +3383,36 @@ fn round_trip_qemu_multicore(
         );
     }
     let cpu_hotplug = &sections.pm.unwrap().cpu_hotplug;
-    assert!(cpu_hotplug.application_processor.is_some());
+    if topology.slot_count() > count {
+        assert_eq!(
+            cpu_hotplug.selector.get() as usize,
+            topology.slot_count() - 1
+        );
+        assert_eq!(
+            cpu_hotplug.command,
+            rusty_box::qemu_state::AcpiCpuHotplugCommand::GET_CPU_ID
+        );
+        let last_slot = cpu_hotplug
+            .additional_application_processors
+            .iter()
+            .flatten()
+            .last()
+            .unwrap();
+        assert_eq!(
+            (last_slot.ost_event.get(), last_slot.ost_status.get()),
+            (0x80, 2)
+        );
+    }
+    assert_eq!(
+        cpu_hotplug.application_processor.is_some(),
+        topology.slot_count() > 1
+    );
     for (index, slot) in cpu_hotplug
         .additional_application_processors
         .iter()
         .enumerate()
     {
-        assert_eq!(slot.is_some(), index + 2 < count);
+        assert_eq!(slot.is_some(), index + 2 < topology.slot_count());
     }
 
     let machine = resumed.machine_mut();
@@ -3369,9 +3425,39 @@ fn round_trip_qemu_multicore(
         .unwrap();
     let updated = UPDATED.map(u32::to_le_bytes);
     assert_eq!(native.as_slice(), &updated.as_flattened()[..4 * count]);
+    let firmware_counts = [
+        source_layout.package_logical_count() as u8,
+        processor_count,
+        topology.slot_count() as u8,
+    ];
+    let mut native_counts = [0; 3];
+    machine
+        .mem_read(BxPhyAddress::new(0x4150), &mut native_counts)
+        .unwrap();
+    assert_eq!(native_counts, firmware_counts);
+    if topology.slot_count() > count {
+        let mut slot_id = [0; 2];
+        machine
+            .mem_read(BxPhyAddress::new(0x4156), &mut slot_id)
+            .unwrap();
+        assert_eq!(slot_id, [topology.slot_count() as u8 - 1, 0]);
+    }
 
     let mut qemu = Qmp::launch(destination.path(), "pc.qcow2", 32, qemu_options);
     qemu.snapshot(SnapshotOperation::Load);
+    if topology.slot_count() > count {
+        let slots = qemu.command(r#"{"execute":"query-acpi-ospm-status"}"#);
+        let last = format!(r#""slot":"{}""#, topology.slot_count() - 1);
+        assert!(
+            slots.replace(' ', "").split('{').any(|slot| {
+                slot.contains(&last)
+                    && slot.contains(r#""slot-type":"CPU""#)
+                    && slot.contains(r#""source":128"#)
+                    && slot.contains(r#""status":2"#)
+            }),
+            "QEMU did not restore the last CPU slot's _OST registers: {slots}"
+        );
+    }
     qemu.command(r#"{"execute":"cont"}"#);
     debug_marker(destination.path(), b"D");
     qemu.command(r#"{"execute":"stop"}"#);
@@ -3382,6 +3468,7 @@ fn round_trip_qemu_multicore(
     qemu.command(&format!(
         r#"{{"execute":"pmemsave","arguments":{{"val":16672,"size":{count},"filename":"phase-counts.bin"}}}}"#
     ));
+    qemu.command(r#"{"execute":"pmemsave","arguments":{"val":16720,"size":3,"filename":"firmware-counts.bin"}}"#);
     assert_eq!(
         std::fs::read(destination.path().join("final-registers.bin")).unwrap(),
         native
@@ -3390,10 +3477,21 @@ fn round_trip_qemu_multicore(
         std::fs::read(destination.path().join("phase-counts.bin")).unwrap(),
         entries
     );
+    assert_eq!(
+        std::fs::read(destination.path().join("firmware-counts.bin")).unwrap(),
+        firmware_counts
+    );
+    if topology.slot_count() > count {
+        qemu.command(r#"{"execute":"pmemsave","arguments":{"val":16723,"size":5,"filename":"acpi-cpu-slots.bin"}}"#);
+        assert_eq!(
+            std::fs::read(destination.path().join("acpi-cpu-slots.bin")).unwrap(),
+            [processor_count, 0, 1, topology.slot_count() as u8 - 1, 0]
+        );
+    }
     qemu.quit();
 }
 
-fn multi_processor_bios(processor_count: u8) -> Vec<u8> {
+fn multi_processor_bios(processor_count: u8, slot_count: u8) -> Vec<u8> {
     #[rustfmt::skip]
     let enter_protected = [
         0xFA, // cli
@@ -3430,9 +3528,43 @@ fn multi_processor_bios(processor_count: u8) -> Vec<u8> {
     #[rustfmt::skip]
     bsp.extend_from_slice(&[
         0xBD, 0, 0, 0xA1, 0x5C, // EBP = 0x5ca10000
+    ]);
+    if processor_count < slot_count {
+        #[rustfmt::skip]
+        bsp.extend_from_slice(&[
+            0xBA, 0, 0xAF, 0, 0, 0xB8, processor_count, 0, 0, 0, 0xEF, // select first empty slot
+            0x83, 0xC2, 5, 0xB0, 3, 0xEE, // select GET_CPU_ID
+        ]);
+    }
+    #[rustfmt::skip]
+    bsp.extend_from_slice(&[
         0xB0, b'B', 0xE6, 0xE9,
         0x80, 0x3D, 0x10, 0x41, 0, 0, 1, 0x75, 0xF7,
         0x81, 0xF5, 0, 0, 0, 0xCF, // update EBP
+    ]);
+    if processor_count < slot_count {
+        #[rustfmt::skip]
+        bsp.extend_from_slice(&[
+            // Write the ICR high/low pair to send a physical IPI to the first empty slot.
+            0xC7, 0x05, 0x10, 0x03, 0xE0, 0xFE, 0, 0, 0, processor_count,
+            0xC7, 0x05, 0x00, 0x03, 0xE0, 0xFE, 0x40, 0, 0, 0,
+            // Send a logical IPI with no matching logical destinations.
+            0xC7, 0x05, 0x10, 0x03, 0xE0, 0xFE, 0, 0, 0, 0x80,
+            0xC7, 0x05, 0x00, 0x03, 0xE0, 0xFE, 0x40, 0x08, 0, 0,
+            0xBA, 8, 0xAF, 0, 0, 0xED, 0xA2, 0x53, 0x41, 0, 0, // report saved empty slot ID
+            0x83, 0xEA, 4, 0xEC, 0xA2, 0x54, 0x41, 0, 0, // report empty slot presence
+            0x83, 0xEA, 4, 0x31, 0xC0, 0xEF, // select BSP
+            0x83, 0xC2, 4, 0xEC, 0xA2, 0x55, 0x41, 0, 0, // report BSP presence
+            0x83, 0xEA, 4, 0xB8, slot_count - 1, 0, 0, 0, 0xEF, // select last slot before export
+            0x83, 0xC2, 5, 0xB0, 1, 0xEE, // select REPORT_OST_EVENT
+            0x83, 0xC2, 3, 0xB8, 0x80, 0, 0, 0, 0xEF, // report source event
+            0x83, 0xEA, 3, 0xB0, 2, 0xEE, // select REPORT_OST_STATUS
+            0x83, 0xC2, 3, 0xB8, 2, 0, 0, 0, 0xEF, // report event status
+            0x83, 0xEA, 3, 0xB0, 3, 0xEE, // leave GET_CPU_ID selected for export
+        ]);
+    }
+    #[rustfmt::skip]
+    bsp.extend_from_slice(&[
         0xFE, 0x05, 0x20, 0x41, 0, 0, // count entries into phase two
         0x80, 0x3D, 0x11, 0x41, 0, 0, 1, 0x75, 0xF7,
         0x89, 0x2D, 0x40, 0x41, 0, 0, // save BSP EBP
@@ -3440,6 +3572,24 @@ fn multi_processor_bios(processor_count: u8) -> Vec<u8> {
     for index in 1..processor_count {
         bsp.extend_from_slice(&[0x80, 0x3D, 0x43 + 4 * index, 0x41, 0, 0, 0x93, 0x75, 0xF7]);
     }
+    if processor_count < slot_count {
+        #[rustfmt::skip]
+        bsp.extend_from_slice(&[
+            0xBA, 5, 0xAF, 0, 0, 0x66, 0xB8, 1, 0, 0x66, 0xEF, // unaligned command write is ignored
+            0x83, 0xC2, 3, 0xED, 0xA2, 0x56, 0x41, 0, 0, // report exported slot ID
+            0x83, 0xC2, 3, 0xED, 0xA2, 0x57, 0x41, 0, 0, // access from last register byte
+        ]);
+    }
+    #[rustfmt::skip]
+    bsp.extend_from_slice(&[
+        0xB8, 0x0B, 0, 0, 0, 0xB9, 1, 0, 0, 0, 0x0F, 0xA2, // CPUID(0xb, 1)
+        0x88, 0x1D, 0x50, 0x41, 0, 0, // store package logical count
+        0x66, 0xBA, 0x10, 0x05, // DX = fw_cfg selector port
+        0x66, 0xB8, 5, 0, 0x66, 0xEF, // select FW_CFG_NB_CPUS
+        0x42, 0xEC, 0xA2, 0x51, 0x41, 0, 0, // read present CPUs
+        0x4A, 0x66, 0xB8, 0x0F, 0, 0x66, 0xEF, // select FW_CFG_MAX_CPUS
+        0x42, 0xEC, 0xA2, 0x52, 0x41, 0, 0, // read configured slots
+    ]);
     bsp.extend_from_slice(&[0xB0, b'D', 0xE6, 0xE9, 0xF4, 0xEB, 0xFD]);
     let mut bios = pc_test_bios(&enter_protected);
     bios[0x40..0x40 + bsp.len()].copy_from_slice(&bsp);

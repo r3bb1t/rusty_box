@@ -4,8 +4,8 @@ pub use rusty_box::params::CpuTopology;
 use rusty_box::qemu_state::PcStateFault;
 pub use rusty_box::qemu_state::{
     HostedPcResumeFault, PcCdrom, PcCdromFault, PcCheckpointInspection,
-    PcCheckpointInspectionStatus, PcCpuTopology, PcIdeGeometry, PcProcessor, PcResumeInputs,
-    UnsupportedPcCpuTopology, resume_hosted_pc_checkpoint,
+    PcCheckpointInspectionStatus, PcCpuPopulationFault, PcCpuTopology, PcIdeGeometry, PcProcessor,
+    PcResumeInputs, UnsupportedPcCpuTopology, resume_hosted_pc_checkpoint,
 };
 use rusty_box_aarch64::qemu_state::{ArmCheckpointFault, ArmCheckpointInspection};
 pub use rusty_box_aarch64::qemu_state::{

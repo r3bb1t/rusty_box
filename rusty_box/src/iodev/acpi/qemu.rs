@@ -3,13 +3,15 @@ use rusty_box_devices::api::{DeviceCtx, IrqLine};
 use rusty_box_devices::pci::{ConfigOffset, ConfigValue};
 
 use super::{
-    AcpiWriteEffects, BxAcpiCtrl, PM_FREQ, PmControl, PmStatus, QEMU_GPE_BASE, SmBusState,
+    AcpiWriteEffects, BxAcpiCtrl, PM_FREQ, PmControl, PmStatus, QEMU_CPU_HOTPLUG_BASE,
+    QEMU_CPU_HOTPLUG_PORT_COUNT, QEMU_GPE_BASE, SmBusState,
 };
 use crate::iodev::IoPort;
 use crate::qemu_state::{
-    AcpiGpeState, AcpiPmRegisters, AcpiPmTimer, ApmState, I2cBusState, PcPmCapture,
-    PiixPmRegisters, PiixPmState, PmCaptureFault, PmSmbusState, QemuVirtualClockDeadline,
-    SMBUS_EEPROM_BASE, SMBUS_EEPROM_SLOTS, SmbusEepromState, SmbusMigrationLatches,
+    AcpiGpeState, AcpiPmRegisters, AcpiPmTimer, ApmState, I2cBusState, PcCpuTopology, PcPmCapture,
+    PiixPmRegisters, PiixPmState, PmCaptureFault, PmSmbusState, QemuCpuSlotController,
+    QemuVirtualClockDeadline, SMBUS_EEPROM_BASE, SMBUS_EEPROM_SLOTS, SmbusEepromState,
+    SmbusMigrationLatches,
 };
 
 const NANOS_PER_SECOND: u64 = 1_000_000_000;
@@ -27,20 +29,22 @@ const START: u8 = 1 << 6;
 const BLOCK_BUFFER: u8 = 1 << 1;
 
 #[derive(Debug)]
-pub(super) struct QemuPmRuntime {
+pub(crate) struct QemuPmRuntime {
     source: QemuVirtualClockDeadline,
     destination: VmClock,
     gpe: [u8; 4],
     smbus: QemuSmbus,
+    cpu_slots: QemuCpuSlotController,
 }
 
 impl QemuPmRuntime {
-    fn new(
+    pub(crate) fn new(
         saved: &PiixPmState,
         source: QemuVirtualClockDeadline,
         destination: VmClock,
         active_eeprom: Option<usize>,
         eeprom: &[Option<SmbusEepromState>; SMBUS_EEPROM_SLOTS],
+        topology: PcCpuTopology,
     ) -> Self {
         let status = saved.gpe.status.to_le_bytes();
         let enable = saved.gpe.enable.to_le_bytes();
@@ -49,6 +53,7 @@ impl QemuPmRuntime {
             destination,
             gpe: [status[0], status[1], enable[0], enable[1]],
             smbus: QemuSmbus::new(&saved.smbus, active_eeprom, eeprom),
+            cpu_slots: QemuCpuSlotController::new(topology, &saved.cpu_hotplug),
         }
     }
 
@@ -463,11 +468,8 @@ impl BxAcpiCtrl {
     pub(crate) fn install_qemu_pm(
         &mut self,
         saved: &PiixPmState,
-        source: QemuVirtualClockDeadline,
-        clock: VmClock,
         threshold: u64,
-        active_eeprom: Option<usize>,
-        eeprom: &[Option<SmbusEepromState>; SMBUS_EEPROM_SLOTS],
+        runtime: QemuPmRuntime,
     ) {
         self.pci_conf = *saved.config();
         self.pmsts = saved.registers.status.bits();
@@ -485,13 +487,8 @@ impl BxAcpiCtrl {
             index: smbus.index.get() as u8,
             data: smbus.data,
         };
-        self.qemu = Some(QemuPmRuntime::new(
-            saved,
-            source,
-            clock,
-            active_eeprom,
-            eeprom,
-        ));
+        let clock = runtime.destination;
+        self.qemu = Some(runtime);
         self.update_qemu_sci(clock);
     }
 
@@ -521,21 +518,24 @@ impl BxAcpiCtrl {
             .map_err(|_| PmCaptureFault::TimerDeadline)?;
         let [s0, s1, e0, e1] = runtime.gpe;
         Ok(PcPmCapture {
-            controller: PiixPmState::capture(PiixPmRegisters {
-                config: self.pci_conf,
-                acpi: AcpiPmRegisters {
-                    status: PmStatus::from_bits_retain(self.pmsts),
-                    enable: super::PmEnable::from_bits_retain(self.pmen),
-                    control: PmControl::from_bits_retain(self.pmcntrl),
+            controller: PiixPmState::capture(
+                PiixPmRegisters {
+                    config: self.pci_conf,
+                    acpi: AcpiPmRegisters {
+                        status: PmStatus::from_bits_retain(self.pmsts),
+                        enable: super::PmEnable::from_bits_retain(self.pmen),
+                        control: PmControl::from_bits_retain(self.pmcntrl),
+                    },
+                    apm,
+                    smbus: runtime.smbus.capture(&self.smbus),
+                    timer: AcpiPmTimer::capture(threshold, deadline),
+                    gpe: AcpiGpeState {
+                        status: u16::from_le_bytes([s0, s1]),
+                        enable: u16::from_le_bytes([e0, e1]),
+                    },
                 },
-                apm,
-                smbus: runtime.smbus.capture(&self.smbus),
-                timer: AcpiPmTimer::capture(threshold, deadline),
-                gpe: AcpiGpeState {
-                    status: u16::from_le_bytes([s0, s1]),
-                    enable: u16::from_le_bytes([e0, e1]),
-                },
-            }),
+                runtime.cpu_slots.capture()?,
+            ),
             bus: runtime.smbus.capture_bus()?,
             eeprom: core::array::from_fn(|slot| {
                 let state = &runtime.smbus.spd[slot];
@@ -609,6 +609,10 @@ impl BxAcpiCtrl {
         let Some(runtime) = self.qemu.as_mut() else {
             return u32::MAX;
         };
+        let cpu_slot = port.offset_from(QEMU_CPU_HOTPLUG_BASE);
+        if cpu_slot < QEMU_CPU_HOTPLUG_PORT_COUNT {
+            return runtime.cpu_slots.read(cpu_slot);
+        }
         let gpe = port.offset_from(QEMU_GPE_BASE) as usize;
         if let Some(bytes) = runtime.gpe.get(gpe..gpe + usize::from(length)) {
             let mut value = [0; 4];
@@ -639,6 +643,13 @@ impl BxAcpiCtrl {
         let Some(runtime) = self.qemu.as_mut() else {
             return;
         };
+        let cpu_slot = port.offset_from(QEMU_CPU_HOTPLUG_BASE);
+        if cpu_slot < QEMU_CPU_HOTPLUG_PORT_COUNT {
+            if cpu_slot.is_multiple_of(u16::from(length)) {
+                runtime.cpu_slots.write(cpu_slot, value);
+            }
+            return;
+        }
         let gpe = port.offset_from(QEMU_GPE_BASE) as usize;
         if let Some(bytes) = runtime.gpe.get_mut(gpe..gpe + usize::from(length)) {
             for (index, (dest, byte)) in bytes.iter_mut().zip(value.to_le_bytes()).enumerate() {
@@ -735,6 +746,7 @@ mod tests {
                 ClockHz::new(1_000_000_000).unwrap(),
             ),
             gpe: [0, 0, 0, 0],
+            cpu_slots: QemuCpuSlotController::idle_for_test(PcCpuTopology::Single),
             smbus: QemuSmbus {
                 auxiliary: BLOCK_BUFFER,
                 block_data: 0,
@@ -747,6 +759,24 @@ mod tests {
                 spd: core::array::from_fn(SmbusEepromState::vacant),
             },
         }
+    }
+
+    #[test]
+    fn refuses_export_after_a_guest_requests_application_processor_ejection() {
+        use crate::qemu_state::PcProcessor;
+
+        let mut controller = QemuCpuSlotController::idle_for_test(PcCpuTopology::TwoCores);
+        controller.write(4, 8);
+        assert!(controller.capture().is_ok());
+
+        controller.write(0, 1);
+        controller.write(4, 8);
+        assert_eq!(
+            controller.capture(),
+            Err(PmCaptureFault::CpuRemoval {
+                processor: PcProcessor::Application,
+            })
+        );
     }
 
     #[test]

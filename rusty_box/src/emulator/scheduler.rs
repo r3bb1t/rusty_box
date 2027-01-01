@@ -704,7 +704,7 @@ impl<'a, T: Instrumentation, E: SliceEngine<T>> Emulator<T, E> {
             }
 
             if !accepted {
-                self.cpu_mut_at(src).lapic.record_tx_accept_error();
+                self.cpu_mut_at(src).lapic.record_unaccepted_ipi();
             }
             return;
         }
@@ -717,7 +717,7 @@ impl<'a, T: Instrumentation, E: SliceEngine<T>> Emulator<T, E> {
             accepted = true;
         }
         if !accepted {
-            self.cpu_mut_at(src).lapic.record_tx_accept_error();
+            self.cpu_mut_at(src).lapic.record_unaccepted_ipi();
         }
     }
 

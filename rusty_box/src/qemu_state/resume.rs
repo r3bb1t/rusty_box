@@ -129,8 +129,8 @@ impl<'a> PcResumeInputs<'a> {
         }
     }
 
-    /// Configure the source machine's CPU and ACPI slot layout. The VMState
-    /// stream uses the same records for layouts with the same processor count.
+    /// Configure the source machine's CPU and ACPI slot layout. Supply the
+    /// present CPU count and full slot layout from the original QEMU machine.
     pub const fn with_cpu_topology(mut self, topology: PcCpuTopology) -> Self {
         self.cpu_topology = topology;
         self
@@ -211,8 +211,6 @@ pub enum PcResumeFault<E> {
     BiosSize { found: ByteCount },
     #[error("PC resume needs a nonzero emulated instruction rate")]
     InstructionRate,
-    #[error("the destination could not configure the source CPU topology: {0:?}")]
-    CpuTopology(crate::params::BxParamError),
     #[error("PC resume needs {required:?} of scratch space, found {supplied:?}")]
     Scratch {
         required: ByteCount,
@@ -285,6 +283,10 @@ pub fn resume_pc_checkpoint<D: ReadCheckpointState>(
 /// `qemu64` TCG logical processors, a VM-clock RTC, up to four IDE hard disks,
 /// and optional floppy checkpoint peers. Supply each verified attachment
 /// or byte-identical runtime fork in any order.
+///
+/// A layout may have up to four configured CPU slots. Empty slots follow the
+/// present CPUs. The ACPI CPU controller supports slot discovery and status
+/// reporting. Pending CPU insertions and removals cannot be resumed.
 pub fn resume_pc_checkpoint_with_disks<D: ReadCheckpointState>(
     checkpoint: CheckpointSet<'_, D>,
     disks: impl IntoIterator<Item = BoundDisk<Attachment>>,
@@ -439,17 +441,10 @@ fn load_pc_checkpoint<D: ReadCheckpointState>(
     if inputs.ips.per_second() == 0 {
         return Err(PcResumeFault::InstructionRate);
     }
-    let topology = inputs.cpu_topology.as_native();
     let config = EmulatorConfig {
         memory: inputs.memory,
         ips: inputs.ips,
-        cpu_params: crate::params::BxParams::default()
-            .with_topology(
-                topology.n_processors(),
-                topology.n_cores(),
-                topology.n_threads(),
-            )
-            .map_err(PcResumeFault::CpuTopology)?,
+        cpu_params: crate::params::BxParams::for_qemu_pc(inputs.cpu_topology),
         ..EmulatorConfig::default()
     };
     let mut machine = MachineBuilder::new(config)
