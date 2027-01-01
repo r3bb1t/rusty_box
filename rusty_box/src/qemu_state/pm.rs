@@ -573,6 +573,9 @@ pub struct AcpiCpuHotplug {
     pub ost_event: AcpiOstEvent,
     pub ost_status: AcpiOstStatus,
     pub application_processor: Option<AcpiCpuSlotState>,
+    /// ACPI slots starting at processor instance 2.
+    pub additional_application_processors:
+        [Option<AcpiCpuSlotState>; super::EXTRA_APPLICATION_PROCESSORS],
 }
 
 impl Wire for AcpiCpuHotplug {
@@ -588,6 +591,8 @@ impl Wire for AcpiCpuHotplug {
             ost_event: bsp.ost_event,
             ost_status: bsp.ost_status,
             application_processor: None,
+            additional_application_processors: [const { None };
+                super::EXTRA_APPLICATION_PROCESSORS],
         })
     }
 
@@ -598,7 +603,7 @@ impl Wire for AcpiCpuHotplug {
         self.removing.write(target)?;
         self.ost_event.write(target)?;
         self.ost_status.write(target)?;
-        if let Some(slot) = &self.application_processor {
+        for slot in self.application_slots().flatten() {
             slot.write(target)?;
         }
         Ok(())
@@ -606,6 +611,22 @@ impl Wire for AcpiCpuHotplug {
 }
 
 impl AcpiCpuHotplug {
+    fn application_slots(&self) -> impl Iterator<Item = &Option<AcpiCpuSlotState>> {
+        core::iter::once(&self.application_processor)
+            .chain(self.additional_application_processors.iter())
+    }
+
+    fn application_slots_mut(&mut self) -> impl Iterator<Item = &mut Option<AcpiCpuSlotState>> {
+        core::iter::once(&mut self.application_processor)
+            .chain(self.additional_application_processors.iter_mut())
+    }
+
+    pub(super) fn matches_topology(&self, topology: PcCpuTopology) -> bool {
+        self.application_slots()
+            .enumerate()
+            .all(|(ordinal, slot)| slot.is_some() == (ordinal + 1 < topology.processor_count()))
+    }
+
     pub const fn inserting(&self) -> bool {
         self.inserting.get()
     }
@@ -693,8 +714,11 @@ impl PiixPmState {
                 }
                 CPU_HOTPLUG if cpu_hotplug.is_none() => {
                     let mut state = AcpiCpuHotplug::read(source)?;
-                    if topology.has_application_processor() {
-                        state.application_processor = Some(AcpiCpuSlotState::read(source)?);
+                    for slot in state
+                        .application_slots_mut()
+                        .take(topology.processor_count() - 1)
+                    {
+                        *slot = Some(AcpiCpuSlotState::read(source)?);
                     }
                     cpu_hotplug = Some(state);
                 }
@@ -729,6 +753,14 @@ impl PiixPmState {
     }
 
     pub fn write_body<W: SnapWrite>(&self, target: &mut W) -> PcStateResult<(), W::Error> {
+        if self
+            .cpu_hotplug
+            .application_slots()
+            .skip_while(|slot| slot.is_some())
+            .any(Option::is_some)
+        {
+            return Err(SnapError::Rejected(PcStateFault::CpuHotplugSlotGap));
+        }
         write_conventional_pci(target, self.config(), self.interrupts())?;
         self.registers.write(target)?;
         self.apm.write(target)?;
@@ -837,13 +869,14 @@ impl PiixPmState {
                 ost_event: AcpiOstEvent(0),
                 ost_status: AcpiOstStatus(0),
                 application_processor: None,
+                additional_application_processors: [const { None };
+                    super::EXTRA_APPLICATION_PROCESSORS],
             },
         }
     }
 
     fn validate_native(&self, topology: PcCpuTopology) -> Result<u64, PmRestoreFault> {
-        if self.cpu_hotplug.application_processor.is_some() != topology.has_application_processor()
-        {
+        if !self.cpu_hotplug.matches_topology(topology) {
             return Err(PmRestoreFault::CpuTopology);
         }
         if self.interrupts().into_iter().any(core::convert::identity) {
@@ -870,9 +903,9 @@ impl PiixPmState {
             || self.cpu_hotplug.ost_status.get() != 0
             || self
                 .cpu_hotplug
-                .application_processor
-                .as_ref()
-                .is_some_and(|slot| !slot.is_idle())
+                .application_slots()
+                .flatten()
+                .any(|slot| !slot.is_idle())
         {
             return Err(PmRestoreFault::Hotplug(PmHotplugController::Cpu));
         }
@@ -909,8 +942,13 @@ impl<T: Instrumentation> Emulator<T> {
                 .is_timer_active(handle)
                 .then(|| self.pc_system.timer_countdown(handle)),
         )?;
-        if topology.has_application_processor() {
-            captured.controller.cpu_hotplug.application_processor = Some(AcpiCpuSlotState::IDLE);
+        for slot in captured
+            .controller
+            .cpu_hotplug
+            .application_slots_mut()
+            .take(topology.processor_count() - 1)
+        {
+            *slot = Some(AcpiCpuSlotState::IDLE);
         }
         Ok(captured)
     }

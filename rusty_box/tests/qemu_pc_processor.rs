@@ -28,16 +28,20 @@ use rusty_box::memory::flat::FlatMemory;
 use rusty_box::qemu_state::{
     AcpiOstEvent, DmaController, FdcPhase, FdcResultTimer, FdcState, HpetState, I2cSelection,
     IdeBusError, IdeChannel, IdeFault, IdeRecovery, IdeUnit, IoApicState,
-    PcCheckpointInspectionStatus, PcCheckpointSections, PcCpuTopology, PcSpeakerState,
-    PcStateFault, PcStateResult, PicController, PicState, PiixIdeState, PitInstant, PitState,
-    PmSubsection, RegisterImageFault, RtcClockInstant, VapicMode, inspect_pc_checkpoint,
-    inspect_pc_checkpoint_with_cpu_topology, pc_checkpoint_decode_options, qemu64_cpu_model,
+    PcCheckpointInspectionStatus, PcCheckpointSections, PcCpuTopology, PcProcessor, PcResumeInputs,
+    PcResumedCheckpoint, PcSpeakerState, PcStateFault, PcStateResult, PicController, PicState,
+    PiixIdeState, PitInstant, PitState, PmSubsection, RegisterImageFault, RtcClockInstant,
+    VapicMode, inspect_pc_checkpoint, inspect_pc_checkpoint_with_cpu_topology,
+    pc_checkpoint_decode_options, qemu64_cpu_model, resume_hosted_pc_checkpoint_for_export,
 };
 use rusty_box::snapshot::{
     AtaSnapshotFault, IoApicSnapshotFault, PcSnapshotFault, PitSnapshotFault,
 };
-use rusty_box_bximage::checkpoint::{ReadCheckpointState, StateLength, StateOffset};
+use rusty_box_bximage::checkpoint::{MediaIdentity, ReadCheckpointState, StateLength, StateOffset};
 use rusty_box_bximage::disk::{AttachableDisk, Attachment, DiskAccess, GuestCapacity, GuestOffset};
+use rusty_box_bximage::files::checkpoint::{
+    CheckpointId, CheckpointSource, CheckpointStore, CheckpointView, RuntimeCheckpointRequest,
+};
 use rusty_box_bximage::files::{self, FileImage};
 use rusty_box_bximage::qcow2::write::{CreateOptions, SnapshotCapture, WritableImage};
 use rusty_box_bximage::qcow2::{SnapshotId, SnapshotKey, SnapshotName, ViewSize, VmStateOffset};
@@ -945,6 +949,26 @@ fn qemu64_two_thread_cpuid_matches_guest_execution() {
     );
 }
 
+#[test]
+fn qemu64_four_core_cpuid_matches_guest_execution() {
+    compare_qemu64_cpuid(
+        rusty_box::params::BxParams::default()
+            .with_topology(1, 4, 1)
+            .unwrap(),
+        FOUR_CORE_OPTIONS,
+    );
+}
+
+#[test]
+fn qemu64_dual_threaded_cores_cpuid_matches_guest_execution() {
+    compare_qemu64_cpuid(
+        rusty_box::params::BxParams::default()
+            .with_topology(1, 2, 2)
+            .unwrap(),
+        DUAL_THREADED_CORE_OPTIONS,
+    );
+}
+
 fn compare_qemu64_cpuid(cpu_params: rusty_box::params::BxParams, qemu_options: &[&str]) {
     const RESULTS: u16 = 0x4000;
     let queries: Vec<_> = (0_u32..=0xE)
@@ -1087,7 +1111,7 @@ impl CheckpointSink for Probe {
 }
 
 fn decode(bytes: &[u8], probe: &mut Probe) -> Result<(), DecodeFault<PcStateFault>> {
-    let mut sections = [None; 40];
+    let mut sections = [None; 64];
     let result = decode_checkpoint(
         bytes,
         pc_checkpoint_decode_options(),
@@ -2916,6 +2940,34 @@ const TWO_THREAD_OPTIONS: &[&str] = &[
     "base=2024-01-02T03:04:05,clock=vm",
 ];
 
+const FOUR_CORE_OPTIONS: &[&str] = &[
+    "-smp",
+    "4,sockets=1,cores=4,threads=1,maxcpus=4",
+    "-rtc",
+    "base=2024-01-02T03:04:05,clock=vm",
+];
+
+const THREE_CORE_OPTIONS: &[&str] = &[
+    "-smp",
+    "3,sockets=1,cores=3,threads=1,maxcpus=3",
+    "-rtc",
+    "base=2024-01-02T03:04:05,clock=vm",
+];
+
+const FOUR_CPU_TWO_SOCKET_OPTIONS: &[&str] = &[
+    "-smp",
+    "4,sockets=2,cores=2,threads=1,maxcpus=4",
+    "-rtc",
+    "base=2024-01-02T03:04:05,clock=vm",
+];
+
+const DUAL_THREADED_CORE_OPTIONS: &[&str] = &[
+    "-smp",
+    "4,sockets=1,cores=2,threads=2,maxcpus=4",
+    "-rtc",
+    "base=2024-01-02T03:04:05,clock=vm",
+];
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TwoProcessorCheckpoint {
     WaitingForSipi,
@@ -2928,22 +2980,28 @@ fn save_two_processor_fixture(
     qemu_options: &[&str],
 ) -> Vec<u8> {
     let bios = two_processor_bios(boundary);
-    let disk = directory.join("pc.qcow2");
-    ata_disk_fixture(&disk, GuestCapacity::from_bytes(8 * 1024 * 1024).unwrap());
-    std::fs::write(directory.join("bios.bin"), &bios).unwrap();
-    let mut qemu = Qmp::launch(directory, "pc.qcow2", 32, qemu_options);
-    qemu.command(r#"{"execute":"cont"}"#);
-    debug_marker(
+    save_processor_fixture(
         directory,
+        &bios,
+        qemu_options,
         match boundary {
             TwoProcessorCheckpoint::WaitingForSipi => b"P",
             TwoProcessorCheckpoint::Running => b"AB",
         },
     );
+    bios
+}
+
+fn save_processor_fixture(directory: &Path, bios: &[u8], qemu_options: &[&str], marker: &[u8]) {
+    let disk = directory.join("pc.qcow2");
+    ata_disk_fixture(&disk, GuestCapacity::from_bytes(8 * 1024 * 1024).unwrap());
+    std::fs::write(directory.join("bios.bin"), bios).unwrap();
+    let mut qemu = Qmp::launch(directory, "pc.qcow2", 32, qemu_options);
+    qemu.command(r#"{"execute":"cont"}"#);
+    debug_marker(directory, marker);
     qemu.command(r#"{"execute":"stop"}"#);
     qemu.snapshot(SnapshotOperation::Save);
     qemu.quit();
-    bios
 }
 
 #[test]
@@ -2986,30 +3044,24 @@ fn resumes_and_exports_two_threads_on_one_qemu_core() {
     );
 }
 
-fn round_trip_two_qemu_processors(
-    boundary: TwoProcessorCheckpoint,
+fn import_processor_fixture(
+    directory: &Path,
+    bios: &[u8],
     topology: PcCpuTopology,
-    qemu_options: &[&str],
-    expected_ap_topology: [u8; 3],
+    scratch: &mut [u8],
+) -> (
+    CheckpointStore,
+    SnapshotCapture<'static>,
+    PcResumedCheckpoint,
 ) {
-    use rusty_box::cpu::arch_state::VcpuArchState;
-    use rusty_box::qemu_state::{PcResumeInputs, resume_hosted_pc_checkpoint_for_export};
-    use rusty_box_bximage::checkpoint::MediaIdentity;
-    use rusty_box_bximage::files::checkpoint::{
-        CheckpointId, CheckpointSource, CheckpointStore, CheckpointView, RuntimeCheckpointRequest,
-    };
-
-    let directory = tempfile::tempdir().unwrap();
-    let bios = save_two_processor_fixture(directory.path(), boundary, qemu_options);
-    let disk = directory.path().join("pc.qcow2");
+    let disk = directory.join("pc.qcow2");
     let name = SnapshotName::new(SNAPSHOT).unwrap();
     let key = SnapshotKey::Name(name);
     let metadata = files::open_snapshot_reader(&disk, key, ViewSize::Saved)
         .unwrap()
         .metadata();
-    let store = CheckpointStore::open(directory.path()).unwrap();
+    let store = CheckpointStore::open(directory).unwrap();
     let slot = AtaSlot::PRIMARY_MASTER.checkpoint_slot();
-    let mut scratch = vec![0; 65536];
     let capture = SnapshotCapture::new(
         SnapshotId::new(b"1").unwrap(),
         name,
@@ -3028,10 +3080,10 @@ fn round_trip_two_qemu_processors(
             }],
             slot,
             capture,
-            &mut scratch,
+            scratch,
         )
         .unwrap();
-    let mut checkpoint = imported.open(&store, &mut scratch).unwrap();
+    let mut checkpoint = imported.open(&store, scratch).unwrap();
     let geometry = DiskGeometry::decode(EncodedChs {
         cylinders: 16,
         heads: 16,
@@ -3039,14 +3091,53 @@ fn round_trip_two_qemu_processors(
     })
     .unwrap();
     let inputs =
-        PcResumeInputs::new(&bios, MemorySize::mib(32), geometry).with_cpu_topology(topology);
-    let mut resumed = resume_hosted_pc_checkpoint_for_export(
-        &mut checkpoint,
-        directory.path(),
-        inputs,
-        &mut scratch,
-    )
-    .unwrap();
+        PcResumeInputs::new(bios, MemorySize::mib(32), geometry).with_cpu_topology(topology);
+    let resumed =
+        resume_hosted_pc_checkpoint_for_export(&mut checkpoint, directory, inputs, scratch)
+            .unwrap();
+    (store, capture, resumed)
+}
+
+fn export_processor_fixture(
+    store: &CheckpointStore,
+    capture: SnapshotCapture<'_>,
+    resumed: &mut PcResumedCheckpoint,
+    exported_disk: &Path,
+    scratch: &mut [u8],
+) {
+    let id = CheckpointId::new(2);
+    let slot = AtaSlot::PRIMARY_MASTER.checkpoint_slot();
+    let published = store
+        .publish_runtime(
+            RuntimeCheckpointRequest {
+                id,
+                carrier: slot,
+                snapshot: capture,
+            },
+            resumed,
+            scratch,
+        )
+        .unwrap();
+    store
+        .open_runtime_checkpoint(id, &[published.bindings()[0].identity()], scratch)
+        .unwrap()
+        .export_qcow2_member(slot, exported_disk, scratch)
+        .unwrap();
+}
+
+fn round_trip_two_qemu_processors(
+    boundary: TwoProcessorCheckpoint,
+    topology: PcCpuTopology,
+    qemu_options: &[&str],
+    expected_ap_topology: [u8; 3],
+) {
+    use rusty_box::cpu::arch_state::VcpuArchState;
+
+    let directory = tempfile::tempdir().unwrap();
+    let bios = save_two_processor_fixture(directory.path(), boundary, qemu_options);
+    let mut scratch = vec![0; 65536];
+    let (store, capture, mut resumed) =
+        import_processor_fixture(directory.path(), &bios, topology, &mut scratch);
     let machine = resumed.machine_mut();
     assert_eq!(machine.cpu_count(), 2);
     let mut registers = VcpuArchState::default();
@@ -3081,27 +3172,12 @@ fn round_trip_two_qemu_processors(
     machine.mem_write(BxPhyAddress::new(0x4109), &[1]).unwrap();
     let destination = tempfile::tempdir().unwrap();
     std::fs::write(destination.path().join("bios.bin"), &bios).unwrap();
-    let id = CheckpointId::new(2);
-    let published = store
-        .publish_runtime(
-            RuntimeCheckpointRequest {
-                id,
-                carrier: slot,
-                snapshot: capture,
-            },
-            &mut resumed,
-            &mut scratch,
-        )
-        .unwrap();
     let exported_disk = destination.path().join("pc.qcow2");
-    store
-        .open_runtime_checkpoint(id, &[published.bindings()[0].identity()], &mut scratch)
-        .unwrap()
-        .export_qcow2_member(slot, &exported_disk, &mut scratch)
-        .unwrap();
+    export_processor_fixture(&store, capture, &mut resumed, &exported_disk, &mut scratch);
 
     {
         // Inspect both export paths before QEMU can change the LAPIC state.
+        let key = SnapshotKey::Name(SnapshotName::new(SNAPSHOT).unwrap());
         let mut exported =
             files::open_snapshot_reader(&exported_disk, key, ViewSize::Saved).unwrap();
         let mut state = vec![0; exported.metadata().vm_state_length().bytes() as usize];
@@ -3176,6 +3252,200 @@ fn round_trip_two_qemu_processors(
         expected_ap_topology
     );
     qemu.quit();
+}
+
+#[test]
+fn resumes_and_exports_all_four_qemu_processors() {
+    let topology = rusty_box::params::CpuTopology::new_unchecked(1, 4, 1);
+    round_trip_qemu_multicore(topology, FOUR_CORE_OPTIONS, 4);
+}
+
+#[test]
+fn resumes_and_exports_three_qemu_processors() {
+    let topology = rusty_box::params::CpuTopology::new_unchecked(1, 3, 1);
+    round_trip_qemu_multicore(topology, THREE_CORE_OPTIONS, 3);
+}
+
+#[test]
+fn resumes_and_exports_four_qemu_processors_across_two_sockets() {
+    let topology = rusty_box::params::CpuTopology::new_unchecked(2, 2, 1);
+    round_trip_qemu_multicore(topology, FOUR_CPU_TWO_SOCKET_OPTIONS, 4);
+}
+
+#[test]
+fn resumes_and_exports_four_qemu_threads_across_two_cores() {
+    let topology = rusty_box::params::CpuTopology::new_unchecked(1, 2, 2);
+    round_trip_qemu_multicore(topology, DUAL_THREADED_CORE_OPTIONS, 4);
+}
+
+fn round_trip_qemu_multicore(
+    source_layout: rusty_box::params::CpuTopology,
+    qemu_options: &[&str],
+    processor_count: u8,
+) {
+    use rusty_box::cpu::arch_state::VcpuArchState;
+
+    const INITIAL: [u32; 4] = [0x5CA1_0000, 0x5CA1_0001, 0x5CA1_0002, 0x5CA1_0003];
+    const UPDATED: [u32; 4] = [0x93A1_0000, 0x93A1_0001, 0x93A1_0002, 0x93A1_0003];
+    let topology = PcCpuTopology::try_from(source_layout).unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let bios = multi_processor_bios(processor_count);
+    save_processor_fixture(directory.path(), &bios, qemu_options, b"B");
+    let count = usize::from(processor_count);
+    let mut scratch = vec![0; 65536];
+    let (store, capture, mut resumed) =
+        import_processor_fixture(directory.path(), &bios, topology, &mut scratch);
+    let machine = resumed.machine_mut();
+    assert_eq!(machine.cpu_count(), count);
+    assert_eq!(machine.config().cpu_params.cpu_topology(), source_layout);
+    let mut registers = VcpuArchState::default();
+    for (index, &rbp) in INITIAL[..count].iter().enumerate() {
+        machine
+            .processor(index)
+            .cpu()
+            .export_arch_state(&mut registers);
+        assert_eq!(registers.gprs[5], u64::from(rbp), "source CPU {index}");
+    }
+
+    machine.mem_write(BxPhyAddress::new(0x4110), &[1]).unwrap();
+    machine
+        .step(RunBudget::Instructions(InstructionCount::new(4096)))
+        .unwrap();
+    let mut entries = vec![0; count];
+    machine
+        .mem_read(BxPhyAddress::new(0x4120), &mut entries)
+        .unwrap();
+    assert_eq!(entries, vec![1; count]);
+    machine.mem_write(BxPhyAddress::new(0x4111), &[1]).unwrap();
+
+    let destination = tempfile::tempdir().unwrap();
+    std::fs::write(destination.path().join("bios.bin"), &bios).unwrap();
+    let exported_disk = destination.path().join("pc.qcow2");
+    export_processor_fixture(&store, capture, &mut resumed, &exported_disk, &mut scratch);
+
+    let key = SnapshotKey::Name(SnapshotName::new(SNAPSHOT).unwrap());
+    let mut exported = files::open_snapshot_reader(&exported_disk, key, ViewSize::Saved).unwrap();
+    let mut state = vec![0; exported.metadata().vm_state_length().bytes() as usize];
+    exported
+        .read_vm_state(VmStateOffset::ZERO, &mut state)
+        .unwrap();
+    let inspection =
+        inspect_pc_checkpoint_with_cpu_topology(state.as_slice(), &mut scratch, topology).unwrap();
+    assert_eq!(inspection.status, PcCheckpointInspectionStatus::Complete);
+    let sections = inspection.sections;
+    assert_eq!(
+        sections.cpu.as_ref().unwrap().body.general[5],
+        u64::from(UPDATED[0])
+    );
+    for (index, &rbp) in UPDATED[..count].iter().enumerate().skip(1) {
+        let processor = PcProcessor::from_index(index).unwrap();
+        let records = sections.application_records(processor).unwrap();
+        assert_eq!(
+            records.cpu.as_ref().unwrap().body.general[5],
+            u64::from(rbp)
+        );
+        assert_eq!(
+            usize::from(records.local_apic.as_ref().unwrap().body.id),
+            index
+        );
+    }
+    let cpu_hotplug = &sections.pm.unwrap().cpu_hotplug;
+    assert!(cpu_hotplug.application_processor.is_some());
+    for (index, slot) in cpu_hotplug
+        .additional_application_processors
+        .iter()
+        .enumerate()
+    {
+        assert_eq!(slot.is_some(), index + 2 < count);
+    }
+
+    let machine = resumed.machine_mut();
+    machine
+        .step(RunBudget::Instructions(InstructionCount::new(4096)))
+        .unwrap();
+    let mut native = vec![0; 4 * count];
+    machine
+        .mem_read(BxPhyAddress::new(0x4140), &mut native)
+        .unwrap();
+    let updated = UPDATED.map(u32::to_le_bytes);
+    assert_eq!(native.as_slice(), &updated.as_flattened()[..4 * count]);
+
+    let mut qemu = Qmp::launch(destination.path(), "pc.qcow2", 32, qemu_options);
+    qemu.snapshot(SnapshotOperation::Load);
+    qemu.command(r#"{"execute":"cont"}"#);
+    debug_marker(destination.path(), b"D");
+    qemu.command(r#"{"execute":"stop"}"#);
+    qemu.command(&format!(
+        r#"{{"execute":"pmemsave","arguments":{{"val":16704,"size":{},"filename":"final-registers.bin"}}}}"#,
+        native.len()
+    ));
+    qemu.command(&format!(
+        r#"{{"execute":"pmemsave","arguments":{{"val":16672,"size":{count},"filename":"phase-counts.bin"}}}}"#
+    ));
+    assert_eq!(
+        std::fs::read(destination.path().join("final-registers.bin")).unwrap(),
+        native
+    );
+    assert_eq!(
+        std::fs::read(destination.path().join("phase-counts.bin")).unwrap(),
+        entries
+    );
+    qemu.quit();
+}
+
+fn multi_processor_bios(processor_count: u8) -> Vec<u8> {
+    #[rustfmt::skip]
+    let enter_protected = [
+        0xFA, // cli
+        0x2E, 0x66, 0x0F, 0x01, 0x16, 0xC0, 0xFF, // lgdtd cs:0xffc0
+        0x0F, 0x20, 0xC0, 0x66, 0x83, 0xC8, 1, 0x0F, 0x22, 0xC0, // PE = 1
+        0x66, 0xEA, 0x40, 0, 0x0F, 0, 8, 0, // far jump 8:0xf0040
+    ];
+    #[rustfmt::skip]
+    let ap = [
+        0xFA, 0x31, 0xC0, 0x8E, 0xD8, // cli; DS = 0
+        0x66, 0xB8, 1, 0, 0, 0, 0x0F, 0xA2, // CPUID(1)
+        0x66, 0xC1, 0xEB, 24, 0x66, 0x89, 0xDD, // EBX = APIC ID; EBP = EBX
+        0x66, 0x81, 0xCD, 0, 0, 0xA1, 0x5C, // distinct EBP for each processor
+        0xC6, 0x87, 0, 0x41, 0xA7, // report AP reached its first gate
+        0x80, 0x3E, 0x10, 0x41, 1, 0x75, 0xF9,
+        0x66, 0x81, 0xF5, 0, 0, 0, 0xCF, // update EBP during native execution
+        0xFE, 0x87, 0x20, 0x41, // count entries into phase two
+        0x80, 0x3E, 0x11, 0x41, 1, 0x75, 0xF9,
+        0x66, 0xC1, 0xE3, 2, 0x66, 0x89, 0xAF, 0x40, 0x41, // save EBP at 0x4140 + 4 * APIC ID
+        0xF4, 0xEB, 0xFD,
+    ];
+    #[rustfmt::skip]
+    let mut bsp = [
+        0xFC, 0x66, 0xB8, 0x10, 0, 0x8E, 0xD8, 0x8E, 0xC0, // DS, ES = 16
+        0xBE, 0, 4, 0x0F, 0, 0xBF, 0, 0x80, 0, 0, // copy trampoline to 0x8000
+        0xB9, ap.len() as u8, 0, 0, 0, 0xF3, 0xA4,
+        0xC7, 0x05, 0xF0, 0, 0xE0, 0xFE, 0xFF, 1, 0, 0, // enable LAPIC
+        0xC7, 0x05, 0, 3, 0xE0, 0xFE, 0, 0x45, 0x0C, 0, // INIT to all other CPUs
+        0xC7, 0x05, 0, 3, 0xE0, 0xFE, 8, 0x46, 0x0C, 0, // SIPI to all other CPUs
+    ].to_vec();
+    for index in 1..processor_count {
+        bsp.extend_from_slice(&[0x80, 0x3D, index, 0x41, 0, 0, 0xA7, 0x75, 0xF7]);
+    }
+    #[rustfmt::skip]
+    bsp.extend_from_slice(&[
+        0xBD, 0, 0, 0xA1, 0x5C, // EBP = 0x5ca10000
+        0xB0, b'B', 0xE6, 0xE9,
+        0x80, 0x3D, 0x10, 0x41, 0, 0, 1, 0x75, 0xF7,
+        0x81, 0xF5, 0, 0, 0, 0xCF, // update EBP
+        0xFE, 0x05, 0x20, 0x41, 0, 0, // count entries into phase two
+        0x80, 0x3D, 0x11, 0x41, 0, 0, 1, 0x75, 0xF7,
+        0x89, 0x2D, 0x40, 0x41, 0, 0, // save BSP EBP
+    ]);
+    for index in 1..processor_count {
+        bsp.extend_from_slice(&[0x80, 0x3D, 0x43 + 4 * index, 0x41, 0, 0, 0x93, 0x75, 0xF7]);
+    }
+    bsp.extend_from_slice(&[0xB0, b'D', 0xE6, 0xE9, 0xF4, 0xEB, 0xFD]);
+    let mut bios = pc_test_bios(&enter_protected);
+    bios[0x40..0x40 + bsp.len()].copy_from_slice(&bsp);
+    bios[0x400..0x400 + ap.len()].copy_from_slice(&ap);
+    bios[0xFFD8..0xFFE0].copy_from_slice(&0x00CF_9A00_0000_FFFF_u64.to_le_bytes());
+    bios
 }
 
 #[test]
@@ -3724,7 +3994,7 @@ fn qemu_pc_processor_round_trip_and_resume() {
         .build()
         .unwrap();
     let smp = rusty_box::params::BxParams::default()
-        .with_topology(1, 3, 1)
+        .with_topology(1, 5, 1)
         .unwrap();
     let unsupported_topology = smp.cpu_topology();
     assert!(matches!(

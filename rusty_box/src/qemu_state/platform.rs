@@ -110,7 +110,7 @@ pub enum PcProcessorCaptureFault {
 pub enum PcCpuRuntimeFault {
     #[error("the destination processor does not match the QEMU 11.2 qemu64 profile")]
     NativeProfile,
-    #[error("the application processor has an unexpected A20 address mask: {mask:#x}")]
+    #[error("an application processor has an unexpected A20 address mask: {mask:#x}")]
     ApplicationA20Mask { mask: i32 },
     #[error("the saved A20 address mask is invalid: {mask:#x}")]
     A20Mask { mask: i32 },
@@ -535,7 +535,7 @@ impl<T: crate::cpu::Instrumentation> crate::Emulator<T> {
             return Err(PcCpuRuntimeFault::NativeProfile);
         }
         let state = PcCpuRuntime::prepare(state, common, apic, timers)?;
-        if processor == PcProcessor::Application && !state.a20_open {
+        if processor != PcProcessor::Bootstrap && !state.a20_open {
             return Err(PcCpuRuntimeFault::ApplicationA20Mask {
                 mask: state.source.body.a20_mask,
             });

@@ -45,6 +45,11 @@ pub enum PcCheckpointExportFault<E> {
 
 #[derive(Debug, thiserror::Error)]
 pub enum PcCaptureFault {
+    #[error("the source checkpoint is missing {section:?} for {processor:?}")]
+    MissingProcessor {
+        processor: PcProcessor,
+        section: PcRequiredSection,
+    },
     #[error("required capture data is missing for {0:?}")]
     Missing(PcRequiredSection),
     #[error("the PC reset while settling the capture boundary")]
@@ -227,24 +232,34 @@ impl PcResumedCheckpoint {
             PcProcessor::Bootstrap,
             required(&source.cpu, Required::Cpu)?.clone(),
         )?;
-        let application_processor = source
-            .application_processor
-            .as_ref()
-            .map(|template| {
-                let capture = machine.capture_qemu_processor_for(
-                    PcProcessor::Application,
-                    required(&template.cpu, Required::Cpu)?.clone(),
-                )?;
-                if capture.timers != processor.timers {
-                    return Err(PcCaptureFault::ProcessorClock);
-                }
-                Ok(PcProcessorSections {
-                    local_apic: Some(capture.local_apic),
-                    cpu_common: Some(capture.common),
-                    cpu: Some(capture.cpu),
-                })
-            })
-            .transpose()?;
+        let topology = source.cpu_topology();
+        let mut applications = [const { None }; super::MAX_PC_PROCESSORS - 1];
+        for (slot, id) in applications
+            .iter_mut()
+            .zip(topology.application_processors())
+        {
+            let missing = || PcCaptureFault::MissingProcessor {
+                processor: id,
+                section: Required::Cpu,
+            };
+            let template = source
+                .application_records(id)
+                .and_then(|records| records.cpu.as_ref())
+                .ok_or_else(missing)?;
+            let capture = machine.capture_qemu_processor_for(id, template.clone())?;
+            if capture.timers != processor.timers {
+                return Err(PcCaptureFault::ProcessorClock);
+            }
+            *slot = Some(PcProcessorSections {
+                local_apic: Some(capture.local_apic),
+                cpu_common: Some(capture.common),
+                cpu: Some(capture.cpu),
+            });
+        }
+        let [
+            application_processor,
+            additional_application_processors @ ..,
+        ] = applications;
         let chipset = machine.capture_qemu_chipset()?;
         let dma = machine.capture_qemu_dma()?.map(Some);
         let fdc = machine
@@ -265,12 +280,13 @@ impl PcResumedCheckpoint {
             .map(|_| machine.capture_qemu_serial())
             .transpose()?;
         Ok(PcCheckpointSections {
-            topology: Some(source.cpu_topology()),
+            topology: Some(topology),
             local_apic: Some(processor.local_apic),
             timers: Some(processor.timers),
             cpu_common: Some(processor.common),
             cpu: Some(processor.cpu),
             application_processor,
+            additional_application_processors,
             vapic: source.vapic.clone(),
             i440fx: Some(chipset.i440fx),
             pci_host: Some(chipset.pci_host),

@@ -130,7 +130,7 @@ impl<'a> PcResumeInputs<'a> {
     }
 
     /// Configure the source machine's CPU and ACPI slot layout. The VMState
-    /// stream has the same processor records for all two-processor layouts.
+    /// stream uses the same records for layouts with the same processor count.
     pub const fn with_cpu_topology(mut self, topology: PcCpuTopology) -> Self {
         self.cpu_topology = topology;
         self
@@ -281,10 +281,10 @@ pub fn resume_pc_checkpoint<D: ReadCheckpointState>(
     resume_pc_checkpoint_with_disks(checkpoint, [disk], inputs, scratch)
 }
 
-/// Restore a headless `pc-i440fx-11.2` checkpoint with one or two
-/// `qemu64` TCG logical processors, a VM-clock RTC, up to four IDE hard disks, and optional
-/// floppy checkpoint peers. Supply each verified attachment or byte-identical
-/// runtime fork in any order.
+/// Restore a headless `pc-i440fx-11.2` checkpoint with up to four
+/// `qemu64` TCG logical processors, a VM-clock RTC, up to four IDE hard disks,
+/// and optional floppy checkpoint peers. Supply each verified attachment
+/// or byte-identical runtime fork in any order.
 pub fn resume_pc_checkpoint_with_disks<D: ReadCheckpointState>(
     checkpoint: CheckpointSet<'_, D>,
     disks: impl IntoIterator<Item = BoundDisk<Attachment>>,
@@ -805,13 +805,23 @@ impl PreparedPc {
             apic,
             timers,
         )?;
-        if let Some(processor) = &state.application_processor {
+        for processor in state.cpu_topology().application_processors() {
+            let missing = |section| processor.missing_section(section);
+            let records = state
+                .application_records(processor)
+                .ok_or_else(|| missing(Required::Cpu))?;
             install_processor(
                 &mut machine,
-                PcProcessor::Application,
-                need(&processor.cpu, Required::Cpu)?,
-                need(&processor.cpu_common, Required::CpuCommon)?,
-                need(&processor.local_apic, Required::LocalApic)?,
+                processor,
+                records.cpu.as_ref().ok_or_else(|| missing(Required::Cpu))?,
+                records
+                    .cpu_common
+                    .as_ref()
+                    .ok_or_else(|| missing(Required::CpuCommon))?,
+                records
+                    .local_apic
+                    .as_ref()
+                    .ok_or_else(|| missing(Required::LocalApic))?,
                 timers,
             )?;
         }
