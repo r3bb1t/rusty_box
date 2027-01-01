@@ -523,6 +523,12 @@ impl<S: WriteStore, C: CompressionDecoder, A: super::WritableAuxiliary<S::Error>
             .div_ceil(granularity);
         let cluster = self.geometry.cluster;
         let per_page = cluster * 8;
+        if end.div_ceil(per_page) > bitmap.table.length().bytes() / 8 {
+            return Err(BitmapFault::Entry {
+                offset: bitmap.offset,
+            }
+            .into());
+        }
         while first < end {
             let index = first / per_page;
             let within = first % per_page;

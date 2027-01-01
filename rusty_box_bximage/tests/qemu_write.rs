@@ -1336,6 +1336,76 @@ fn resizes_qemu_bitmaps_without_reviving_discarded_bits() {
 }
 
 #[test]
+fn applying_larger_snapshot_resizes_enabled_and_disabled_bitmaps() {
+    use rusty_box_bximage::qcow2::write::{
+        BitmapBit, BitmapGranularity, BitmapName, BitmapTracking, SnapshotCapture, bitmap_bit,
+    };
+    use rusty_box_bximage::qcow2::{
+        SnapshotId, SnapshotKey, SnapshotName, SnapshotTime, SubsecondNanos, UnixSeconds,
+        VmClockNanos,
+    };
+
+    let image = TempImage::new();
+    let original = GuestCapacity::from_bytes(4 * 1024 * 1024).unwrap();
+    let smaller = GuestCapacity::from_bytes(1024 * 1024).unwrap();
+    let restored_offset = GuestOffset::from_bytes(3 * 1024 * 1024);
+    let options = CreateOptions::v3(
+        original,
+        Layout::Standard(ClusterBits::from_encoded(9).unwrap()),
+        RefcountWidth::Sixteen,
+    );
+    let store = create(image.create(), options).unwrap();
+    let mut disk = WritableImage::open(store).unwrap();
+    let enabled = BitmapName::new(b"enabled").unwrap();
+    let disabled = BitmapName::new(b"disabled").unwrap();
+    let granularity = BitmapGranularity::from_bits(9).unwrap();
+    disk.add_bitmap(enabled, granularity, BitmapTracking::Enabled)
+        .unwrap();
+    disk.add_bitmap(disabled, granularity, BitmapTracking::Enabled)
+        .unwrap();
+    disk.write(GuestOffset::ZERO, &[0x35; 512]).unwrap();
+    disk.set_bitmap_tracking(disabled, BitmapTracking::Disabled)
+        .unwrap();
+    disk.write(restored_offset, &[0xA7; 512]).unwrap();
+    let name = SnapshotName::new(b"large").unwrap();
+    let time = SnapshotTime::new(UnixSeconds::new(42), SubsecondNanos::new(0).unwrap());
+    disk.create_snapshot(SnapshotCapture::new(
+        SnapshotId::new(b"1").unwrap(),
+        name,
+        time,
+        VmClockNanos::new(0),
+    ))
+    .unwrap();
+    disk.resize(smaller).unwrap();
+    disk.apply_snapshot(SnapshotKey::Name(name)).unwrap();
+    assert_eq!(disk.capacity(), original);
+
+    let mut bytes = [0; 512];
+    disk.read(restored_offset, &mut bytes).unwrap();
+    assert_eq!(bytes, [0xA7; 512]);
+    let mut store = disk.into_store();
+    assert_eq!(
+        bitmap_bit(&mut store, enabled, restored_offset).unwrap(),
+        BitmapBit::Dirty
+    );
+    assert_eq!(
+        bitmap_bit(&mut store, disabled, restored_offset).unwrap(),
+        BitmapBit::Clean
+    );
+    assert_eq!(
+        bitmap_bit(&mut store, disabled, GuestOffset::ZERO).unwrap(),
+        BitmapBit::Dirty
+    );
+    drop(store);
+    image.check();
+    image.qemu(
+        "QEMU_IO",
+        "qemu-io",
+        &["-f", "qcow2", "-c", "read -P 167 3M 512"],
+    );
+}
+
+#[test]
 fn refuses_an_oversized_bitmap_resize_before_changing_the_image() {
     use rusty_box_bximage::qcow2::write::{
         BitmapFault, BitmapGranularity, BitmapName, BitmapTracking, WriteError,

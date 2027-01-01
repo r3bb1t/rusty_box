@@ -344,23 +344,32 @@ impl<S: WriteStore, C: CompressionDecoder, A: super::WritableAuxiliary<S::Error>
     pub fn apply_snapshot(&mut self, key: SnapshotKey<'_>) -> Result<(), WriteError<S::Error>> {
         self.require_ready()?;
         let entry = self.locate(key)?;
-        self.check_bitmap_resize(entry.capacity())?;
+        let capacity = entry.capacity();
+        self.check_bitmap_resize(capacity)?;
         let header = self.image.header();
         let old_table = header.active_l1();
-        let new_table = entry.table.guest_prefix(entry.capacity(), header.layout());
+        let new_table = entry.table.guest_prefix(capacity, header.layout());
         self.preflight_increment(new_table)?;
 
-        self.begin_mutation()?;
+        let resize = capacity != header.capacity();
+        let bitmap_update = if resize {
+            BitmapUpdate::BeginResize
+        } else {
+            BitmapUpdate::Begin
+        };
+        self.begin_mutation_with_bitmaps(bitmap_update)?;
         let replacement = self.copy_root(new_table)?;
         self.change_root_refs(new_table, ReferenceUpdate::Increase)?;
-        self.publish_active_root(entry.capacity(), new_table.entries().get(), replacement)?;
+        self.publish_active_root(capacity, new_table.entries().get(), replacement)?;
 
         self.change_root_refs(old_table, ReferenceUpdate::Decrease)?;
         self.retire_span(old_table.span())?;
+        if resize {
+            self.resize_bitmaps(header, capacity)?;
+        }
         self.refresh_header()?;
         let active = self.image.header().active_l1();
         refresh_copied_flags(&mut self.image.store, self.geometry, active)?;
-        let capacity = entry.capacity();
         let changed = GuestRange::checked(
             GuestOffset::ZERO,
             ByteCount::from_bytes(capacity.bytes()),
