@@ -520,10 +520,17 @@ impl<S: WriteStore, C: CompressionDecoder, A: super::WritableAuxiliary<S::Error>
     }
 
     pub(super) fn begin_mutation(&mut self) -> Result<(), WriteError<S::Error>> {
+        self.begin_mutation_with_bitmaps(BitmapUpdate::Begin)
+    }
+
+    pub(super) fn begin_mutation_with_bitmaps(
+        &mut self,
+        update: BitmapUpdate,
+    ) -> Result<(), WriteError<S::Error>> {
         self.status = MutationStatus::Active;
         self.geometry
             .set_dirty(&mut self.image.store, MutationStatus::Active)?;
-        self.set_bitmap_update(BitmapUpdate::Begin)
+        self.set_bitmap_update(update)
     }
 
     pub(super) fn complete_snapshot_mutation(&mut self) -> Result<(), WriteError<S::Error>> {

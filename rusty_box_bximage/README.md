@@ -216,6 +216,12 @@ extended L2 entries. Guest reads still fall through to the backing file.
 at creation. `WritableImage::amend_refcount_width` repacks an existing v3
 image without changing its disk or snapshot contents.
 
+`WritableImage::resize` preserves persistent dirty bitmaps on QCOW2 v3.
+It keeps dirty bits for the retained disk, including a partially retained
+bitmap region, and clears discarded bits before a later grow.
+`WritableImage::merge_bitmaps` accepts different granularities and marks
+each destination region that overlaps a dirty source region.
+
 Internal snapshot sectors and a checkpoint's saved machine state are
 available through separate readers. The optional QEMU migration framing
 reads and writes v3 stream records. Native continuation of arbitrary QEMU CPU and

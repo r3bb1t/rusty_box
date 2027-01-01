@@ -1260,6 +1260,117 @@ fn updates_qemu_persistent_dirty_bitmap() {
 }
 
 #[test]
+fn resizes_qemu_bitmaps_without_reviving_discarded_bits() {
+    use rusty_box_bximage::qcow2::write::{BitmapBit, BitmapName, BitmapTracking, bitmap_bit};
+
+    let image = TempImage::new();
+    image.qemu(
+        "QEMU_IMG",
+        "qemu-img",
+        &["create", "-f", "qcow2", "-o", "cluster_size=4096,size=40M"],
+    );
+    let executable = std::env::var_os("QEMU_IMG").unwrap_or_else(|| "qemu-img".into());
+    for (name, granularity) in [("fine", "512"), ("coarse", "4096")] {
+        let result = Command::new(&executable)
+            .args(["bitmap", "--add", "-g", granularity])
+            .arg(&image.0)
+            .arg(name)
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+    }
+    image.qemu(
+        "QEMU_IO",
+        "qemu-io",
+        &[
+            "-f",
+            "qcow2",
+            "-c",
+            "write -z 0 16M",
+            "-c",
+            "write -P 7 32M 512",
+        ],
+    );
+
+    let fine = BitmapName::new(b"fine").unwrap();
+    let coarse = BitmapName::new(b"coarse").unwrap();
+    let mut disk = WritableImage::open(image.open()).unwrap();
+    disk.set_bitmap_tracking(coarse, BitmapTracking::Disabled)
+        .unwrap();
+    disk.resize(GuestCapacity::from_bytes(8 * 1024 * 1024 + 512).unwrap())
+        .unwrap();
+    drop(disk);
+    image.check();
+
+    let mut disk = WritableImage::open(image.open()).unwrap();
+    disk.resize(GuestCapacity::from_bytes(72 * 1024 * 1024).unwrap())
+        .unwrap();
+    drop(disk);
+    image.check();
+
+    image.qemu(
+        "QEMU_IO",
+        "qemu-io",
+        &["-f", "qcow2", "-c", "write -P 9 64M 512"],
+    );
+    let mut store = image.open();
+    for (bitmap, at, expected) in [
+        (fine, 0, BitmapBit::Dirty),
+        (fine, 8_388_608, BitmapBit::Dirty),
+        (fine, 8_389_120, BitmapBit::Clean),
+        (fine, 33_554_432, BitmapBit::Clean),
+        (fine, 67_108_864, BitmapBit::Dirty),
+        (coarse, 8_388_608, BitmapBit::Dirty),
+        (coarse, 8_392_704, BitmapBit::Clean),
+        (coarse, 33_554_432, BitmapBit::Clean),
+        (coarse, 67_108_864, BitmapBit::Clean),
+    ] {
+        assert_eq!(
+            bitmap_bit(&mut store, bitmap, GuestOffset::from_bytes(at)).unwrap(),
+            expected,
+            "{bitmap:?} at {at}"
+        );
+    }
+    drop(store);
+    image.check();
+}
+
+#[test]
+fn refuses_an_oversized_bitmap_resize_before_changing_the_image() {
+    use rusty_box_bximage::qcow2::write::{
+        BitmapFault, BitmapGranularity, BitmapName, BitmapTracking, WriteError,
+    };
+
+    let image = TempImage::new();
+    let capacity = GuestCapacity::from_bytes(4 * 1024 * 1024).unwrap();
+    let options = CreateOptions::v3(
+        capacity,
+        Layout::Standard(ClusterBits::from_encoded(12).unwrap()),
+        RefcountWidth::Sixteen,
+    );
+    let store = create(image.create(), options).unwrap();
+    let mut disk = WritableImage::open(store).unwrap();
+    let name = BitmapName::new(b"fine").unwrap();
+    disk.add_bitmap(
+        name,
+        BitmapGranularity::from_bits(9).unwrap(),
+        BitmapTracking::Enabled,
+    )
+    .unwrap();
+    let before = fs::read(&image.0).unwrap();
+    let oversized = GuestCapacity::from_bytes((2 << 40) + 512).unwrap();
+    assert!(matches!(
+        disk.resize(oversized),
+        Err(WriteError::Bitmap(BitmapFault::BitmapSize { .. }))
+    ));
+    assert_eq!(fs::read(&image.0).unwrap(), before);
+    disk.resize(GuestCapacity::from_bytes(8 * 1024 * 1024).unwrap())
+        .unwrap();
+    drop(disk);
+    image.check();
+}
+
+#[test]
 fn preserves_qemu_packed_compressed_clusters_across_snapshot_updates() {
     use rusty_box_bximage::qcow2::write::SnapshotCapture;
     use rusty_box_bximage::qcow2::{

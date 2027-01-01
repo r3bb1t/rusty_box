@@ -1,13 +1,17 @@
+mod merge;
+mod resize;
+
 use core::convert::Infallible;
 
 use super::super::header::ExtensionCursor;
 use super::super::{CompressionDecoder, ExtensionKind, FileSpan, Header, QcowVersion};
 use super::{OFFSET_MASK, WritableImage, WriteError, read_at, read_word, write_at, zero_at};
-use crate::disk::{ByteCount, GuestCapacity, GuestOffset, GuestRange, ReadDisk};
+use crate::disk::{ByteCount, GuestCapacity, GuestOffset, GuestRange};
 use crate::storage::{FileLength, FileOffset, ReadStore, WriteStore};
 
 const IN_USE: u32 = 1;
 const AUTO: u32 = 2;
+const BITMAPS_CONSISTENT: u64 = 1;
 const MAX_BITMAPS: u32 = 65_535;
 const MAX_PHYSICAL_SIZE: u64 = 512 * 1024 * 1024;
 
@@ -42,6 +46,23 @@ impl BitmapGranularity {
     pub const fn bytes(self) -> ByteCount {
         ByteCount::from_bytes(1 << self.0)
     }
+
+    fn bit_count(self, capacity: GuestCapacity) -> u64 {
+        capacity.bytes().div_ceil(self.bytes().bytes())
+    }
+
+    fn table_length(self, capacity: GuestCapacity, cluster: u64) -> Result<ByteCount, BitmapFault> {
+        let bitmap_bytes = self.bit_count(capacity).div_ceil(8);
+        if bitmap_bytes == 0 {
+            return Err(BitmapFault::EmptyDisk);
+        }
+        if bitmap_bytes > MAX_PHYSICAL_SIZE {
+            return Err(BitmapFault::BitmapSize {
+                required: ByteCount::from_bytes(bitmap_bytes),
+            });
+        }
+        Ok(ByteCount::from_bytes(bitmap_bytes.div_ceil(cluster) * 8))
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -75,6 +96,8 @@ pub enum BitmapFault {
     HeaderFull,
     #[error("bitmap data needs {required:?}")]
     BitmapSize { required: ByteCount },
+    #[error("a disk with persistent bitmaps must have nonzero capacity")]
+    EmptyDisk,
     #[error("bitmap directory is not marked consistent")]
     DirectoryInconsistent,
     #[error("bitmap directory payload is invalid at {offset:?}")]
@@ -89,13 +112,6 @@ pub enum BitmapFault {
     NotFound,
     #[error("bitmap name identifies more than one entry")]
     Ambiguous,
-    #[error("bitmap granularities differ: source {source_bits:?}, destination {destination:?}")]
-    MergeGranularity {
-        source_bits: BitmapGranularity,
-        destination: BitmapGranularity,
-    },
-    #[error("resize to {requested:?} requires resizing persistent bitmaps")]
-    Resize { requested: GuestCapacity },
 }
 
 #[derive(Clone, Copy)]
@@ -227,12 +243,7 @@ impl BitmapCursor {
             FileOffset::from_bytes(table_at),
             ByteCount::from_bytes(entries * 8),
         );
-        let minimum = self
-            .header
-            .capacity()
-            .bytes()
-            .div_ceil(granularity.bytes().bytes())
-            .div_ceil(8);
+        let minimum = granularity.bit_count(self.header.capacity()).div_ceil(8);
         let entry_length = (24 + name_size).next_multiple_of(8);
 
         if data[16] != 1
@@ -428,11 +439,23 @@ impl<S: WriteStore, C: CompressionDecoder, A: super::WritableAuxiliary<S::Error>
     }
 
     pub(super) fn check_bitmap_resize(
-        &self,
+        &mut self,
         requested: GuestCapacity,
     ) -> Result<(), WriteError<S::Error>> {
-        if self.image.header().bitmap_directory().is_some() && self.capacity() != requested {
-            return Err(BitmapFault::Resize { requested }.into());
+        let header = self.image.header();
+        if header.bitmap_directory().is_none() {
+            return Ok(());
+        }
+        let store = &mut self.image.store;
+        let length = store.length().map_err(WriteError::StoreLength)?;
+        if let Some(directory) = BitmapDirectory::load(store, header, length)? {
+            let mut cursor = directory.entries(header);
+            while let Some(entry) = cursor.next(store, length)? {
+                entry.ensure_consistent()?;
+                entry
+                    .granularity
+                    .table_length(requested, self.geometry.cluster)?;
+            }
         }
         Ok(())
     }
@@ -450,6 +473,7 @@ impl<S: WriteStore, C: CompressionDecoder, A: super::WritableAuxiliary<S::Error>
         let mut cursor = directory.entries(header);
         while let Some(entry) = cursor.next(store, length)? {
             let flags = match update {
+                BitmapUpdate::BeginResize => entry.flags | IN_USE,
                 BitmapUpdate::Begin if entry.tracking() == BitmapTracking::Enabled => {
                     entry.flags | IN_USE
                 }
@@ -535,6 +559,7 @@ impl<S: WriteStore, C: CompressionDecoder, A: super::WritableAuxiliary<S::Error>
 #[derive(Clone, Copy)]
 pub(super) enum BitmapUpdate {
     Begin,
+    BeginResize,
     Finish,
 }
 
@@ -612,22 +637,11 @@ impl<S: WriteStore, C: CompressionDecoder, A: super::WritableAuxiliary<S::Error>
             return Err(BitmapFault::DirectoryFull.into());
         }
 
-        let cluster = self.geometry.cluster;
-        let bitmap_bytes = header
-            .capacity()
-            .bytes()
-            .div_ceil(granularity.bytes().bytes())
-            .div_ceil(8);
-        let entries = bitmap_bytes.div_ceil(cluster);
-        if entries == 0 || entries * cluster > MAX_PHYSICAL_SIZE {
-            return Err(BitmapFault::BitmapSize {
-                required: ByteCount::from_bytes(bitmap_bytes),
-            }
-            .into());
-        }
+        let table_length = granularity.table_length(header.capacity(), self.geometry.cluster)?;
+        let entries = (table_length.bytes() / 8) as u32;
 
         self.begin_mutation()?;
-        let table = self.claim_extent(ByteCount::from_bytes(entries * 8))?;
+        let table = self.claim_extent(table_length)?;
         let directory = self.claim_extent(ByteCount::from_bytes(new_size))?;
         self.copy_store(
             old_span.offset().bytes(),
@@ -642,7 +656,7 @@ impl<S: WriteStore, C: CompressionDecoder, A: super::WritableAuxiliary<S::Error>
             BitmapTracking::Disabled => 0,
         };
         entry[..8].copy_from_slice(&table.bytes().to_be_bytes());
-        entry[8..12].copy_from_slice(&(entries as u32).to_be_bytes());
+        entry[8..12].copy_from_slice(&entries.to_be_bytes());
         entry[12..16].copy_from_slice(&flags.to_be_bytes());
         entry[16] = 1;
         entry[17] = granularity.0;
@@ -657,7 +671,8 @@ impl<S: WriteStore, C: CompressionDecoder, A: super::WritableAuxiliary<S::Error>
         self.finish_mutation()
     }
 
-    /// OR the source bitmap into another bitmap in the same image.
+    /// Mark every destination bit that overlaps a dirty region of the source
+    /// bitmap. Both bitmaps must belong to the same image.
     pub fn merge_bitmaps(
         &mut self,
         source: BitmapName<'_>,
@@ -669,20 +684,18 @@ impl<S: WriteStore, C: CompressionDecoder, A: super::WritableAuxiliary<S::Error>
         if from.offset == to.offset {
             return Ok(());
         }
-        if from.granularity != to.granularity {
-            return Err(BitmapFault::MergeGranularity {
-                source_bits: from.granularity,
-                destination: to.granularity,
-            }
-            .into());
-        }
-        if from.table.length() != to.table.length() {
+        let same_granularity = from.granularity == to.granularity;
+        if same_granularity && from.table.length() != to.table.length() {
             return Err(BitmapFault::Entry { offset: to.offset }.into());
         }
 
         self.begin_mutation()?;
         to.set_flags(&mut self.image.store, to.flags | IN_USE)?;
         self.image.store.flush().map_err(WriteError::StoreFlush)?;
+        if !same_granularity {
+            self.merge_mixed_granularities(from, to)?;
+            return self.finish_mutation();
+        }
         let cluster = self.geometry.cluster;
         for index in 0..from.table.length().bytes() / 8 {
             let from_at = from.table.offset().bytes() + index * 8;
@@ -792,16 +805,7 @@ impl<S: WriteStore, C: CompressionDecoder, A: super::WritableAuxiliary<S::Error>
             )?;
         }
 
-        let table = removed.table.offset().bytes();
-        let cluster = self.geometry.cluster;
-        for index in 0..removed.table.length().bytes() / 8 {
-            let at = table + index * 8;
-            let word = read_word(&mut self.image.store, at)?;
-            let page = BitmapPage::decode(word, FileOffset::from_bytes(at), cluster, length)?;
-            if let BitmapPage::Data(offset) = page {
-                self.geometry.release(&mut self.image.store, offset)?;
-            }
-        }
+        self.retire_bitmap_pages(removed.table, 0, length)?;
         self.retire_span(removed.table)?;
         self.retire_span(previous.span)?;
         self.refresh_header()?;
@@ -812,9 +816,10 @@ impl<S: WriteStore, C: CompressionDecoder, A: super::WritableAuxiliary<S::Error>
         &mut self,
         consistency: DirectoryConsistency,
     ) -> Result<(), WriteError<S::Error>> {
+        let flags = read_word(&mut self.image.store, 88)?;
         let flags = match consistency {
-            DirectoryConsistency::Updating => 0u64,
-            DirectoryConsistency::Published => 1,
+            DirectoryConsistency::Updating => flags & !BITMAPS_CONSISTENT,
+            DirectoryConsistency::Published => flags | BITMAPS_CONSISTENT,
         };
         write_at(&mut self.image.store, 88, &flags.to_be_bytes())?;
         self.image.store.flush().map_err(WriteError::StoreFlush)

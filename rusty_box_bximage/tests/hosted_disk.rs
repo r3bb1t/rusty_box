@@ -147,7 +147,7 @@ fn detects_qcow_and_excludes_another_writer() {
 #[test]
 fn raw_attachment_keeps_the_acquired_file_access_and_checkpoint_identity() {
     use rusty_box_bximage::checkpoint::{CheckpointDiskIdentity, DiskSlot, MediaIdentity};
-    use rusty_box_bximage::disk::{AttachmentError, WriteDisk};
+    use rusty_box_bximage::disk::AttachmentError;
     use rusty_box_bximage::files::AttachmentOptions;
 
     let path = Temp::new();

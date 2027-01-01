@@ -635,6 +635,163 @@ fn growing_backed_disk_masks_bytes_beyond_its_old_end() {
 }
 
 #[test]
+fn merges_dirty_bitmaps_across_granularities_like_qemu() {
+    use rusty_box_bximage::files;
+    use rusty_box_bximage::qcow2::write::{BitmapBit, BitmapName, bitmap_bit};
+    use rusty_box_bximage::storage::FileStore;
+
+    let qemu = Qemu::new();
+    qemu.image(&[
+        "create",
+        "-f",
+        "qcow2",
+        "-o",
+        "cluster_size=4096",
+        "disk.qcow2",
+        "41943552",
+    ]);
+    qemu.image(&["bitmap", "--add", "-g", "512", "disk.qcow2", "fine"]);
+    qemu.image(&["bitmap", "--add", "-g", "4096", "disk.qcow2", "coarse"]);
+    qemu.image(&["bitmap", "--disable", "disk.qcow2", "coarse"]);
+    qemu.io(&[
+        "-f",
+        "qcow2",
+        "-c",
+        "write -z 0 16M",
+        "-c",
+        "write -P 7 20972032 512",
+        "-c",
+        "write -P 9 40M 512",
+        "disk.qcow2",
+    ]);
+    qemu.image(&["bitmap", "--disable", "disk.qcow2", "fine"]);
+    qemu.image(&["bitmap", "--enable", "disk.qcow2", "coarse"]);
+    qemu.io(&["-f", "qcow2", "-c", "write -P 8 28M 512", "disk.qcow2"]);
+    qemu.image(&["bitmap", "--disable", "disk.qcow2", "coarse"]);
+
+    let path = qemu.0.join("disk.qcow2");
+    let reference = qemu.0.join("reference.qcow2");
+    fs::copy(&path, &reference).unwrap();
+    let fine = BitmapName::new(b"fine").unwrap();
+    let coarse = BitmapName::new(b"coarse").unwrap();
+
+    qemu.image(&["bitmap", "--merge", "fine", "reference.qcow2", "coarse"]);
+    let mut disk = files::open_writable_qcow2(&path).unwrap();
+    disk.merge_bitmaps(fine, coarse).unwrap();
+    drop(disk);
+    let expect_bits = |name, points: &[(u64, BitmapBit)]| {
+        let mut ours = FileStore::new(fs::File::open(&path).unwrap());
+        let mut qemu = FileStore::new(fs::File::open(&reference).unwrap());
+        for &(at, expected) in points {
+            let at = GuestOffset::from_bytes(at);
+            assert_eq!(
+                bitmap_bit(&mut ours, name, at).unwrap(),
+                expected,
+                "our bitmap at {at:?}"
+            );
+            assert_eq!(
+                bitmap_bit(&mut qemu, name, at).unwrap(),
+                expected,
+                "QEMU bitmap at {at:?}"
+            );
+        }
+    };
+    expect_bits(
+        coarse,
+        &[
+            (0, BitmapBit::Dirty),
+            (16_777_216, BitmapBit::Clean),
+            (20_971_520, BitmapBit::Dirty),
+            (20_975_616, BitmapBit::Clean),
+            (29_360_128, BitmapBit::Dirty),
+            (41_943_040, BitmapBit::Dirty),
+        ],
+    );
+    expect_bits(
+        fine,
+        &[
+            (20_971_520, BitmapBit::Clean),
+            (29_360_128, BitmapBit::Clean),
+        ],
+    );
+
+    qemu.image(&["bitmap", "--merge", "coarse", "reference.qcow2", "fine"]);
+    let mut disk = files::open_writable_qcow2(&path).unwrap();
+    disk.merge_bitmaps(coarse, fine).unwrap();
+    drop(disk);
+    expect_bits(
+        fine,
+        &[
+            (16_776_704, BitmapBit::Dirty),
+            (16_777_216, BitmapBit::Clean),
+            (20_971_520, BitmapBit::Dirty),
+            (20_975_104, BitmapBit::Dirty),
+            (20_975_616, BitmapBit::Clean),
+            (29_363_712, BitmapBit::Dirty),
+            (29_364_224, BitmapBit::Clean),
+            (41_943_040, BitmapBit::Dirty),
+        ],
+    );
+    qemu.image(&["check", "disk.qcow2"]);
+    qemu.image(&["bitmap", "--enable", "disk.qcow2", "fine"]);
+}
+
+#[test]
+fn resizes_a_qemu_raw_external_disk_with_a_persistent_bitmap() {
+    use rusty_box_bximage::disk::GuestCapacity;
+    use rusty_box_bximage::files;
+    use rusty_box_bximage::qcow2::write::{BitmapBit, BitmapName, bitmap_bit};
+    use rusty_box_bximage::qcow2::{DataFile, Header};
+    use rusty_box_bximage::storage::FileStore;
+
+    let qemu = Qemu::new();
+    qemu.image(&[
+        "create",
+        "-f",
+        "qcow2",
+        "-o",
+        "data_file=payload.raw,data_file_raw=on",
+        "disk.qcow2",
+        "2M",
+    ]);
+    qemu.image(&["bitmap", "--add", "-g", "4096", "disk.qcow2", "tracking"]);
+    qemu.io(&["-f", "qcow2", "-c", "write -P 69 0 512", "disk.qcow2"]);
+
+    let path = qemu.0.join("disk.qcow2");
+    let mut disk = files::open_writable_qcow2(&path).unwrap();
+    disk.resize(GuestCapacity::from_bytes(4 * 1024 * 1024).unwrap())
+        .unwrap();
+    drop(disk);
+    qemu.image(&["check", "disk.qcow2"]);
+
+    let mut store = FileStore::new(fs::File::open(path).unwrap());
+    assert_eq!(Header::read(&mut store).unwrap().data_file(), DataFile::Raw);
+    let name = BitmapName::new(b"tracking").unwrap();
+    assert_eq!(
+        bitmap_bit(&mut store, name, GuestOffset::ZERO).unwrap(),
+        BitmapBit::Dirty
+    );
+    let grown = GuestOffset::from_bytes(3 * 1024 * 1024);
+    assert_eq!(
+        bitmap_bit(&mut store, name, grown).unwrap(),
+        BitmapBit::Clean
+    );
+    qemu.io(&[
+        "-f",
+        "qcow2",
+        "-c",
+        "read -P 69 0 512",
+        "-c",
+        "read -P 0 3M 512",
+        "disk.qcow2",
+    ]);
+    assert_eq!(
+        fs::metadata(qemu.0.join("payload.raw")).unwrap().len(),
+        4 * 1024 * 1024
+    );
+}
+
+#[test]
 fn writes_raw_and_mapped_external_data_files() {
     use rusty_box_bximage::disk::{ByteCount, DiskAccess, GuestCapacity, GuestRange, WriteDisk};
     use rusty_box_bximage::files::{self, DiskFormat, FileImageError, ImageSelection};

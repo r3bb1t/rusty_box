@@ -1,4 +1,5 @@
 use super::super::{CompressionDecoder, QcowVersion, Table};
+use super::bitmap::BitmapUpdate;
 use super::{
     COPIED, ClusterPatch, OFFSET_MASK, Replacement, WritableImage, WriteError, read_word, write_at,
 };
@@ -24,11 +25,11 @@ impl<S: WriteStore, C: CompressionDecoder, A: super::WritableAuxiliary<S::Error>
     WritableImage<S, C, A>
 {
     /// Resize the active disk. Saved snapshots retain their own capacity and
-    /// data, and a later grow exposes zeros over the discarded area.
+    /// data. Persistent bitmaps retain bits covering the surviving disk and
+    /// start clean over newly added sectors beyond the last retained bit.
     pub fn resize(&mut self, capacity: GuestCapacity) -> Result<(), WriteError<S::Error>> {
         self.require_ready()?;
         let current = self.capacity();
-        self.check_bitmap_resize(capacity)?;
         if capacity == current {
             return Ok(());
         }
@@ -45,6 +46,7 @@ impl<S: WriteStore, C: CompressionDecoder, A: super::WritableAuxiliary<S::Error>
             }
             .into());
         }
+        self.check_bitmap_resize(capacity)?;
 
         let cluster = self.geometry.cluster;
         let l2_entries = cluster / self.geometry.layout.entry_bytes();
@@ -55,7 +57,7 @@ impl<S: WriteStore, C: CompressionDecoder, A: super::WritableAuxiliary<S::Error>
             partial_entries: surviving_clusters % l2_entries,
         };
 
-        self.begin_mutation()?;
+        self.begin_mutation_with_bitmaps(BitmapUpdate::BeginResize)?;
         let external = header.data_file() != super::DataFile::Embedded;
         if external && capacity > current {
             let prior_length = FileLength::from_bytes(current.bytes());
@@ -100,6 +102,7 @@ impl<S: WriteStore, C: CompressionDecoder, A: super::WritableAuxiliary<S::Error>
         if capacity > current {
             self.map_grown_disk(header, current, capacity)?;
         }
+        self.resize_bitmaps(header, capacity)?;
         self.complete_snapshot_mutation()
     }
 
