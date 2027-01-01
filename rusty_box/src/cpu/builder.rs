@@ -1,6 +1,7 @@
 #![allow(unused_assignments, dead_code)]
 
 use super::Result;
+use super::apic::BxLocalApic;
 use crate::config::A20Mask;
 use crate::cpu::BxCpuC;
 use crate::cpu::cpudb::CpuModel;
@@ -94,6 +95,9 @@ impl BxCpuBuilder {
         core::ptr::addr_of_mut!((*ptr).instrumentation)
             .write(super::instrumentation::InstrumentationRegistry::with_tracer(tracer));
         core::ptr::addr_of_mut!((*ptr).mmio).write(crate::memory::mmio::MmioRegistry::new());
+        // The QEMU LAPIC timer contains a nonzero clock rate. A zeroed LAPIC
+        // does not necessarily encode an absent timer.
+        core::ptr::addr_of_mut!((*ptr).lapic).write(BxLocalApic::default());
         (*ptr).dtlb.flush();
         (*ptr).itlb.flush();
         // The allocation arrives zeroed, and zero is a MEANINGFUL value for both
