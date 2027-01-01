@@ -541,6 +541,12 @@ impl FwCfgState {
 
 #[cfg(feature = "alloc")]
 impl<T: Instrumentation, E: SliceEngine<T>> Emulator<T, E> {
+    /// Capture the live fw_cfg cursor over a restored catalog, using the
+    /// original ACPI allocation metadata. Returns `None` for native catalogs.
+    pub fn capture_qemu_fw_cfg(&self, source: FwCfgState) -> Option<FwCfgState> {
+        self.device_manager.fw_cfg.capture_qemu_cursor(source)
+    }
+
     /// Restore the saved fw_cfg cursor, DMA address and ACPI firmware regions.
     pub fn restore_qemu_fw_cfg(
         &mut self,

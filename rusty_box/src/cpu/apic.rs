@@ -184,6 +184,14 @@ impl<T: super::Instrumentation> super::BxCpuC<T> {
     }
 
     #[cfg(feature = "qemu-state")]
+    #[cfg(feature = "alloc")]
+    pub(crate) fn qemu_virtual_clock_at(&self, ticks: u64) -> Option<u64> {
+        self.lapic
+            .qemu_timer
+            .map(|timer| timer.clock_nanos_at(ticks))
+    }
+
+    #[cfg(feature = "qemu-state")]
     pub(crate) fn capture_qemu_local_apic(
         &self,
     ) -> Result<crate::qemu_state::LocalApicState, LocalApicRestoreFault> {

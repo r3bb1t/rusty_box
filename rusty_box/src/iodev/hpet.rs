@@ -106,6 +106,11 @@ impl HpetTimer {
             qemu: QemuHpetTimer::EMPTY,
         }
     }
+
+    #[cfg(feature = "qemu-state")]
+    pub(crate) fn qemu_migration_progress(&self) -> (bool, Option<u64>) {
+        (self.qemu.waiting_for_wrap, self.qemu.deadline_ns)
+    }
 }
 
 /// One deferred pc-system timer operation for an HPET comparator.
@@ -220,6 +225,7 @@ struct QemuHpetTimer {
     compare: u64,
     last_ns: u64,
     waiting_for_wrap: bool,
+    deadline_ns: Option<u64>,
 }
 
 #[cfg(feature = "qemu-state")]
@@ -228,6 +234,7 @@ impl QemuHpetTimer {
         compare: 0,
         last_ns: 0,
         waiting_for_wrap: false,
+        deadline_ns: None,
     };
 }
 
@@ -442,7 +449,12 @@ impl BxHpetC {
     }
 
     #[cfg(feature = "qemu-state")]
-    pub(crate) fn set_qemu_comparator_state(&mut self, index: usize, waiting_for_wrap: bool) {
+    pub(crate) fn set_qemu_comparator_state(
+        &mut self,
+        index: usize,
+        waiting_for_wrap: bool,
+        deadline: Option<crate::qemu_state::QemuVirtualClockDeadline>,
+    ) {
         let HpetSchedule::Qemu11_2(clock) = self.schedule else {
             return;
         };
@@ -451,7 +463,29 @@ impl BxHpetC {
             compare: Self::qemu_compare(timer, self.hpet_counter),
             last_ns: clock.source_ns.wrapping_sub(1_000_000_000),
             waiting_for_wrap,
+            deadline_ns: deadline.map(crate::qemu_state::QemuVirtualClockDeadline::nanoseconds),
         };
+    }
+
+    #[cfg(feature = "qemu-state")]
+    pub(crate) fn qemu_migration_counter(&self, current: VmClock) -> Option<(u64, Option<u64>)> {
+        let HpetSchedule::Qemu11_2(clock) = self.schedule else {
+            return None;
+        };
+        if self.enabled() {
+            let counter = clock.now(current).wrapping_add(clock.offset) / HPET_CLK_PERIOD;
+            Some((counter, Some(clock.offset)))
+        } else {
+            Some((self.hpet_counter, None))
+        }
+    }
+
+    #[cfg(feature = "qemu-state")]
+    pub(crate) fn qemu_migration_deadline_tick(&self, deadline_ns: u64) -> Option<u64> {
+        match self.schedule {
+            HpetSchedule::Qemu11_2(clock) => clock.native_tick(deadline_ns),
+            HpetSchedule::Native => None,
+        }
     }
 
     #[cfg(feature = "qemu-state")]
@@ -471,9 +505,9 @@ impl BxHpetC {
             deadline = timer.qemu.last_ns.wrapping_add(1_000);
         }
         timer.qemu.last_ns = deadline;
-        let deadline = clock
-            .native_tick((deadline as i64).max(0) as u64)
-            .unwrap_or(u64::MAX);
+        let deadline_ns = (deadline as i64).max(0) as u64;
+        timer.qemu.deadline_ns = Some(deadline_ns);
+        let deadline = clock.native_tick(deadline_ns).unwrap_or(u64::MAX);
         self.pending.timer_ops[index] = Some(HpetTimerOp::ArmAtTicks(deadline));
     }
 
@@ -581,6 +615,10 @@ impl BxHpetC {
     /// Bochs `hpet_del_timer`.
     fn hpet_del_timer(&mut self, index: usize) {
         self.pending.timer_ops[index] = Some(HpetTimerOp::Deactivate);
+        #[cfg(feature = "qemu-state")]
+        {
+            self.timers[index].qemu.deadline_ns = None;
+        }
         // QEMU only lowers a route the comparator has asserted as a level.
         // An idle comparator configured for IRQ0 does not own the PIT wire.
         if !self.qemu_mode() || self.isr & (1 << index) != 0 {
@@ -596,6 +634,7 @@ impl BxHpetC {
         let timer = self.timers[index];
         #[cfg(feature = "qemu-state")]
         if let HpetSchedule::Qemu11_2(clock) = self.schedule {
+            self.timers[index].qemu.deadline_ns = None;
             if Self::timer_is_periodic(&timer) && timer.period != 0 {
                 let elapsed = cur_tick.wrapping_sub(timer.qemu.compare);
                 let compare = if (elapsed as i64) > 0 {

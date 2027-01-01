@@ -179,7 +179,7 @@ impl HpetState {
             target.fsb = saved.fsb_route;
             target.period = saved.period.ticks();
             target.last_checked = 0;
-            hpet.set_qemu_comparator_state(index, saved.waiting_for_wrap());
+            hpet.set_qemu_comparator_state(index, saved.waiting_for_wrap(), saved.deadline());
         }
     }
 }
@@ -204,6 +204,18 @@ pub enum HpetRestoreFault {
     TimerDeadline(HpetComparatorIndex),
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum HpetCaptureFault {
+    #[error("the HPET does not have a restored QEMU clock")]
+    ClockOrigin,
+    #[error("the HPET has deferred timer or interrupt work")]
+    PendingWork,
+    #[error("the timer owner for HPET {0:?} is unavailable")]
+    TimerOwner(HpetComparatorIndex),
+    #[error("the scheduled HPET {0:?} disagrees with the recorded QEMU deadline")]
+    TimerDeadline(HpetComparatorIndex),
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct HpetComparatorIndex(u8);
 
@@ -214,6 +226,58 @@ impl HpetComparatorIndex {
 }
 
 impl<T: Instrumentation> Emulator<T> {
+    /// Capture the HPET's running counter and exact comparator deadlines on the QEMU clock.
+    pub fn capture_qemu_hpet(&self) -> Result<HpetState, HpetCaptureFault> {
+        let hpet = &self.device_manager.hpet;
+        if hpet.has_pending_work()
+            || self.devices.has_pending_boundary_work()
+            || self.pc_system.has_fired_timers()
+        {
+            return Err(HpetCaptureFault::PendingWork);
+        }
+        let clock = self.pc_system.clock_at(self.pc_system.time_ticks());
+        let (counter, clock_offset) = hpet
+            .qemu_migration_counter(clock)
+            .ok_or(HpetCaptureFault::ClockOrigin)?;
+        let mut comparators = core::array::from_fn(|_| HpetComparatorState::default());
+        for (index, (timer, saved)) in hpet.timers.iter().zip(&mut comparators).enumerate() {
+            let comparator = HpetComparatorIndex(index as u8);
+            let handle = hpet.timer_handles[index]
+                .filter(|handle| *handle != 0 && *handle < self.pc_system.num_timers())
+                .ok_or(HpetCaptureFault::TimerOwner(comparator))?;
+            let (waiting_for_wrap, deadline) = timer.qemu_migration_progress();
+            let expected = deadline
+                .map(|ns| {
+                    hpet.qemu_migration_deadline_tick(ns)
+                        .map(|tick| tick.saturating_sub(clock.now().ticks()).max(1))
+                        .ok_or(HpetCaptureFault::TimerDeadline(comparator))
+                })
+                .transpose()?;
+            if self.pc_system.is_timer_active(handle) != deadline.is_some()
+                || self.pc_system.timer_countdown(handle) != expected.unwrap_or(0)
+            {
+                return Err(HpetCaptureFault::TimerDeadline(comparator));
+            }
+            *saved = HpetComparatorState {
+                number: comparator.index(),
+                config: timer.config,
+                compare: HpetTicks(timer.cmp),
+                fsb_route: timer.fsb,
+                period: HpetTicks(timer.period),
+                wrapping: u8::from(waiting_for_wrap),
+                deadline: deadline.map_or(-1, |time| time as i64),
+            };
+        }
+        Ok(HpetState {
+            config: hpet.config,
+            counter: HpetTicks(counter),
+            comparators,
+            interrupt_status: hpet.isr,
+            rtc_irq_level: self.device_manager.cmos.irq_source_asserted().then_some(1),
+            clock_offset,
+        })
+    }
+
     /// Install the saved HPET counter phase, comparator registers and
     /// scheduled work over the destination clock. Restore the matching RTC
     /// before this operation, then install the saved interrupt fabric.

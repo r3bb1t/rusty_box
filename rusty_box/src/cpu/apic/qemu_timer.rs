@@ -70,11 +70,14 @@ impl QemuLapicTimer {
         self.load_nanos = self.nanos_at(ticks);
     }
 
-    fn nanos_at(self, ticks: u64) -> u64 {
+    pub(super) fn clock_nanos_at(self, ticks: u64) -> u64 {
         let elapsed = VmInstant::from_ticks(ticks.saturating_sub(self.clock.now().ticks()));
         self.source_nanos
             .saturating_add(self.clock.rate().nanos_at(elapsed))
-            .min(i64::MAX as u64)
+    }
+
+    fn nanos_at(self, ticks: u64) -> u64 {
+        self.clock_nanos_at(ticks).min(i64::MAX as u64)
     }
 
     pub(super) fn current_count(

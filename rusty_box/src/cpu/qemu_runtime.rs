@@ -9,7 +9,7 @@ use super::msr::BX_MSR_TSC_AUX;
 #[cfg(feature = "alloc")]
 use crate::config::A20Mask;
 #[cfg(feature = "alloc")]
-use crate::qemu_state::{PcCpuRuntime, PcCpuRuntimeFault};
+use crate::qemu_state::{PcCpuRuntime, PcCpuRuntimeFault, X86CpuState};
 
 const MCG_CAP: u32 = 0x179;
 const MCG_STATUS: u32 = 0x17A;
@@ -25,6 +25,56 @@ const QEMU_MACHINE_CHECK_CAPABILITIES: u64 = 0x0100_010A;
 const QEMU_MISC_ENABLE_RESET: u64 = 1;
 
 impl<T: Instrumentation> BxCpuC<T> {
+    #[cfg(feature = "alloc")]
+    pub(crate) fn capture_qemu_runtime_registers(
+        &self,
+        state: &mut X86CpuState,
+    ) -> Result<(), PcCpuRuntimeFault> {
+        if !self.cpuid.uses_model_cpuid() || !self.lapic.uses_qemu_profile() {
+            return Err(PcCpuRuntimeFault::NativeProfile);
+        }
+        if self.in_vmx || self.in_svm_guest || self.is_in_smm() {
+            return Err(PcCpuRuntimeFault::ExecutionMode);
+        }
+        let body = &mut state.body;
+        body.smbase = self.smbase;
+        body.svm.tsc_offset = self.tsc_offset as u64;
+        body.svm.host_save_address = self.msr.svm_hsave_pa;
+        body.tsc_aux = u64::from(self.msr.tsc_aux);
+        body.mtrr.default_type = u64::from(self.msr.mtrr_deftype);
+        body.mtrr.fixed[0] = self.msr.mtrrfix64k.U64();
+        for (target, register) in body.mtrr.fixed[1..3].iter_mut().zip(&self.msr.mtrrfix16k) {
+            *target = register.U64();
+        }
+        for (target, register) in body.mtrr.fixed[3..].iter_mut().zip(&self.msr.mtrrfix4k) {
+            *target = register.U64();
+        }
+        for (target, &[base, mask]) in body
+            .mtrr
+            .variable
+            .iter_mut()
+            .zip(self.msr.mtrrphys.as_chunks::<2>().0)
+        {
+            *target = crate::qemu_state::MtrrPair { base, mask };
+        }
+        body.machine_check.capabilities = self.msrs[MCG_CAP as usize].val64;
+        body.machine_check.status = self.msrs[MCG_STATUS as usize].val64;
+        body.machine_check.control = self.msrs[MCG_CTL as usize].val64;
+        for (target, register) in body
+            .machine_check
+            .banks
+            .as_flattened_mut()
+            .iter_mut()
+            .zip(&self.msrs[MC0_CTL as usize..=MCA_END as usize])
+        {
+            *target = register.val64;
+        }
+        let misc_enable = self.msrs[MISC_ENABLE as usize].val64;
+        state.misc_enable = (state.misc_enable.is_some() || misc_enable != QEMU_MISC_ENABLE_RESET)
+            .then_some(misc_enable);
+        Ok(())
+    }
+
     #[cfg(feature = "alloc")]
     pub(crate) fn install_qemu_runtime(
         &mut self,

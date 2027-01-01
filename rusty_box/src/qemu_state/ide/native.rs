@@ -5,7 +5,9 @@ use rusty_box_core::snap::{SnapError, StreamOffset, StreamResult};
 use rusty_box_devices::api::IrqLine;
 
 use super::{
-    DiskDmaDirection, IdeChannel, IdeDriveState, IdeRecovery, IdeTransferEnd, IdeUnit, PiixIdeState,
+    ConventionalPciState, DMA_COMPAT_RETRY_BITS, DiskDmaDirection, IdeBusState, IdeChannel,
+    IdeDmaState, IdeDriveState, IdeMediaEvents, IdeRecovery, IdeRetryRange, IdeTaskFile,
+    IdeTransferEnd, IdeTrayState, IdeUnit, PiixIdeState,
 };
 use crate::cpu::Instrumentation;
 use crate::emulator::Emulator;
@@ -24,6 +26,20 @@ use crate::qemu_state::PicState;
 
 const CHANNELS: [IdeChannel; 2] = [IdeChannel::Primary, IdeChannel::Secondary];
 const UNITS: [IdeUnit; 2] = [IdeUnit::Master, IdeUnit::Slave];
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum IdeCaptureFault {
+    #[error("the IDE controller is outside the QEMU PIIX profile")]
+    Profile,
+    #[error("the IDE controller has deferred timer work")]
+    PendingTimers,
+    #[error("the {0:?} IDE channel is held in software reset")]
+    SoftwareReset(IdeChannel),
+    #[error("the {0:?} bus-master channel has an outstanding transfer")]
+    BusMaster(IdeChannel),
+    #[error("the {channel:?} IDE {unit:?} drive has an outstanding transfer")]
+    Transfer { channel: IdeChannel, unit: IdeUnit },
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum IdeRestoreFault {
@@ -115,6 +131,99 @@ struct AtapiDmaContinuation {
 }
 
 impl<T: Instrumentation> Emulator<T> {
+    /// Capture the idle task files, optical state and bus-master registers.
+    /// Keep the original hard-disk IDENTIFY responses from the source VM.
+    pub fn capture_qemu_idle_ide(
+        &self,
+        source: &PiixIdeState,
+    ) -> Result<PiixIdeState, IdeCaptureFault> {
+        let controller = &self.device_manager.ide;
+        let drives = &controller.drives;
+        let pci = &controller.bus_master;
+        if !drives.qemu_mode() || !pci.qemu_mode() {
+            return Err(IdeCaptureFault::Profile);
+        }
+        if self.pc_system.has_fired_timers()
+            || drives
+                .pending_seek_arm_usec
+                .iter()
+                .flatten()
+                .any(Option::is_some)
+            || pci.pending_timer_arm.iter().any(Option::is_some)
+            || drives
+                .seek_timer_handles
+                .iter()
+                .flatten()
+                .copied()
+                .flatten()
+                .chain(pci.bmdma.iter().filter_map(|channel| channel.timer_index))
+                .any(|index| self.pc_system.is_timer_active(index))
+        {
+            return Err(IdeCaptureFault::PendingTimers);
+        }
+        for channel in CHANNELS {
+            let i = channel as usize;
+            let bus = &drives.channels[i];
+            let engine = &pci.bmdma[i];
+            if bus.selected_drive().controller.control & 4 != 0 {
+                return Err(IdeCaptureFault::SoftwareReset(channel));
+            }
+            if engine.status & 1 != 0 || engine.data_ready {
+                return Err(IdeCaptureFault::BusMaster(channel));
+            }
+            let selected = IdeUnit::from_retry(bus.drive_select);
+            for unit in UNITS {
+                let ata = &bus.drives[unit as usize].controller;
+                if ata.status.intersects(AtaStatus::DRQ | AtaStatus::BSY)
+                    || (unit == selected && bus.qemu_atapi_reply.is_some())
+                {
+                    return Err(IdeCaptureFault::Transfer { channel, unit });
+                }
+            }
+        }
+
+        let pci_state = ConventionalPciState {
+            config: pci.pci_conf,
+            interrupts: [false; 4],
+        };
+        let bus = core::array::from_fn(|i| IdeBusState {
+            control: drives.channels[i].selected_drive().controller.control,
+            selected_drive: IdeUnit::from_retry(drives.channels[i].drive_select),
+            error: None,
+        });
+        let dma = core::array::from_fn(|i| {
+            let channel = &pci.bmdma[i];
+            IdeDmaState {
+                command: u8::from(channel.cmd_ssbm) | (u8::from(channel.cmd_rwcon) << 3),
+                descriptor_table: channel.dtpr,
+                compatibility_status: channel.status & !DMA_COMPAT_RETRY_BITS,
+                status_override: (channel.status & DMA_COMPAT_RETRY_BITS != 0)
+                    .then_some(channel.status),
+                compatibility_retry: IdeRetryRange {
+                    sector: 0,
+                    sector_count: 0,
+                    unit: u8::MAX,
+                },
+                current: None,
+            }
+        });
+        let drives = core::array::from_fn(|i| {
+            core::array::from_fn(|j| {
+                capture_idle_drive(
+                    &drives.channels[i].drives[j],
+                    bus[i].selected_drive,
+                    &source.drives[i][j],
+                )
+            })
+        });
+        Ok(PiixIdeState {
+            pci: pci_state,
+            bus,
+            dma,
+            drives,
+        })
+    }
+
     /// Activate the saved PIIX IDE task files, bus-master channels, and ATA
     /// disk transfers on this interpreter machine. Attach the
     /// checkpoint's disk generations before calling. The interrupt fabric
@@ -344,6 +453,64 @@ impl<T: Instrumentation> Emulator<T> {
         manager.ide.drives.qemu_mode = true;
         manager.commit_qemu_ide_bar(&mut self.devices, base, saved.config());
         Ok(())
+    }
+}
+
+fn capture_idle_drive(disk: &AtaDrive, selected: IdeUnit, source: &IdeDriveState) -> IdeDriveState {
+    let task = &disk.controller;
+    let [cylinder_low, cylinder_high] = task.cylinder_no.to_le_bytes();
+    let identify = match disk.device_type {
+        DeviceType::Disk => source.identify_data().copied(),
+        DeviceType::Cdrom if disk.identify_set => Some(core::array::from_fn(|index| {
+            disk.id_drive[index / 2].to_le_bytes()[index % 2]
+        })),
+        DeviceType::None | DeviceType::Cdrom => None,
+    };
+    let optical = disk.device_type == DeviceType::Cdrom;
+    let tray = optical
+        .then_some(IdeTrayState {
+            open: disk.qemu_optical.tray_open,
+            locked: disk.cdrom.locked,
+        })
+        .filter(|tray| tray.open || tray.locked);
+    let media_events = optical
+        .then_some(IdeMediaEvents {
+            new_media: disk.qemu_optical.new_media,
+            eject_request: disk.qemu_optical.eject_requested,
+        })
+        .filter(|events| events.new_media || events.eject_request);
+    IdeDriveState {
+        multiple_sectors: i32::from(task.multiple_sectors),
+        identify_flag: i32::from(identify.is_some()),
+        identify,
+        task: IdeTaskFile {
+            feature: task.features,
+            error: task.error.bits(),
+            sector_count: u32::from(task.sector_count),
+            sector: task.sector_no,
+            cylinder_low,
+            cylinder_high,
+            high_feature: task.hob.feature,
+            high_sector: task.hob.sector,
+            high_sector_count: task.hob.nsector,
+            high_cylinder_low: task.hob.lcyl,
+            high_cylinder_high: task.hob.hcyl,
+            select: 0xA0 | (u8::from(task.lba_mode) << 6) | ((selected as u8) << 4) | task.head_no,
+            status: task.status.bits(),
+            lba48: u8::from(task.lba48),
+            sense_key: disk.sense.sense_key,
+            additional_sense: disk.sense.asc,
+            media_changed: match disk.status_changed {
+                1 => 1,
+                -1 => 2,
+                _ => 0,
+            },
+        },
+        pio: None,
+        chs: None,
+        reset_reverts: None,
+        tray,
+        media_events,
     }
 }
 

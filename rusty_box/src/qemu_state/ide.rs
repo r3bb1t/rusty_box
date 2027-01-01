@@ -5,7 +5,7 @@ mod atapi;
 mod native;
 #[cfg(feature = "alloc")]
 pub use atapi::{PcCdrom, PcCdromFault};
-pub use native::{AtapiRestoreFault, IdeRestoreFault};
+pub use native::{AtapiRestoreFault, IdeCaptureFault, IdeRestoreFault};
 use rusty_box_core::snap::qemu::SectionReader;
 use rusty_box_core::snap::{ByteCount, SnapError, SnapRead, SnapWrite, StreamOffset, StreamResult};
 

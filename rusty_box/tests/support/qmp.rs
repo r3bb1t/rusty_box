@@ -147,7 +147,25 @@ impl Qmp {
         state: &str,
         devices: &[&str],
     ) {
-        for name in devices.iter().copied().chain([state]) {
+        self.snapshot_tagged(operation, CHECKPOINT, state, devices);
+    }
+
+    #[allow(
+        dead_code,
+        reason = "only the processor suite saves a snapshot under a new tag"
+    )]
+    pub fn snapshot_save_as(&mut self, tag: &str) {
+        self.snapshot_tagged(SnapshotOperation::Save, tag, "carrier", &["carrier"]);
+    }
+
+    fn snapshot_tagged(
+        &mut self,
+        operation: SnapshotOperation,
+        tag: &str,
+        state: &str,
+        devices: &[&str],
+    ) {
+        for name in devices.iter().copied().chain([tag, state]) {
             assert!(!name.is_empty() && name.bytes().all(|byte| byte.is_ascii_alphanumeric()));
         }
         let execute = match operation {
@@ -157,7 +175,7 @@ impl Qmp {
         let deadline = Instant::now() + TIMEOUT;
         self.command_until(
             &format!(
-                r#"{{"execute":"{execute}","arguments":{{"job-id":"{CHECKPOINT}","tag":"{CHECKPOINT}","vmstate":{state:?},"devices":{devices:?}}}}}"#
+                r#"{{"execute":"{execute}","arguments":{{"job-id":"{CHECKPOINT}","tag":{tag:?},"vmstate":{state:?},"devices":{devices:?}}}}}"#
             ),
             deadline,
         );

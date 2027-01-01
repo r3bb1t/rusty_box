@@ -290,6 +290,13 @@ pub(crate) struct QemuPitRuntime {
 }
 
 impl QemuPitRuntime {
+    fn capture(&self) -> PcPitCapture {
+        PcPitCapture {
+            counters: self.state.clone(),
+            speaker: self.speaker,
+        }
+    }
+
     fn now(&self, clock: VmClock) -> PitInstant {
         let elapsed = clock
             .now()
@@ -521,7 +528,55 @@ pub enum PitRestoreFault {
     DeadlineRange,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PcPitCapture {
+    pub counters: PitState,
+    pub speaker: PcSpeakerState,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum PitCaptureFault {
+    #[error("the PIT does not have a restored QEMU clock")]
+    ClockOrigin,
+    #[error("the PIT scheduler owner is unavailable")]
+    TimerOwner,
+    #[error("the PIT scheduler disagrees with the recorded QEMU deadline")]
+    TimerDeadline,
+}
+
 impl<T: Instrumentation> Emulator<T> {
+    /// Capture QEMU's PIT counters and speaker latches at a committed boundary.
+    pub fn capture_qemu_pit(&self) -> Result<PcPitCapture, PitCaptureFault> {
+        let pit = &self.device_manager.pit;
+        let runtime = pit.qemu_runtime().ok_or(PitCaptureFault::ClockOrigin)?;
+        let capture = runtime.capture();
+        let handle = pit
+            .timer_handle()
+            .filter(|&timer| timer != 0 && timer < self.pc_system.num_timers())
+            .ok_or(PitCaptureFault::TimerOwner)?;
+        let armed =
+            capture.counters.irq_enabled() && capture.counters.next_irq_transition().is_some();
+        let expected = capture
+            .counters
+            .next_irq_transition()
+            .filter(|_| armed)
+            .map(|deadline| {
+                runtime
+                    .native_tick(deadline)
+                    .map(|tick| tick.saturating_sub(self.pc_system.time_ticks()).max(1))
+                    .ok_or(PitCaptureFault::TimerDeadline)
+            })
+            .transpose()?;
+        if self.devices.has_pending_boundary_work()
+            || self.pc_system.has_fired_timers()
+            || self.pc_system.is_timer_active(handle) != armed
+            || self.pc_system.timer_countdown(handle) != expected.unwrap_or(0)
+        {
+            return Err(PitCaptureFault::TimerDeadline);
+        }
+        Ok(capture)
+    }
+
     /// Install QEMU's counter and speaker latches and arm its saved IRQ0
     /// deadline on the existing PIT owner. The PIC/IOAPIC retain their own
     /// restored IRQ0 level until the first PIT callback.

@@ -218,6 +218,22 @@ pub enum RtcRestoreFault {
     DeadlineRange,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum RtcCaptureFault {
+    #[error("the RTC does not have a restored QEMU clock")]
+    ClockOrigin,
+    #[error("the RTC has a pending interrupt line change")]
+    PendingInterrupt,
+    #[error("the machine has pending work at its execution boundary")]
+    PendingBoundary,
+    #[error("the scheduler disagrees with the QEMU RTC {0:?} deadline")]
+    TimerDeadline(RtcTimer),
+    #[error("the RTC time or deadline is outside the QEMU clock range")]
+    ClockRange,
+    #[error("the RTC calendar lies outside the supported register range")]
+    CalendarRange,
+}
+
 /// A QEMU RTC clock on the destination wheel, with a separate anchor for
 /// calendar writes that leave the periodic oscillator phase alone.
 #[derive(Clone, Copy, Debug)]
@@ -234,6 +250,46 @@ pub(crate) struct QemuRtcRuntime {
 }
 
 impl QemuRtcRuntime {
+    pub(crate) fn capture(
+        self,
+        now_ns: u64,
+        registers: [u8; 128],
+        selected: u8,
+        period_cycles: u32,
+    ) -> Result<RtcState, RtcCaptureFault> {
+        fn time(value: u64) -> Result<i64, RtcCaptureFault> {
+            i64::try_from(value).map_err(|_| RtcCaptureFault::ClockRange)
+        }
+        fn expiry(value: Option<u64>) -> Result<i64, RtcCaptureFault> {
+            value
+                .map(time)
+                .transpose()
+                .map(|value| value.unwrap_or(INACTIVE_TIMER))
+        }
+        let (seconds, fraction) = self.calendar_at(now_ns);
+        let alarm = self.alarm.unwrap_or(i64::MAX as u64);
+        time(alarm)?;
+        time(now_ns)?;
+        Ok(RtcState {
+            body: RtcBody {
+                registers,
+                selected,
+                reserved_before_periodic: [0; 28],
+                periodic_expiry: expiry(self.periodic)?,
+                next_periodic_time: time(self.next_periodic_time)?,
+                reserved_before_calendar: [0; 24],
+                irq_coalesced: 0,
+                period_cycles,
+                base_rtc: seconds as u64,
+                last_update: now_ns,
+                offset_nanoseconds: fraction as i64,
+                update_expiry: expiry(self.update)?,
+                next_alarm_time: alarm,
+            },
+            irq_reinject_on_ack_count: None,
+        })
+    }
+
     fn new(
         saved: &RtcState,
         source: RtcClockInstant,
@@ -311,6 +367,14 @@ impl QemuRtcRuntime {
 }
 
 impl<T: Instrumentation, E: SliceEngine<T>> Emulator<T, E> {
+    /// Capture the RTC at the current scheduler boundary in its restored clock domain.
+    pub fn capture_qemu_rtc(&mut self) -> Result<RtcState, RtcCaptureFault> {
+        if self.devices.has_pending_boundary_work() || self.pc_system.has_fired_timers() {
+            return Err(RtcCaptureFault::PendingBoundary);
+        }
+        self.device_manager.cmos.capture_qemu_rtc(&self.pc_system)
+    }
+
     /// Restore the PC RTC at a committed boundary using an explicit sample
     /// from the clock that drove the saved device. For `-rtc clock=vm` on
     /// non-icount TCG, use the saved virtual clock from the `timer` section.

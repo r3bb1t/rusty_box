@@ -36,7 +36,7 @@ use rusty_box_devices::api::{DeviceCtx, IrqLine};
 use super::IoPort;
 use crate::pc_system::Repeat;
 #[cfg(feature = "qemu-state")]
-use crate::qemu_state::{QemuRtcRuntime, RTC_NANOS_PER_SECOND, RtcState};
+use crate::qemu_state::{QemuRtcRuntime, RTC_NANOS_PER_SECOND, RtcCaptureFault, RtcState};
 
 #[cfg(feature = "qemu-state")]
 mod rtc_bits {
@@ -1607,6 +1607,60 @@ fn cmos_periodic_interval_usec(stat_a: u8) -> SnapResult<u32> {
 impl BxCmosC {
     const RTC_HZ: u128 = 32_768;
     const UIP_NS: u64 = 8 * RTC_NANOS_PER_SECOND / Self::RTC_HZ as u64;
+
+    pub(crate) fn capture_qemu_rtc(
+        &mut self,
+        system: &crate::pc_system::BxPcSystemC,
+    ) -> Result<RtcState, RtcCaptureFault> {
+        let rtc = self.qemu_rtc.ok_or(RtcCaptureFault::ClockOrigin)?;
+        if self.irq8_pending || self.irq8_lower_pending {
+            return Err(RtcCaptureFault::PendingInterrupt);
+        }
+        let clock = system.clock_at(system.time_ticks());
+        for (timer, handle, deadline) in [
+            (
+                crate::qemu_state::RtcTimer::Periodic,
+                self.periodic_timer_handle,
+                rtc.periodic,
+            ),
+            (
+                crate::qemu_state::RtcTimer::Update,
+                self.uip_timer_handle,
+                rtc.update,
+            ),
+        ] {
+            let handle = handle
+                .filter(|&handle| handle != 0 && handle < system.num_timers())
+                .ok_or(RtcCaptureFault::TimerDeadline(timer))?;
+            let expected = deadline
+                .map(|deadline| {
+                    rtc.deadline_tick(deadline, clock.now())
+                        .map(|ticks| ticks - clock.now().ticks())
+                        .ok_or(RtcCaptureFault::TimerDeadline(timer))
+                })
+                .transpose()?;
+            if system.is_timer_active(handle) != deadline.is_some()
+                || system.timer_countdown(handle) != expected.unwrap_or(0)
+            {
+                return Err(RtcCaptureFault::TimerDeadline(timer));
+            }
+        }
+        let now = rtc.now_ns(clock);
+        let (seconds, _) = rtc.calendar_at(now);
+        let binary = self.ram[REG_STAT_B as usize] & 4 != 0;
+        if !Self::calendar_epoch_fits(seconds, binary) {
+            return Err(RtcCaptureFault::CalendarRange);
+        }
+        // Like QEMU's RTC pre-save hook, bring the visible calendar current
+        // without changing interrupt status or rescheduling its timers.
+        self.qemu_refresh_calendar(rtc, now);
+        rtc.capture(
+            now,
+            *self.ram.first_chunk::<128>().unwrap(),
+            self.address,
+            self.qemu_period_cycles(),
+        )
+    }
 
     pub(crate) const fn uses_qemu_timing(&self) -> bool {
         self.qemu_rtc.is_some()

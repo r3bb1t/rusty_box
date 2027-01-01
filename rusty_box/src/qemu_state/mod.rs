@@ -43,11 +43,15 @@ pub use cpu::{
 };
 pub use dma::{DmaChannelState, DmaController, DmaRestoreFault, DmaState};
 pub use fdc::{FdcDirection, FdcDriveState, FdcFault, FdcPhase, FdcResultTimer, FdcState};
-pub use hpet::{HpetComparatorIndex, HpetComparatorState, HpetRestoreFault, HpetState, HpetTicks};
+pub use hpet::{
+    HpetCaptureFault, HpetComparatorIndex, HpetComparatorState, HpetRestoreFault, HpetState,
+    HpetTicks,
+};
 pub use ide::{
-    AtapiRestoreFault, IdeBusError, IdeBusState, IdeChannel, IdeChs, IdeDmaProgress, IdeDmaState,
-    IdeDriveState, IdeFault, IdeMediaEvents, IdePioState, IdeRecovery, IdeRestoreFault,
-    IdeRetryRange, IdeTaskFile, IdeTransferEnd, IdeTrayState, IdeUnit, PiixIdeState,
+    AtapiRestoreFault, IdeBusError, IdeBusState, IdeCaptureFault, IdeChannel, IdeChs,
+    IdeDmaProgress, IdeDmaState, IdeDriveState, IdeFault, IdeMediaEvents, IdePioState, IdeRecovery,
+    IdeRestoreFault, IdeRetryRange, IdeTaskFile, IdeTransferEnd, IdeTrayState, IdeUnit,
+    PiixIdeState,
 };
 #[cfg(feature = "alloc")]
 pub use ide::{PcCdrom, PcCdromFault};
@@ -59,13 +63,18 @@ pub use pc_input::{
 pub use pc_platform::{AcpiBuildState, GlobalStateRecord, VmMouseFault, VmMouseState};
 pub use pic::{PicController, PicRestoreFault, PicState};
 pub(crate) use pit::QemuPitRuntime;
-pub use pit::{PcSpeakerState, PitChannelState, PitFault, PitInstant, PitRestoreFault, PitState};
+pub use pit::{
+    PcPitCapture, PcSpeakerState, PitCaptureFault, PitChannelState, PitFault, PitInstant,
+    PitRestoreFault, PitState,
+};
 #[cfg(feature = "alloc")]
 pub(crate) use platform::PcCpuRuntime;
 pub use platform::{
     ApicSipi, CpuCommonState, LocalApicBody, LocalApicRegister, LocalApicRestoreFault,
     LocalApicState, PcCpuRuntimeFault, TimerState,
 };
+#[cfg(feature = "alloc")]
+pub use platform::{PcProcessorCapture, PcProcessorCaptureFault};
 pub use pm::{
     AcpiCpuHotplug, AcpiCpuSelector, AcpiGpeState, AcpiMemorySlotSelector, AcpiPciBusSelector,
     AcpiPciHotplug, AcpiPciIndex, AcpiPciSlotEvents, AcpiPciSlotMask, AcpiPmRegisters, AcpiPmTicks,
@@ -82,7 +91,8 @@ pub use resume::{
 };
 pub(crate) use rtc::{QemuRtcRuntime, RTC_NANOS_PER_SECOND};
 pub use rtc::{
-    RtcClockInstant, RtcClockProjection, RtcInterpolationFault, RtcRestoreFault, RtcState, RtcTimer,
+    RtcCaptureFault, RtcClockInstant, RtcClockProjection, RtcInterpolationFault, RtcRestoreFault,
+    RtcState, RtcTimer,
 };
 use rusty_box_core::snap::qemu::configuration::MachineProfile;
 use rusty_box_core::snap::qemu::global_state::GlobalStateFault;
@@ -167,6 +177,12 @@ pub enum PcStateFault {
     UnqualifiedMachine,
     MissingRequiredSection(PcRequiredSection),
     UnsupportedSection {
+        section: DeviceSection,
+    },
+    MissingOutputSection {
+        section: DeviceSection,
+    },
+    OutputControllerMismatch {
         section: DeviceSection,
     },
     SectionInstance {
@@ -331,6 +347,99 @@ pub struct PcCheckpointSections {
 }
 
 impl PcCheckpointSections {
+    /// Write a device body for the shared QEMU checkpoint encoder. A restored
+    /// IDE body can reference a PIO buffer in its original input stream.
+    /// `read_ide_buffer` must read from that same position origin.
+    pub fn write_section<W: SnapWrite>(
+        &self,
+        section: &DeviceSection,
+        target: &mut W,
+        read_ide_buffer: impl FnMut(
+            rusty_box_core::snap::StreamOffset,
+            &mut [u8],
+        ) -> rusty_box_core::snap::StreamResult<W::Error>,
+    ) -> PcStateResult<(), W::Error> {
+        let missing =
+            || SnapError::Rejected(PcStateFault::MissingOutputSection { section: *section });
+        macro_rules! write_record {
+            ($field:ident, $version:literal) => {{
+                check_section(section, $version, false)?;
+                self.$field
+                    .as_ref()
+                    .ok_or_else(missing)?
+                    .write_body(target)?;
+            }};
+        }
+
+        match section.name().as_bytes() {
+            b"apic" => write_record!(local_apic, 3),
+            b"timer" => write_record!(timers, 2),
+            b"cpu_common" => write_record!(cpu_common, 1),
+            b"cpu" => write_record!(cpu, 12),
+            b"kvm-tpr-opt" => write_record!(vapic, 1),
+            b"0000:00:00.0/I440FX" => write_record!(i440fx, 3),
+            b"PCIHost" => write_record!(pci_host, 1),
+            b"PCIBUS" => write_record!(pci_bus, 1),
+            b"fw_cfg" => write_record!(fw_cfg, 2),
+            b"fdc" => write_record!(fdc, 2),
+            b"mc146818rtc" => write_record!(rtc, 3),
+            b"i2c_bus" => write_record!(i2c, 1),
+            b"0000:00:01.3/piix4_pm" => write_record!(pm, 3),
+            b"0000:00:01.0/PIIX3" => write_record!(piix3, 3),
+            b"ioapic" => write_record!(ioapic, 3),
+            b"hpet" => write_record!(hpet, 2),
+            b"i8254" => write_record!(pit, 3),
+            b"pcspk" => write_record!(pc_speaker, 1),
+            b"ps2kbd" => write_record!(ps2_keyboard, 3),
+            b"ps2mouse" => write_record!(ps2_mouse, 2),
+            b"pckbd" => write_record!(pckbd, 3),
+            b"port92" => write_record!(port92, 1),
+            b"vmmouse" => write_record!(vmmouse, 0),
+            b"acpi_build" => write_record!(acpi_build, 1),
+            b"globalstate" => write_record!(global_state, 1),
+            b"serial" => {
+                let record = self.serial.as_ref().ok_or_else(missing)?;
+                check_section(section, record.version().wire(), false)?;
+                record.write_body(target)?;
+            }
+            b"0000:00:01.1/ide" => {
+                check_section(section, 3, false)?;
+                self.ide
+                    .as_ref()
+                    .ok_or_else(missing)?
+                    .write_body(target, read_ide_buffer)?;
+            }
+            b"dma" => {
+                let controller = dma_controller(section)?;
+                check_version(section, 1, false)?;
+                let record = self.dma[controller.index()].as_ref().ok_or_else(missing)?;
+                if record.controller != controller {
+                    return Err(SnapError::Rejected(
+                        PcStateFault::OutputControllerMismatch { section: *section },
+                    ));
+                }
+                record.write_body(target)?;
+            }
+            b"i8259" => {
+                let (controller, index) = pic_controller(section)?;
+                check_version(section, 1, false)?;
+                let record = self.pic[index].as_ref().ok_or_else(missing)?;
+                if record.controller() != controller {
+                    return Err(SnapError::Rejected(
+                        PcStateFault::OutputControllerMismatch { section: *section },
+                    ));
+                }
+                record.write_body(target)?;
+            }
+            _ => {
+                return Err(SnapError::Rejected(PcStateFault::UnsupportedSection {
+                    section: *section,
+                }));
+            }
+        }
+        Ok(())
+    }
+
     /// Decode one supported full record. The enclosing stream reader must
     /// verify the corresponding footer after this call.
     pub fn read_section<R: SnapRead>(
@@ -384,15 +493,7 @@ impl PcCheckpointSections {
                 self.fw_cfg = Some(FwCfgState::read(source)?);
             }
             b"dma" => {
-                let controller = match section.instance().wire() {
-                    0 => DmaController::EightBit,
-                    1 => DmaController::SixteenBit,
-                    _ => {
-                        return Err(SnapError::Rejected(PcStateFault::SectionInstance {
-                            section: *section,
-                        }));
-                    }
-                };
+                let controller = dma_controller(section)?;
                 let slot = &mut self.dma[controller.index()];
                 check_version(section, 1, slot.is_some())?;
                 *slot = Some(DmaState::read(source, controller)?);
@@ -422,15 +523,8 @@ impl PcCheckpointSections {
                 self.piix3 = Some(Piix3State::read(source)?);
             }
             b"i8259" => {
-                let (controller, slot) = match section.instance().wire() {
-                    0 => (PicController::Master, &mut self.pic[0]),
-                    1 => (PicController::Slave, &mut self.pic[1]),
-                    _ => {
-                        return Err(SnapError::Rejected(PcStateFault::SectionInstance {
-                            section: *section,
-                        }));
-                    }
-                };
+                let (controller, index) = pic_controller(section)?;
+                let slot = &mut self.pic[index];
                 check_version(section, 1, slot.is_some())?;
                 *slot = Some(PicState::read(source, controller)?);
             }
@@ -493,6 +587,26 @@ impl PcCheckpointSections {
             }
         }
         Ok(())
+    }
+}
+
+fn dma_controller<E>(section: &DeviceSection) -> PcStateResult<DmaController, E> {
+    match section.instance().wire() {
+        0 => Ok(DmaController::EightBit),
+        1 => Ok(DmaController::SixteenBit),
+        _ => Err(SnapError::Rejected(PcStateFault::SectionInstance {
+            section: *section,
+        })),
+    }
+}
+
+fn pic_controller<E>(section: &DeviceSection) -> PcStateResult<(PicController, usize), E> {
+    match section.instance().wire() {
+        0 => Ok((PicController::Master, 0)),
+        1 => Ok((PicController::Slave, 1)),
+        _ => Err(SnapError::Rejected(PcStateFault::SectionInstance {
+            section: *section,
+        })),
     }
 }
 

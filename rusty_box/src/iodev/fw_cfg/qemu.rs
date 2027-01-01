@@ -362,6 +362,16 @@ impl RestoredCatalog {
 }
 
 impl BxFwCfg {
+    pub(crate) fn capture_qemu_cursor(&self, mut state: FwCfgState) -> Option<FwCfgState> {
+        self.qemu_catalog.as_ref()?;
+        state.entry = self.cur_entry;
+        state.offset = self.cur_offset;
+        if self.dma_addr != 0 || state.dma_address.is_some() {
+            state.dma_address = Some(self.dma_addr);
+        }
+        Some(state)
+    }
+
     pub(crate) fn restore_qemu(
         &mut self,
         saved: &FwCfgState,

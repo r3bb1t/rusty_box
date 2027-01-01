@@ -156,6 +156,10 @@ pub struct PcSerialState {
 }
 
 impl PcSerialState {
+    pub(super) const fn version(&self) -> MigrationSectionVersion {
+        self.version
+    }
+
     pub(super) fn read<R: SnapRead>(
         section: &DeviceSection,
         source: &mut SectionReader<R>,

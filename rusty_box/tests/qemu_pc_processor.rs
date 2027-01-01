@@ -1009,6 +1009,7 @@ fn qemu64_cpuid_matches_guest_execution() {
 #[derive(Default)]
 struct Probe {
     decoded: PcCheckpointSections,
+    sections: Vec<DeviceSection>,
     bodies: Vec<Range<usize>>,
     marker_page: Option<Vec<u8>>,
     floppy_dma_page: Option<Vec<u8>>,
@@ -1038,6 +1039,7 @@ impl CheckpointSink for Probe {
     ) -> PcStateResult<(), R::Error> {
         let begin = source.position().unwrap().bytes() as usize;
         self.decoded.complete_section(section, source)?;
+        self.sections.push(*section);
         self.bodies
             .push(begin..source.position().unwrap().bytes() as usize);
         Ok(())
@@ -1062,6 +1064,12 @@ fn decode(bytes: &[u8], probe: &mut Probe) -> Result<(), DecodeFault<PcStateFaul
         Err(SnapError::Rejected(fault)) => Err(fault),
         Err(error) => panic!("unexpected stream error: {error:?}"),
     }
+}
+
+fn read_pio(source: &[u8], at: StreamOffset, out: &mut [u8]) -> StreamResult<Infallible> {
+    let start = at.bytes() as usize;
+    out.copy_from_slice(&source[start..start + out.len()]);
+    Ok(())
 }
 
 fn decode_fault(bytes: &[u8], probe: &mut Probe) -> DecodeFault<PcStateFault> {
@@ -1113,9 +1121,12 @@ fn resumes_a_qemu_pc_snapshot_on_the_native_machine() {
         0x66, 0x81, 0xFB, 0xEF, 0xBE, 0xAD, 0xDE, 0x75, 0xF7, // wait for host to change EBX
     ];
     const AFTER: &[u8] = &[
+        0x66, 0xB9, 0x7A, 1, 0, 0, 0x66, 0xB8, 7, 0, 0, 0, 0x66, 0x31, 0xD2, 0x0F,
+        0x30, // write MCG_STATUS
         0x66, 0xA1, 0x00, 0x40, 0x66, 0xA3, 0x08, 0x40, // copy the retained nonce
         0xBA, 0x11, 0x05, 0xEC, 0xA2, 0x10, 0x40, // next fw_cfg byte
         0xE4, 0x71, 0xA2, 0x11, 0x40, // CMOS data at the restored selector
+        0xB0, 0x6B, 0xE6, 0x71, // change this byte for export
         0xBA, 0xFF, 0x03, 0xEC, 0xA2, 0x12, 0x40, // read back the UART scratch register
         0x66, 0xBB, 0, 0, 0xD0, 0xFE, // HPET MMIO base
         0x64, 0x67, 0x66, 0x8B, 0x83, 0xF0, 0, 0, 0, 0x66, 0xA3, 0x14, 0x40, // save counter
@@ -1136,6 +1147,7 @@ fn resumes_a_qemu_pc_snapshot_on_the_native_machine() {
         ATA_READ_NEXT,
         PM_READBACK,
         PIT_READBACK,
+        &[0xBA, 0xF0, 1, 0xBF, 0, 0x50, 0xB9, 0xFD, 1, 0xF3, 0x6D], // finish both ATA sectors
         &[0xF4, 0xEB, 0xFD],
     ]
     .concat();
@@ -1169,8 +1181,16 @@ fn resumes_a_qemu_pc_snapshot_on_the_native_machine() {
         .spawn(move || {
             let name = SnapshotName::new(SNAPSHOT).unwrap();
             let key = SnapshotKey::Name(name);
-            let saved = files::open_snapshot_reader(&original_disk, key, ViewSize::Saved).unwrap();
+            let mut saved =
+                files::open_snapshot_reader(&original_disk, key, ViewSize::Saved).unwrap();
             let entry = saved.metadata();
+            let mut original_state = vec![0; entry.vm_state_length().bytes() as usize];
+            saved
+                .read_vm_state(VmStateOffset::ZERO, &mut original_state)
+                .unwrap();
+            let mut probe = Probe::default();
+            decode(&original_state, &mut probe).unwrap();
+            let source_clock = probe.decoded.timers.unwrap();
             drop(saved);
             let mut scratch = [0; 64 * 1024];
             let store = CheckpointStore::open(&managed).unwrap();
@@ -1279,6 +1299,104 @@ fn resumes_a_qemu_pc_snapshot_on_the_native_machine() {
                 machine.mem_read_u8(BxPhyAddress::new(0x4162)).unwrap() & 0x13,
                 0x02
             );
+            let live = machine
+                .capture_qemu_processor(probe.decoded.cpu.unwrap())
+                .unwrap();
+            assert_eq!(live.cpu.body.general[3], machine.reg_read(X86Reg::Rbx));
+            assert_eq!(
+                live.cpu.body.instruction_pointer,
+                machine.reg_read(X86Reg::Rip)
+            );
+            assert_eq!(live.cpu.body.machine_check.status, 0x7);
+            assert!(live.timers.virtual_clock_offset > source_clock.virtual_clock_offset);
+            assert_eq!(
+                live.timers.cpu_ticks_offset as u64,
+                machine.cpu().get_tsc(machine.ticks())
+            );
+            assert_eq!(live.common.halted, 1);
+            let rtc = machine.capture_qemu_rtc().unwrap();
+            assert_eq!(rtc.selected_register(), 0x38);
+            assert_eq!(rtc.registers()[0x38], 0x6B);
+            let hpet = machine.capture_qemu_hpet().unwrap();
+            let original = probe.decoded.hpet.unwrap();
+            assert!(hpet.enabled());
+            assert!(hpet.counter.ticks() > original.counter.ticks());
+            let deadline = hpet.comparators[0].deadline().unwrap().nanoseconds();
+            let original_deadline = original.comparators[0].deadline().unwrap().nanoseconds();
+            // HALT can advance the scheduler across a comparator expiry.
+            // Its capture must keep the original periodic phase.
+            assert!(deadline > live.timers.virtual_clock_offset as u64);
+            assert_eq!((deadline - original_deadline) % 2_000_000_000, 0);
+            let pit = machine.capture_qemu_pit().unwrap();
+            assert_eq!(pit.counters.channels[2].reload_count(), 0x6B34);
+            assert!(pit.speaker.data_enabled());
+            assert!(
+                pit.counters.next_irq_transition().unwrap().nanoseconds()
+                    > live.timers.virtual_clock_offset as u64
+            );
+            let captured_ide = machine
+                .capture_qemu_idle_ide(probe.decoded.ide.as_ref().unwrap())
+                .unwrap();
+            assert!(captured_ide.drives[0][0].pio.is_none());
+            assert_eq!(captured_ide.drives[0][0].task.sector_count, 0);
+            assert_eq!(
+                captured_ide.dma[0].descriptor_table_address(),
+                BxPhyAddress::new(0x3400)
+            );
+            let fw_cfg = machine.capture_qemu_fw_cfg(probe.decoded.fw_cfg.take().unwrap()).unwrap();
+            assert_eq!((fw_cfg.entry, fw_cfg.offset), (0, 2));
+
+            // Give QEMU the rewritten records without executing the guest.
+            // The fixture intentionally uses the original RAM and untouched
+            // device records to qualify the capture path in isolation.
+            let ip = live.cpu.body.instruction_pointer;
+            let counter = hpet.counter.ticks();
+            probe.decoded.cpu = Some(live.cpu);
+            probe.decoded.cpu_common = Some(live.common);
+            probe.decoded.timers = Some(live.timers);
+            probe.decoded.local_apic = Some(live.local_apic);
+            probe.decoded.rtc = Some(rtc);
+            probe.decoded.hpet = Some(hpet);
+            probe.decoded.pit = Some(pit.counters);
+            probe.decoded.pc_speaker = Some(pit.speaker);
+            probe.decoded.ide = Some(captured_ide);
+            probe.decoded.fw_cfg = Some(fw_cfg);
+            probe.decoded.pic = machine.capture_qemu_pic().unwrap().map(Some);
+            probe.decoded.ioapic = Some(machine.capture_qemu_ioapic().unwrap());
+            let mut exported = original_state.clone();
+            for (section, body) in probe.sections.iter().zip(&probe.bodies).rev() {
+                let mut encoded = Vec::new();
+                probe.decoded.write_section(section, &mut encoded, |at, out| read_pio(&original_state, at, out)).unwrap();
+                exported.splice(body.clone(), encoded);
+            }
+            let target = tempfile::tempdir().unwrap();
+            std::fs::write(target.path().join("bios.bin"), &firmware).unwrap();
+            let image_path = target.path().join("pc.qcow2");
+            ata_disk_fixture(&image_path, GuestCapacity::from_bytes(8 * 1024 * 1024).unwrap());
+            let file = OpenOptions::new().read(true).write(true).open(image_path).unwrap();
+            let mut image = WritableImage::open(FileStore::new(file)).unwrap();
+            image.create_snapshot_with_state(capture, &mut SavedBytes(&exported), &mut scratch).unwrap();
+            drop(image);
+            let mut qmp = Qmp::launch(target.path(), "pc.qcow2", 64, &[
+                "-rtc", "base=2024-01-02T03:04:05,clock=vm", "-serial", "null",
+            ]);
+            qmp.snapshot(SnapshotOperation::Load);
+            qmp.command(r#"{"execute":"pmemsave","arguments":{"val":4275044592,"size":8,"filename":"counter.bin"}}"#);
+            assert_eq!(std::fs::read(target.path().join("counter.bin")).unwrap(), counter.to_le_bytes());
+            qmp.snapshot_save_as("verified");
+            qmp.quit();
+            let mut readback = files::open_snapshot_reader(
+                &target.path().join("pc.qcow2"),
+                SnapshotKey::Name(SnapshotName::new(b"verified").unwrap()),
+                ViewSize::Saved,
+            ).unwrap();
+            let mut state = vec![0; readback.metadata().vm_state_length().bytes() as usize];
+            readback.read_vm_state(VmStateOffset::ZERO, &mut state).unwrap();
+            let mut accepted = Probe::default();
+            decode(&state, &mut accepted).unwrap();
+            assert_eq!(accepted.decoded.cpu.unwrap().body.instruction_pointer, ip);
+            assert_eq!(accepted.decoded.rtc.unwrap().registers()[0x38], 0x6B);
+            assert_eq!(accepted.decoded.fw_cfg.unwrap().offset, 2);
         })
         .unwrap()
         .join()
@@ -2349,6 +2467,14 @@ fn qemu_pc_processor_round_trip_and_resume() {
     let mut probe = Probe::default();
     decode(&bytes, &mut probe).unwrap();
     assert_eq!(probe.bodies.len(), 30);
+    for (section, body) in probe.sections.iter().zip(&probe.bodies) {
+        let mut encoded = Vec::new();
+        probe
+            .decoded
+            .write_section(section, &mut encoded, |at, out| read_pio(&bytes, at, out))
+            .unwrap();
+        assert_eq!(encoded, bytes[body.clone()], "{:?}", section.name());
+    }
 
     let mut scratch = [0; 4096];
     let inspection = inspect_pc_checkpoint(bytes.as_slice(), &mut scratch).unwrap();
@@ -2636,6 +2762,11 @@ fn qemu_pc_processor_round_trip_and_resume() {
         SessionStop::Budget
     ));
     session.write_register(X86Reg::Rbx, REPLACEMENT).unwrap();
+    drop(session);
+    let mut live = rusty_box::cpu::arch_state::VcpuArchState::default();
+    interpreter.export_arch_state(&mut live);
+    live.rflags |= 0x3000; // qualify serialization even when TCG has to clear IOPL later
+    let mut session = MemorySession::new(&mut interpreter, memory.loan());
     let stop = session.run_controlled(100).stop;
     assert!(
         matches!(stop, SessionStop::Exit(CpuError::IoUnavailable { .. })),
@@ -2661,11 +2792,6 @@ fn qemu_pc_processor_round_trip_and_resume() {
     dma_primary.write_body(&mut reencoded[9]).unwrap();
     dma_secondary.write_body(&mut reencoded[10]).unwrap();
     rtc.write_body(&mut reencoded[11]).unwrap();
-    let read_pio = |source: &[u8], at: StreamOffset, out: &mut [u8]| -> StreamResult<Infallible> {
-        let start = at.bytes() as usize;
-        out.copy_from_slice(&source[start..start + out.len()]);
-        Ok(())
-    };
     ide.write_body(&mut reencoded[12], |at, out| read_pio(&bytes, at, out))
         .unwrap();
     i2c.write_body(&mut reencoded[13]).unwrap();
@@ -2920,7 +3046,16 @@ fn qemu_pc_processor_round_trip_and_resume() {
         bytes[shift_byte] = original_shift;
     }
 
-    cpu.body.general[3] = REPLACEMENT;
+    cpu.update_architectural_registers(&live).unwrap();
+    let projected = cpu.architectural_registers(&apic).unwrap();
+    assert_eq!(projected.gprs, live.gprs);
+    assert_eq!(projected.rip, live.rip);
+    assert_eq!(projected.rflags, live.rflags);
+    assert_eq!(cpu.body.flags & 0x3000, 0x3000);
+    assert_eq!(cpu.body.hidden_flags & 0x3000, 0);
+    assert_eq!(projected.segments, live.segments);
+    assert_eq!(projected.fpu.stack, live.fpu.stack);
+    assert_eq!(projected.vector, live.vector);
     pci_host.config_address = REPLACEMENT_CONFIG_ADDRESS;
     fw_cfg.offset = 2;
     dma_primary.mask = 0xBF;

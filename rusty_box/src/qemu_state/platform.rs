@@ -6,10 +6,28 @@ use super::X86CpuState;
 use super::wire::Wire;
 use super::{PcStateFault, PcStateResult, check_subsection, read_subsection, write_subsection};
 pub use crate::cpu::apic::{LocalApicRegister, LocalApicRestoreFault};
+#[cfg(feature = "alloc")]
+use crate::cpu::cpu::{BxCpuC, CpuActivityState};
 
 const EXCEPTION_INDEX: &[u8] = b"cpu_common/exception_index";
 const CRASH_OCCURRED: &[u8] = b"cpu_common/crash_occurred";
 const APIC_SIPI: &[u8] = b"apic_sipi";
+
+// QEMU 11.2 `include/exec/cpu-interrupt.h` and `target/i386/cpu.h`.
+#[cfg(feature = "alloc")]
+mod execution {
+    pub(super) const HARD: u32 = 0x0002;
+    pub(super) const POLL: u32 = 0x0010;
+    pub(super) const SMI: u32 = 0x0040;
+    pub(super) const NMI: u32 = 0x0200;
+    pub(super) const INTERNAL: u32 = 0x0001 | 0x0004 | POLL;
+    pub(super) const HF_INHIBIT_IRQ: u32 = 1 << 3;
+    pub(super) const HF_SMM_OR_NESTED_GUEST: u32 = (1 << 19) | (1 << 21);
+    pub(super) const HF2_GIF: u32 = 1 << 0;
+    pub(super) const HF2_NMI: u32 = 1 << 2;
+    pub(super) const HF2_VGIF: u32 = 1 << 8;
+    pub(super) const A20_CLOSED: i32 = !(1 << 20);
+}
 
 /// Clock offsets carried by QEMU's `timer` v2 record (`system/cpu-timers.c`).
 #[derive(Debug, PartialEq, Eq)]
@@ -49,6 +67,39 @@ pub struct CpuCommonState {
     pub interrupt_request: u32,
     pub exception_index: Option<i32>,
     pub crash_occurred: Option<bool>,
+}
+
+/// Processor, interrupt controller and clock records from one PC boundary.
+#[cfg(feature = "alloc")]
+#[derive(Debug)]
+pub struct PcProcessorCapture {
+    pub cpu: X86CpuState,
+    pub common: CpuCommonState,
+    pub local_apic: LocalApicState,
+    pub timers: TimerState,
+}
+
+#[cfg(feature = "alloc")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum PcProcessorCaptureFault {
+    #[error(transparent)]
+    Runtime(#[from] PcCpuRuntimeFault),
+    #[error(transparent)]
+    Registers(#[from] super::RegisterImageFault),
+    #[error(transparent)]
+    LocalApic(#[from] LocalApicRestoreFault),
+    #[error("the machine has no restored QEMU virtual-clock origin")]
+    ClockOrigin,
+    #[error("the virtual clock or TSC base is outside QEMU's signed timer range")]
+    ClockRange,
+    #[error("the machine has pending work at its execution boundary")]
+    BoundaryPending,
+    #[error("the processor owes a debug trap at its execution boundary")]
+    DebugTrap,
+    #[error("the processor is in unsupported activity {0:?}")]
+    Activity(CpuActivityState),
+    #[error("the processor has events outside the QEMU capture profile: {0:#x}")]
+    PendingEvents(u32),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
@@ -103,18 +154,7 @@ impl<'a> PcCpuRuntime<'a> {
         common: &CpuCommonState,
         timers: &TimerState,
     ) -> Result<Self, PcCpuRuntimeFault> {
-        // QEMU 11.2 include/exec/cpu-interrupt.h and target/i386/cpu.h.
-        const CPU_INTERRUPT_HARD: u32 = 0x0002;
-        const CPU_INTERRUPT_SMI: u32 = 0x0040;
-        const CPU_INTERRUPT_NMI: u32 = 0x0200;
-        const CPU_INTERRUPT_POLL: u32 = 0x0010;
-        const CPU_INTERRUPT_INTERNAL: u32 = 0x0001 | 0x0004 | CPU_INTERRUPT_POLL;
-        const HF_INHIBIT_IRQ: u32 = 1 << 3;
-        const HF_SMM_OR_NESTED_GUEST: u32 = (1 << 19) | (1 << 21);
-        const HF2_GIF: u32 = 1 << 0;
-        const HF2_NMI: u32 = 1 << 2;
-        const HF2_VGIF: u32 = 1 << 8;
-        const A20_CLOSED: i32 = !(1 << 20);
+        use execution::*;
 
         let a20_open = match source.body.a20_mask {
             -1 => true,
@@ -133,11 +173,7 @@ impl<'a> PcCpuRuntime<'a> {
             return Err(PcCpuRuntimeFault::Crashed);
         }
         let requests = common.interrupt_request;
-        let unsupported = requests
-            & !(CPU_INTERRUPT_HARD
-                | CPU_INTERRUPT_SMI
-                | CPU_INTERRUPT_NMI
-                | CPU_INTERRUPT_INTERNAL);
+        let unsupported = requests & !(HARD | SMI | NMI | INTERNAL);
         if unsupported != 0 {
             return Err(PcCpuRuntimeFault::InterruptRequest { bits: unsupported });
         }
@@ -193,10 +229,10 @@ impl<'a> PcCpuRuntime<'a> {
             halted,
             irq_shadow: source.body.hidden_flags & HF_INHIBIT_IRQ != 0,
             nmi_masked: source.body.hidden_flags2 & HF2_NMI != 0,
-            nmi_pending: requests & CPU_INTERRUPT_NMI != 0,
-            smi_pending: requests & CPU_INTERRUPT_SMI != 0,
-            interrupt_poll_pending: requests & CPU_INTERRUPT_POLL != 0,
-            pic_or_apic_asserted: requests & CPU_INTERRUPT_HARD != 0,
+            nmi_pending: requests & NMI != 0,
+            smi_pending: requests & SMI != 0,
+            interrupt_poll_pending: requests & POLL != 0,
+            pic_or_apic_asserted: requests & HARD != 0,
             mtrr_default_type,
             tsc_aux,
         })
@@ -343,6 +379,85 @@ impl LocalApicState {
 }
 
 impl<T: crate::cpu::Instrumentation> crate::Emulator<T> {
+    /// Capture the QEMU processor records from a resumed single-CPU PC.
+    /// Supply the CPU section of the original QEMU checkpoint as the template.
+    /// This captures processor state only. A VM checkpoint also needs RAM,
+    /// chipset, devices and disks from this same boundary.
+    #[cfg(feature = "alloc")]
+    pub fn capture_qemu_processor(
+        &self,
+        mut state: X86CpuState,
+    ) -> Result<PcProcessorCapture, PcProcessorCaptureFault> {
+        use execution::*;
+
+        if self.devices.has_pending_boundary_work()
+            || self.device_manager.has_pending_machine_boundary()
+            || self.pc_system.has_fired_timers()
+        {
+            return Err(PcProcessorCaptureFault::BoundaryPending);
+        }
+        let local_apic = self.capture_qemu_local_apic()?;
+        let cpu = self.cpu_ref(0);
+        if cpu.owes_a_debug_trap() {
+            return Err(PcProcessorCaptureFault::DebugTrap);
+        }
+        let now = self.pc_system.time_ticks();
+        let virtual_clock_offset = i64::try_from(
+            cpu.qemu_virtual_clock_at(now)
+                .ok_or(PcProcessorCaptureFault::ClockOrigin)?,
+        )
+        .map_err(|_| PcProcessorCaptureFault::ClockRange)?;
+        let cpu_ticks_offset =
+            i64::try_from(cpu.get_tsc(now)).map_err(|_| PcProcessorCaptureFault::ClockRange)?;
+        let halted = match cpu.activity_state {
+            CpuActivityState::Active => 0,
+            CpuActivityState::Hlt => 1,
+            activity => return Err(PcProcessorCaptureFault::Activity(activity)),
+        };
+        let pending = cpu.pending_event;
+        let other = pending
+            & !(BxCpuC::<T>::BX_EVENT_PENDING_INTR
+                | BxCpuC::<T>::BX_EVENT_PENDING_LAPIC_INTR
+                | BxCpuC::<T>::BX_EVENT_NMI
+                | BxCpuC::<T>::BX_EVENT_SMI);
+        if other != 0 {
+            return Err(PcProcessorCaptureFault::PendingEvents(other));
+        }
+        let interrupt_request = (u32::from(cpu.has_deliverable_ext_int()) * HARD)
+            | (u32::from(pending & BxCpuC::<T>::BX_EVENT_NMI != 0) * NMI)
+            | (u32::from(pending & BxCpuC::<T>::BX_EVENT_SMI != 0) * SMI);
+        let mut registers = crate::cpu::arch_state::VcpuArchState::default();
+        cpu.export_arch_state(&mut registers);
+        state.update_architectural_registers(&registers)?;
+        cpu.capture_qemu_runtime_registers(&mut state)?;
+        state.body.a20_mask = if self.pc_system.a20_mask().is_open() {
+            -1
+        } else {
+            A20_CLOSED
+        };
+        state.body.hidden_flags = (state.body.hidden_flags & !HF_INHIBIT_IRQ)
+            | (u32::from(cpu.in_interrupt_shadow()) * HF_INHIBIT_IRQ);
+        state.body.hidden_flags2 = (state.body.hidden_flags2 & !HF2_NMI)
+            | (u32::from(cpu.event_mask & BxCpuC::<T>::BX_EVENT_NMI != 0) * HF2_NMI);
+        let common = CpuCommonState {
+            halted,
+            interrupt_request,
+            exception_index: None,
+            crash_occurred: None,
+        };
+        let timers = TimerState {
+            cpu_ticks_offset,
+            virtual_clock_offset,
+        };
+        PcCpuRuntime::prepare(&state, &common, &timers)?;
+        Ok(PcProcessorCapture {
+            cpu: state,
+            common,
+            local_apic,
+            timers,
+        })
+    }
+
     /// Install the remainder of a freshly imported qemu64 CPU after its
     /// architectural registers and interrupt controllers.
     #[cfg(feature = "alloc")]

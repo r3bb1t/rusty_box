@@ -931,6 +931,11 @@ impl BxPitC {
         self.qemu_timing = Some(timing);
     }
 
+    #[cfg(feature = "qemu-state")]
+    pub(crate) fn qemu_runtime(&self) -> Option<&crate::qemu_state::QemuPitRuntime> {
+        self.qemu_timing.as_ref()
+    }
+
     /// Power-on initialization — Bochs pit.cc bx_pit_c::init. This is the
     /// ONLY place the counters are programmed to their defaults; a guest
     /// reset (reset()) deliberately leaves all PIT state alone.
