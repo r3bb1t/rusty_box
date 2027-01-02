@@ -41,7 +41,11 @@ pub enum CpuError {
     CpuId(#[from] super::cpuid::CpuIdError),
 
     #[cfg(feature = "qemu-state")]
-    #[error("qemu64 needs a supported fixed processor layout, found {0:?}")]
+    #[error("processor layout is outside the CPU model's limits: {0:?}")]
+    CpuTopology(crate::params::BxParamError),
+
+    #[cfg(feature = "qemu-state")]
+    #[error("qemu64 needs consecutive APIC IDs starting at zero, found {0:?}")]
     QemuCpuTopology(crate::params::CpuTopology),
 
     #[cfg(feature = "qemu-state")]

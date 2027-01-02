@@ -124,7 +124,7 @@ pub use serial::{
 };
 pub(crate) use serial::{SerialMigrationLatches, SerialRegisters};
 
-pub(crate) const MAX_PC_PROCESSORS: usize = 4;
+const MAX_PC_PROCESSORS: usize = 8;
 const EXTRA_APPLICATION_PROCESSORS: usize = MAX_PC_PROCESSORS - 2;
 // Stock headless devices and BSP, optional COM1, the three records per AP,
 // and space to report an unknown header.
@@ -149,7 +149,7 @@ pub enum PcCpuTopology {
     /// Two hardware threads on one core.
     /// The reference configuration is `-smp 2,sockets=1,cores=1,threads=2,maxcpus=2`.
     TwoThreads,
-    /// A fixed layout with three or four present processors. QEMU's
+    /// A fixed layout with three to eight present processors. QEMU's
     /// `maxcpus` equals the number of present processors in this profile.
     Fixed(PcFixedCpuTopology),
     /// Some slots at the end of the layout are empty. Present processors
@@ -193,8 +193,9 @@ impl TryFrom<CpuTopology> for PcCpuTopology {
 
 impl PcCpuTopology {
     /// Qualify the source socket, core and thread layout and its present CPU
-    /// count. The layout describes `maxcpus`, including any trailing empty
-    /// slots. Present CPUs must start at APIC ID zero and have no gaps.
+    /// count. The layout describes `maxcpus`, with up to eight configured
+    /// slots. Configured APIC IDs must start at zero and have no gaps, and
+    /// empty slots must follow the present CPUs.
     /// For `-smp 2,sockets=1,cores=4,threads=1,maxcpus=4`, supply
     /// `CpuTopology::new_unchecked(1, 4, 1)` and a present count of two.
     pub fn from_layout(
@@ -221,26 +222,26 @@ impl PcCpuTopology {
         }
     }
 
-    pub(crate) fn from_native(topology: CpuTopology) -> Option<Self> {
-        match (
+    fn from_native(topology: CpuTopology) -> Option<Self> {
+        let model = qemu64_cpu_model();
+        let count = topology
+            .checked_cpu_count(model.threads_per_core_limit())
+            .ok()?;
+        if count > MAX_PC_PROCESSORS as u32 || !model.supports_apic_layout(topology) {
+            return None;
+        }
+        let qualified = match (
             topology.n_processors(),
             topology.n_cores(),
             topology.n_threads(),
         ) {
-            (1, 1, 1) => Some(Self::Single),
-            (2, 1, 1) => Some(Self::TwoSockets),
-            (1, 2, 1) => Some(Self::TwoCores),
-            (1, 1, 2) => Some(Self::TwoThreads),
-            (sockets, cores, threads)
-                if [sockets, cores, threads]
-                    .into_iter()
-                    .all(|count| (1..=MAX_PC_PROCESSORS as u32).contains(&count))
-                    && topology.cpu_count() <= MAX_PC_PROCESSORS as u32 =>
-            {
-                Some(Self::Fixed(PcFixedCpuTopology(topology)))
-            }
-            _ => None,
-        }
+            (1, 1, 1) => Self::Single,
+            (2, 1, 1) => Self::TwoSockets,
+            (1, 2, 1) => Self::TwoCores,
+            (1, 1, 2) => Self::TwoThreads,
+            _ => Self::Fixed(PcFixedCpuTopology(topology)),
+        };
+        Some(qualified)
     }
 
     /// The configured socket, core and thread layout, including empty slots.
@@ -277,40 +278,36 @@ impl PcCpuTopology {
     }
 
     fn application_processors(self) -> impl Iterator<Item = PcProcessor> {
-        PcProcessor::ALL
-            .into_iter()
-            .take(self.processor_count())
-            .skip(1)
+        (1..self.processor_count()).filter_map(PcProcessor::from_index)
     }
 }
 
 /// A processor in the supported i440FX checkpoint topologies.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[repr(u8)]
-pub enum PcProcessor {
-    Bootstrap = 0,
-    /// Application processor with VMState instance 1.
-    Application = 1,
-    /// Application processor with VMState instance 2.
-    Application2 = 2,
-    /// Application processor with VMState instance 3.
-    Application3 = 3,
-}
+#[repr(transparent)]
+pub struct PcProcessor(u8);
 
+#[allow(non_upper_case_globals)]
 impl PcProcessor {
-    const ALL: [Self; MAX_PC_PROCESSORS] = [
-        Self::Bootstrap,
-        Self::Application,
-        Self::Application2,
-        Self::Application3,
-    ];
+    /// Application processor with VMState instance 1.
+    pub const Application: Self = Self(1);
+    /// Application processor with VMState instance 2.
+    pub const Application2: Self = Self(2);
+    /// Application processor with VMState instance 3.
+    pub const Application3: Self = Self(3);
+    /// Bootstrap processor with VMState instance 0.
+    pub const Bootstrap: Self = Self(0);
 
-    pub fn from_index(index: usize) -> Option<Self> {
-        Self::ALL.get(index).copied()
+    pub const fn from_index(index: usize) -> Option<Self> {
+        if index < MAX_PC_PROCESSORS {
+            Some(Self(index as u8))
+        } else {
+            None
+        }
     }
 
     pub const fn index(self) -> usize {
-        self as usize
+        self.0 as usize
     }
 
     fn missing_section(self, section: PcRequiredSection) -> PcStateFault {

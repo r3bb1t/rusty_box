@@ -66,10 +66,14 @@ impl<T: crate::cpu::instrumentation::Instrumentation> BxCpuC<T> {
     }
 
     pub fn initialize(&mut self, _config: BxParams) -> Result<()> {
+        let topology = _config.cpu_topology();
+        #[cfg(feature = "qemu-state")]
+        topology
+            .checked_cpu_count(self.cpuid.threads_per_core_limit())
+            .map_err(super::CpuError::CpuTopology)?;
         #[cfg(feature = "qemu-state")]
         if self.cpuid.uses_model_cpuid() {
-            let topology = _config.cpu_topology();
-            if crate::qemu_state::PcCpuTopology::from_native(topology).is_none() {
+            if !self.cpuid.supports_apic_layout(topology) {
                 return Err(super::CpuError::QemuCpuTopology(topology));
             }
             if !_config.cpu_include_features.is_empty() || !_config.cpu_exclude_features.is_empty()
@@ -104,7 +108,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> BxCpuC<T> {
         // here, before the first `reset` reads it to choose the local APIC's
         // version register, ID width and spurious-vector layout.
         self.lapic.set_simulated_apic_model();
-        self.cpu_topology = _config.cpu_topology();
+        self.cpu_topology = topology;
         self.on_triple_fault = _config.on_triple_fault_with_firmware();
 
         // Establish the per-pkey allow-mask invariant documented on `rd_pkey`

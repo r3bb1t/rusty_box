@@ -88,6 +88,16 @@ impl BxCpuIdTrait for Qemu64 {
 }
 
 impl Qemu64 {
+    pub(super) fn supports_apic_layout(&self, topology: CpuTopology) -> bool {
+        // The native bus assigns consecutive APIC IDs. QEMU encodes the
+        // thread and core in separate bit fields, which leave gaps when a
+        // higher level repeats a partially filled field.
+        let one_socket = topology.n_processors() == 1;
+        let one_core_per_socket = topology.n_cores() == 1;
+        (one_socket || topology.n_cores().is_power_of_two())
+            && (topology.n_threads().is_power_of_two() || (one_socket && one_core_per_socket))
+    }
+
     pub(crate) fn cpuid_for_processor(
         &self,
         leaf: u32,

@@ -991,7 +991,7 @@ impl BxLocalApic {
 
     #[cfg(feature = "qemu-state")]
     fn check_qemu_boundary(&self, allow_timer: bool) -> Result<(), LocalApicRestoreFault> {
-        if self.bus_cpu_count > crate::qemu_state::MAX_PC_PROCESSORS as u32
+        if self.bus_cpu_count > APIC_ID_MASK_XAPIC
             || self.apic_id >= self.bus_cpu_count
             || !self.xapic
             || self.apic_version_id != 0x0005_0014

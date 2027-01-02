@@ -10,6 +10,15 @@ pub const BX_CPU_CORES_LIMIT: u32 = 8;
 pub const BX_CPU_HT_THREADS_LIMIT: u32 = 4;
 pub const BX_MAX_SMP_THREADS_SUPPORTED: u32 = 254;
 
+#[derive(Clone, Copy)]
+pub(crate) struct ThreadsPerCoreLimit(u32);
+
+impl ThreadsPerCoreLimit {
+    pub(crate) const BOCHS: Self = Self(BX_CPU_HT_THREADS_LIMIT);
+    #[cfg(feature = "qemu-state")]
+    pub(crate) const XAPIC: Self = Self(BX_MAX_SMP_THREADS_SUPPORTED);
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CpuTopology {
     n_processors: u32,
@@ -50,6 +59,29 @@ impl CpuTopology {
     #[inline]
     pub const fn cpu_count(self) -> u32 {
         self.n_processors * self.n_cores * self.n_threads
+    }
+
+    pub(crate) fn checked_cpu_count(
+        self,
+        threads: ThreadsPerCoreLimit,
+    ) -> Result<u32, BxParamError> {
+        validate_component(
+            "n_processors",
+            self.n_processors,
+            1,
+            BX_CPU_PROCESSORS_LIMIT,
+        )?;
+        validate_component("n_cores", self.n_cores, 1, BX_CPU_CORES_LIMIT)?;
+        validate_component("n_threads", self.n_threads, 1, threads.0)?;
+
+        let count = self.cpu_count();
+        if count > BX_MAX_SMP_THREADS_SUPPORTED {
+            return Err(BxParamError::TooManyLogicalProcessors {
+                count,
+                max: BX_MAX_SMP_THREADS_SUPPORTED,
+            });
+        }
+        Ok(count)
     }
 }
 
@@ -183,6 +215,7 @@ impl BxParams {
         self.with_cpu_layout(
             CpuTopology::new_unchecked(n_processors, n_cores, n_threads),
             None,
+            ThreadsPerCoreLimit::BOCHS,
         )
     }
 
@@ -191,23 +224,9 @@ impl BxParams {
         mut self,
         configured: CpuTopology,
         present: Option<NonZeroU32>,
+        threads: ThreadsPerCoreLimit,
     ) -> core::result::Result<Self, BxParamError> {
-        let CpuTopology {
-            n_processors,
-            n_cores,
-            n_threads,
-        } = configured;
-        validate_component("n_processors", n_processors, 1, BX_CPU_PROCESSORS_LIMIT)?;
-        validate_component("n_cores", n_cores, 1, BX_CPU_CORES_LIMIT)?;
-        validate_component("n_threads", n_threads, 1, BX_CPU_HT_THREADS_LIMIT)?;
-
-        let count = configured.cpu_count();
-        if count > BX_MAX_SMP_THREADS_SUPPORTED {
-            return Err(BxParamError::TooManyLogicalProcessors {
-                count,
-                max: BX_MAX_SMP_THREADS_SUPPORTED,
-            });
-        }
+        let count = configured.checked_cpu_count(threads)?;
 
         if let Some(present) = present.filter(|present| present.get() > count) {
             return Err(BxParamError::PresentProcessorsExceedSlots {
@@ -318,7 +337,7 @@ mod tests {
     fn configured_cpu_layout_bounds_the_present_population() {
         let configured = CpuTopology::new_unchecked(1, 4, 1);
         let params = BxParams::default()
-            .with_cpu_layout(configured, NonZeroU32::new(2))
+            .with_cpu_layout(configured, NonZeroU32::new(2), ThreadsPerCoreLimit::BOCHS)
             .unwrap();
         assert_eq!(params.cpu_topology(), configured);
         assert_eq!(params.cpu_count(), 2);
@@ -326,7 +345,11 @@ mod tests {
 
         let present = NonZeroU32::new(5).unwrap();
         assert_eq!(
-            BxParams::default().with_cpu_layout(configured, Some(present)),
+            BxParams::default().with_cpu_layout(
+                configured,
+                Some(present),
+                ThreadsPerCoreLimit::BOCHS
+            ),
             Err(BxParamError::PresentProcessorsExceedSlots {
                 present,
                 configured

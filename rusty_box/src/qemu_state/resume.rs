@@ -282,13 +282,13 @@ pub fn resume_pc_checkpoint<D: ReadCheckpointState>(
     resume_pc_checkpoint_with_disks(checkpoint, [disk], inputs, scratch)
 }
 
-/// Restore a headless `pc-i440fx-11.2` checkpoint with up to four
+/// Restore a headless `pc-i440fx-11.2` checkpoint with up to eight
 /// `qemu64` TCG logical processors, a VM-clock RTC, up to four IDE hard disks,
 /// and optional floppy checkpoint peers. Supply each verified attachment
 /// or byte-identical runtime fork in any order.
 ///
-/// A layout may have up to four configured CPU slots. Empty slots follow the
-/// present CPUs. The ACPI CPU controller supports slot discovery and status
+/// The layout uses consecutive APIC IDs starting at zero. Empty slots follow
+/// the present CPUs. The ACPI CPU controller supports slot discovery and status
 /// reporting. Pending CPU insertions and removals cannot be resumed.
 pub fn resume_pc_checkpoint_with_disks<D: ReadCheckpointState>(
     checkpoint: CheckpointSet<'_, D>,
@@ -448,6 +448,7 @@ fn load_pc_checkpoint<D: ReadCheckpointState>(
         .with_cpu_layout(
             inputs.cpu_topology.as_native(),
             inputs.cpu_topology.reserved_population(),
+            qemu64_cpu_model().threads_per_core_limit(),
         )
         .map_err(PcResumeFault::CpuTopology)?;
     let config = EmulatorConfig {

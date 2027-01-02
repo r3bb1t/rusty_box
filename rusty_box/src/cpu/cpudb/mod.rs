@@ -16,6 +16,8 @@ pub enum Qemu64 {}
 use super::Result;
 use super::cpuid::{BxCpuIdTrait, CpuidFreq, SVMExtensions, VMXExtensions};
 use super::decoder::BX_ISA_EXTENSIONS_ARRAY_SIZE;
+#[cfg(feature = "qemu-state")]
+use crate::params::ThreadsPerCoreLimit;
 
 /// Runtime-selected CPU model.
 ///
@@ -51,6 +53,22 @@ impl CpuModel {
 
     pub(crate) const fn uses_model_cpuid(&self) -> bool {
         matches!(self, Self::Qemu64(_))
+    }
+
+    #[cfg(feature = "qemu-state")]
+    pub(crate) const fn threads_per_core_limit(&self) -> ThreadsPerCoreLimit {
+        match self {
+            Self::Qemu64(_) => ThreadsPerCoreLimit::XAPIC,
+            _ => ThreadsPerCoreLimit::BOCHS,
+        }
+    }
+
+    #[cfg(feature = "qemu-state")]
+    pub(crate) fn supports_apic_layout(&self, topology: crate::params::CpuTopology) -> bool {
+        match self {
+            Self::Qemu64(model) => model.supports_apic_layout(topology),
+            _ => true,
+        }
     }
 }
 
