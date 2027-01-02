@@ -22,7 +22,7 @@ pub enum BootError {
     InvalidCpuCount,
 }
 
-pub(crate) const DIRECT_BOOT_MAX_CPUS: usize = crate::params::BX_MAX_SMP_THREADS_SUPPORTED as usize;
+pub(crate) const DIRECT_BOOT_MAX_CPUS: usize = crate::params::XAPIC_MAX_LOGICAL_PROCESSORS as usize;
 const MADT_HEADER_LEN: usize = 44;
 const MADT_LAPIC_ENTRY_LEN: usize = 8;
 const MADT_IOAPIC_ENTRY_LEN: usize = 12;
@@ -62,7 +62,7 @@ pub fn setup_direct_linux_boot<T: Instrumentation>(
     ram_size: u64,
     cpu_count: u32,
 ) -> Result<(), BootError> {
-    let mut ids = [0; DIRECT_BOOT_MAX_CPUS];
+    let mut ids = [0; crate::params::BX_MAX_SMP_THREADS_SUPPORTED as usize];
     let local_ids = ids
         .get_mut(..cpu_count as usize)
         .ok_or(BootError::InvalidCpuCount)?;

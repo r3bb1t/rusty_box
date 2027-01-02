@@ -24,12 +24,11 @@ use rusty_box_core::snap::{
 use super::export::{PcCaptureLayout, PcResumedCheckpoint};
 use super::{
     DmaController, DmaRestoreFault, FwCfgRestoreFault, HpetRestoreFault, IdeRestoreFault,
-    IoApicRestoreFault, LocalApicRestoreFault, PC_SECTION_SLOTS, PcCdrom, PcCheckpointSections,
-    PcCpuRuntimeFault, PcCpuTopology, PcFirmwareMemory, PcInputRestoreFault, PcProcessor,
-    PcRequiredSection, PcSerialRestoreFault, PcStateFault, PciChipsetRestoreFault, PicController,
-    PicRestoreFault, PitInstant, PitRestoreFault, PmRestoreFault, QemuVirtualClockDeadline,
-    RegisterImageFault, RtcClockInstant, RtcRestoreFault, VapicMode, pc_checkpoint_decode_options,
-    qemu64_cpu_model,
+    IoApicRestoreFault, LocalApicRestoreFault, PcCdrom, PcCheckpointSections, PcCpuRuntimeFault,
+    PcCpuTopology, PcFirmwareMemory, PcInputRestoreFault, PcProcessor, PcRequiredSection,
+    PcSerialRestoreFault, PcStateFault, PciChipsetRestoreFault, PicController, PicRestoreFault,
+    PitInstant, PitRestoreFault, PmRestoreFault, QemuVirtualClockDeadline, RegisterImageFault,
+    RtcClockInstant, RtcRestoreFault, VapicMode, pc_checkpoint_decode_options, qemu64_cpu_model,
 };
 use crate::Emulator;
 use crate::config::{A20Mask, BxPhyAddress};
@@ -283,8 +282,8 @@ pub fn resume_pc_checkpoint<D: ReadCheckpointState>(
     resume_pc_checkpoint_with_disks(checkpoint, [disk], inputs, scratch)
 }
 
-/// Restore a headless `pc-i440fx-11.2` checkpoint with up to eight
-/// `qemu64` TCG logical processors, a VM-clock RTC, up to four IDE hard disks,
+/// Restore a headless `pc-i440fx-11.2` checkpoint with `qemu64` TCG logical
+/// processors using xAPIC, a VM-clock RTC, up to four IDE hard disks,
 /// and optional floppy checkpoint peers. Supply each verified attachment
 /// or byte-identical runtime fork in any order.
 ///
@@ -450,7 +449,7 @@ fn load_pc_checkpoint<D: ReadCheckpointState>(
         .with_cpu_population(
             inputs.cpu_topology.as_native(),
             inputs.cpu_topology.reserved_population(),
-            qemu64_cpu_model().threads_per_core_limit(),
+            qemu64_cpu_model().topology_limits(),
         )
         .map_err(PcResumeFault::CpuTopology)?;
     let config = EmulatorConfig {
@@ -490,7 +489,7 @@ fn load_pc_checkpoint<D: ReadCheckpointState>(
         ByteCount::new(carrier.length().bytes()),
         |at: StreamOffset, out: &mut [u8]| carrier.read(StateOffset::from_bytes(at.bytes()), out),
     );
-    let mut sections = [None; PC_SECTION_SLOTS];
+    let mut sections = alloc::vec![None; inputs.cpu_topology.checkpoint_section_capacity()];
     let inventory = decode_checkpoint(
         source,
         pc_checkpoint_decode_options(),

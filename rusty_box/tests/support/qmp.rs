@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 use std::{fs, thread};
 
 const TIMEOUT: Duration = Duration::from_secs(10);
+const LARGE_MACHINE_STARTUP_TIMEOUT: Duration = Duration::from_secs(45);
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
 pub const CHECKPOINT: &str = "checkpoint";
 
@@ -13,6 +14,16 @@ pub enum SnapshotOperation {
     Save,
     #[allow(dead_code, reason = "only the processor suite also loads snapshots")]
     Load,
+}
+
+#[derive(Clone, Copy)]
+pub enum TcgThreading {
+    Auto,
+    #[allow(
+        dead_code,
+        reason = "only the processor suite exercises maximum-size machines"
+    )]
+    Single,
 }
 
 pub struct Qmp {
@@ -23,7 +34,17 @@ pub struct Qmp {
 
 impl Qmp {
     pub fn launch(directory: &Path, image: &str, memory_mib: u16, extra: &[&str]) -> Self {
-        Self::launch_with_disks(
+        Self::launch_with_threading(directory, image, memory_mib, extra, TcgThreading::Auto)
+    }
+
+    pub fn launch_with_threading(
+        directory: &Path,
+        image: &str,
+        memory_mib: u16,
+        extra: &[&str],
+        threading: TcgThreading,
+    ) -> Self {
+        Self::launch_inner(
             directory,
             memory_mib,
             &[
@@ -35,14 +56,29 @@ impl Qmp {
                 "ide-hd,drive=carrier,bus=ide.0",
             ],
             extra,
+            threading,
         )
     }
 
+    #[allow(
+        dead_code,
+        reason = "only some fixtures specify an explicit disk graph"
+    )]
     pub fn launch_with_disks(
         directory: &Path,
         memory_mib: u16,
         disks: &[&str],
         extra: &[&str],
+    ) -> Self {
+        Self::launch_inner(directory, memory_mib, disks, extra, TcgThreading::Auto)
+    }
+
+    fn launch_inner(
+        directory: &Path,
+        memory_mib: u16,
+        disks: &[&str],
+        extra: &[&str],
+        threading: TcgThreading,
     ) -> Self {
         let binary =
             std::env::var_os("QEMU_SYSTEM_X86_64").unwrap_or_else(|| "qemu-system-x86_64".into());
@@ -58,7 +94,10 @@ impl Qmp {
                 "-cpu",
                 "qemu64",
                 "-accel",
-                "tcg",
+                match threading {
+                    TcgThreading::Auto => "tcg",
+                    TcgThreading::Single => "tcg,thread=single",
+                },
                 "-smp",
                 "1",
                 "-m",
@@ -95,8 +134,14 @@ impl Qmp {
             input,
             output,
         };
+        // QMP sends the greeting before the machine has realized all CPUs.
+        let startup_deadline = Instant::now()
+            + match threading {
+                TcgThreading::Auto => TIMEOUT,
+                TcgThreading::Single => LARGE_MACHINE_STARTUP_TIMEOUT,
+            };
         let greeting: String = qmp
-            .line(Instant::now() + TIMEOUT)
+            .line(startup_deadline)
             .split_ascii_whitespace()
             .collect();
         assert!(greeting.contains(r#""QMP""#), "{greeting}");
@@ -105,7 +150,7 @@ impl Qmp {
             let end = rest.find([',', '}']).unwrap();
             assert_eq!(&rest[..end], expected, "{greeting}");
         }
-        qmp.command(r#"{"execute":"qmp_capabilities"}"#);
+        qmp.command_until(r#"{"execute":"qmp_capabilities"}"#, startup_deadline);
         qmp
     }
 

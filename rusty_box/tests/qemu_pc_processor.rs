@@ -11,7 +11,7 @@ use std::time::Duration;
 #[path = "support/qmp.rs"]
 mod qmp;
 
-use qmp::{Qmp, SnapshotOperation, debug_marker};
+use qmp::{Qmp, SnapshotOperation, TcgThreading, debug_marker};
 use rusty_box::config::BxPhyAddress;
 use rusty_box::cpu::builder::BxCpuBuilder;
 use rusty_box::cpu::instrumentation::CpuSetupMode;
@@ -761,6 +761,7 @@ fn native_pit_resume(
                 machine
                     .setup_cpu_mode(CpuSetupMode::FlatProtected32)
                     .unwrap();
+                let deadline = pit.next_irq_transition().unwrap();
                 machine.restore_qemu_pit(pit, speaker, source).unwrap();
                 let before = machine.ticks();
                 let mut native_checkpoint = Vec::new();
@@ -773,7 +774,7 @@ fn native_pit_resume(
                 assert!(native_checkpoint.is_empty());
                 machine.restore_qemu_ioapic(ioapic).unwrap();
                 prepare_interrupt_probe(&mut machine, PIT_VECTOR, NATIVE_PIT_READ);
-                let delay = pit.next_irq_transition().unwrap().nanoseconds() - source.nanoseconds();
+                let delay = deadline.nanoseconds().saturating_sub(source.nanoseconds());
                 let earliest = (delay * rate).div_ceil(1_000_000_000);
                 let latest = earliest + rate * 60 / 1000;
                 let firings = BxPhyAddress::new(0x4300);
@@ -825,11 +826,81 @@ fn native_pit_resume(
                 assert_eq!(machine.mem_read_u8(results).unwrap(), 0xB6);
                 assert!(machine.mem_read_u16_le(results + 1).unwrap() > 0xFF00);
                 assert_eq!(machine.mem_read_u8(results + 3).unwrap() & 1, 0);
+                verify_overdue_pit(&mut machine, pit, speaker, source, ioapic);
             })
             .unwrap()
             .join()
             .unwrap();
     });
+}
+
+fn verify_overdue_pit(
+    machine: &mut Emulator,
+    pit: &PitState,
+    speaker: PcSpeakerState,
+    source: PitInstant,
+    ioapic: &IoApicState,
+) {
+    let deadline = pit.next_irq_transition().unwrap();
+    let late = PitInstant::from_nanoseconds(source.nanoseconds().max(deadline.nanoseconds() + 1));
+    machine.restore_qemu_pit(pit, speaker, late).unwrap();
+    assert_eq!(
+        machine
+            .capture_qemu_pit()
+            .unwrap()
+            .counters
+            .next_irq_transition(),
+        Some(deadline),
+    );
+    machine.service_scheduler_boundary(1).unwrap();
+    assert_ne!(
+        machine
+            .capture_qemu_pit()
+            .unwrap()
+            .counters
+            .next_irq_transition(),
+        Some(deadline),
+    );
+
+    machine.restore_qemu_ioapic(ioapic).unwrap();
+    run_timer_probe(
+        machine,
+        &[
+            0xFA, // keep CPU interrupts masked while replaying the PIT
+            0xC7, 0x05, 0xF0, 0, 0xE0, 0xFE, 0xFF, 1, 0, 0, // enable LAPIC
+            0xC7, 0x05, 0, 0, 0xC0, 0xFE, 0x14, 0, 0, 0, // select IOAPIC pin 2
+            0xC7, 0x05, 0x10, 0, 0xC0, 0xFE, 0x52, 0, 0, 0, // route edge IRQ0
+            0xEB, 0xFE,
+        ],
+        32,
+    );
+    let much_later = PitInstant::from_nanoseconds(late.nanoseconds() + 60_000_000_000);
+    machine.restore_qemu_pit(pit, speaker, much_later).unwrap();
+    machine.service_scheduler_boundary(1).unwrap();
+    let pending = machine
+        .capture_qemu_pit()
+        .unwrap()
+        .counters
+        .next_irq_transition()
+        .unwrap();
+    assert!(pending > deadline && pending < much_later);
+    machine.service_scheduler_boundary(256).unwrap();
+    assert_eq!(
+        machine.capture_qemu_ioapic().unwrap().pending(IrqLine(2)),
+        Some(false),
+    );
+    run_timer_probe(
+        machine,
+        &[
+            0xA1, 0x20, 0x02, 0xE0, 0xFE, // read LAPIC IRR for vector 0x52
+            0xA3, 0x00, 0x44, 0, 0, 0xEB, 0xFE,
+        ],
+        32,
+    );
+    assert_ne!(
+        machine.mem_read_u32_le(BxPhyAddress::new(0x4400)).unwrap() & (1 << (PIT_VECTOR % 32)),
+        0,
+    );
 }
 
 fn bios() -> Vec<u8> {
@@ -2993,10 +3064,26 @@ fn save_two_processor_fixture(
 }
 
 fn save_processor_fixture(directory: &Path, bios: &[u8], qemu_options: &[&str], marker: &[u8]) {
+    save_processor_fixture_with_threading(
+        directory,
+        bios,
+        qemu_options,
+        marker,
+        TcgThreading::Auto,
+    );
+}
+
+fn save_processor_fixture_with_threading(
+    directory: &Path,
+    bios: &[u8],
+    qemu_options: &[&str],
+    marker: &[u8],
+    threading: TcgThreading,
+) {
     let disk = directory.join("pc.qcow2");
     ata_disk_fixture(&disk, GuestCapacity::from_bytes(8 * 1024 * 1024).unwrap());
     std::fs::write(directory.join("bios.bin"), bios).unwrap();
-    let mut qemu = Qmp::launch(directory, "pc.qcow2", 32, qemu_options);
+    let mut qemu = Qmp::launch_with_threading(directory, "pc.qcow2", 32, qemu_options, threading);
     qemu.command(r#"{"execute":"cont"}"#);
     debug_marker(directory, marker);
     qemu.command(r#"{"execute":"stop"}"#);
@@ -3537,6 +3624,132 @@ fn resumes_and_exports_all_eight_qemu_processors() {
 }
 
 #[test]
+fn resumes_and_exports_twelve_qemu_cores_on_one_socket() {
+    let options = [
+        "-smp",
+        "12,sockets=1,cores=12,threads=1,maxcpus=12",
+        "-rtc",
+        "base=2024-01-02T03:04:05,clock=vm",
+    ];
+    let topology = rusty_box::params::CpuTopology::new_unchecked(1, 12, 1);
+    round_trip_qemu_multicore(topology, &options, 12);
+}
+
+#[test]
+fn round_trips_qemu_cpu_at_the_highest_configured_slot() {
+    round_trip_qemu_largest_layout(LargestQemuPopulation::Sparse);
+}
+
+#[test]
+#[ignore = "allocates a native processor for every xAPIC unicast ID"]
+fn round_trips_all_qemu_xapic_processors() {
+    round_trip_qemu_largest_layout(LargestQemuPopulation::Full);
+}
+
+enum LargestQemuPopulation {
+    Sparse,
+    Full,
+}
+
+fn round_trip_qemu_largest_layout(population: LargestQemuPopulation) {
+    use rusty_box::params::{CpuTopology, XAPIC_MAX_LOGICAL_PROCESSORS};
+
+    const SLOTS: u32 = XAPIC_MAX_LOGICAL_PROCESSORS;
+    const LAST: u8 = (SLOTS - 1) as u8;
+    const REPORT: u64 = 0x4010;
+    let boot_cpus = match population {
+        LargestQemuPopulation::Sparse => 1,
+        LargestQemuPopulation::Full => SLOTS,
+    };
+    let smp = format!("{boot_cpus},sockets=1,cores={SLOTS},threads=1,maxcpus={SLOTS}");
+    let processor = format!("qemu64-x86_64-cpu,id=last-cpu,socket-id=0,core-id={LAST},thread-id=0");
+    let mut options = vec![
+        "-smp",
+        smp.as_str(),
+        "-rtc",
+        "base=2024-01-02T03:04:05,clock=vm",
+    ];
+    if matches!(population, LargestQemuPopulation::Sparse) {
+        options.extend(["-device", processor.as_str()]);
+    }
+    #[rustfmt::skip]
+    let bios = pc_test_bios(&[
+        0xFA, 0x31, 0xC0, 0x8E, 0xD8, // cli; DS = 0
+        0xB0, b'B', 0xE6, 0xE9,
+        0x80, 0x3E, 0x00, 0x40, 1, 0x75, 0xF9,
+        0xBA, 0, 0xAF, 0x66, 0xB8, LAST, 0, 0, 0, 0x66, 0xEF, // select highest slot
+        0xBA, 5, 0xAF, 0xB0, 3, 0xEE, // GET_CPU_ID
+        0xBA, 8, 0xAF, 0x66, 0xED, 0x66, 0xA3, 0x10, 0x40,
+        0xBA, 4, 0xAF, 0xEC, 0xA2, 0x14, 0x40, // occupied flags
+        0x80, 0x3E, 0x01, 0x40, 1, 0x75, 0xF9,
+        0xBA, 8, 0xAF, 0x66, 0xED, 0x66, 0xA3, 0x15, 0x40,
+        0xBA, 4, 0xAF, 0xEC, 0xA2, 0x19, 0x40, // flags after QEMU reload
+        0xB0, b'D', 0xE6, 0xE9, 0xF4, 0xEB, 0xFD,
+    ]);
+    let directory = tempfile::tempdir().unwrap();
+    save_processor_fixture_with_threading(
+        directory.path(),
+        &bios,
+        &options,
+        b"B",
+        TcgThreading::Single,
+    );
+    let last = PcProcessor::from_index(usize::from(LAST)).unwrap();
+    let layout = CpuTopology::new_unchecked(1, SLOTS, 1);
+    let topology = match population {
+        LargestQemuPopulation::Sparse => {
+            PcCpuTopology::from_occupied_slots(layout, [PcProcessor::Bootstrap, last]).unwrap()
+        }
+        LargestQemuPopulation::Full => PcCpuTopology::try_from(layout).unwrap(),
+    };
+    let mut scratch = vec![0; 65536];
+    let (store, capture, mut resumed) =
+        import_processor_fixture(directory.path(), &bios, topology, &mut scratch);
+    let machine = resumed.machine_mut();
+    assert_eq!(machine.cpu_count(), topology.processor_count());
+    machine.mem_write(BxPhyAddress::new(0x4000), &[1]).unwrap();
+    machine
+        .step(RunBudget::Instructions(InstructionCount::new(4096)))
+        .unwrap();
+    let mut report = [0; 5];
+    machine
+        .mem_read(BxPhyAddress::new(REPORT), &mut report)
+        .unwrap();
+    assert_eq!(report, [LAST, 0, 0, 0, 1]);
+    machine.mem_write(BxPhyAddress::new(0x4001), &[1]).unwrap();
+
+    let destination = tempfile::tempdir().unwrap();
+    std::fs::write(destination.path().join("bios.bin"), &bios).unwrap();
+    export_processor_fixture(
+        &store,
+        capture,
+        &mut resumed,
+        &destination.path().join("pc.qcow2"),
+        &mut scratch,
+    );
+    drop(resumed);
+    let mut qemu = Qmp::launch_with_threading(
+        destination.path(),
+        "pc.qcow2",
+        32,
+        &options,
+        TcgThreading::Single,
+    );
+    qemu.snapshot(SnapshotOperation::Load);
+    qemu.command(r#"{"execute":"cont"}"#);
+    debug_marker(destination.path(), b"D");
+    qemu.command(r#"{"execute":"stop"}"#);
+    qemu.command(&format!(
+        r#"{{"execute":"pmemsave","arguments":{{"val":{REPORT},"size":10,"filename":"cpu-slot.bin"}}}}"#
+    ));
+    assert_eq!(
+        std::fs::read(destination.path().join("cpu-slot.bin")).unwrap(),
+        [report, report].concat(),
+    );
+    qemu.quit();
+}
+
+#[test]
 fn resumes_and_exports_six_qemu_processors_with_eight_slots() {
     let options = [
         "-smp",
@@ -3657,10 +3870,10 @@ fn sparse_apic_layout_rejects_cpu_models_with_conflicting_ids() {
 }
 
 #[test]
-fn qemu64_cpu_model_accepts_a_layout_larger_than_the_checkpoint_capacity() {
+fn qemu_checkpoint_layout_uses_native_cpu_and_xapic_limits() {
     use core::num::NonZeroU32;
 
-    use rusty_box::params::BxParams;
+    use rusty_box::params::{BxParams, CpuTopology, XAPIC_MAX_LOGICAL_PROCESSORS};
     use rusty_box::qemu_state::{PcCpuPopulationFault, UnsupportedPcCpuTopology};
 
     let params = BxParams::default().with_topology(9, 1, 1).unwrap();
@@ -3670,11 +3883,19 @@ fn qemu64_cpu_model_accepts_a_layout_larger_than_the_checkpoint_capacity() {
         .unwrap();
     cpu.initialize(params).unwrap();
     assert_eq!(cpu.cpu_topology(), layout);
-    let unsupported = PcCpuPopulationFault::Layout(UnsupportedPcCpuTopology(layout));
-    assert_eq!(
-        PcCpuTopology::from_layout(layout, NonZeroU32::MIN),
-        Err(unsupported)
-    );
+    assert!(PcCpuTopology::from_layout(layout, NonZeroU32::MIN).is_ok());
+
+    for unsupported in [
+        CpuTopology::new_unchecked(1, XAPIC_MAX_LOGICAL_PROCESSORS + 1, 1),
+        CpuTopology::new_unchecked(65, 3, 1),
+    ] {
+        assert_eq!(
+            PcCpuTopology::from_layout(unsupported, NonZeroU32::MIN),
+            Err(PcCpuPopulationFault::Layout(UnsupportedPcCpuTopology(
+                unsupported
+            )))
+        );
+    }
 }
 
 #[test]
@@ -3740,7 +3961,7 @@ fn resumes_and_exports_four_qemu_threads_across_two_cores() {
     round_trip_qemu_multicore(topology, DUAL_THREADED_CORE_OPTIONS, 4);
 }
 
-const CPU_PROBE_BASE: u64 = 0x4160;
+const CPU_PROBE_BASE: u64 = 0x4190;
 
 fn round_trip_qemu_multicore(
     source_layout: rusty_box::params::CpuTopology,
@@ -3865,7 +4086,7 @@ fn round_trip_qemu_multicore_with_population(
     let inspection =
         inspect_pc_checkpoint_with_cpu_topology(state.as_slice(), &mut scratch, topology).unwrap();
     assert_eq!(inspection.status, PcCheckpointInspectionStatus::Complete);
-    let sections = inspection.sections;
+    let mut sections = inspection.sections;
     assert_eq!(sections.cpu_topology(), topology);
     assert_eq!(sections.cpu.as_ref().unwrap().body.general[5], 0x93A1_0000);
     for (processor, &id) in topology.occupied_processors().zip(&active_ids).skip(1) {
@@ -3883,6 +4104,19 @@ fn round_trip_qemu_multicore_with_population(
                 "IPI to APIC ID {id}"
             );
         }
+    }
+    if count > 3 {
+        let last = topology.occupied_processors().last().unwrap();
+        let initial_population = sections.topology.replace(
+            PcCpuTopology::from_occupied_slots(source_layout, [PcProcessor::Bootstrap, last])
+                .unwrap(),
+        );
+        let selected = sections.application_records_mut(last).unwrap();
+        assert_eq!(
+            selected.local_apic.as_ref().unwrap().body.id,
+            active_ids[count - 1],
+        );
+        sections.topology = initial_population;
     }
     let cpu_hotplug = &sections.pm.unwrap().cpu_hotplug;
     if topology.slot_count() > count {

@@ -10,6 +10,7 @@ use super::{PcStateFault, PcStateResult, read_subsection};
 use crate::cpu::Instrumentation;
 use crate::emulator::Emulator;
 use crate::iodev::IoPort;
+use crate::iodev::ioapic::{IOAPIC_NUM_PINS, IOAPIC_PENDING_DELIVERY_CAPACITY};
 use crate::iodev::pit::{
     PIT_CONTROL, PIT_COUNTER0, PIT_COUNTER1, PIT_COUNTER2, PIT_SYSTEM_CONTROL_B,
 };
@@ -18,6 +19,8 @@ use crate::pc_system::Repeat;
 const PIT_HZ: u128 = 1_193_182;
 const NS_PER_SECOND: u128 = 1_000_000_000;
 const INACTIVE: i64 = -1;
+// In the worst case, servicing one edge can enqueue a delivery from every pin.
+const MAX_TRANSITIONS_PER_CALLBACK: usize = IOAPIC_PENDING_DELIVERY_CAPACITY / IOAPIC_NUM_PINS;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub struct PitInstant(u64);
@@ -489,16 +492,21 @@ impl QemuPitRuntime {
     pub(crate) fn fire(&mut self, ctx: &mut DeviceCtx<'_>, key: TimerKey) {
         if self.state.irq_enabled() {
             let now = self.now(ctx.clock);
-            while let Some(deadline) = self
-                .state
-                .next_irq_transition()
-                .filter(|deadline| *deadline <= now)
-            {
+            for _ in 0..MAX_TRANSITIONS_PER_CALLBACK {
+                let Some(deadline) = self
+                    .state
+                    .next_irq_transition()
+                    .filter(|deadline| *deadline <= now)
+                else {
+                    break;
+                };
                 // QEMU samples at the stored transition, even if the host
                 // scheduler's next tick spans two transitions.
                 self.update_irq(deadline, ctx);
             }
         }
+        // A checkpoint can carry overdue edges. If a batch leaves some to
+        // replay, the next scheduler tick resumes at the still-pending edge.
         self.arm(ctx, key);
     }
 
@@ -522,8 +530,11 @@ pub enum PitRestoreFault {
     TimerOwner,
     #[error("a channel count starts after the saved virtual clock")]
     ClockAnchor,
-    #[error("the saved PIT deadline is older than its clock anchor")]
-    PastDeadline,
+    #[error("the saved PIT deadline {deadline:?} predates its last count load {count_loaded:?}")]
+    DeadlineBeforeCountLoad {
+        deadline: PitInstant,
+        count_loaded: PitInstant,
+    },
     #[error("the destination PIT scheduler cannot represent the saved deadline")]
     DeadlineRange,
 }
@@ -604,9 +615,15 @@ impl<T: Instrumentation> Emulator<T> {
             native: clock,
         };
         if let Some(deadline) = saved.next_irq_transition().filter(|_| saved.irq_enabled()) {
-            if deadline < source {
-                return Err(PitRestoreFault::PastDeadline);
+            let count_loaded = PitInstant(saved.channels[0].count_load_time as u64);
+            if deadline < count_loaded {
+                return Err(PitRestoreFault::DeadlineBeforeCountLoad {
+                    deadline,
+                    count_loaded,
+                });
             }
+            // QEMU restores the pending deadline even when its clock has
+            // already passed it. The scheduler arms it for the next tick.
             let tick = runtime
                 .native_tick(deadline)
                 .ok_or(PitRestoreFault::DeadlineRange)?;

@@ -714,6 +714,10 @@ impl<'a, T: Instrumentation, E: SliceEngine<T>> Emulator<T, E> {
 
     /// Service one expiry of the PIT's event timer through the device API.
     fn fire_pit_timer(&mut self, current_ticks: u64) {
+        let replaying = self.device_manager.pit.uses_qemu_timing();
+        if replaying {
+            self.drain_ioapic_deliveries();
+        }
         self.with_pit_ctx(current_ticks, |pit, ctx| {
             rusty_box_devices::api::TimedDevice::timer_fired(
                 pit,
@@ -722,6 +726,10 @@ impl<'a, T: Instrumentation, E: SliceEngine<T>> Emulator<T, E> {
                 ctx,
             )
         });
+        if replaying {
+            // A timer replay can raise several edges between CPU slices.
+            self.drain_ioapic_deliveries();
+        }
     }
 
     fn with_pit_ctx(

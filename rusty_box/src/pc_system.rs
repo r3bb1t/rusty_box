@@ -105,7 +105,8 @@ const BX_MAX_TIMER_ID_LEN: usize = 32;
 /// four ATA/ATAPI seek timers (one per drive slot — Bochs harddrv.cc
 /// registers "HD/CD seek" per configured drive).
 pub const BX_FIXED_TIMER_OWNER_COUNT: usize = 21;
-/// One LAPIC timer per supported CPU plus every fixed device owner.
+/// Timer slots in the native snapshot format, including fixed device owners.
+/// The current one-UART PC can use the full xAPIC CPU range in this table.
 pub const BX_MAX_TIMERS: usize =
     crate::params::BX_MAX_SMP_THREADS_SUPPORTED as usize + BX_FIXED_TIMER_OWNER_COUNT;
 
@@ -252,7 +253,7 @@ fn snapshot_usize_to_u64(value: usize) -> SnapResult<u64> {
 
 #[cfg(feature = "std")]
 fn max_lapic_timer_owners() -> SnapResult<usize> {
-    usize::try_from(crate::params::BX_MAX_SMP_THREADS_SUPPORTED).map_err(|_| {
+    usize::try_from(crate::params::XAPIC_MAX_LOGICAL_PROCESSORS).map_err(|_| {
         SnapError::Rejected(crate::snapshot::PcSnapshotFault::PcSystem(
             crate::snapshot::PcSystemSnapshotFault::LAPICTimerCapacityDoesNotFitUsize,
         ))

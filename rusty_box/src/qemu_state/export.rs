@@ -233,7 +233,7 @@ impl PcResumedCheckpoint {
             required(&source.cpu, Required::Cpu)?.clone(),
         )?;
         let topology = source.cpu_topology();
-        let mut applications = [const { None }; super::MAX_PC_PROCESSORS - 1];
+        let mut records = PcCheckpointSections::with_cpu_topology(topology);
         for id in topology.application_processors() {
             let missing = || PcCaptureFault::MissingProcessor {
                 processor: id,
@@ -247,16 +247,14 @@ impl PcResumedCheckpoint {
             if capture.timers != processor.timers {
                 return Err(PcCaptureFault::ProcessorClock);
             }
-            applications[id.index() - 1] = Some(PcProcessorSections {
+            *records
+                .application_records_or_default(id)
+                .ok_or_else(missing)? = PcProcessorSections {
                 local_apic: Some(capture.local_apic),
                 cpu_common: Some(capture.common),
                 cpu: Some(capture.cpu),
-            });
+            };
         }
-        let [
-            application_processor,
-            additional_application_processors @ ..,
-        ] = applications;
         let chipset = machine.capture_qemu_chipset()?;
         let dma = machine.capture_qemu_dma()?.map(Some);
         let fdc = machine
@@ -277,13 +275,10 @@ impl PcResumedCheckpoint {
             .map(|_| machine.capture_qemu_serial())
             .transpose()?;
         Ok(PcCheckpointSections {
-            topology: Some(topology),
             local_apic: Some(processor.local_apic),
             timers: Some(processor.timers),
             cpu_common: Some(processor.common),
             cpu: Some(processor.cpu),
-            application_processor,
-            additional_application_processors,
             vapic: source.vapic.clone(),
             i440fx: Some(chipset.i440fx),
             pci_host: Some(chipset.pci_host),
@@ -310,6 +305,7 @@ impl PcResumedCheckpoint {
             vmmouse: source.vmmouse.clone(),
             acpi_build: source.acpi_build,
             global_state: source.global_state.map(|record| record.paused()),
+            ..records
         })
     }
 }

@@ -9,6 +9,8 @@ pub const BX_CPU_PROCESSORS_LIMIT: u32 = 255;
 pub const BX_CPU_CORES_LIMIT: u32 = 8;
 pub const BX_CPU_HT_THREADS_LIMIT: u32 = 4;
 pub const BX_MAX_SMP_THREADS_SUPPORTED: u32 = 254;
+/// Number of unicast addresses in xAPIC mode.
+pub const XAPIC_MAX_LOGICAL_PROCESSORS: u32 = u8::MAX as u32;
 
 /// Fixed-width CPU bitmap shared by the topology and scheduler.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -92,7 +94,7 @@ impl CpuSlot {
     pub const BOOTSTRAP: Self = Self(0);
 
     pub const fn from_index(index: usize) -> Option<Self> {
-        if index < BX_MAX_SMP_THREADS_SUPPORTED as usize {
+        if index < XAPIC_MAX_LOGICAL_PROCESSORS as usize {
             Some(Self(index as u8))
         } else {
             None
@@ -125,23 +127,35 @@ impl CpuPopulation {
     }
 
     pub(crate) const fn count(self) -> usize {
-        self.0.count(BX_MAX_SMP_THREADS_SUPPORTED as usize)
+        self.0.count(XAPIC_MAX_LOGICAL_PROCESSORS as usize)
     }
 
     fn first_slot_outside(self, count: u32) -> Option<CpuSlot> {
         self.0
-            .next_set(count as usize, BX_MAX_SMP_THREADS_SUPPORTED as usize)
+            .next_set(count as usize, XAPIC_MAX_LOGICAL_PROCESSORS as usize)
             .and_then(CpuSlot::from_index)
     }
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct ThreadsPerCoreLimit(u32);
+pub(crate) struct CpuLayoutLimits {
+    cores: u32,
+    threads: u32,
+    logical: u32,
+}
 
-impl ThreadsPerCoreLimit {
-    pub(crate) const BOCHS: Self = Self(BX_CPU_HT_THREADS_LIMIT);
+impl CpuLayoutLimits {
+    pub(crate) const BOCHS: Self = Self {
+        cores: BX_CPU_CORES_LIMIT,
+        threads: BX_CPU_HT_THREADS_LIMIT,
+        logical: BX_MAX_SMP_THREADS_SUPPORTED,
+    };
     #[cfg(feature = "qemu-state")]
-    pub(crate) const XAPIC: Self = Self(BX_MAX_SMP_THREADS_SUPPORTED);
+    pub(crate) const XAPIC: Self = Self {
+        cores: XAPIC_MAX_LOGICAL_PROCESSORS,
+        threads: XAPIC_MAX_LOGICAL_PROCESSORS,
+        logical: XAPIC_MAX_LOGICAL_PROCESSORS,
+    };
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -186,24 +200,21 @@ impl CpuTopology {
         self.n_processors * self.n_cores * self.n_threads
     }
 
-    pub(crate) fn checked_cpu_count(
-        self,
-        threads: ThreadsPerCoreLimit,
-    ) -> Result<u32, BxParamError> {
+    pub(crate) fn checked_cpu_count(self, limits: CpuLayoutLimits) -> Result<u32, BxParamError> {
         validate_component(
             "n_processors",
             self.n_processors,
             1,
             BX_CPU_PROCESSORS_LIMIT,
         )?;
-        validate_component("n_cores", self.n_cores, 1, BX_CPU_CORES_LIMIT)?;
-        validate_component("n_threads", self.n_threads, 1, threads.0)?;
+        validate_component("n_cores", self.n_cores, 1, limits.cores)?;
+        validate_component("n_threads", self.n_threads, 1, limits.threads)?;
 
         let count = self.cpu_count();
-        if count > BX_MAX_SMP_THREADS_SUPPORTED {
+        if count > limits.logical {
             return Err(BxParamError::TooManyLogicalProcessors {
                 count,
-                max: BX_MAX_SMP_THREADS_SUPPORTED,
+                max: limits.logical,
             });
         }
         Ok(count)
@@ -345,7 +356,7 @@ impl BxParams {
         self.with_cpu_layout(
             CpuTopology::new_unchecked(n_processors, n_cores, n_threads),
             None,
-            ThreadsPerCoreLimit::BOCHS,
+            CpuLayoutLimits::BOCHS,
         )
     }
 
@@ -354,9 +365,9 @@ impl BxParams {
         mut self,
         configured: CpuTopology,
         present: Option<NonZeroU32>,
-        threads: ThreadsPerCoreLimit,
+        limits: CpuLayoutLimits,
     ) -> core::result::Result<Self, BxParamError> {
-        let count = configured.checked_cpu_count(threads)?;
+        let count = configured.checked_cpu_count(limits)?;
 
         if let Some(present) = present.filter(|present| present.get() > count) {
             return Err(BxParamError::PresentProcessorsExceedSlots {
@@ -376,9 +387,9 @@ impl BxParams {
         mut self,
         configured: CpuTopology,
         population: Option<CpuPopulation>,
-        threads: ThreadsPerCoreLimit,
+        limits: CpuLayoutLimits,
     ) -> Result<Self, BxParamError> {
-        let count = configured.checked_cpu_count(threads)?;
+        let count = configured.checked_cpu_count(limits)?;
         if let Some(population) = population {
             if !population.contains(CpuSlot::BOOTSTRAP) {
                 return Err(BxParamError::MissingBootstrapProcessor);
@@ -498,7 +509,7 @@ mod tests {
     fn configured_cpu_layout_bounds_the_present_population() {
         let configured = CpuTopology::new_unchecked(1, 4, 1);
         let params = BxParams::default()
-            .with_cpu_layout(configured, NonZeroU32::new(2), ThreadsPerCoreLimit::BOCHS)
+            .with_cpu_layout(configured, NonZeroU32::new(2), CpuLayoutLimits::BOCHS)
             .unwrap();
         assert_eq!(params.cpu_topology(), configured);
         assert_eq!(params.cpu_count(), 2);
@@ -506,11 +517,7 @@ mod tests {
 
         let present = NonZeroU32::new(5).unwrap();
         assert_eq!(
-            BxParams::default().with_cpu_layout(
-                configured,
-                Some(present),
-                ThreadsPerCoreLimit::BOCHS
-            ),
+            BxParams::default().with_cpu_layout(configured, Some(present), CpuLayoutLimits::BOCHS),
             Err(BxParamError::PresentProcessorsExceedSlots {
                 present,
                 configured

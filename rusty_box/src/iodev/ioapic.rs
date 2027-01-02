@@ -59,7 +59,7 @@ pub(crate) const IOAPIC_ROUTABLE_RANGE: core::ops::RangeInclusive<u64> =
 pub const IOAPIC_NUM_PINS: usize = 0x18; // 24
 /// Deferred APIC-bus deliveries only exist because the Rust device path cannot
 /// always hold LAPIC references when Bochs would call the bus synchronously.
-const IOAPIC_PENDING_DELIVERY_CAPACITY: usize = 256;
+pub(crate) const IOAPIC_PENDING_DELIVERY_CAPACITY: usize = 256;
 
 /// Version register value.
 /// Low byte = APIC version (0x11 for 82093AA).

@@ -1434,33 +1434,7 @@ impl<'a, T: Instrumentation, E: SliceEngine<T>> Emulator<T, E> {
             }
         }
 
-        // The I/O APIC's levels are already current — the fabric moved them
-        // when the lines did. What is left is routing its queued messages, in
-        // registration order, into the LAPICs, which live on the CPUs and so
-        // sit outside the fabric.
-        let (deliveries, count) = self
-            .device_manager
-            .irq
-            .ioapic_mut()
-            .take_pending_deliveries();
-        for &delivery in &deliveries[..count] {
-            let mut delivery = delivery;
-            if delivery.needs_pic_iac {
-                // Only a snapshot written before the fabric existed can carry
-                // an unresolved ExtINT message: the vector is read inside the
-                // servicing scan now. Finishing the acknowledge here keeps
-                // such an image bootable, and routes it through the one INTA
-                // site like every other.
-                delivery.vector = self.device_manager.irq.acknowledge();
-                delivery.needs_pic_iac = false;
-            }
-            let done = self.deliver_ioapic_to_lapics(delivery);
-            self.device_manager
-                .irq
-                .ioapic_mut()
-                .complete_deferred_delivery(delivery, done);
-        }
-
+        self.drain_ioapic_deliveries();
         self.drain_lapic_bus();
         self.service_lapic_local_events();
         let cpu_count = self.cpu_count();
@@ -1489,6 +1463,32 @@ impl<'a, T: Instrumentation, E: SliceEngine<T>> Emulator<T, E> {
         }
         if self.cpu_count() != 0 {
             self.refresh_cpu_masks(0);
+        }
+    }
+
+    pub(super) fn drain_ioapic_deliveries(&mut self) {
+        if !self.device_manager.irq.has_pending_deliveries() {
+            return;
+        }
+        // The fabric has already applied the physical pin levels. Route its
+        // queued messages into the CPUs in registration order.
+        let (deliveries, count) = self
+            .device_manager
+            .irq
+            .ioapic_mut()
+            .take_pending_deliveries();
+        for &delivery in &deliveries[..count] {
+            let mut delivery = delivery;
+            if delivery.needs_pic_iac {
+                // Older snapshots can still carry an unresolved ExtINT message.
+                delivery.vector = self.device_manager.irq.acknowledge();
+                delivery.needs_pic_iac = false;
+            }
+            let done = self.deliver_ioapic_to_lapics(delivery);
+            self.device_manager
+                .irq
+                .ioapic_mut()
+                .complete_deferred_delivery(delivery, done);
         }
     }
 

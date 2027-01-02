@@ -69,7 +69,7 @@ impl<T: crate::cpu::instrumentation::Instrumentation> BxCpuC<T> {
         let topology = _config.cpu_topology();
         #[cfg(feature = "qemu-state")]
         let slots = topology
-            .checked_cpu_count(self.cpuid.threads_per_core_limit())
+            .checked_cpu_count(self.cpuid.topology_limits())
             .map_err(super::CpuError::CpuTopology)?;
         #[cfg(feature = "qemu-state")]
         if self.cpuid.uses_model_cpuid() {

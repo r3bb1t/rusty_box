@@ -124,11 +124,14 @@ pub use serial::{
 };
 pub(crate) use serial::{SerialMigrationLatches, SerialRegisters};
 
-const MAX_PC_PROCESSORS: usize = 8;
+const MAX_PC_PROCESSORS: usize = crate::params::XAPIC_MAX_LOGICAL_PROCESSORS as usize;
 const EXTRA_APPLICATION_PROCESSORS: usize = MAX_PC_PROCESSORS - 2;
-// Stock headless devices and BSP, optional COM1, the three records per AP,
-// and space to report an unknown header.
-const PC_SECTION_SLOTS: usize = 32 + 3 * (MAX_PC_PROCESSORS - 1) + SMBUS_EEPROM_SLOTS;
+
+const fn pc_section_capacity(processors: usize) -> usize {
+    // Stock headless devices and BSP, optional COM1, three records per AP,
+    // and space to report an unknown header.
+    32 + 3 * (processors - 1) + SMBUS_EEPROM_SLOTS
+}
 
 use crate::cpu::apic::ApicId;
 use crate::params::{BxParams, CpuPopulation, CpuSlot, CpuTopology};
@@ -150,7 +153,7 @@ pub enum PcCpuTopology {
     /// Two hardware threads on one core.
     /// The reference configuration is `-smp 2,sockets=1,cores=1,threads=2,maxcpus=2`.
     TwoThreads,
-    /// A fixed layout with three to eight present processors. QEMU's
+    /// A fixed layout with at least three present processors. QEMU's
     /// `maxcpus` equals the number of present processors in this profile.
     Fixed(PcFixedCpuTopology),
     /// One or more configured slots are empty.
@@ -197,8 +200,8 @@ impl TryFrom<CpuTopology> for PcCpuTopology {
 
 impl PcCpuTopology {
     /// Qualify the source socket, core and thread layout and its present CPU
-    /// count. The layout describes `maxcpus`, with up to eight configured
-    /// slots. Configured APIC IDs must fit in the xAPIC unicast range.
+    /// count. The layout describes `maxcpus` up to the [xAPIC CPU limit](crate::params::XAPIC_MAX_LOGICAL_PROCESSORS).
+    /// Configured APIC IDs must fit in the unicast range.
     /// This constructor fills the leading slots in socket, core and thread order.
     /// For `-smp 2,sockets=1,cores=4,threads=1,maxcpus=4`, supply
     /// `CpuTopology::new_unchecked(1, 4, 1)` and a present count of two.
@@ -256,13 +259,10 @@ impl PcCpuTopology {
 
     fn from_native(topology: CpuTopology) -> Option<Self> {
         let model = qemu64_cpu_model();
-        let count = topology
-            .checked_cpu_count(model.threads_per_core_limit())
-            .ok()?;
-        if count > MAX_PC_PROCESSORS as u32
-            || !model
-                .initial_apic_id(topology, count - 1)
-                .is_xapic_unicast()
+        let count = topology.checked_cpu_count(model.topology_limits()).ok()?;
+        if !model
+            .initial_apic_id(topology, count - 1)
+            .is_xapic_unicast()
         {
             return None;
         }
@@ -313,6 +313,11 @@ impl PcCpuTopology {
         self.as_native().cpu_count() as usize
     }
 
+    /// Inventory entries needed to inspect this checkpoint profile in place.
+    pub const fn checkpoint_section_capacity(self) -> usize {
+        pc_section_capacity(self.processor_count())
+    }
+
     /// Whether this QEMU processor slot is occupied at the checkpoint boundary.
     pub fn is_occupied(self, processor: PcProcessor) -> bool {
         let index = processor.index();
@@ -341,7 +346,7 @@ impl PcCpuTopology {
 }
 
 /// A QEMU CPU slot. It identifies CPU and CPU-common records by instance ID.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 #[repr(transparent)]
 pub struct PcProcessor(u8);
 
@@ -419,27 +424,48 @@ pub fn inspect_pc_checkpoint<R: SnapRead>(
 /// Inspect the stream using the CPU topology configured on the source machine.
 /// Supply at least one 4 KiB RAM page of scratch space. QEMU stores neither
 /// the ACPI slot count nor the socket and core layout in this VMState record.
+/// Without allocation, this convenience function uses fixed-capacity stack
+/// storage. Use [`inspect_pc_checkpoint_into`] on hosts with a constrained stack.
 pub fn inspect_pc_checkpoint_with_cpu_topology<R: SnapRead>(
     source: R,
     scratch: &mut [u8],
     topology: PcCpuTopology,
 ) -> Result<PcCheckpointInspection, SnapError<DecodeFault<PcStateFault>, R::Error>> {
-    let mut inventory = [None; PC_SECTION_SLOTS];
+    #[cfg(feature = "alloc")]
+    let mut inventory = alloc::vec![None; topology.checkpoint_section_capacity()];
+    #[cfg(not(feature = "alloc"))]
+    let mut inventory = [None; pc_section_capacity(MAX_PC_PROCESSORS)];
     let mut sections = PcCheckpointSections::with_cpu_topology(topology);
-    let status = match decode_checkpoint(
+    let status = inspect_pc_checkpoint_into(source, scratch, &mut inventory, &mut sections)?;
+    Ok(PcCheckpointInspection { sections, status })
+}
+
+/// Inspect into empty, caller-owned records and section inventory. Initialize
+/// the records with [`PcCheckpointSections::empty`] and set their source
+/// topology before inspection. Pass at least one 4 KiB RAM page of scratch
+/// and [`PcCpuTopology::checkpoint_section_capacity`] inventory slots.
+/// The decoded records stay in place when inspection stops or returns an error.
+pub fn inspect_pc_checkpoint_into<R: SnapRead>(
+    source: R,
+    scratch: &mut [u8],
+    inventory: &mut [Option<DeviceSection>],
+    sections: &mut PcCheckpointSections,
+) -> Result<PcCheckpointInspectionStatus, SnapError<DecodeFault<PcStateFault>, R::Error>> {
+    match decode_checkpoint(
         source,
         pc_checkpoint_decode_options(),
         scratch,
-        &mut inventory,
-        &mut sections,
+        inventory,
+        sections,
     ) {
-        Ok(_) => PcCheckpointInspectionStatus::Complete,
+        Ok(_) => Ok(PcCheckpointInspectionStatus::Complete),
         Err(SnapError::Rejected(DecodeFault::Destination(PcStateFault::UnsupportedSection {
             section,
-        }))) => PcCheckpointInspectionStatus::StoppedAtUnsupportedSection(section),
-        Err(error) => return Err(error),
-    };
-    Ok(PcCheckpointInspection { sections, status })
+        }))) => Ok(PcCheckpointInspectionStatus::StoppedAtUnsupportedSection(
+            section,
+        )),
+        Err(error) => Err(error),
+    }
 }
 
 /// Select the CPUID and ISA reference model for `qemu64` processors
@@ -604,7 +630,7 @@ pub enum PcRequiredSection {
 
 /// Decoded records for inspecting a QEMU PC checkpoint. Inspection leaves
 /// RAM staging and device installation to the caller.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct PcCheckpointSections {
     /// The configured layout. With no explicit layout, an application record implies two sockets.
     pub topology: Option<PcCpuTopology>,
@@ -614,9 +640,9 @@ pub struct PcCheckpointSections {
     pub cpu: Option<X86CpuState>,
     /// Processor instance 1.
     pub application_processor: Option<PcProcessorSections>,
-    /// Processor instances starting at 2 in VMState order.
-    pub additional_application_processors:
-        [Option<PcProcessorSections>; EXTRA_APPLICATION_PROCESSORS],
+    /// Records for occupied processor slots starting at slot 2.
+    /// Use [`Self::application_records`] to look up a slot.
+    pub additional_application_processors: PcAdditionalProcessorRecords,
     pub vapic: Option<VapicState>,
     pub i440fx: Option<I440FxState>,
     pub pci_host: Option<PciHostState>,
@@ -654,7 +680,109 @@ pub struct PcProcessorSections {
     pub cpu: Option<X86CpuState>,
 }
 
+/// Storage for the application processor records after slot 1.
+#[derive(Debug)]
+pub struct PcAdditionalProcessorRecords(
+    #[cfg(feature = "alloc")] alloc::collections::BTreeMap<PcProcessor, PcProcessorSections>,
+    #[cfg(not(feature = "alloc"))] [Option<PcProcessorSections>; EXTRA_APPLICATION_PROCESSORS],
+);
+
+impl Default for PcAdditionalProcessorRecords {
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
+impl PcAdditionalProcessorRecords {
+    const fn empty() -> Self {
+        #[cfg(feature = "alloc")]
+        {
+            Self(alloc::collections::BTreeMap::new())
+        }
+        #[cfg(not(feature = "alloc"))]
+        {
+            Self([const { None }; EXTRA_APPLICATION_PROCESSORS])
+        }
+    }
+
+    fn get(&self, processor: PcProcessor) -> Option<&PcProcessorSections> {
+        #[cfg(feature = "alloc")]
+        {
+            self.0.get(&processor)
+        }
+        #[cfg(not(feature = "alloc"))]
+        self.0.get(processor.index().checked_sub(2)?)?.as_ref()
+    }
+
+    fn get_mut(&mut self, processor: PcProcessor) -> Option<&mut PcProcessorSections> {
+        #[cfg(feature = "alloc")]
+        {
+            self.0.get_mut(&processor)
+        }
+        #[cfg(not(feature = "alloc"))]
+        self.0.get_mut(processor.index().checked_sub(2)?)?.as_mut()
+    }
+
+    fn or_default(&mut self, processor: PcProcessor) -> Option<&mut PcProcessorSections> {
+        #[cfg(feature = "alloc")]
+        {
+            Some(self.0.entry(processor).or_default())
+        }
+        #[cfg(not(feature = "alloc"))]
+        Some(
+            self.0
+                .get_mut(processor.index().checked_sub(2)?)?
+                .get_or_insert_with(PcProcessorSections::default),
+        )
+    }
+}
+
+impl Default for PcCheckpointSections {
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
 impl PcCheckpointSections {
+    /// Empty records suitable for static or caller-managed storage.
+    pub const fn empty() -> Self {
+        Self {
+            topology: None,
+            local_apic: None,
+            timers: None,
+            cpu_common: None,
+            cpu: None,
+            application_processor: None,
+            additional_application_processors: PcAdditionalProcessorRecords::empty(),
+            vapic: None,
+            i440fx: None,
+            pci_host: None,
+            pci_bus: None,
+            fw_cfg: None,
+            dma: [None, None],
+            fdc: None,
+            rtc: None,
+            ide: None,
+            i2c: None,
+            pm: None,
+            smbus_eeprom: [const { None }; SMBUS_EEPROM_SLOTS],
+            piix3: None,
+            pic: [None, None],
+            ioapic: None,
+            hpet: None,
+            pit: None,
+            pc_speaker: None,
+            ps2_keyboard: None,
+            ps2_mouse: None,
+            pckbd: None,
+            port92: None,
+            serial: None,
+            vmmouse: None,
+            acpi_build: None,
+            global_state: None,
+        }
+    }
+
     /// Prepare an empty decoder for the machine's configured processors.
     pub fn with_cpu_topology(topology: PcCpuTopology) -> Self {
         Self {
@@ -662,7 +790,7 @@ impl PcCheckpointSections {
             application_processor: topology
                 .is_occupied(PcProcessor::Application)
                 .then(PcProcessorSections::default),
-            ..Self::default()
+            ..Self::empty()
         }
     }
 
@@ -680,23 +808,33 @@ impl PcCheckpointSections {
         match processor {
             PcProcessor::Bootstrap => None,
             PcProcessor::Application => self.application_processor.as_ref(),
-            processor => self
-                .additional_application_processors
-                .get(processor.index() - 2)?
-                .as_ref(),
+            processor => self.additional_application_processors.get(processor),
         }
     }
 
-    fn application_record_slot(
+    /// Edit the decoded records for an application processor by QEMU slot ID.
+    pub fn application_records_mut(
         &mut self,
         processor: PcProcessor,
-    ) -> Option<&mut Option<PcProcessorSections>> {
+    ) -> Option<&mut PcProcessorSections> {
         match processor {
             PcProcessor::Bootstrap => None,
-            PcProcessor::Application => Some(&mut self.application_processor),
-            processor => self
-                .additional_application_processors
-                .get_mut(processor.index() - 2),
+            PcProcessor::Application => self.application_processor.as_mut(),
+            processor => self.additional_application_processors.get_mut(processor),
+        }
+    }
+
+    fn application_records_or_default(
+        &mut self,
+        processor: PcProcessor,
+    ) -> Option<&mut PcProcessorSections> {
+        match processor {
+            PcProcessor::Bootstrap => None,
+            PcProcessor::Application => Some(
+                self.application_processor
+                    .get_or_insert_with(PcProcessorSections::default),
+            ),
+            processor => self.additional_application_processors.or_default(processor),
         }
     }
 
@@ -872,17 +1010,15 @@ impl PcCheckpointSections {
         if let Some(processor) = self.application_instance(section) {
             macro_rules! read_processor_record {
                 ($field:ident, $body:ty, $version:literal) => {{
-                    let slot =
-                        self.application_record_slot(processor)
-                            .ok_or(SnapError::Rejected(PcStateFault::SectionInstance {
-                                section: *section,
-                            }))?;
-                    let exists = slot
-                        .as_ref()
+                    let exists = self
+                        .application_records(processor)
                         .is_some_and(|processor| processor.$field.is_some());
                     check_version(section, $version, exists)?;
                     let record = <$body>::read(source)?;
-                    slot.get_or_insert_with(PcProcessorSections::default).$field = Some(record);
+                    let slot = self.application_records_or_default(processor).ok_or(
+                        SnapError::Rejected(PcStateFault::SectionInstance { section: *section }),
+                    )?;
+                    slot.$field = Some(record);
                     return Ok(());
                 }};
             }
