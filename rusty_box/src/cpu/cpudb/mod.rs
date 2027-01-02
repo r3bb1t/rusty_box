@@ -14,8 +14,10 @@ use qemu64::Qemu64;
 pub enum Qemu64 {}
 
 use super::Result;
+use super::apic::ApicId;
 use super::cpuid::{BxCpuIdTrait, CpuidFreq, SVMExtensions, VMXExtensions};
 use super::decoder::BX_ISA_EXTENSIONS_ARRAY_SIZE;
+use crate::params::CpuTopology;
 #[cfg(feature = "qemu-state")]
 use crate::params::ThreadsPerCoreLimit;
 
@@ -63,12 +65,18 @@ impl CpuModel {
         }
     }
 
-    #[cfg(feature = "qemu-state")]
-    pub(crate) fn supports_apic_layout(&self, topology: crate::params::CpuTopology) -> bool {
+    pub(crate) fn initial_apic_id(&self, _topology: CpuTopology, index: u32) -> ApicId {
         match self {
-            Self::Qemu64(model) => model.supports_apic_layout(topology),
-            _ => true,
+            #[cfg(feature = "qemu-state")]
+            Self::Qemu64(model) => model.initial_apic_id(_topology, index),
+            _ => ApicId::new(index),
         }
+    }
+
+    pub(crate) fn apic_id_limit(&self, topology: CpuTopology, slots: u32) -> u32 {
+        self.initial_apic_id(topology, slots.saturating_sub(1))
+            .bits()
+            .saturating_add(1)
     }
 }
 

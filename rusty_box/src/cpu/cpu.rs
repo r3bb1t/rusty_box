@@ -1137,12 +1137,32 @@ impl<T: crate::cpu::instrumentation::Instrumentation> BxCpuC<T> {
     ) {
         self.bx_cpuid = cpu_id;
         self.cpu_topology = topology;
-        self.lapic.set_id(cpu_id);
-        self.lapic.set_bus_cpu_count(present);
+        self.configure_apic_population(topology, present);
         if self.smp_trace_quantum == 0 {
             // Bochs config.cc BXPN_SMP_QUANTUM default.
             self.smp_trace_quantum = 16;
         }
+    }
+
+    pub(super) fn configure_apic_population(&mut self, topology: CpuTopology, present: u32) {
+        let id = self.cpuid.initial_apic_id(topology, self.bx_cpuid);
+        self.lapic.set_id(id.bits());
+        self.lapic
+            .set_bus_population(present, self.cpuid.apic_id_limit(topology, present));
+    }
+
+    pub(crate) fn configured_apic_id_limit(&self) -> u32 {
+        self.cpuid
+            .apic_id_limit(self.cpu_topology, self.cpu_topology.cpu_count())
+    }
+
+    #[cfg(feature = "qemu-state")]
+    pub(crate) fn initial_apic_id_for(
+        &self,
+        topology: CpuTopology,
+        index: u32,
+    ) -> super::apic::ApicId {
+        self.cpuid.initial_apic_id(topology, index)
     }
 
     /// Set the SMP scheduling quantum — Bochs `cpu: quantum=N`, clamped to

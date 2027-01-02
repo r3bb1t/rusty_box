@@ -45,7 +45,7 @@ pub enum CpuError {
     CpuTopology(crate::params::BxParamError),
 
     #[cfg(feature = "qemu-state")]
-    #[error("qemu64 needs consecutive APIC IDs starting at zero, found {0:?}")]
+    #[error("qemu64 layout exceeds the xAPIC unicast address range: {0:?}")]
     QemuCpuTopology(crate::params::CpuTopology),
 
     #[cfg(feature = "qemu-state")]

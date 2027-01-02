@@ -1430,6 +1430,22 @@ impl<'a, T: Instrumentation, E: SliceEngine<T>> Emulator<T, E> {
     /// was built.
     pub(crate) fn initialize_cpus_from_config(&mut self) -> Result<()> {
         let cpu_params = self.config.cpu_params.clone();
+        #[cfg(feature = "qemu-state")]
+        for index in 1..self.cpu_count() {
+            let expected = self
+                .cpu()
+                .initial_apic_id_for(cpu_params.cpu_topology(), index as u32)
+                .bits();
+            let actual = self.cpu_ref(index).lapic.get_id();
+            if actual != expected {
+                return Err(BuildError::InconsistentApicId {
+                    index,
+                    actual,
+                    expected,
+                }
+                .into());
+            }
+        }
         for cpu_index in 0..self.cpu_count() {
             self.cpu_mut_at(cpu_index).initialize(cpu_params.clone())?;
         }
@@ -1493,15 +1509,17 @@ impl<'a, T: Instrumentation, E: SliceEngine<T>> Emulator<T, E> {
         {
             let ram_size = self.config.memory.guest_bytes() as u64;
             let cpu_count = self.config.cpu_params.cpu_count();
-            self.device_manager.irq.ioapic_mut().set_id(cpu_count);
-            self.device_manager.fw_cfg.init_with_cpu_limit(
-                ram_size,
-                cpu_count,
-                self.config.cpu_params.cpu_topology().cpu_count(),
-            );
+            let apic_id_limit = self.cpu().configured_apic_id_limit();
+            self.device_manager.irq.ioapic_mut().set_id(apic_id_limit);
+            self.device_manager
+                .fw_cfg
+                .init_with_cpu_limit(ram_size, cpu_count, apic_id_limit);
             #[cfg(feature = "alloc")]
             {
-                let acpi = AcpiTableGenerator::generate(ram_size, cpu_count);
+                let lapic_ids =
+                    (0..self.cpu_count()).map(|index| self.cpu_ref(index).lapic.get_id() as u8);
+                let ioapic_id = self.device_manager.irq.ioapic().apic_id() as u8;
+                let acpi = AcpiTableGenerator::generate_with_apic_ids(lapic_ids, ioapic_id);
                 self.device_manager.fw_cfg.add_acpi_tables(
                     acpi.tables_blob(),
                     acpi.rsdp_blob(),

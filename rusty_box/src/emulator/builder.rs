@@ -41,6 +41,17 @@ pub enum BuildError {
         "a machine built from one tracer instance runs one processor; {requested} were configured"
     )]
     InstrumentedSmp { requested: u32 },
+
+    /// Provided processor models must agree on the machine's APIC layout.
+    #[cfg(feature = "qemu-state")]
+    #[error(
+        "processor {index} maps to APIC ID {actual}, while the boot CPU's layout assigns {expected}"
+    )]
+    InconsistentApicId {
+        index: usize,
+        actual: u32,
+        expected: u32,
+    },
 }
 
 /// The ATA channel and drive a piece of media hangs off.

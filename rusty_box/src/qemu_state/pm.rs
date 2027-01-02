@@ -623,12 +623,10 @@ impl QemuCpuSlotController {
         }
         match offset {
             CPU_FLAGS => u32::from((selected as usize) < self.topology.processor_count()),
-            // APIC IDs equal slot indices in the supported layouts. Both
-            // operations return zero in the upper 32-bit data register.
+            // Both operations return zero in the upper 32-bit data register.
             CPU_DATA => match self.state.command {
-                AcpiCpuHotplugCommand::GET_CPU_ID | AcpiCpuHotplugCommand::GET_NEXT_EVENT => {
-                    selected
-                }
+                AcpiCpuHotplugCommand::GET_CPU_ID => self.topology.slot_apic_id(selected).bits(),
+                AcpiCpuHotplugCommand::GET_NEXT_EVENT => selected,
                 _ => 0,
             },
             _ => 0,

@@ -287,9 +287,10 @@ pub fn resume_pc_checkpoint<D: ReadCheckpointState>(
 /// and optional floppy checkpoint peers. Supply each verified attachment
 /// or byte-identical runtime fork in any order.
 ///
-/// The layout uses consecutive APIC IDs starting at zero. Empty slots follow
-/// the present CPUs. The ACPI CPU controller supports slot discovery and status
-/// reporting. Pending CPU insertions and removals cannot be resumed.
+/// The layout uses xAPIC IDs determined by socket, core and thread position.
+/// Empty slots follow the present CPUs. The ACPI CPU controller supports slot
+/// discovery and status reporting. Pending CPU insertions and removals cannot
+/// be resumed.
 pub fn resume_pc_checkpoint_with_disks<D: ReadCheckpointState>(
     checkpoint: CheckpointSet<'_, D>,
     disks: impl IntoIterator<Item = BoundDisk<Attachment>>,

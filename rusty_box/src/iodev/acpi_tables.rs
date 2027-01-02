@@ -106,6 +106,13 @@ impl AcpiTableGenerator {
     /// for future memory-map tables). `num_cpus` determines the number of
     /// Local APIC entries in the MADT.
     pub fn generate(_ram_size: u64, num_cpus: u32) -> Self {
+        Self::generate_with_apic_ids((0..num_cpus).map(|id| id as u8), num_cpus as u8)
+    }
+
+    pub(crate) fn generate_with_apic_ids(
+        lapic_ids: impl ExactSizeIterator<Item = u8>,
+        ioapic_id: u8,
+    ) -> Self {
         let mut tables = Vec::with_capacity(64 * 1024);
         let mut loader = LoaderBuilder::new();
 
@@ -126,7 +133,7 @@ impl AcpiTableGenerator {
 
         // 4. MADT
         let madt_offset = tables.len();
-        build_madt(&mut tables, num_cpus);
+        build_madt(&mut tables, lapic_ids, ioapic_id);
         align8(&mut tables);
 
         // 5. HPET
@@ -322,12 +329,12 @@ fn build_fadt(buf: &mut Vec<u8>, facs_offset: u32, dsdt_offset: u32) -> usize {
     FADT_SIZE
 }
 
-fn build_madt(buf: &mut Vec<u8>, num_cpus: u32) {
+fn build_madt(buf: &mut Vec<u8>, lapic_ids: impl ExactSizeIterator<Item = u8>, ioapic_id: u8) {
     let start = buf.len();
 
     // Reserve space for MADT header
     let total_size = MADT_HEADER_SIZE
-        + num_cpus as usize * MADT_LAPIC_SIZE
+        + lapic_ids.len() * MADT_LAPIC_SIZE
         + MADT_IOAPIC_SIZE
         + MADT_ISO_SIZE * 2   // IRQ0→GSI2 + IRQ9 (SCI)
         + MADT_LAPIC_NMI_SIZE;
@@ -346,11 +353,11 @@ fn build_madt(buf: &mut Vec<u8>, num_cpus: u32) {
     let mut off = MADT_HEADER_SIZE;
 
     // Local APIC entries (one per CPU)
-    for i in 0..num_cpus {
+    for (index, id) in lapic_ids.enumerate() {
         madt[off] = 0; // type: Local APIC
         madt[off + 1] = 8; // length
-        madt[off + 2] = i as u8; // processor_id
-        madt[off + 3] = i as u8; // apic_id
+        madt[off + 2] = index as u8; // processor_id
+        madt[off + 3] = id; // apic_id
         write_u32(madt, off + 4, 1); // flags: enabled
         off += MADT_LAPIC_SIZE;
     }
@@ -358,7 +365,7 @@ fn build_madt(buf: &mut Vec<u8>, num_cpus: u32) {
     // I/O APIC
     madt[off] = 1; // type: I/O APIC
     madt[off + 1] = 12; // length
-    madt[off + 2] = num_cpus as u8; // io_apic_id (after CPUs)
+    madt[off + 2] = ioapic_id;
     // reserved: 0
     write_u32(madt, off + 4, 0xFEC0_0000); // address
     write_u32(madt, off + 8, 0); // global_irq_base
@@ -590,7 +597,6 @@ mod tests {
     const MADT_IOAPIC_ID_OFFSET: usize = 2;
     const MADT_ENTRY_TYPE_LAPIC: u8 = 0;
     const MADT_ENTRY_TYPE_IOAPIC: u8 = 1;
-    const UNSET_APIC_ID: u8 = 0xFF;
 
     fn find_table<'a>(blob: &'a [u8], signature: &[u8; 4]) -> &'a [u8] {
         let start = blob
@@ -604,19 +610,28 @@ mod tests {
     #[test]
     fn madt_contains_one_lapic_per_configured_cpu() {
         let acpi = AcpiTableGenerator::generate(TEST_RAM_SIZE, TEST_CPU_COUNT);
+        assert_madt_apic_ids(&acpi, &EXPECTED_LAPIC_IDS, TEST_CPU_COUNT as u8);
+    }
+
+    #[test]
+    fn madt_preserves_sparse_apic_ids() {
+        let lapic_ids = [0, 1, 2, 4, 5, 6];
+        let acpi = AcpiTableGenerator::generate_with_apic_ids(lapic_ids.into_iter(), 7);
+        assert_madt_apic_ids(&acpi, &lapic_ids, 7);
+    }
+
+    fn assert_madt_apic_ids(acpi: &AcpiTableGenerator, expected: &[u8], expected_ioapic: u8) {
         let madt = find_table(acpi.tables_blob(), b"APIC");
 
         let mut offset = MADT_HEADER_SIZE;
-        let mut lapic_ids = [UNSET_APIC_ID; TEST_CPU_COUNT as usize];
-        let mut lapic_count = 0usize;
+        let mut lapic_ids = Vec::new();
         let mut ioapic_id = None;
         while offset < madt.len() {
             let entry_type = madt[offset + MADT_ENTRY_TYPE_OFFSET];
             let entry_len = madt[offset + MADT_ENTRY_LEN_OFFSET] as usize;
             match entry_type {
                 MADT_ENTRY_TYPE_LAPIC => {
-                    lapic_ids[lapic_count] = madt[offset + MADT_LAPIC_APIC_ID_OFFSET];
-                    lapic_count += 1;
+                    lapic_ids.push(madt[offset + MADT_LAPIC_APIC_ID_OFFSET]);
                 }
                 MADT_ENTRY_TYPE_IOAPIC => {
                     ioapic_id = Some(madt[offset + MADT_IOAPIC_ID_OFFSET]);
@@ -626,9 +641,8 @@ mod tests {
             offset += entry_len;
         }
 
-        assert_eq!(lapic_count, TEST_CPU_COUNT as usize);
-        assert_eq!(lapic_ids, EXPECTED_LAPIC_IDS);
-        assert_eq!(ioapic_id, Some(TEST_CPU_COUNT as u8));
+        assert_eq!(lapic_ids, expected);
+        assert_eq!(ioapic_id, Some(expected_ioapic));
         assert_eq!(
             madt.iter().fold(0u8, |sum, byte| sum.wrapping_add(*byte)),
             0

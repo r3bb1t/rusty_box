@@ -284,7 +284,7 @@ impl<T: super::Instrumentation> super::BxCpuC<T> {
             (
                 Reg::Id,
                 u32::from(body.id),
-                u32::from(body.id) == self.bx_cpuid,
+                u32::from(body.id) == self.lapic.get_id(),
             ),
             (
                 Reg::SpuriousVector,
@@ -375,6 +375,25 @@ pub const BX_XAPIC_EXT_SUPPORT_SEOI: u32 = 1 << 1;
 
 /// APIC ID mask for XAPIC mode (8-bit ID)
 const APIC_ID_MASK_XAPIC: u32 = 0xFF;
+
+/// A guest-visible APIC address, assigned independently of the scheduler index.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ApicId(u32);
+
+impl ApicId {
+    pub(crate) const fn new(bits: u32) -> Self {
+        Self(bits)
+    }
+
+    pub(crate) const fn bits(self) -> u32 {
+        self.0
+    }
+
+    #[cfg(feature = "qemu-state")]
+    pub(crate) const fn is_xapic_unicast(self) -> bool {
+        self.0 < APIC_ID_MASK_XAPIC
+    }
+}
 
 /// APIC ID mask for legacy mode (4-bit ID)
 const APIC_ID_MASK_LEGACY: u32 = 0x0F;
@@ -737,6 +756,8 @@ pub struct BxLocalApic {
     apic_id: u32,
     /// Number of local APIC agents on the Bochs APIC bus.
     bus_cpu_count: u32,
+    /// Exclusive upper bound of the APIC IDs of the processors on the bus.
+    bus_apic_id_limit: u32,
     /// APIC version ID (encodes version + max LVT entry)
     apic_version_id: u32,
     /// Software enable flag (SVR bit 8)
@@ -916,6 +937,7 @@ impl Default for BxLocalApic {
             xapic_ext: 0,
             apic_id: 0,
             bus_cpu_count: 1,
+            bus_apic_id_limit: 1,
             apic_version_id: 0,
             software_enabled: false,
             spurious_vector: 0xFF,
@@ -992,7 +1014,8 @@ impl BxLocalApic {
     #[cfg(feature = "qemu-state")]
     fn check_qemu_boundary(&self, allow_timer: bool) -> Result<(), LocalApicRestoreFault> {
         if self.bus_cpu_count > APIC_ID_MASK_XAPIC
-            || self.apic_id >= self.bus_cpu_count
+            || self.apic_id >= self.bus_apic_id_limit
+            || !ApicId::new(self.apic_id).is_xapic_unicast()
             || !self.xapic
             || self.apic_version_id != 0x0005_0014
         {
@@ -1221,10 +1244,11 @@ impl BxLocalApic {
         }
     }
 
-    /// Set the number of present processors on the APIC bus.
+    /// Set the number of present processors and the span of their APIC IDs.
     #[inline]
-    pub(crate) fn set_bus_cpu_count(&mut self, cpu_count: u32) {
+    pub(crate) fn set_bus_population(&mut self, cpu_count: u32, apic_id_limit: u32) {
         self.bus_cpu_count = cpu_count.max(1);
+        self.bus_apic_id_limit = apic_id_limit.max(1);
     }
 
     pub(crate) fn shares_qemu_pic(&self) -> bool {
@@ -1944,7 +1968,7 @@ impl BxLocalApic {
                     });
                 } else if dest == self.apic_id {
                     self.deliver(vector, delivery_mode, trig_mode);
-                } else if dest >= self.bus_cpu_count {
+                } else if dest >= self.bus_apic_id_limit {
                     // Bochs can reject a missing physical APIC ID synchronously
                     // from send_ipi(); keep ESR-visible TX accept errors at the
                     // ICR write boundary for impossible CPU IDs.
@@ -3370,7 +3394,7 @@ impl BxLocalApic {
                 exclude_source: reader.read_bool()?,
                 accepted: reader.read_bool()?,
             };
-            Self::validate_snapshot_ipi(ipi, bus_cpu_count)
+            Self::validate_snapshot_ipi(ipi, self.bus_apic_id_limit)
                 .map_err(crate::snapshot::SnapError::with_transport)?;
             *destination = Some(ipi);
         }
@@ -3658,7 +3682,7 @@ impl BxLocalApic {
         Ok(())
     }
 
-    fn validate_snapshot_ipi(ipi: PendingIpi, bus_cpu_count: u32) -> SnapResult<()> {
+    fn validate_snapshot_ipi(ipi: PendingIpi, apic_id_limit: u32) -> SnapResult<()> {
         let wire_shorthand = ((ipi.lo_cmd >> 18) & 3) as u8;
         if ipi.shorthand > 3
             || ((ipi.lo_cmd >> 8) & 7) == ApicDeliveryMode::Reserved as u32
@@ -3673,7 +3697,7 @@ impl BxLocalApic {
         if wire_shorthand == 0
             && ((ipi.lo_cmd >> 11) & 1) == 0
             && (ipi.dest & APIC_BUS_ID_MASK) != APIC_BUS_ID_MASK
-            && ipi.dest >= bus_cpu_count
+            && ipi.dest >= apic_id_limit
         {
             return Err(SnapError::Rejected(
                 crate::snapshot::PcSnapshotFault::Lapic(
@@ -4321,7 +4345,7 @@ mod tests {
     fn physical_ipi_to_another_apic_is_queued_for_bus_delivery() {
         let mut lapic = make_lapic();
         lapic.set_id(SOURCE_APIC_ID);
-        lapic.set_bus_cpu_count(TARGET_APIC_ID + 1);
+        lapic.set_bus_population(TARGET_APIC_ID + 1, TARGET_APIC_ID + 1);
 
         lapic.send_ipi(TARGET_APIC_ID, FIXED_IPI_VECTOR);
 

@@ -68,18 +68,23 @@ impl<T: crate::cpu::instrumentation::Instrumentation> BxCpuC<T> {
     pub fn initialize(&mut self, _config: BxParams) -> Result<()> {
         let topology = _config.cpu_topology();
         #[cfg(feature = "qemu-state")]
-        topology
+        let slots = topology
             .checked_cpu_count(self.cpuid.threads_per_core_limit())
             .map_err(super::CpuError::CpuTopology)?;
         #[cfg(feature = "qemu-state")]
         if self.cpuid.uses_model_cpuid() {
-            if !self.cpuid.supports_apic_layout(topology) {
+            if !self
+                .cpuid
+                .initial_apic_id(topology, slots - 1)
+                .is_xapic_unicast()
+            {
                 return Err(super::CpuError::QemuCpuTopology(topology));
             }
             if !_config.cpu_include_features.is_empty() || !_config.cpu_exclude_features.is_empty()
             {
                 return Err(super::CpuError::QemuCpuFeatureOverrides);
             }
+            self.configure_apic_population(topology, _config.cpu_count());
         }
         tracing::debug!("Initialized cpu model {}", self.cpuid.get_name());
 

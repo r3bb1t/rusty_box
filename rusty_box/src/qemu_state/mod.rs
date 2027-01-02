@@ -130,6 +130,7 @@ const EXTRA_APPLICATION_PROCESSORS: usize = MAX_PC_PROCESSORS - 2;
 // and space to report an unknown header.
 const PC_SECTION_SLOTS: usize = 32 + 3 * (MAX_PC_PROCESSORS - 1) + SMBUS_EEPROM_SLOTS;
 
+use crate::cpu::apic::ApicId;
 use crate::params::{BxParams, CpuTopology};
 
 /// Topology of the source i440FX machine. QEMU takes the number of ACPI CPU
@@ -153,7 +154,7 @@ pub enum PcCpuTopology {
     /// `maxcpus` equals the number of present processors in this profile.
     Fixed(PcFixedCpuTopology),
     /// Some slots at the end of the layout are empty. Present processors
-    /// occupy a consecutive range of APIC IDs starting at zero.
+    /// occupy the leading slots in QEMU's socket, core and thread order.
     Reserved(PcReservedCpuTopology),
 }
 
@@ -194,7 +195,7 @@ impl TryFrom<CpuTopology> for PcCpuTopology {
 impl PcCpuTopology {
     /// Qualify the source socket, core and thread layout and its present CPU
     /// count. The layout describes `maxcpus`, with up to eight configured
-    /// slots. Configured APIC IDs must start at zero and have no gaps, and
+    /// slots. Configured APIC IDs must fit in the xAPIC unicast range, and
     /// empty slots must follow the present CPUs.
     /// For `-smp 2,sockets=1,cores=4,threads=1,maxcpus=4`, supply
     /// `CpuTopology::new_unchecked(1, 4, 1)` and a present count of two.
@@ -227,7 +228,11 @@ impl PcCpuTopology {
         let count = topology
             .checked_cpu_count(model.threads_per_core_limit())
             .ok()?;
-        if count > MAX_PC_PROCESSORS as u32 || !model.supports_apic_layout(topology) {
+        if count > MAX_PC_PROCESSORS as u32
+            || !model
+                .initial_apic_id(topology, count - 1)
+                .is_xapic_unicast()
+        {
             return None;
         }
         let qualified = match (
@@ -277,25 +282,29 @@ impl PcCpuTopology {
         self.as_native().cpu_count() as usize
     }
 
+    fn slot_apic_id(self, slot: u32) -> ApicId {
+        qemu64_cpu_model().initial_apic_id(self.as_native(), slot)
+    }
+
     fn application_processors(self) -> impl Iterator<Item = PcProcessor> {
         (1..self.processor_count()).filter_map(PcProcessor::from_index)
     }
 }
 
-/// A processor in the supported i440FX checkpoint topologies.
+/// A processor's ordinal in the i440FX checkpoint's CPU records.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(transparent)]
 pub struct PcProcessor(u8);
 
 #[allow(non_upper_case_globals)]
 impl PcProcessor {
-    /// Application processor with VMState instance 1.
+    /// Application processor with CPU record instance 1.
     pub const Application: Self = Self(1);
-    /// Application processor with VMState instance 2.
+    /// Application processor with CPU record instance 2.
     pub const Application2: Self = Self(2);
-    /// Application processor with VMState instance 3.
+    /// Application processor with CPU record instance 3.
     pub const Application3: Self = Self(3);
-    /// Bootstrap processor with VMState instance 0.
+    /// Bootstrap processor with CPU record instance 0.
     pub const Bootstrap: Self = Self(0);
 
     pub const fn from_index(index: usize) -> Option<Self> {
@@ -642,10 +651,19 @@ impl PcCheckpointSections {
     }
 
     fn application_instance(&self, section: &DeviceSection) -> Option<PcProcessor> {
-        let index = section.instance().wire() as usize;
-        PcProcessor::from_index(index).filter(|processor| {
-            *processor != PcProcessor::Bootstrap && index < self.cpu_topology().processor_count()
-        })
+        let topology = self.cpu_topology();
+        let instance = section.instance().wire();
+        match section.name().as_bytes() {
+            // QEMU registers LAPIC instances by the original APIC address,
+            // and CPU and cpu_common instances by the processor ordinal.
+            b"apic" => topology.application_processors().find(|processor| {
+                topology.slot_apic_id(processor.index() as u32).bits() == instance
+            }),
+            b"cpu" | b"cpu_common" => PcProcessor::from_index(instance as usize).filter(|cpu| {
+                *cpu != PcProcessor::Bootstrap && cpu.index() < topology.processor_count()
+            }),
+            _ => None,
+        }
     }
 
     /// Write a device body for the shared QEMU checkpoint encoder. A restored

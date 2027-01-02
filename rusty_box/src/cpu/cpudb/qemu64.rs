@@ -1,6 +1,7 @@
 //! The `qemu64` CPU model on QEMU 11.2 TCG `pc-i440fx-11.2`.
 
 use crate::cpu::Result;
+use crate::cpu::apic::ApicId;
 use crate::cpu::cpuid::{BxCpuIdTrait, SVMExtensions, VMXExtensions};
 use crate::cpu::decoder::BX_ISA_EXTENSIONS_ARRAY_SIZE;
 use crate::cpu::decoder::features::X86Feature as Isa;
@@ -88,14 +89,18 @@ impl BxCpuIdTrait for Qemu64 {
 }
 
 impl Qemu64 {
-    pub(super) fn supports_apic_layout(&self, topology: CpuTopology) -> bool {
-        // The native bus assigns consecutive APIC IDs. QEMU encodes the
-        // thread and core in separate bit fields, which leave gaps when a
-        // higher level repeats a partially filled field.
-        let one_socket = topology.n_processors() == 1;
-        let one_core_per_socket = topology.n_cores() == 1;
-        (one_socket || topology.n_cores().is_power_of_two())
-            && (topology.n_threads().is_power_of_two() || (one_socket && one_core_per_socket))
+    pub(super) fn initial_apic_id(&self, topology: CpuTopology, index: u32) -> ApicId {
+        // QEMU packs thread and core IDs into separate fields. A partially
+        // filled field leaves unused addresses before the next core or socket.
+        let threads = topology.n_threads().max(1);
+        let cores = topology.n_cores().max(1);
+        let thread_width = apic_field_width(threads);
+        let package_offset = thread_width + apic_field_width(cores);
+        let core_index = index / threads;
+        let socket = u128::from(core_index / cores) << package_offset;
+        let core = u128::from(core_index % cores) << thread_width;
+        let thread = u128::from(index % threads);
+        ApicId::new(u32::try_from(socket | core | thread).unwrap_or(u32::MAX))
     }
 
     pub(crate) fn cpuid_for_processor(
@@ -103,7 +108,7 @@ impl Qemu64 {
         leaf: u32,
         subleaf: u32,
         topology: CpuTopology,
-        apic_id: u32,
+        processor_index: u32,
     ) -> (u32, u32, u32, u32) {
         // QEMU target/i386/cpu.c `cpu_x86_cpuid` applies a separate limit
         // to each range. The pinned maximum basic leaf reports zero for every
@@ -115,6 +120,7 @@ impl Qemu64 {
             _ => 0,
         };
         let leaf = if leaf <= limit { leaf } else { MAX_BASIC_LEAF };
+        let apic_id = self.initial_apic_id(topology, processor_index).bits();
         let package_count = topology.package_logical_count();
         let smt_width = apic_field_width(topology.n_threads());
         let package_width = smt_width + apic_field_width(topology.n_cores());

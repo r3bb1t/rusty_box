@@ -703,7 +703,15 @@ impl<'a, T: Instrumentation, E: SliceEngine<T>> Emulator<T, E> {
         cmdline: &str,
     ) -> Result<()> {
         let ram_size = self.config.memory.guest_bytes() as u64;
-        let cpu_count = self.config.cpu_params.cpu_count();
+        let mut ids = [0; crate::boot::DIRECT_BOOT_MAX_CPUS];
+        let local_ids = &mut ids[..self.cpu_count()];
+        for (index, id) in local_ids.iter_mut().enumerate() {
+            *id = self.cpu_ref(index).lapic.get_id() as u8;
+        }
+        let apics = crate::boot::DirectBootApics {
+            local_ids,
+            io_id: self.device_manager.irq.ioapic().apic_id() as u8,
+        };
 
         // Shared implementation in `crate::boot` — one boot path serves both
         // the alloc Emulator and the raw (cpu, memory) no-alloc entry point.
@@ -719,7 +727,7 @@ impl<'a, T: Instrumentation, E: SliceEngine<T>> Emulator<T, E> {
             initramfs,
             cmdline.as_bytes(),
             ram_size,
-            cpu_count,
+            apics,
         )
         .map_err(|err| {
             Error::Cpu(CpuError::InvalidBootImage {

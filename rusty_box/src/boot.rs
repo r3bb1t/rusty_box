@@ -22,15 +22,20 @@ pub enum BootError {
     InvalidCpuCount,
 }
 
-const DIRECT_BOOT_MAX_CPUS: u32 = 254;
+pub(crate) const DIRECT_BOOT_MAX_CPUS: usize = crate::params::BX_MAX_SMP_THREADS_SUPPORTED as usize;
 const MADT_HEADER_LEN: usize = 44;
 const MADT_LAPIC_ENTRY_LEN: usize = 8;
 const MADT_IOAPIC_ENTRY_LEN: usize = 12;
 const MADT_ISO_ENTRY_LEN: usize = 10;
 const MADT_MAX_LEN: usize = MADT_HEADER_LEN
-    + (MADT_LAPIC_ENTRY_LEN * DIRECT_BOOT_MAX_CPUS as usize)
+    + (MADT_LAPIC_ENTRY_LEN * DIRECT_BOOT_MAX_CPUS)
     + MADT_IOAPIC_ENTRY_LEN
     + MADT_ISO_ENTRY_LEN;
+
+pub(crate) struct DirectBootApics<'a> {
+    pub(crate) local_ids: &'a [u8],
+    pub(crate) io_id: u8,
+}
 
 /// Set up direct Linux kernel boot, bypassing BIOS entirely.
 ///
@@ -57,8 +62,24 @@ pub fn setup_direct_linux_boot<T: Instrumentation>(
     ram_size: u64,
     cpu_count: u32,
 ) -> Result<(), BootError> {
+    let mut ids = [0; DIRECT_BOOT_MAX_CPUS];
+    let local_ids = ids
+        .get_mut(..cpu_count as usize)
+        .ok_or(BootError::InvalidCpuCount)?;
+    for (index, id) in local_ids.iter_mut().enumerate() {
+        *id = index as u8;
+    }
     setup_direct_linux_boot_with_pins(
-        cpu, memory, bzimage, initramfs, cmdline, ram_size, cpu_count,
+        cpu,
+        memory,
+        bzimage,
+        initramfs,
+        cmdline,
+        ram_size,
+        DirectBootApics {
+            local_ids,
+            io_id: cpu_count as u8,
+        },
     )
 }
 
@@ -69,9 +90,9 @@ pub(crate) fn setup_direct_linux_boot_with_pins<T: Instrumentation>(
     initramfs: Option<&[u8]>,
     cmdline: &[u8],
     ram_size: u64,
-    cpu_count: u32,
+    apics: DirectBootApics<'_>,
 ) -> Result<(), BootError> {
-    if cpu_count == 0 || cpu_count > DIRECT_BOOT_MAX_CPUS {
+    if apics.local_ids.is_empty() || apics.local_ids.len() > DIRECT_BOOT_MAX_CPUS {
         return Err(BootError::InvalidCpuCount);
     }
 
@@ -211,7 +232,7 @@ pub(crate) fn setup_direct_linux_boot_with_pins<T: Instrumentation>(
         .map_err(|_| BootError::MemoryLoadFailed)?;
 
     // ACPI tables (all stack-allocated)
-    write_acpi_tables(memory, cpu_count)?;
+    write_acpi_tables(memory, apics)?;
 
     // Load protected-mode kernel
     memory
@@ -227,13 +248,13 @@ pub(crate) fn setup_direct_linux_boot_with_pins<T: Instrumentation>(
     Ok(())
 }
 
-fn build_madt(cpu_count: u32) -> Result<([u8; MADT_MAX_LEN], usize), BootError> {
-    if cpu_count == 0 || cpu_count > DIRECT_BOOT_MAX_CPUS {
+fn build_madt(apics: DirectBootApics<'_>) -> Result<([u8; MADT_MAX_LEN], usize), BootError> {
+    if apics.local_ids.is_empty() || apics.local_ids.len() > DIRECT_BOOT_MAX_CPUS {
         return Err(BootError::InvalidCpuCount);
     }
 
     let madt_len = MADT_HEADER_LEN
-        + (cpu_count as usize * MADT_LAPIC_ENTRY_LEN)
+        + (apics.local_ids.len() * MADT_LAPIC_ENTRY_LEN)
         + MADT_IOAPIC_ENTRY_LEN
         + MADT_ISO_ENTRY_LEN;
     let mut madt = [0u8; MADT_MAX_LEN];
@@ -250,18 +271,18 @@ fn build_madt(cpu_count: u32) -> Result<([u8; MADT_MAX_LEN], usize), BootError> 
     madt[40..44].copy_from_slice(&1u32.to_le_bytes());
 
     let mut offset = MADT_HEADER_LEN;
-    for cpu_id in 0..cpu_count {
+    for (index, &id) in apics.local_ids.iter().enumerate() {
         madt[offset] = 0;
         madt[offset + 1] = MADT_LAPIC_ENTRY_LEN as u8;
-        madt[offset + 2] = cpu_id as u8;
-        madt[offset + 3] = cpu_id as u8;
+        madt[offset + 2] = index as u8;
+        madt[offset + 3] = id;
         madt[offset + 4..offset + 8].copy_from_slice(&1u32.to_le_bytes());
         offset += MADT_LAPIC_ENTRY_LEN;
     }
 
     madt[offset] = 1;
     madt[offset + 1] = MADT_IOAPIC_ENTRY_LEN as u8;
-    madt[offset + 2] = cpu_count as u8;
+    madt[offset + 2] = apics.io_id;
     madt[offset + 3] = 0;
     madt[offset + 4..offset + 8].copy_from_slice(&0xFEC0_0000u32.to_le_bytes());
     madt[offset + 8..offset + 12].copy_from_slice(&0u32.to_le_bytes());
@@ -284,12 +305,12 @@ fn build_madt(cpu_count: u32) -> Result<([u8; MADT_MAX_LEN], usize), BootError> 
 
 /// Write minimal ACPI tables (RSDP → XSDT → MADT) to guest memory.
 /// All buffers are stack-allocated.
-fn write_acpi_tables(memory: &mut BxMemC, cpu_count: u32) -> Result<(), BootError> {
+fn write_acpi_tables(memory: &mut BxMemC, apics: DirectBootApics<'_>) -> Result<(), BootError> {
     const RSDP_ADDR: u64 = 0x40000;
     const XSDT_ADDR: u64 = 0x40100;
     const MADT_ADDR: u64 = 0x40200;
 
-    let (madt, madt_len) = build_madt(cpu_count)?;
+    let (madt, madt_len) = build_madt(apics)?;
     memory
         .load_RAM(&madt[..madt_len], BxPhyAddress::new(MADT_ADDR))
         .map_err(|_| BootError::MemoryLoadFailed)?;
@@ -473,7 +494,11 @@ mod tests {
 
     #[test]
     fn dynamic_madt_builder_emits_configured_cpus() {
-        let (madt, madt_len) = build_madt(TEST_CPU_COUNT).unwrap();
+        let (madt, madt_len) = build_madt(DirectBootApics {
+            local_ids: &[0, 1, 2],
+            io_id: TEST_CPU_COUNT as u8,
+        })
+        .unwrap();
         let madt = &madt[..madt_len];
         let mut offset = 44usize;
         let mut lapic_ids = [UNSET_APIC_ID; TEST_CPU_COUNT as usize];
@@ -507,6 +532,12 @@ mod tests {
 
     #[test]
     fn dynamic_madt_builder_rejects_zero_cpus() {
-        assert!(matches!(build_madt(0), Err(BootError::InvalidCpuCount)));
+        assert!(matches!(
+            build_madt(DirectBootApics {
+                local_ids: &[],
+                io_id: 0
+            }),
+            Err(BootError::InvalidCpuCount)
+        ));
     }
 }

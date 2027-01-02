@@ -3297,19 +3297,99 @@ fn resumes_and_exports_eight_qemu_threads_on_one_core() {
 }
 
 #[test]
-fn rejects_qemu_layouts_with_gaps_in_apic_ids() {
-    use rusty_box::params::CpuTopology;
-    use rusty_box::qemu_state::UnsupportedPcCpuTopology;
+fn resumes_qemu_processors_with_sparse_apic_ids() {
+    let options = [
+        "-smp",
+        "6,sockets=2,cores=3,threads=1,maxcpus=6",
+        "-rtc",
+        "base=2024-01-02T03:04:05,clock=vm",
+    ];
+    let layout = rusty_box::params::CpuTopology::new_unchecked(2, 3, 1);
+    round_trip_qemu_multicore_with_apic_ids(layout, &options, 6, &[0, 1, 2, 4, 5, 6]);
+}
 
-    for layout in [
-        CpuTopology::new_unchecked(2, 3, 1),
-        CpuTopology::new_unchecked(1, 2, 3),
-    ] {
-        assert_eq!(
-            PcCpuTopology::try_from(layout),
-            Err(UnsupportedPcCpuTopology(layout))
-        );
+#[test]
+fn resumes_qemu_processors_with_sparse_apic_ids_and_empty_slots() {
+    let options = [
+        "-smp",
+        "4,sockets=1,cores=2,threads=3,maxcpus=6",
+        "-rtc",
+        "base=2024-01-02T03:04:05,clock=vm",
+    ];
+    let layout = rusty_box::params::CpuTopology::new_unchecked(1, 2, 3);
+    round_trip_qemu_multicore_with_apic_ids(layout, &options, 4, &[0, 1, 2, 4, 5, 6]);
+}
+
+#[test]
+fn direct_linux_boot_advertises_the_machines_sparse_apic_ids() {
+    let config = EmulatorConfig {
+        cpu_params: rusty_box::params::BxParams::default()
+            .with_topology(2, 3, 1)
+            .unwrap(),
+        ..EmulatorConfig::default()
+    };
+    let bios = pc_test_bios(&[0xF4]);
+    let mut machine = MachineBuilder::new(config)
+        .cpu_model(qemu64_cpu_model)
+        .bios(&bios)
+        .build()
+        .unwrap();
+    let mut kernel = [0; 0xC00];
+    kernel[0x1FE..0x200].copy_from_slice(&0xAA55_u16.to_le_bytes());
+    kernel[0x202..0x206].copy_from_slice(b"HdrS");
+    kernel[0x206..0x208].copy_from_slice(&0x0204_u16.to_le_bytes());
+    kernel[0x214..0x218].copy_from_slice(&0x100000_u32.to_le_bytes());
+    machine.setup_direct_linux_boot(&kernel, None, "").unwrap();
+
+    let mut madt = [0; 44 + 6 * 8 + 12];
+    machine
+        .mem_read(BxPhyAddress::new(0x40200), &mut madt)
+        .unwrap();
+    assert_eq!(&madt[..4], b"APIC");
+    let apic_ids = [0, 1, 2, 4, 5, 6];
+    for (index, id) in apic_ids.into_iter().enumerate() {
+        let entry = 44 + index * 8;
+        assert_eq!(&madt[entry..entry + 4], &[0, 8, index as u8, id]);
     }
+    assert_eq!(&madt[92..95], &[1, 12, 7]);
+}
+
+#[test]
+fn sparse_apic_layout_rejects_cpu_models_with_conflicting_ids() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use rusty_box::cpu::CpuModel;
+
+    static NEXT_CPU: AtomicUsize = AtomicUsize::new(0);
+
+    fn model_for_slot() -> CpuModel {
+        match NEXT_CPU.fetch_add(1, Ordering::Relaxed) {
+            4 => CpuModel::default(),
+            _ => qemu64_cpu_model(),
+        }
+    }
+
+    let config = EmulatorConfig {
+        cpu_params: rusty_box::params::BxParams::default()
+            .with_topology(2, 3, 1)
+            .unwrap(),
+        ..EmulatorConfig::default()
+    };
+    let bios = pc_test_bios(&[0xF4]);
+    let machine = MachineBuilder::new(config)
+        .cpu_model(model_for_slot)
+        .bios(&bios)
+        .build();
+    assert!(matches!(
+        machine,
+        Err(rusty_box::Error::Build(
+            rusty_box::emulator::BuildError::InconsistentApicId {
+                index: 4,
+                expected: 5,
+                actual: 4,
+            }
+        ))
+    ));
 }
 
 #[test]
@@ -3382,18 +3462,39 @@ fn round_trip_qemu_multicore(
     qemu_options: &[&str],
     processor_count: u8,
 ) {
+    let apic_ids: Vec<_> = (0..source_layout.cpu_count() as u8).collect();
+    round_trip_qemu_multicore_with_apic_ids(
+        source_layout,
+        qemu_options,
+        processor_count,
+        &apic_ids,
+    );
+}
+
+fn round_trip_qemu_multicore_with_apic_ids(
+    source_layout: rusty_box::params::CpuTopology,
+    qemu_options: &[&str],
+    processor_count: u8,
+    apic_ids: &[u8],
+) {
     use rusty_box::cpu::arch_state::VcpuArchState;
 
-    let initial = (0..processor_count).map(|id| 0x5CA1_0000 | u64::from(id));
-    let updated: Vec<u32> = (0..processor_count)
-        .map(|id| 0x93A1_0000 | u32::from(id))
-        .collect();
+    let count = usize::from(processor_count);
+    let (active_ids, empty_ids) = apic_ids.split_at(count);
+    let last_apic_id = *apic_ids.last().unwrap();
+    let id_limit = usize::from(last_apic_id) + 1;
+    let initial = active_ids.iter().map(|&id| 0x5CA1_0000 | u64::from(id));
+    let mut updated_registers = vec![[0; 4]; id_limit];
+    let mut expected_entries = vec![0; id_limit];
+    for &id in active_ids {
+        updated_registers[usize::from(id)] = (0x93A1_0000 | u32::from(id)).to_le_bytes();
+        expected_entries[usize::from(id)] = 1;
+    }
+    let directory = tempfile::tempdir().unwrap();
+    let bios = multi_processor_bios(active_ids, empty_ids);
+    save_processor_fixture(directory.path(), &bios, qemu_options, b"B");
     let present = core::num::NonZeroU32::new(u32::from(processor_count)).unwrap();
     let topology = PcCpuTopology::from_layout(source_layout, present).unwrap();
-    let directory = tempfile::tempdir().unwrap();
-    let bios = multi_processor_bios(processor_count, topology.slot_count() as u8);
-    save_processor_fixture(directory.path(), &bios, qemu_options, b"B");
-    let count = usize::from(processor_count);
     let mut scratch = vec![0; 65536];
     let (store, capture, mut resumed) =
         import_processor_fixture(directory.path(), &bios, topology, &mut scratch);
@@ -3413,17 +3514,17 @@ fn round_trip_qemu_multicore(
     machine
         .step(RunBudget::Instructions(InstructionCount::new(4096)))
         .unwrap();
-    let mut entries = vec![0; count];
+    let mut entries = vec![0; id_limit];
     machine
         .mem_read(BxPhyAddress::new(0x4120), &mut entries)
         .unwrap();
-    assert_eq!(entries, vec![1; count]);
-    if topology.slot_count() > count {
+    assert_eq!(entries, expected_entries);
+    if let Some(&first_empty) = empty_ids.first() {
         let mut slot_probe = [0; 3];
         machine
             .mem_read(BxPhyAddress::new(CPU_PROBE_BASE + 3), &mut slot_probe)
             .unwrap();
-        assert_eq!(slot_probe, [processor_count, 0, 1]);
+        assert_eq!(slot_probe, [first_empty, 0, 1]);
     }
     machine.mem_write(BxPhyAddress::new(0x4111), &[1]).unwrap();
 
@@ -3443,21 +3544,23 @@ fn round_trip_qemu_multicore(
     assert_eq!(inspection.status, PcCheckpointInspectionStatus::Complete);
     let sections = inspection.sections;
     assert_eq!(sections.cpu_topology(), topology);
-    assert_eq!(
-        sections.cpu.as_ref().unwrap().body.general[5],
-        u64::from(updated[0])
-    );
-    for (index, &rbp) in updated.iter().enumerate().skip(1) {
+    assert_eq!(sections.cpu.as_ref().unwrap().body.general[5], 0x93A1_0000);
+    for (index, &id) in active_ids.iter().enumerate().skip(1) {
         let processor = PcProcessor::from_index(index).unwrap();
         let records = sections.application_records(processor).unwrap();
         assert_eq!(
             records.cpu.as_ref().unwrap().body.general[5],
-            u64::from(rbp)
+            0x93A1_0000 | u64::from(id)
         );
-        assert_eq!(
-            usize::from(records.local_apic.as_ref().unwrap().body.id),
-            index
-        );
+        let lapic = &records.local_apic.as_ref().unwrap().body;
+        assert_eq!(lapic.id, id);
+        if active_ids[count - 1] >= processor_count {
+            assert_eq!(
+                lapic.interrupt_request[2] & 3,
+                u32::from(index + 1 == count),
+                "IPI to APIC ID {id}"
+            );
+        }
     }
     let cpu_hotplug = &sections.pm.unwrap().cpu_hotplug;
     if topology.slot_count() > count {
@@ -3496,16 +3599,15 @@ fn round_trip_qemu_multicore(
     machine
         .step(RunBudget::Instructions(InstructionCount::new(4096)))
         .unwrap();
-    let mut native = vec![0; 4 * count];
+    let mut native = vec![0; 4 * id_limit];
     machine
         .mem_read(BxPhyAddress::new(0x4140), &mut native)
         .unwrap();
-    let updated_bytes: Vec<_> = updated.into_iter().flat_map(u32::to_le_bytes).collect();
-    assert_eq!(native, updated_bytes);
+    assert_eq!(native, updated_registers.as_flattened());
     let firmware_counts = [
         source_layout.package_logical_count() as u8,
         processor_count,
-        topology.slot_count() as u8,
+        id_limit as u8,
     ];
     let mut native_counts = [0; 3];
     machine
@@ -3517,7 +3619,7 @@ fn round_trip_qemu_multicore(
         machine
             .mem_read(BxPhyAddress::new(CPU_PROBE_BASE + 6), &mut slot_id)
             .unwrap();
-        assert_eq!(slot_id, [topology.slot_count() as u8 - 1, 0]);
+        assert_eq!(slot_id, [last_apic_id, 0]);
     }
 
     let mut qemu = Qmp::launch(destination.path(), "pc.qcow2", 32, qemu_options);
@@ -3543,7 +3645,7 @@ fn round_trip_qemu_multicore(
         native.len()
     ));
     qemu.command(&format!(
-        r#"{{"execute":"pmemsave","arguments":{{"val":16672,"size":{count},"filename":"phase-counts.bin"}}}}"#
+        r#"{{"execute":"pmemsave","arguments":{{"val":16672,"size":{id_limit},"filename":"phase-counts.bin"}}}}"#
     ));
     qemu.command(&format!(
         r#"{{"execute":"pmemsave","arguments":{{"val":{CPU_PROBE_BASE},"size":3,"filename":"firmware-counts.bin"}}}}"#
@@ -3560,21 +3662,24 @@ fn round_trip_qemu_multicore(
         std::fs::read(destination.path().join("firmware-counts.bin")).unwrap(),
         firmware_counts
     );
-    if topology.slot_count() > count {
+    if let Some(&first_empty) = empty_ids.first() {
         qemu.command(&format!(
             r#"{{"execute":"pmemsave","arguments":{{"val":{},"size":5,"filename":"acpi-cpu-slots.bin"}}}}"#,
             CPU_PROBE_BASE + 3
         ));
         assert_eq!(
             std::fs::read(destination.path().join("acpi-cpu-slots.bin")).unwrap(),
-            [processor_count, 0, 1, topology.slot_count() as u8 - 1, 0]
+            [first_empty, 0, 1, last_apic_id, 0]
         );
     }
     qemu.quit();
 }
 
-fn multi_processor_bios(processor_count: u8, slot_count: u8) -> Vec<u8> {
+fn multi_processor_bios(active_ids: &[u8], empty_ids: &[u8]) -> Vec<u8> {
     const PROBE: u8 = CPU_PROBE_BASE as u8;
+    let processor_count = active_ids.len() as u8;
+    let slot_count = processor_count + empty_ids.len() as u8;
+    let last_active = *active_ids.last().unwrap();
     #[rustfmt::skip]
     let enter_protected = [
         0xFA, // cli
@@ -3590,6 +3695,7 @@ fn multi_processor_bios(processor_count: u8, slot_count: u8) -> Vec<u8> {
         0x66, 0x81, 0xCD, 0, 0, 0xA1, 0x5C, // distinct EBP for each processor
         0xC6, 0x87, 0, 0x41, 0xA7, // report AP reached its first gate
         0x80, 0x3E, 0x10, 0x41, 1, 0x75, 0xF9,
+        0x66, 0xB8, 1, 0, 0, 0, 0x0F, 0xA2, 0x66, 0xC1, 0xEB, 24, // read APIC ID after native resume
         0x66, 0x81, 0xF5, 0, 0, 0, 0xCF, // update EBP during native execution
         0xFE, 0x87, 0x20, 0x41, // count entries into phase two
         0x80, 0x3E, 0x11, 0x41, 1, 0x75, 0xF9,
@@ -3605,14 +3711,14 @@ fn multi_processor_bios(processor_count: u8, slot_count: u8) -> Vec<u8> {
         0xC7, 0x05, 0, 3, 0xE0, 0xFE, 0, 0x45, 0x0C, 0, // INIT to all other CPUs
         0xC7, 0x05, 0, 3, 0xE0, 0xFE, 8, 0x46, 0x0C, 0, // SIPI to all other CPUs
     ].to_vec();
-    for index in 1..processor_count {
-        bsp.extend_from_slice(&[0x80, 0x3D, index, 0x41, 0, 0, 0xA7, 0x75, 0xF7]);
+    for &id in &active_ids[1..] {
+        bsp.extend_from_slice(&[0x80, 0x3D, id, 0x41, 0, 0, 0xA7, 0x75, 0xF7]);
     }
     #[rustfmt::skip]
     bsp.extend_from_slice(&[
         0xBD, 0, 0, 0xA1, 0x5C, // EBP = 0x5ca10000
     ]);
-    if processor_count < slot_count {
+    if !empty_ids.is_empty() {
         #[rustfmt::skip]
         bsp.extend_from_slice(&[
             0xBA, 0, 0xAF, 0, 0, 0xB8, processor_count, 0, 0, 0, 0xEF, // select first empty slot
@@ -3625,11 +3731,25 @@ fn multi_processor_bios(processor_count: u8, slot_count: u8) -> Vec<u8> {
         0x80, 0x3D, 0x10, 0x41, 0, 0, 1, 0x75, 0xF7,
         0x81, 0xF5, 0, 0, 0, 0xCF, // update EBP
     ]);
-    if processor_count < slot_count {
+    if last_active >= processor_count {
+        let absent_id = (0..last_active)
+            .find(|id| !active_ids.contains(id))
+            .unwrap();
+        #[rustfmt::skip]
+        bsp.extend_from_slice(&[
+            // Send a fixed IPI to an AP whose ID is outside the ordinal range.
+            0xC7, 0x05, 0x10, 0x03, 0xE0, 0xFE, 0, 0, 0, last_active,
+            0xC7, 0x05, 0x00, 0x03, 0xE0, 0xFE, 0x40, 0, 0, 0,
+            // An unassigned address inside the range must not deliver.
+            0xC7, 0x05, 0x10, 0x03, 0xE0, 0xFE, 0, 0, 0, absent_id,
+            0xC7, 0x05, 0x00, 0x03, 0xE0, 0xFE, 0x41, 0, 0, 0,
+        ]);
+    }
+    if let Some(&first_empty) = empty_ids.first() {
         #[rustfmt::skip]
         bsp.extend_from_slice(&[
             // Write the ICR high/low pair to send a physical IPI to the first empty slot.
-            0xC7, 0x05, 0x10, 0x03, 0xE0, 0xFE, 0, 0, 0, processor_count,
+            0xC7, 0x05, 0x10, 0x03, 0xE0, 0xFE, 0, 0, 0, first_empty,
             0xC7, 0x05, 0x00, 0x03, 0xE0, 0xFE, 0x40, 0, 0, 0,
             // Send a logical IPI with no matching logical destinations.
             0xC7, 0x05, 0x10, 0x03, 0xE0, 0xFE, 0, 0, 0, 0x80,
@@ -3652,8 +3772,8 @@ fn multi_processor_bios(processor_count: u8, slot_count: u8) -> Vec<u8> {
         0x80, 0x3D, 0x11, 0x41, 0, 0, 1, 0x75, 0xF7,
         0x89, 0x2D, 0x40, 0x41, 0, 0, // save BSP EBP
     ]);
-    for index in 1..processor_count {
-        bsp.extend_from_slice(&[0x80, 0x3D, 0x43 + 4 * index, 0x41, 0, 0, 0x93, 0x75, 0xF7]);
+    for &id in &active_ids[1..] {
+        bsp.extend_from_slice(&[0x80, 0x3D, 0x43 + 4 * id, 0x41, 0, 0, 0x93, 0x75, 0xF7]);
     }
     if processor_count < slot_count {
         #[rustfmt::skip]
@@ -4227,7 +4347,7 @@ fn qemu_pc_processor_round_trip_and_resume() {
         .build()
         .unwrap();
     let smp = rusty_box::params::BxParams::default()
-        .with_topology(2, 3, 1)
+        .with_topology(65, 3, 1)
         .unwrap();
     let unsupported_topology = smp.cpu_topology();
     assert!(matches!(
