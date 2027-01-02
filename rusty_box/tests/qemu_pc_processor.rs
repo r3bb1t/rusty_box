@@ -3105,7 +3105,24 @@ fn export_processor_fixture(
     exported_disk: &Path,
     scratch: &mut [u8],
 ) {
-    let id = CheckpointId::new(2);
+    export_processor_fixture_as(
+        store,
+        CheckpointId::new(2),
+        capture,
+        resumed,
+        exported_disk,
+        scratch,
+    );
+}
+
+fn export_processor_fixture_as(
+    store: &CheckpointStore,
+    id: CheckpointId,
+    capture: SnapshotCapture<'_>,
+    resumed: &mut PcResumedCheckpoint,
+    exported_disk: &Path,
+    scratch: &mut [u8],
+) {
     let slot = AtaSlot::PRIMARY_MASTER.checkpoint_slot();
     let published = store
         .publish_runtime(
@@ -3123,6 +3140,214 @@ fn export_processor_fixture(
         .unwrap()
         .export_qcow2_member(slot, exported_disk, scratch)
         .unwrap();
+}
+
+#[test]
+fn round_trips_qemu_cpu_insert_notification_and_guest_acknowledgement() {
+    round_trip_cpu_notifications(CpuNotifications::Insertion);
+}
+
+#[test]
+fn round_trips_qemu_cpu_remove_request_before_guest_ejection() {
+    round_trip_cpu_notifications(CpuNotifications::InsertionAndRemoval);
+}
+
+#[test]
+fn round_trips_qemu_cpu_notifications_on_an_already_ejected_slot() {
+    round_trip_cpu_notifications(CpuNotifications::AfterEjection);
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CpuNotifications {
+    Insertion,
+    InsertionAndRemoval,
+    AfterEjection,
+}
+
+fn round_trip_cpu_notifications(events: CpuNotifications) {
+    use core::num::NonZeroU32;
+
+    use rusty_box::params::CpuTopology;
+
+    const SOURCE_OPTIONS: &[&str] = &[
+        "-smp",
+        "3,sockets=2,cores=3,threads=1,maxcpus=6",
+        "-rtc",
+        "base=2024-01-02T03:04:05,clock=vm",
+    ];
+    const DESTINATION_OPTIONS: &[&str] = &[
+        "-smp",
+        "4,sockets=2,cores=3,threads=1,maxcpus=6",
+        "-rtc",
+        "base=2024-01-02T03:04:05,clock=vm",
+    ];
+    const BIOS_REPORT: u64 = 0x4010;
+    let directory = tempfile::tempdir().unwrap();
+    let ejected = events == CpuNotifications::AfterEjection;
+    let bios = cpu_notification_bios(ejected);
+    ata_disk_fixture(
+        &directory.path().join("pc.qcow2"),
+        GuestCapacity::from_bytes(8 * 1024 * 1024).unwrap(),
+    );
+    std::fs::write(directory.path().join("bios.bin"), &bios).unwrap();
+    let mut source = Qmp::launch(directory.path(), "pc.qcow2", 32, SOURCE_OPTIONS);
+    source.command(r#"{"execute":"cont"}"#);
+    debug_marker(directory.path(), b"B");
+    source.command(r#"{"execute":"device_add","arguments":{"driver":"qemu64-x86_64-cpu","id":"arriving-cpu","socket-id":1,"core-id":0,"thread-id":0}}"#);
+    let (pending_flags, after_insert_ack) = match events {
+        CpuNotifications::Insertion => (3, 1),
+        CpuNotifications::InsertionAndRemoval | CpuNotifications::AfterEjection => {
+            source.command(r#"{"execute":"device_del","arguments":{"id":"arriving-cpu"}}"#);
+            if ejected {
+                debug_marker(directory.path(), b"BE");
+                (6, 4)
+            } else {
+                (7, 5)
+            }
+        }
+    };
+    source.command(r#"{"execute":"stop"}"#);
+    source.snapshot(SnapshotOperation::Save);
+    source.quit();
+
+    let count = if ejected { 3 } else { 4 };
+    let slot_presence = u8::from(!ejected);
+    let reload_options = if ejected {
+        SOURCE_OPTIONS
+    } else {
+        DESTINATION_OPTIONS
+    };
+    let topology = PcCpuTopology::from_layout(
+        CpuTopology::new_unchecked(2, 3, 1),
+        NonZeroU32::new(count).unwrap(),
+    )
+    .unwrap();
+    let mut scratch = vec![0; 65536];
+    let (store, capture, mut resumed) =
+        import_processor_fixture(directory.path(), &bios, topology, &mut scratch);
+    let machine = resumed.machine_mut();
+    assert_eq!(machine.cpu_count(), count as usize);
+    machine.mem_write(BxPhyAddress::new(0x4000), &[1]).unwrap();
+    machine
+        .step(RunBudget::Instructions(InstructionCount::new(4096)))
+        .unwrap();
+    let mut before_ack = [0; 3];
+    machine
+        .mem_read(BxPhyAddress::new(BIOS_REPORT), &mut before_ack)
+        .unwrap();
+    assert_eq!(before_ack, [3, pending_flags, 4]);
+
+    machine.mem_write(BxPhyAddress::new(0x4001), &[1]).unwrap();
+    let pending = tempfile::tempdir().unwrap();
+    std::fs::write(pending.path().join("bios.bin"), &bios).unwrap();
+    export_processor_fixture(
+        &store,
+        capture,
+        &mut resumed,
+        &pending.path().join("pc.qcow2"),
+        &mut scratch,
+    );
+    let mut qemu = Qmp::launch(pending.path(), "pc.qcow2", 32, reload_options);
+    qemu.snapshot(SnapshotOperation::Load);
+    qemu.command(r#"{"execute":"cont"}"#);
+    debug_marker(pending.path(), b"C");
+    qemu.command(r#"{"execute":"stop"}"#);
+    qemu.command(&format!(r#"{{"execute":"pmemsave","arguments":{{"val":{BIOS_REPORT},"size":8,"filename":"events.bin"}}}}"#));
+    let acknowledged = [
+        3,
+        pending_flags,
+        4,
+        pending_flags,
+        after_insert_ack,
+        slot_presence,
+        5,
+        0,
+    ];
+    assert_eq!(
+        std::fs::read(pending.path().join("events.bin")).unwrap(),
+        acknowledged
+    );
+    qemu.quit();
+
+    let machine = resumed.machine_mut();
+    machine
+        .step(RunBudget::Instructions(InstructionCount::new(4096)))
+        .unwrap();
+    let mut native = [0; 8];
+    machine
+        .mem_read(BxPhyAddress::new(BIOS_REPORT), &mut native)
+        .unwrap();
+    assert_eq!(native, acknowledged);
+    machine.mem_write(BxPhyAddress::new(0x4002), &[1]).unwrap();
+
+    let after_ack = tempfile::tempdir().unwrap();
+    std::fs::write(after_ack.path().join("bios.bin"), &bios).unwrap();
+    export_processor_fixture_as(
+        &store,
+        CheckpointId::new(3),
+        capture,
+        &mut resumed,
+        &after_ack.path().join("pc.qcow2"),
+        &mut scratch,
+    );
+    let mut qemu = Qmp::launch(after_ack.path(), "pc.qcow2", 32, reload_options);
+    qemu.snapshot(SnapshotOperation::Load);
+    qemu.command(r#"{"execute":"cont"}"#);
+    debug_marker(after_ack.path(), b"D");
+    qemu.command(r#"{"execute":"stop"}"#);
+    qemu.command(&format!(
+        r#"{{"execute":"pmemsave","arguments":{{"val":{},"size":2,"filename":"events.bin"}}}}"#,
+        BIOS_REPORT + 8
+    ));
+    assert_eq!(
+        std::fs::read(after_ack.path().join("events.bin")).unwrap(),
+        [slot_presence, 0]
+    );
+    qemu.quit();
+}
+
+fn cpu_notification_bios(eject_before_snapshot: bool) -> Vec<u8> {
+    #[rustfmt::skip]
+    let mut guest = vec![
+        0xFA, 0x31, 0xC0, 0x8E, 0xD8, // cli; DS = 0
+        0xB0, b'B', 0xE6, 0xE9,
+    ];
+    if eject_before_snapshot {
+        #[rustfmt::skip]
+        guest.extend_from_slice(&[
+            0xBA, 0x00, 0xAF, 0x66, 0xB8, 3, 0, 0, 0, 0x66, 0xEF, // select slot 3
+            0xBA, 4, 0xAF, 0xEC, 0x24, 7, 0x3C, 7, 0x75, 0xF9, // wait for both notifications
+            0xB0, 8, 0xEE, // eject in source QEMU before acknowledging the notifications
+            0xB0, b'E', 0xE6, 0xE9,
+        ]);
+    }
+    #[rustfmt::skip]
+    guest.extend_from_slice(&[
+        0x80, 0x3E, 0x00, 0x40, 1, 0x75, 0xF9,
+        0xBA, 0x00, 0xAF, 0x66, 0xB8, 5, 0, 0, 0, 0x66, 0xEF, // select empty slot 5
+        0xBA, 5, 0xAF, 0x30, 0xC0, 0xEE, // GET_NEXT_EVENT wraps to slot 3
+        0xBA, 8, 0xAF, 0xEC, 0xA2, 0x10, 0x40, // command data
+        0xBA, 4, 0xAF, 0xEC, 0xA2, 0x11, 0x40, // slot flags before ack
+        0xBA, 0xE0, 0xAF, 0xEC, 0xA2, 0x12, 0x40, // GPE status before ack
+        0x80, 0x3E, 0x01, 0x40, 1, 0x75, 0xF9,
+        0xBA, 4, 0xAF, 0xEC, 0xA2, 0x13, 0x40, // reread flags after reload
+        0xB0, 6, 0xEE, // acknowledge both bits; insertion takes precedence
+        0xEC, 0xA2, 0x14, 0x40,
+        0xB0, 4, 0xEE, // acknowledge the removal notification
+        0xEC, 0xA2, 0x15, 0x40,
+        0xBA, 0x00, 0xAF, 0x66, 0xB8, 5, 0, 0, 0, 0x66, 0xEF, // select slot 5
+        0xBA, 5, 0xAF, 0x30, 0xC0, 0xEE, // no more events; retain slot 5
+        0xBA, 8, 0xAF, 0xEC, 0xA2, 0x16, 0x40,
+        0xBA, 0xE0, 0xAF, 0xB0, 4, 0xEE, // clear CPU hotplug GPE status
+        0xEC, 0xA2, 0x17, 0x40,
+        0xB0, b'C', 0xE6, 0xE9,
+        0x80, 0x3E, 0x02, 0x40, 1, 0x75, 0xF9,
+        0xBA, 0x00, 0xAF, 0x66, 0xB8, 3, 0, 0, 0, 0x66, 0xEF, // select the event's slot again
+        0xBA, 4, 0xAF, 0xEC, 0xA2, 0x18, 0x40, // live flags after acknowledged checkpoint
+        0xBA, 0xE0, 0xAF, 0xEC, 0xA2, 0x19, 0x40, // live GPE status
+        0xB0, b'D', 0xE6, 0xE9, 0xF4, 0xEB, 0xFD,
+    ]);
+    pc_test_bios(&guest)
 }
 
 fn round_trip_two_qemu_processors(

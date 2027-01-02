@@ -548,6 +548,15 @@ impl AcpiCpuSlotState {
     pub const fn removing(&self) -> bool {
         self.removing.get()
     }
+
+    fn has_notification(&self) -> bool {
+        self.inserting() || self.removing()
+    }
+
+    fn notification_flags(&self) -> u32 {
+        (u32::from(self.inserting()) * CPU_INSERT_NOTIFICATION)
+            | (u32::from(self.removing()) * CPU_REMOVE_NOTIFICATION)
+    }
 }
 
 /// QEMU ACPI CPU-hotplug state. The stream omits the configured CPU slot count.
@@ -569,10 +578,11 @@ const CPU_SELECTOR: u16 = 0;
 const CPU_FLAGS: u16 = 4;
 const CPU_COMMAND: u16 = 5;
 const CPU_DATA: u16 = 8;
-const CPU_EVENT_ACKNOWLEDGE: u32 = 0x06;
+const CPU_INSERT_NOTIFICATION: u32 = 0x02;
+const CPU_REMOVE_NOTIFICATION: u32 = 0x04;
 const CPU_EJECT_REQUEST: u32 = 0x18;
 
-/// Slot discovery and _OST reporting for QEMU's PIIX4 CPU controller.
+/// Slot discovery, pending notifications and _OST reporting for QEMU's PIIX4 CPU controller.
 #[derive(Debug)]
 pub(crate) struct QemuCpuSlotController {
     topology: PcCpuTopology,
@@ -622,7 +632,16 @@ impl QemuCpuSlotController {
             return 0;
         }
         match offset {
-            CPU_FLAGS => u32::from((selected as usize) < self.topology.processor_count()),
+            CPU_FLAGS => {
+                let slot = selected as usize;
+                let present = u32::from(slot < self.topology.processor_count());
+                // QEMU preserves notifications after ejection until the guest acknowledges them.
+                let notifications = self
+                    .state
+                    .application_slot(slot)
+                    .map_or(0, AcpiCpuSlotState::notification_flags);
+                present | notifications
+            }
             // Both operations return zero in the upper 32-bit data register.
             CPU_DATA => match self.state.command {
                 AcpiCpuHotplugCommand::GET_CPU_ID => self.topology.slot_apic_id(selected).bits(),
@@ -645,16 +664,41 @@ impl QemuCpuSlotController {
         match offset {
             CPU_COMMAND if value <= u32::from(AcpiCpuHotplugCommand::GET_CPU_ID.get()) => {
                 self.state.command = AcpiCpuHotplugCommand(value as u8);
+                if self.state.command == AcpiCpuHotplugCommand::GET_NEXT_EVENT {
+                    self.select_next_notification(selected);
+                }
             }
-            CPU_FLAGS
-                if (1..self.topology.processor_count()).contains(&selected)
-                    && value & CPU_EVENT_ACKNOWLEDGE == 0
-                    && value & CPU_EJECT_REQUEST != 0 =>
-            {
-                self.removal_requested = PcProcessor::from_index(selected);
-            }
+            CPU_FLAGS => self.write_flags(selected, value),
             CPU_DATA => self.report_ost(selected, value),
             _ => {}
+        }
+    }
+
+    fn select_next_notification(&mut self, selected: usize) {
+        let next = (selected..self.topology.slot_count())
+            .chain(0..selected)
+            .find(|&slot| {
+                self.state
+                    .application_slot(slot)
+                    .is_some_and(AcpiCpuSlotState::has_notification)
+            });
+        if let Some(slot) = next {
+            self.state.selector = AcpiCpuSelector(slot as u32);
+        }
+    }
+
+    fn write_flags(&mut self, selected: usize, value: u32) {
+        let Some(slot) = self.state.application_slot_mut(selected) else {
+            return;
+        };
+        // QEMU gives insertion acknowledgement precedence over removal, and
+        // handles ejection only when neither acknowledgement bit is set.
+        if value & CPU_INSERT_NOTIFICATION != 0 {
+            slot.inserting = QemuBool::from_bool(false);
+        } else if value & CPU_REMOVE_NOTIFICATION != 0 {
+            slot.removing = QemuBool::from_bool(false);
+        } else if value & CPU_EJECT_REQUEST != 0 && selected < self.topology.processor_count() {
+            self.removal_requested = PcProcessor::from_index(selected);
         }
     }
 
@@ -663,12 +707,7 @@ impl QemuCpuSlotController {
         let (event, status) = if selected == 0 {
             (&mut self.state.ost_event, &mut self.state.ost_status)
         } else {
-            let Some(slot) = self
-                .state
-                .application_slots_mut()
-                .nth(selected - 1)
-                .and_then(Option::as_mut)
-            else {
+            let Some(slot) = self.state.application_slot_mut(selected) else {
                 return;
             };
             (&mut slot.ost_event, &mut slot.ost_status)
@@ -721,6 +760,18 @@ impl Wire for AcpiCpuHotplug {
 }
 
 impl AcpiCpuHotplug {
+    fn application_slot(&self, index: usize) -> Option<&AcpiCpuSlotState> {
+        self.application_slots()
+            .nth(index.checked_sub(1)?)?
+            .as_ref()
+    }
+
+    fn application_slot_mut(&mut self, index: usize) -> Option<&mut AcpiCpuSlotState> {
+        self.application_slots_mut()
+            .nth(index.checked_sub(1)?)?
+            .as_mut()
+    }
+
     fn application_slots(&self) -> impl Iterator<Item = &Option<AcpiCpuSlotState>> {
         core::iter::once(&self.application_processor)
             .chain(self.additional_application_processors.iter())
@@ -887,6 +938,8 @@ impl PiixPmState {
 pub enum PmRestoreFault {
     #[error("the destination CPU topology or the saved QEMU PIIX4 slot count is unsupported")]
     CpuTopology,
+    #[error("the saved ACPI CPU hotplug state has a notification for the bootstrap processor")]
+    BootstrapCpuNotification,
     #[error("the PIIX4 PM destination already has mapped windows or deferred device work")]
     DestinationBusy,
     #[error("a PIIX4 PM register window overlaps an occupied port at {0:?}")]
@@ -949,7 +1002,6 @@ pub(crate) struct PiixPmRegisters {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PmHotplugController {
-    Cpu,
     Memory,
     Pci,
 }
@@ -997,15 +1049,8 @@ impl PiixPmState {
         if self.memory_hotplug_selector.get() != 0 {
             return Err(PmRestoreFault::Hotplug(PmHotplugController::Memory));
         }
-        if self.cpu_hotplug.inserting()
-            || self.cpu_hotplug.removing()
-            || self
-                .cpu_hotplug
-                .application_slots()
-                .flatten()
-                .any(|slot| slot.inserting() || slot.removing())
-        {
-            return Err(PmRestoreFault::Hotplug(PmHotplugController::Cpu));
+        if self.cpu_hotplug.inserting() || self.cpu_hotplug.removing() {
+            return Err(PmRestoreFault::BootstrapCpuNotification);
         }
         if self.smbus.index.get() > SMBUS_BLOCK_SIZE as u32 {
             return Err(PmRestoreFault::SmbusIndex(self.smbus.index));

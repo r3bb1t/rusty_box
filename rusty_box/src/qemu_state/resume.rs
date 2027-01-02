@@ -131,7 +131,8 @@ impl<'a> PcResumeInputs<'a> {
     }
 
     /// Configure the source machine's CPU and ACPI slot layout. Supply the
-    /// present CPU count and full slot layout from the original QEMU machine.
+    /// present CPU count at the checkpoint boundary and the full slot layout
+    /// from the original QEMU machine. Include any CPU already added by QEMU.
     pub const fn with_cpu_topology(mut self, topology: PcCpuTopology) -> Self {
         self.cpu_topology = topology;
         self
@@ -289,8 +290,8 @@ pub fn resume_pc_checkpoint<D: ReadCheckpointState>(
 ///
 /// The layout uses xAPIC IDs determined by socket, core and thread position.
 /// Empty slots follow the present CPUs. The ACPI CPU controller supports slot
-/// discovery and status reporting. Pending CPU insertions and removals cannot
-/// be resumed.
+/// discovery, status reporting and pending notifications for application
+/// processor slots. The resumed processor population is fixed.
 pub fn resume_pc_checkpoint_with_disks<D: ReadCheckpointState>(
     checkpoint: CheckpointSet<'_, D>,
     disks: impl IntoIterator<Item = BoundDisk<Attachment>>,
