@@ -1890,6 +1890,15 @@ pub(crate) fn topology_error_message(error: BxParamError) -> String {
         } => {
             format!("{present} present processors exceed the configured CPU layout {configured:?}")
         }
+        BxParamError::MissingBootstrapProcessor => {
+            "The CPU layout must include the bootstrap processor".into()
+        }
+        BxParamError::OccupiedSlotOutsideLayout { slot, configured } => {
+            format!(
+                "CPU slot {} is outside the configured layout {configured:?}",
+                slot.index()
+            )
+        }
     }
 }
 

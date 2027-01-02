@@ -1147,8 +1147,11 @@ impl<T: crate::cpu::instrumentation::Instrumentation> BxCpuC<T> {
     pub(super) fn configure_apic_population(&mut self, topology: CpuTopology, present: u32) {
         let id = self.cpuid.initial_apic_id(topology, self.bx_cpuid);
         self.lapic.set_id(id.bits());
-        self.lapic
-            .set_bus_population(present, self.cpuid.apic_id_limit(topology, present));
+        // APIC addresses describe the configured layout even when slots are empty.
+        self.lapic.set_bus_population(
+            present,
+            self.cpuid.apic_id_limit(topology, topology.cpu_count()),
+        );
     }
 
     pub(crate) fn configured_apic_id_limit(&self) -> u32 {

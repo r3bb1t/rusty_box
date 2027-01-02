@@ -234,10 +234,7 @@ impl PcResumedCheckpoint {
         )?;
         let topology = source.cpu_topology();
         let mut applications = [const { None }; super::MAX_PC_PROCESSORS - 1];
-        for (slot, id) in applications
-            .iter_mut()
-            .zip(topology.application_processors())
-        {
+        for id in topology.application_processors() {
             let missing = || PcCaptureFault::MissingProcessor {
                 processor: id,
                 section: Required::Cpu,
@@ -250,7 +247,7 @@ impl PcResumedCheckpoint {
             if capture.timers != processor.timers {
                 return Err(PcCaptureFault::ProcessorClock);
             }
-            *slot = Some(PcProcessorSections {
+            applications[id.index() - 1] = Some(PcProcessorSections {
                 local_apic: Some(capture.local_apic),
                 cpu_common: Some(capture.common),
                 cpu: Some(capture.cpu),

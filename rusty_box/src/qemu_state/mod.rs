@@ -131,7 +131,7 @@ const EXTRA_APPLICATION_PROCESSORS: usize = MAX_PC_PROCESSORS - 2;
 const PC_SECTION_SLOTS: usize = 32 + 3 * (MAX_PC_PROCESSORS - 1) + SMBUS_EEPROM_SLOTS;
 
 use crate::cpu::apic::ApicId;
-use crate::params::{BxParams, CpuTopology};
+use crate::params::{BxParams, CpuPopulation, CpuSlot, CpuTopology};
 
 /// Topology of the source i440FX machine. QEMU takes the number of ACPI CPU
 /// slots from the machine configuration and does not include that count in
@@ -153,8 +153,7 @@ pub enum PcCpuTopology {
     /// A fixed layout with three to eight present processors. QEMU's
     /// `maxcpus` equals the number of present processors in this profile.
     Fixed(PcFixedCpuTopology),
-    /// Some slots at the end of the layout are empty. Present processors
-    /// occupy the leading slots in QEMU's socket, core and thread order.
+    /// One or more configured slots are empty.
     Reserved(PcReservedCpuTopology),
 }
 
@@ -166,7 +165,7 @@ pub struct PcFixedCpuTopology(CpuTopology);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PcReservedCpuTopology {
     layout: CpuTopology,
-    present: NonZeroU32,
+    present: CpuPopulation,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
@@ -182,6 +181,10 @@ pub enum PcCpuPopulationFault {
         present: NonZeroU32,
         configured: PcCpuTopology,
     },
+    #[error("the QEMU processor population is missing the bootstrap processor")]
+    MissingBootstrap,
+    #[error("occupied QEMU processor {processor:?} is outside the configured layout")]
+    OccupiedSlotOutsideLayout { processor: PcProcessor },
 }
 
 impl TryFrom<CpuTopology> for PcCpuTopology {
@@ -195,8 +198,8 @@ impl TryFrom<CpuTopology> for PcCpuTopology {
 impl PcCpuTopology {
     /// Qualify the source socket, core and thread layout and its present CPU
     /// count. The layout describes `maxcpus`, with up to eight configured
-    /// slots. Configured APIC IDs must fit in the xAPIC unicast range, and
-    /// empty slots must follow the present CPUs.
+    /// slots. Configured APIC IDs must fit in the xAPIC unicast range.
+    /// This constructor fills the leading slots in socket, core and thread order.
     /// For `-smp 2,sockets=1,cores=4,threads=1,maxcpus=4`, supply
     /// `CpuTopology::new_unchecked(1, 4, 1)` and a present count of two.
     pub fn from_layout(
@@ -205,9 +208,10 @@ impl PcCpuTopology {
     ) -> Result<Self, PcCpuPopulationFault> {
         let full = Self::try_from(layout)?;
         match present.get().cmp(&layout.cpu_count()) {
-            core::cmp::Ordering::Less => {
-                Ok(Self::Reserved(PcReservedCpuTopology { layout, present }))
-            }
+            core::cmp::Ordering::Less => Ok(Self::Reserved(PcReservedCpuTopology {
+                layout,
+                present: CpuPopulation::leading(present),
+            })),
             core::cmp::Ordering::Equal => Ok(full),
             core::cmp::Ordering::Greater => Err(PcCpuPopulationFault::PresentExceedsSlots {
                 present,
@@ -216,10 +220,37 @@ impl PcCpuTopology {
         }
     }
 
+    /// Qualify a layout whose occupied QEMU slots may have gaps. Supply all
+    /// occupied slots at the checkpoint boundary, including the bootstrap processor.
+    /// The order of the input slots is independent of CPU order in the layout.
+    pub fn from_occupied_slots(
+        layout: CpuTopology,
+        processors: impl IntoIterator<Item = PcProcessor>,
+    ) -> Result<Self, PcCpuPopulationFault> {
+        let full = Self::try_from(layout)?;
+        let mut present = CpuPopulation::default();
+        for processor in processors {
+            let slot = CpuSlot::from_index(processor.index())
+                .filter(|slot| slot.index() < full.slot_count())
+                .ok_or(PcCpuPopulationFault::OccupiedSlotOutsideLayout { processor })?;
+            present.occupy(slot);
+        }
+        if !present.contains(CpuSlot::BOOTSTRAP) {
+            return Err(PcCpuPopulationFault::MissingBootstrap);
+        }
+        if present.count() == full.slot_count() {
+            Ok(full)
+        } else {
+            Ok(Self::Reserved(PcReservedCpuTopology { layout, present }))
+        }
+    }
+
     fn from_params(params: &BxParams) -> Option<Self> {
+        let layout = params.cpu_topology();
+        let full = Self::from_native(layout)?;
         match params.reserved_population() {
-            Some(present) => Self::from_layout(params.cpu_topology(), present).ok(),
-            None => Self::from_native(params.cpu_topology()),
+            Some(present) => Some(Self::Reserved(PcReservedCpuTopology { layout, present })),
+            None => Some(full),
         }
     }
 
@@ -262,7 +293,7 @@ impl PcCpuTopology {
     }
 
     #[cfg(feature = "alloc")]
-    pub(crate) const fn reserved_population(self) -> Option<NonZeroU32> {
+    pub(crate) const fn reserved_population(self) -> Option<CpuPopulation> {
         match self {
             Self::Reserved(topology) => Some(topology.present),
             _ => None,
@@ -272,7 +303,7 @@ impl PcCpuTopology {
     /// Number of present processors with CPU and local APIC records.
     pub const fn processor_count(self) -> usize {
         match self {
-            Self::Reserved(topology) => topology.present.get() as usize,
+            Self::Reserved(topology) => topology.present.count(),
             _ => self.slot_count(),
         }
     }
@@ -282,16 +313,34 @@ impl PcCpuTopology {
         self.as_native().cpu_count() as usize
     }
 
+    /// Whether this QEMU processor slot is occupied at the checkpoint boundary.
+    pub fn is_occupied(self, processor: PcProcessor) -> bool {
+        let index = processor.index();
+        match self {
+            Self::Reserved(topology) => {
+                CpuSlot::from_index(index).is_some_and(|slot| topology.present.contains(slot))
+            }
+            _ => index < self.slot_count(),
+        }
+    }
+
+    /// Occupied QEMU slots in socket, core and thread order.
+    pub fn occupied_processors(self) -> impl Iterator<Item = PcProcessor> {
+        (0..self.slot_count())
+            .filter_map(PcProcessor::from_index)
+            .filter(move |&processor| self.is_occupied(processor))
+    }
+
     fn slot_apic_id(self, slot: u32) -> ApicId {
         qemu64_cpu_model().initial_apic_id(self.as_native(), slot)
     }
 
     fn application_processors(self) -> impl Iterator<Item = PcProcessor> {
-        (1..self.processor_count()).filter_map(PcProcessor::from_index)
+        self.occupied_processors().skip(1)
     }
 }
 
-/// A processor's ordinal in the i440FX checkpoint's CPU records.
+/// A QEMU CPU slot. It identifies CPU and CPU-common records by instance ID.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(transparent)]
 pub struct PcProcessor(u8);
@@ -610,7 +659,8 @@ impl PcCheckpointSections {
     pub fn with_cpu_topology(topology: PcCpuTopology) -> Self {
         Self {
             topology: Some(topology),
-            application_processor: (topology.processor_count() > 1)
+            application_processor: topology
+                .is_occupied(PcProcessor::Application)
                 .then(PcProcessorSections::default),
             ..Self::default()
         }
@@ -655,13 +705,12 @@ impl PcCheckpointSections {
         let instance = section.instance().wire();
         match section.name().as_bytes() {
             // QEMU registers LAPIC instances by the original APIC address,
-            // and CPU and cpu_common instances by the processor ordinal.
+            // and CPU and cpu_common instances by the configured CPU slot.
             b"apic" => topology.application_processors().find(|processor| {
                 topology.slot_apic_id(processor.index() as u32).bits() == instance
             }),
-            b"cpu" | b"cpu_common" => PcProcessor::from_index(instance as usize).filter(|cpu| {
-                *cpu != PcProcessor::Bootstrap && cpu.index() < topology.processor_count()
-            }),
+            b"cpu" | b"cpu_common" => PcProcessor::from_index(instance as usize)
+                .filter(|cpu| *cpu != PcProcessor::Bootstrap && topology.is_occupied(*cpu)),
             _ => None,
         }
     }

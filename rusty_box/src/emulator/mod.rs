@@ -23,7 +23,7 @@ use crate::gui::BxGui;
 use crate::iodev::BxDevicesC;
 use crate::iodev::devices::DeviceManager;
 use crate::memory::{BxMemC, BxMemoryStubC};
-use crate::params::BxParams;
+use crate::params::{BxParams, CpuMask};
 use crate::pc_system::BxPcSystemC;
 #[cfg(feature = "std")]
 use crate::pc_system::{Repeat, TimerOwner};
@@ -76,81 +76,6 @@ mod timers;
 pub use timers::{DeviceTime, TimerInputError, TimerSource};
 
 const BOCHS_APIC_BUS_ID_MASK: u32 = 0xFF;
-
-/// Fixed-width CPU membership bitmap for the accepted 254-CPU topology.
-///
-/// These masks are the scheduler's authoritative no-allocation hot indexes;
-/// full scans are reserved for initialization, reset, restore, and test oracles.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct CpuMask([u64; 4]);
-
-impl CpuMask {
-    #[inline]
-    const fn bit(index: usize) -> Option<(usize, u64)> {
-        if index < 256 {
-            Some((index / 64, 1u64 << (index % 64)))
-        } else {
-            None
-        }
-    }
-
-    #[inline]
-    fn assign(&mut self, index: usize, enabled: bool) {
-        let Some((word, bit)) = Self::bit(index) else {
-            return;
-        };
-        if enabled {
-            self.0[word] |= bit;
-        } else {
-            self.0[word] &= !bit;
-        }
-    }
-
-    #[inline]
-    fn count(self, limit: usize) -> usize {
-        let limit = limit.min(256);
-        let full_words = limit / 64;
-        let tail_bits = limit % 64;
-        let mut count = 0usize;
-        for word in &self.0[..full_words] {
-            count += word.count_ones() as usize;
-        }
-        if tail_bits != 0 {
-            count += (self.0[full_words] & ((1u64 << tail_bits) - 1)).count_ones() as usize;
-        }
-        count
-    }
-
-    #[inline]
-    fn next_set(self, from: usize, limit: usize) -> Option<usize> {
-        let limit = limit.min(256);
-        if from >= limit {
-            return None;
-        }
-
-        let mut word_index = from / 64;
-        let mut word = self.0[word_index] & (u64::MAX << (from % 64));
-        loop {
-            if word != 0 {
-                let index = word_index * 64 + word.trailing_zeros() as usize;
-                return (index < limit).then_some(index);
-            }
-            word_index += 1;
-            if word_index * 64 >= limit {
-                return None;
-            }
-            word = self.0[word_index];
-        }
-    }
-
-    #[allow(dead_code)]
-    #[inline]
-    pub(crate) fn contains(&self, index: usize) -> bool {
-        Self::bit(index)
-            .map(|(word, bit)| self.0[word] & bit != 0)
-            .unwrap_or(false)
-    }
-}
 
 /// Emulated instructions per second: the rate that ties guest time to the
 /// wall clock.
@@ -1188,19 +1113,13 @@ impl<'a, T: Instrumentation, E: SliceEngine<T>> Emulator<T, E> {
     {
         let topology = config.cpu_params.cpu_topology();
         let cpu_count = config.cpu_params.cpu_count();
-        let mut cpu = build_cpu()?;
-        cpu.configure_smp_population(0, topology, cpu_count);
-        cpu.set_smp_quantum(config.smp_quantum);
-        cpu.set_cpuid_freq(config.cpuid_freq, config.ips.per_second());
-
         let mut cpus = Vec::with_capacity(cpu_count as usize);
-        cpus.push(cpu);
-        for cpu_id in 1..cpu_count {
-            let mut ap_cpu = build_cpu()?;
-            ap_cpu.configure_smp_population(cpu_id, topology, cpu_count);
-            ap_cpu.set_smp_quantum(config.smp_quantum);
-            ap_cpu.set_cpuid_freq(config.cpuid_freq, config.ips.per_second());
-            cpus.push(ap_cpu);
+        for slot in config.cpu_params.occupied_cpu_slots() {
+            let mut cpu = build_cpu()?;
+            cpu.configure_smp_population(slot.index() as u32, topology, cpu_count);
+            cpu.set_smp_quantum(config.smp_quantum);
+            cpu.set_cpuid_freq(config.cpuid_freq, config.ips.per_second());
+            cpus.push(cpu);
         }
         Self::new_from_parts(config, cpu_store::OwnedCpus::new(cpus))
     }
@@ -1296,10 +1215,10 @@ impl<'a, T: Instrumentation, E: SliceEngine<T>> Emulator<T, E> {
         let device_manager = DeviceManager::new();
         let pc_system = BxPcSystemC::new();
         let cpus = &mut cpus[..cpu_count as usize];
-        for (index, slot) in cpus.iter_mut().enumerate() {
-            slot.configure_smp_population(index as u32, topology, cpu_count);
-            slot.set_smp_quantum(config.smp_quantum);
-            slot.set_cpuid_freq(config.cpuid_freq, config.ips.per_second());
+        for (cpu, slot) in cpus.iter_mut().zip(config.cpu_params.occupied_cpu_slots()) {
+            cpu.configure_smp_population(slot.index() as u32, topology, cpu_count);
+            cpu.set_smp_quantum(config.smp_quantum);
+            cpu.set_cpuid_freq(config.cpuid_freq, config.ips.per_second());
         }
         let cpus = cpu_store::BorrowedCpus::new(cpus);
         let ptr = storage.as_mut_ptr();
@@ -1431,10 +1350,10 @@ impl<'a, T: Instrumentation, E: SliceEngine<T>> Emulator<T, E> {
     pub(crate) fn initialize_cpus_from_config(&mut self) -> Result<()> {
         let cpu_params = self.config.cpu_params.clone();
         #[cfg(feature = "qemu-state")]
-        for index in 1..self.cpu_count() {
+        for (index, slot) in cpu_params.occupied_cpu_slots().enumerate().skip(1) {
             let expected = self
                 .cpu()
-                .initial_apic_id_for(cpu_params.cpu_topology(), index as u32)
+                .initial_apic_id_for(cpu_params.cpu_topology(), slot.index() as u32)
                 .bits();
             let actual = self.cpu_ref(index).lapic.get_id();
             if actual != expected {

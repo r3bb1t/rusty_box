@@ -10,6 +10,131 @@ pub const BX_CPU_CORES_LIMIT: u32 = 8;
 pub const BX_CPU_HT_THREADS_LIMIT: u32 = 4;
 pub const BX_MAX_SMP_THREADS_SUPPORTED: u32 = 254;
 
+/// Fixed-width CPU bitmap shared by the topology and scheduler.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct CpuMask([u64; 4]);
+
+impl CpuMask {
+    #[inline]
+    const fn bit(index: usize) -> Option<(usize, u64)> {
+        if index < 256 {
+            Some((index / 64, 1u64 << (index % 64)))
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub(crate) fn assign(&mut self, index: usize, enabled: bool) {
+        let Some((word, bit)) = Self::bit(index) else {
+            return;
+        };
+        if enabled {
+            self.0[word] |= bit;
+        } else {
+            self.0[word] &= !bit;
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn count(self, limit: usize) -> usize {
+        let limit = if limit < 256 { limit } else { 256 };
+        let full_words = limit / 64;
+        let tail_bits = limit % 64;
+        let mut count = 0usize;
+        let mut index = 0;
+        while index < full_words {
+            count += self.0[index].count_ones() as usize;
+            index += 1;
+        }
+        if tail_bits != 0 {
+            count += (self.0[full_words] & ((1u64 << tail_bits) - 1)).count_ones() as usize;
+        }
+        count
+    }
+
+    #[inline]
+    pub(crate) fn next_set(self, from: usize, limit: usize) -> Option<usize> {
+        let limit = limit.min(256);
+        if from >= limit {
+            return None;
+        }
+
+        let mut word_index = from / 64;
+        let mut word = self.0[word_index] & (u64::MAX << (from % 64));
+        loop {
+            if word != 0 {
+                let index = word_index * 64 + word.trailing_zeros() as usize;
+                return (index < limit).then_some(index);
+            }
+            word_index += 1;
+            if word_index * 64 >= limit {
+                return None;
+            }
+            word = self.0[word_index];
+        }
+    }
+
+    #[allow(dead_code)]
+    #[inline]
+    pub(crate) fn contains(&self, index: usize) -> bool {
+        Self::bit(index)
+            .map(|(word, bit)| self.0[word] & bit != 0)
+            .unwrap_or(false)
+    }
+}
+
+/// Position of a logical processor in the configured socket, core and thread layout.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CpuSlot(u8);
+
+impl CpuSlot {
+    pub const BOOTSTRAP: Self = Self(0);
+
+    pub const fn from_index(index: usize) -> Option<Self> {
+        if index < BX_MAX_SMP_THREADS_SUPPORTED as usize {
+            Some(Self(index as u8))
+        } else {
+            None
+        }
+    }
+
+    pub const fn index(self) -> usize {
+        self.0 as usize
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct CpuPopulation(CpuMask);
+
+impl CpuPopulation {
+    pub(crate) fn leading(count: NonZeroU32) -> Self {
+        let mut population = Self::default();
+        for index in 0..count.get() as usize {
+            population.0.assign(index, true);
+        }
+        population
+    }
+
+    pub(crate) fn occupy(&mut self, slot: CpuSlot) {
+        self.0.assign(slot.index(), true);
+    }
+
+    pub(crate) fn contains(self, slot: CpuSlot) -> bool {
+        self.0.contains(slot.index())
+    }
+
+    pub(crate) const fn count(self) -> usize {
+        self.0.count(BX_MAX_SMP_THREADS_SUPPORTED as usize)
+    }
+
+    fn first_slot_outside(self, count: u32) -> Option<CpuSlot> {
+        self.0
+            .next_set(count as usize, BX_MAX_SMP_THREADS_SUPPORTED as usize)
+            .and_then(CpuSlot::from_index)
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct ThreadsPerCoreLimit(u32);
 
@@ -107,6 +232,11 @@ pub enum BxParamError {
         present: NonZeroU32,
         configured: CpuTopology,
     },
+    MissingBootstrapProcessor,
+    OccupiedSlotOutsideLayout {
+        slot: CpuSlot,
+        configured: CpuTopology,
+    },
 }
 
 /// Fixed-capacity list of CPU features, replacing `Vec<X86Feature>` for no-alloc support.
@@ -182,7 +312,7 @@ pub enum OnTripleFault {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BxParams {
     cpu_topology: CpuTopology,
-    reserved_population: Option<NonZeroU32>,
+    reserved_population: Option<CpuPopulation>,
 
     pub(crate) cpu_include_features: FeatureList,
     pub(crate) cpu_exclude_features: FeatureList,
@@ -236,7 +366,29 @@ impl BxParams {
         }
 
         self.cpu_topology = configured;
-        self.reserved_population = present.filter(|present| present.get() < count);
+        self.reserved_population = present
+            .filter(|present| present.get() < count)
+            .map(CpuPopulation::leading);
+        Ok(self)
+    }
+
+    pub(crate) fn with_cpu_population(
+        mut self,
+        configured: CpuTopology,
+        population: Option<CpuPopulation>,
+        threads: ThreadsPerCoreLimit,
+    ) -> Result<Self, BxParamError> {
+        let count = configured.checked_cpu_count(threads)?;
+        if let Some(population) = population {
+            if !population.contains(CpuSlot::BOOTSTRAP) {
+                return Err(BxParamError::MissingBootstrapProcessor);
+            }
+            if let Some(slot) = population.first_slot_outside(count) {
+                return Err(BxParamError::OccupiedSlotOutsideLayout { slot, configured });
+            }
+        }
+        self.cpu_topology = configured;
+        self.reserved_population = population.filter(|set| set.count() < count as usize);
         Ok(self)
     }
 
@@ -295,11 +447,20 @@ impl BxParams {
     #[inline]
     pub fn cpu_count(&self) -> u32 {
         self.reserved_population
-            .map_or_else(|| self.cpu_topology.cpu_count(), NonZeroU32::get)
+            .map_or_else(|| self.cpu_topology.cpu_count(), |set| set.count() as u32)
     }
 
-    pub(crate) const fn reserved_population(&self) -> Option<NonZeroU32> {
+    pub(crate) const fn reserved_population(&self) -> Option<CpuPopulation> {
         self.reserved_population
+    }
+
+    pub(crate) fn occupied_cpu_slots(&self) -> impl Iterator<Item = CpuSlot> + '_ {
+        (0..self.cpu_topology.cpu_count() as usize)
+            .filter_map(CpuSlot::from_index)
+            .filter(|&slot| {
+                self.reserved_population
+                    .is_none_or(|set| set.contains(slot))
+            })
     }
 }
 

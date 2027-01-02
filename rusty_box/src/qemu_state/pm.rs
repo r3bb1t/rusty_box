@@ -634,7 +634,10 @@ impl QemuCpuSlotController {
         match offset {
             CPU_FLAGS => {
                 let slot = selected as usize;
-                let present = u32::from(slot < self.topology.processor_count());
+                let present = u32::from(
+                    PcProcessor::from_index(slot)
+                        .is_some_and(|processor| self.topology.is_occupied(processor)),
+                );
                 // QEMU preserves notifications after ejection until the guest acknowledges them.
                 let notifications = self
                     .state
@@ -697,8 +700,12 @@ impl QemuCpuSlotController {
             slot.inserting = QemuBool::from_bool(false);
         } else if value & CPU_REMOVE_NOTIFICATION != 0 {
             slot.removing = QemuBool::from_bool(false);
-        } else if value & CPU_EJECT_REQUEST != 0 && selected < self.topology.processor_count() {
-            self.removal_requested = PcProcessor::from_index(selected);
+        } else if value & CPU_EJECT_REQUEST != 0 {
+            if let Some(processor) = PcProcessor::from_index(selected)
+                .filter(|&processor| self.topology.is_occupied(processor))
+            {
+                self.removal_requested = Some(processor);
+            }
         }
     }
 

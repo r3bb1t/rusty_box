@@ -422,6 +422,14 @@ impl LocalApicState {
 }
 
 impl<T: crate::cpu::Instrumentation> crate::Emulator<T> {
+    pub(crate) fn qemu_processor_index(&self, processor: PcProcessor) -> Option<usize> {
+        self.config()
+            .cpu_params
+            .occupied_cpu_slots()
+            .position(|slot| slot.index() == processor.index())
+            .filter(|&index| index < self.cpu_count())
+    }
+
     /// Capture the QEMU processor records from a resumed single-CPU PC.
     /// Supply the CPU section of the original QEMU checkpoint as the template.
     /// This captures processor state only. A VM checkpoint also needs RAM,
@@ -453,10 +461,10 @@ impl<T: crate::cpu::Instrumentation> crate::Emulator<T> {
         {
             return Err(PcProcessorCaptureFault::BoundaryPending);
         }
-        if processor.index() >= self.cpu_count() {
-            return Err(LocalApicRestoreFault::NativeProfile.into());
-        }
-        let cpu = self.cpu_ref(processor.index());
+        let index = self
+            .qemu_processor_index(processor)
+            .ok_or(LocalApicRestoreFault::NativeProfile)?;
+        let cpu = self.cpu_ref(index);
         let local_apic = LocalApicState::capture_from(cpu)?;
         if cpu.owes_a_debug_trap() {
             return Err(PcProcessorCaptureFault::DebugTrap);
@@ -531,9 +539,9 @@ impl<T: crate::cpu::Instrumentation> crate::Emulator<T> {
         apic: &LocalApicState,
         timers: &TimerState,
     ) -> Result<(), PcCpuRuntimeFault> {
-        if processor.index() >= self.cpu_count() {
-            return Err(PcCpuRuntimeFault::NativeProfile);
-        }
+        let index = self
+            .qemu_processor_index(processor)
+            .ok_or(PcCpuRuntimeFault::NativeProfile)?;
         let state = PcCpuRuntime::prepare(state, common, apic, timers)?;
         if processor != PcProcessor::Bootstrap && !state.a20_open {
             return Err(PcCpuRuntimeFault::ApplicationA20Mask {
@@ -541,13 +549,12 @@ impl<T: crate::cpu::Instrumentation> crate::Emulator<T> {
             });
         }
         let ticks = self.pc_system.time_ticks();
-        self.cpu_mut_at(processor.index())
-            .install_qemu_runtime(&state, ticks)?;
+        self.cpu_mut_at(index).install_qemu_runtime(&state, ticks)?;
         if let PcCpuRunState::WaitingForSipi {
             pending: Some(vector),
         } = state.activity
         {
-            self.exec_ctx(processor.index()).deliver_sipi(vector);
+            self.exec_ctx(index).deliver_sipi(vector);
         }
         if processor == PcProcessor::Bootstrap {
             self.pc_system.set_enable_a20(state.a20_open);
@@ -593,10 +600,9 @@ impl<T: crate::cpu::Instrumentation> crate::Emulator<T> {
         state: &LocalApicState,
         timers: &TimerState,
     ) -> Result<(), LocalApicRestoreFault> {
-        let index = processor.index();
-        if index >= self.cpu_count() {
-            return Err(LocalApicRestoreFault::NativeProfile);
-        }
+        let index = self
+            .qemu_processor_index(processor)
+            .ok_or(LocalApicRestoreFault::NativeProfile)?;
         if !self
             .cpu_ref(index)
             .lapic

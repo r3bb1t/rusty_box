@@ -3157,12 +3157,27 @@ fn round_trips_qemu_cpu_notifications_on_an_already_ejected_slot() {
     round_trip_cpu_notifications(CpuNotifications::AfterEjection);
 }
 
+#[test]
+fn round_trips_qemu_cpu_notifications_when_a_later_slot_is_occupied() {
+    round_trip_cpu_notifications(CpuNotifications::AfterEjectionWithLaterCpu);
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CpuNotifications {
     Insertion,
     InsertionAndRemoval,
     AfterEjection,
+    AfterEjectionWithLaterCpu,
 }
+
+const SPARSE_POPULATION_OPTIONS: &[&str] = &[
+    "-smp",
+    "3,sockets=2,cores=3,threads=1,maxcpus=6",
+    "-rtc",
+    "base=2024-01-02T03:04:05,clock=vm",
+    "-device",
+    "qemu64-x86_64-cpu,id=later-cpu,socket-id=1,core-id=1,thread-id=0",
+];
 
 fn round_trip_cpu_notifications(events: CpuNotifications) {
     use core::num::NonZeroU32;
@@ -3183,20 +3198,30 @@ fn round_trip_cpu_notifications(events: CpuNotifications) {
     ];
     const BIOS_REPORT: u64 = 0x4010;
     let directory = tempfile::tempdir().unwrap();
-    let ejected = events == CpuNotifications::AfterEjection;
+    let ejected = matches!(
+        events,
+        CpuNotifications::AfterEjection | CpuNotifications::AfterEjectionWithLaterCpu
+    );
+    let source_options = if events == CpuNotifications::AfterEjectionWithLaterCpu {
+        SPARSE_POPULATION_OPTIONS
+    } else {
+        SOURCE_OPTIONS
+    };
     let bios = cpu_notification_bios(ejected);
     ata_disk_fixture(
         &directory.path().join("pc.qcow2"),
         GuestCapacity::from_bytes(8 * 1024 * 1024).unwrap(),
     );
     std::fs::write(directory.path().join("bios.bin"), &bios).unwrap();
-    let mut source = Qmp::launch(directory.path(), "pc.qcow2", 32, SOURCE_OPTIONS);
+    let mut source = Qmp::launch(directory.path(), "pc.qcow2", 32, source_options);
     source.command(r#"{"execute":"cont"}"#);
     debug_marker(directory.path(), b"B");
     source.command(r#"{"execute":"device_add","arguments":{"driver":"qemu64-x86_64-cpu","id":"arriving-cpu","socket-id":1,"core-id":0,"thread-id":0}}"#);
     let (pending_flags, after_insert_ack) = match events {
         CpuNotifications::Insertion => (3, 1),
-        CpuNotifications::InsertionAndRemoval | CpuNotifications::AfterEjection => {
+        CpuNotifications::InsertionAndRemoval
+        | CpuNotifications::AfterEjection
+        | CpuNotifications::AfterEjectionWithLaterCpu => {
             source.command(r#"{"execute":"device_del","arguments":{"id":"arriving-cpu"}}"#);
             if ejected {
                 debug_marker(directory.path(), b"BE");
@@ -3210,17 +3235,31 @@ fn round_trip_cpu_notifications(events: CpuNotifications) {
     source.snapshot(SnapshotOperation::Save);
     source.quit();
 
-    let count = if ejected { 3 } else { 4 };
+    let count = if events == CpuNotifications::AfterEjection {
+        3
+    } else {
+        4
+    };
     let slot_presence = u8::from(!ejected);
     let reload_options = if ejected {
-        SOURCE_OPTIONS
+        source_options
     } else {
         DESTINATION_OPTIONS
     };
-    let topology = PcCpuTopology::from_layout(
-        CpuTopology::new_unchecked(2, 3, 1),
-        NonZeroU32::new(count).unwrap(),
-    )
+    let layout = CpuTopology::new_unchecked(2, 3, 1);
+    let topology = if events == CpuNotifications::AfterEjectionWithLaterCpu {
+        PcCpuTopology::from_occupied_slots(
+            layout,
+            [
+                PcProcessor::Bootstrap,
+                PcProcessor::Application,
+                PcProcessor::Application2,
+                PcProcessor::from_index(4).unwrap(),
+            ],
+        )
+    } else {
+        PcCpuTopology::from_layout(layout, NonZeroU32::new(count).unwrap())
+    }
     .unwrap();
     let mut scratch = vec![0; 65536];
     let (store, capture, mut resumed) =
@@ -3639,6 +3678,27 @@ fn qemu64_cpu_model_accepts_a_layout_larger_than_the_checkpoint_capacity() {
 }
 
 #[test]
+fn qemu_cpu_population_requires_bootstrap_and_configured_slots() {
+    use rusty_box::params::CpuTopology;
+    use rusty_box::qemu_state::PcCpuPopulationFault;
+
+    let layout = CpuTopology::new_unchecked(1, 2, 1);
+    assert_eq!(
+        PcCpuTopology::from_occupied_slots(layout, [PcProcessor::Application]),
+        Err(PcCpuPopulationFault::MissingBootstrap)
+    );
+    assert_eq!(
+        PcCpuTopology::from_occupied_slots(
+            layout,
+            [PcProcessor::Bootstrap, PcProcessor::Application2],
+        ),
+        Err(PcCpuPopulationFault::OccupiedSlotOutsideLayout {
+            processor: PcProcessor::Application2,
+        })
+    );
+}
+
+#[test]
 fn resumes_and_exports_qemu_processors_with_empty_slots() {
     let options = [
         "-smp",
@@ -3702,24 +3762,62 @@ fn round_trip_qemu_multicore_with_apic_ids(
     processor_count: u8,
     apic_ids: &[u8],
 ) {
+    let present = core::num::NonZeroU32::new(u32::from(processor_count)).unwrap();
+    let topology = PcCpuTopology::from_layout(source_layout, present).unwrap();
+    round_trip_qemu_multicore_with_population(topology, qemu_options, apic_ids);
+}
+
+#[test]
+fn resumes_running_qemu_cpu_after_a_gap_in_the_slot_layout() {
+    let layout = rusty_box::params::CpuTopology::new_unchecked(2, 3, 1);
+    let topology = PcCpuTopology::from_occupied_slots(
+        layout,
+        [
+            PcProcessor::Bootstrap,
+            PcProcessor::Application,
+            PcProcessor::Application2,
+            PcProcessor::from_index(4).unwrap(),
+        ],
+    )
+    .unwrap();
+    round_trip_qemu_multicore_with_population(
+        topology,
+        SPARSE_POPULATION_OPTIONS,
+        &[0, 1, 2, 4, 5, 6],
+    );
+}
+
+fn round_trip_qemu_multicore_with_population(
+    topology: PcCpuTopology,
+    qemu_options: &[&str],
+    apic_ids: &[u8],
+) {
     use rusty_box::cpu::arch_state::VcpuArchState;
 
-    let count = usize::from(processor_count);
-    let (active_ids, empty_ids) = apic_ids.split_at(count);
+    let source_layout = topology.as_native();
+    let count = topology.processor_count();
+    let processor_count = count as u8;
+    let active_ids: Vec<_> = topology
+        .occupied_processors()
+        .map(|processor| apic_ids[processor.index()])
+        .collect();
+    let first_empty_slot = (0..topology.slot_count())
+        .filter_map(PcProcessor::from_index)
+        .find(|&processor| !topology.is_occupied(processor));
+    let first_empty_id = first_empty_slot.map(|processor| apic_ids[processor.index()]);
     let last_apic_id = *apic_ids.last().unwrap();
+    let last_slot_present = u8::from(active_ids.contains(&last_apic_id));
     let id_limit = usize::from(last_apic_id) + 1;
     let initial = active_ids.iter().map(|&id| 0x5CA1_0000 | u64::from(id));
     let mut updated_registers = vec![[0; 4]; id_limit];
     let mut expected_entries = vec![0; id_limit];
-    for &id in active_ids {
+    for &id in &active_ids {
         updated_registers[usize::from(id)] = (0x93A1_0000 | u32::from(id)).to_le_bytes();
         expected_entries[usize::from(id)] = 1;
     }
     let directory = tempfile::tempdir().unwrap();
-    let bios = multi_processor_bios(active_ids, empty_ids);
+    let bios = multi_processor_bios(&active_ids, apic_ids, first_empty_slot);
     save_processor_fixture(directory.path(), &bios, qemu_options, b"B");
-    let present = core::num::NonZeroU32::new(u32::from(processor_count)).unwrap();
-    let topology = PcCpuTopology::from_layout(source_layout, present).unwrap();
     let mut scratch = vec![0; 65536];
     let (store, capture, mut resumed) =
         import_processor_fixture(directory.path(), &bios, topology, &mut scratch);
@@ -3744,7 +3842,7 @@ fn round_trip_qemu_multicore_with_apic_ids(
         .mem_read(BxPhyAddress::new(0x4120), &mut entries)
         .unwrap();
     assert_eq!(entries, expected_entries);
-    if let Some(&first_empty) = empty_ids.first() {
+    if let Some(first_empty) = first_empty_id {
         let mut slot_probe = [0; 3];
         machine
             .mem_read(BxPhyAddress::new(CPU_PROBE_BASE + 3), &mut slot_probe)
@@ -3770,8 +3868,7 @@ fn round_trip_qemu_multicore_with_apic_ids(
     let sections = inspection.sections;
     assert_eq!(sections.cpu_topology(), topology);
     assert_eq!(sections.cpu.as_ref().unwrap().body.general[5], 0x93A1_0000);
-    for (index, &id) in active_ids.iter().enumerate().skip(1) {
-        let processor = PcProcessor::from_index(index).unwrap();
+    for (processor, &id) in topology.occupied_processors().zip(&active_ids).skip(1) {
         let records = sections.application_records(processor).unwrap();
         assert_eq!(
             records.cpu.as_ref().unwrap().body.general[5],
@@ -3782,7 +3879,7 @@ fn round_trip_qemu_multicore_with_apic_ids(
         if active_ids[count - 1] >= processor_count {
             assert_eq!(
                 lapic.interrupt_request[2] & 3,
-                u32::from(index + 1 == count),
+                u32::from(id == active_ids[count - 1]),
                 "IPI to APIC ID {id}"
             );
         }
@@ -3844,7 +3941,7 @@ fn round_trip_qemu_multicore_with_apic_ids(
         machine
             .mem_read(BxPhyAddress::new(CPU_PROBE_BASE + 6), &mut slot_id)
             .unwrap();
-        assert_eq!(slot_id, [last_apic_id, 0]);
+        assert_eq!(slot_id, [last_apic_id, last_slot_present]);
     }
 
     let mut qemu = Qmp::launch(destination.path(), "pc.qcow2", 32, qemu_options);
@@ -3887,23 +3984,27 @@ fn round_trip_qemu_multicore_with_apic_ids(
         std::fs::read(destination.path().join("firmware-counts.bin")).unwrap(),
         firmware_counts
     );
-    if let Some(&first_empty) = empty_ids.first() {
+    if let Some(first_empty) = first_empty_id {
         qemu.command(&format!(
             r#"{{"execute":"pmemsave","arguments":{{"val":{},"size":5,"filename":"acpi-cpu-slots.bin"}}}}"#,
             CPU_PROBE_BASE + 3
         ));
         assert_eq!(
             std::fs::read(destination.path().join("acpi-cpu-slots.bin")).unwrap(),
-            [first_empty, 0, 1, last_apic_id, 0]
+            [first_empty, 0, 1, last_apic_id, last_slot_present]
         );
     }
     qemu.quit();
 }
 
-fn multi_processor_bios(active_ids: &[u8], empty_ids: &[u8]) -> Vec<u8> {
+fn multi_processor_bios(
+    active_ids: &[u8],
+    apic_ids: &[u8],
+    first_empty_slot: Option<PcProcessor>,
+) -> Vec<u8> {
     const PROBE: u8 = CPU_PROBE_BASE as u8;
     let processor_count = active_ids.len() as u8;
-    let slot_count = processor_count + empty_ids.len() as u8;
+    let slot_count = apic_ids.len() as u8;
     let last_active = *active_ids.last().unwrap();
     #[rustfmt::skip]
     let enter_protected = [
@@ -3943,10 +4044,10 @@ fn multi_processor_bios(active_ids: &[u8], empty_ids: &[u8]) -> Vec<u8> {
     bsp.extend_from_slice(&[
         0xBD, 0, 0, 0xA1, 0x5C, // EBP = 0x5ca10000
     ]);
-    if !empty_ids.is_empty() {
+    if let Some(first_empty) = first_empty_slot {
         #[rustfmt::skip]
         bsp.extend_from_slice(&[
-            0xBA, 0, 0xAF, 0, 0, 0xB8, processor_count, 0, 0, 0, 0xEF, // select first empty slot
+            0xBA, 0, 0xAF, 0, 0, 0xB8, first_empty.index() as u8, 0, 0, 0, 0xEF,
             0x83, 0xC2, 5, 0xB0, 3, 0xEE, // select GET_CPU_ID
         ]);
     }
@@ -3970,7 +4071,7 @@ fn multi_processor_bios(active_ids: &[u8], empty_ids: &[u8]) -> Vec<u8> {
             0xC7, 0x05, 0x00, 0x03, 0xE0, 0xFE, 0x41, 0, 0, 0,
         ]);
     }
-    if let Some(&first_empty) = empty_ids.first() {
+    if let Some(first_empty) = first_empty_slot.map(|processor| apic_ids[processor.index()]) {
         #[rustfmt::skip]
         bsp.extend_from_slice(&[
             // Write the ICR high/low pair to send a physical IPI to the first empty slot.

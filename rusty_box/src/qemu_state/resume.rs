@@ -130,9 +130,9 @@ impl<'a> PcResumeInputs<'a> {
         }
     }
 
-    /// Configure the source machine's CPU and ACPI slot layout. Supply the
-    /// present CPU count at the checkpoint boundary and the full slot layout
-    /// from the original QEMU machine. Include any CPU already added by QEMU.
+    /// Configure the source machine's full CPU layout and the slots occupied
+    /// at its checkpoint boundary. Use [`PcCpuTopology::from_occupied_slots`]
+    /// when there are gaps between occupied slots.
     pub const fn with_cpu_topology(mut self, topology: PcCpuTopology) -> Self {
         self.cpu_topology = topology;
         self
@@ -289,9 +289,9 @@ pub fn resume_pc_checkpoint<D: ReadCheckpointState>(
 /// or byte-identical runtime fork in any order.
 ///
 /// The layout uses xAPIC IDs determined by socket, core and thread position.
-/// Empty slots follow the present CPUs. The ACPI CPU controller supports slot
-/// discovery, status reporting and pending notifications for application
-/// processor slots. The resumed processor population is fixed.
+/// The ACPI CPU controller supports slot discovery, status reporting and
+/// pending notifications on configured application processor slots. The
+/// resumed processor population is fixed at the supplied checkpoint boundary.
 pub fn resume_pc_checkpoint_with_disks<D: ReadCheckpointState>(
     checkpoint: CheckpointSet<'_, D>,
     disks: impl IntoIterator<Item = BoundDisk<Attachment>>,
@@ -447,7 +447,7 @@ fn load_pc_checkpoint<D: ReadCheckpointState>(
         return Err(PcResumeFault::InstructionRate);
     }
     let cpu_params = BxParams::default()
-        .with_cpu_layout(
+        .with_cpu_population(
             inputs.cpu_topology.as_native(),
             inputs.cpu_topology.reserved_population(),
             qemu64_cpu_model().threads_per_core_limit(),
@@ -855,10 +855,11 @@ fn install_processor<E>(
     timers: &super::TimerState,
 ) -> Result<(), PcResumeFault<E>> {
     let registers = cpu.architectural_registers(apic)?;
+    let index = machine
+        .qemu_processor_index(processor)
+        .ok_or(LocalApicRestoreFault::NativeProfile)?;
     machine.restore_qemu_lapic_for_processor(processor, apic, timers)?;
-    machine
-        .cpu_mut_at(processor.index())
-        .import_arch_state(&registers)?;
+    machine.cpu_mut_at(index).import_arch_state(&registers)?;
     machine.restore_qemu_cpu_runtime(processor, cpu, common, apic, timers)?;
     Ok(())
 }
