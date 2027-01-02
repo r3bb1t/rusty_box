@@ -1884,6 +1884,12 @@ pub(crate) fn topology_error_message(error: BxParamError) -> String {
         BxParamError::TooManyLogicalProcessors { count, max } => {
             format!("{count} logical processors exceeds the SMP limit of {max}")
         }
+        BxParamError::PresentProcessorsExceedSlots {
+            present,
+            configured,
+        } => {
+            format!("{present} present processors exceed the configured CPU layout {configured:?}")
+        }
     }
 }
 

@@ -37,6 +37,7 @@ use crate::cpu::arch_state::ArchStateError;
 use crate::emulator::{AtaSlot, DiskGeometry, EmulatorConfig, Ips, MachineBuilder, MemorySize};
 use crate::iodev::floppy::{FloppyClockInstant, FloppyDrive, FloppyFault};
 use crate::memory::memory_rusty_box::BX_PCI_HOLE_START;
+use crate::params::BxParams;
 
 const PAGE_BYTES: usize = RamPageSize::Kib4.bytes();
 const BIOS_MAX_BYTES: usize = 4 * 1024 * 1024;
@@ -211,6 +212,8 @@ pub enum PcResumeFault<E> {
     BiosSize { found: ByteCount },
     #[error("PC resume needs a nonzero emulated instruction rate")]
     InstructionRate,
+    #[error("could not configure the destination PC CPU layout: {0:?}")]
+    CpuTopology(crate::params::BxParamError),
     #[error("PC resume needs {required:?} of scratch space, found {supplied:?}")]
     Scratch {
         required: ByteCount,
@@ -441,10 +444,16 @@ fn load_pc_checkpoint<D: ReadCheckpointState>(
     if inputs.ips.per_second() == 0 {
         return Err(PcResumeFault::InstructionRate);
     }
+    let cpu_params = BxParams::default()
+        .with_cpu_layout(
+            inputs.cpu_topology.as_native(),
+            inputs.cpu_topology.reserved_population(),
+        )
+        .map_err(PcResumeFault::CpuTopology)?;
     let config = EmulatorConfig {
         memory: inputs.memory,
         ips: inputs.ips,
-        cpu_params: crate::params::BxParams::for_qemu_pc(inputs.cpu_topology),
+        cpu_params,
         ..EmulatorConfig::default()
     };
     let mut machine = MachineBuilder::new(config)

@@ -71,6 +71,10 @@ pub enum BxParamError {
         count: u32,
         max: u32,
     },
+    PresentProcessorsExceedSlots {
+        present: NonZeroU32,
+        configured: CpuTopology,
+    },
 }
 
 /// Fixed-capacity list of CPU features, replacing `Vec<X86Feature>` for no-alloc support.
@@ -171,16 +175,33 @@ impl Default for BxParams {
 impl BxParams {
     #[inline]
     pub fn with_topology(
-        mut self,
+        self,
         n_processors: u32,
         n_cores: u32,
         n_threads: u32,
     ) -> core::result::Result<Self, BxParamError> {
+        self.with_cpu_layout(
+            CpuTopology::new_unchecked(n_processors, n_cores, n_threads),
+            None,
+        )
+    }
+
+    /// Configure CPU slots and optionally populate only their leading slots.
+    pub(crate) fn with_cpu_layout(
+        mut self,
+        configured: CpuTopology,
+        present: Option<NonZeroU32>,
+    ) -> core::result::Result<Self, BxParamError> {
+        let CpuTopology {
+            n_processors,
+            n_cores,
+            n_threads,
+        } = configured;
         validate_component("n_processors", n_processors, 1, BX_CPU_PROCESSORS_LIMIT)?;
         validate_component("n_cores", n_cores, 1, BX_CPU_CORES_LIMIT)?;
         validate_component("n_threads", n_threads, 1, BX_CPU_HT_THREADS_LIMIT)?;
 
-        let count = n_processors * n_cores * n_threads;
+        let count = configured.cpu_count();
         if count > BX_MAX_SMP_THREADS_SUPPORTED {
             return Err(BxParamError::TooManyLogicalProcessors {
                 count,
@@ -188,18 +209,16 @@ impl BxParams {
             });
         }
 
-        self.cpu_topology = CpuTopology::new_unchecked(n_processors, n_cores, n_threads);
-        self.reserved_population = None;
-        Ok(self)
-    }
-
-    #[cfg(all(feature = "alloc", feature = "qemu-state"))]
-    pub(crate) fn for_qemu_pc(topology: crate::qemu_state::PcCpuTopology) -> Self {
-        Self {
-            cpu_topology: topology.as_native(),
-            reserved_population: topology.reserved_population(),
-            ..Self::default()
+        if let Some(present) = present.filter(|present| present.get() > count) {
+            return Err(BxParamError::PresentProcessorsExceedSlots {
+                present,
+                configured,
+            });
         }
+
+        self.cpu_topology = configured;
+        self.reserved_population = present.filter(|present| present.get() < count);
+        Ok(self)
     }
 
     #[inline]
@@ -293,6 +312,26 @@ mod tests {
 
         assert_eq!(params.cpu_topology(), CpuTopology::new_unchecked(1, 1, 1));
         assert_eq!(params.cpu_count(), 1);
+    }
+
+    #[test]
+    fn configured_cpu_layout_bounds_the_present_population() {
+        let configured = CpuTopology::new_unchecked(1, 4, 1);
+        let params = BxParams::default()
+            .with_cpu_layout(configured, NonZeroU32::new(2))
+            .unwrap();
+        assert_eq!(params.cpu_topology(), configured);
+        assert_eq!(params.cpu_count(), 2);
+        assert_eq!(params.with_topology(1, 4, 1).unwrap().cpu_count(), 4);
+
+        let present = NonZeroU32::new(5).unwrap();
+        assert_eq!(
+            BxParams::default().with_cpu_layout(configured, Some(present)),
+            Err(BxParamError::PresentProcessorsExceedSlots {
+                present,
+                configured
+            })
+        );
     }
 
     #[test]
