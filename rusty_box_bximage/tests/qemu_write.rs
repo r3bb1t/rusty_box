@@ -1260,6 +1260,186 @@ fn updates_qemu_persistent_dirty_bitmap() {
 }
 
 #[test]
+fn merges_bitmaps_across_qemu_images_with_different_geometries() {
+    use rusty_box_bximage::disk::{ByteCount, GuestRange};
+    use rusty_box_bximage::files;
+    use rusty_box_bximage::qcow2::write::{
+        BitmapBit, BitmapFault, BitmapName, WriteError, WriteZeroes, bitmap_bit,
+    };
+
+    fn add_bitmap(image: &TempImage, name: &str, granularity: &str) {
+        let output =
+            Command::new(std::env::var_os("QEMU_IMG").unwrap_or_else(|| "qemu-img".into()))
+                .args(["bitmap", "--add", "-g", granularity])
+                .arg(&image.0)
+                .arg(name)
+                .output()
+                .unwrap();
+        assert!(output.status.success(), "{output:?}");
+    }
+
+    fn qemu_merge(source: &TempImage, from: &str, destination: &TempImage, to: &str) {
+        let output =
+            Command::new(std::env::var_os("QEMU_IMG").unwrap_or_else(|| "qemu-img".into()))
+                .args(["bitmap", "--merge", from, "-F", "qcow2", "-b"])
+                .arg(&source.0)
+                .arg(&destination.0)
+                .arg(to)
+                .output()
+                .unwrap();
+        assert!(output.status.success(), "{output:?}");
+    }
+
+    let source = TempImage::new();
+    source.qemu(
+        "QEMU_IMG",
+        "qemu-img",
+        &[
+            "create",
+            "-f",
+            "qcow2",
+            "-o",
+            "cluster_size=512,size=7340544",
+        ],
+    );
+    add_bitmap(&source, "fine", "512");
+    source.qemu(
+        "QEMU_IO",
+        "qemu-io",
+        &[
+            "-f",
+            "qcow2",
+            "-c",
+            "write -P 1 512 512",
+            "-c",
+            "write -P 2 2096640 512",
+            "-c",
+            "write -P 3 7340032 512",
+        ],
+    );
+    // QEMU reads compact all-ones pages and serializes its own dirty pages as data.
+    let mut source_writer = WritableImage::open(source.open()).unwrap();
+    let full_page = GuestRange::checked(
+        GuestOffset::from_bytes(2 << 20),
+        ByteCount::from_bytes(2 << 20),
+        source_writer.capacity(),
+    )
+    .unwrap();
+    source_writer
+        .write_zeroes(full_page, WriteZeroes::AllowUnmap)
+        .unwrap();
+    drop(source_writer);
+
+    let reference = TempImage::new();
+    let destination = TempImage::new();
+    let hosted = TempImage::new();
+    let readback = TempImage::new();
+    for image in [&reference, &destination, &hosted, &readback] {
+        image.qemu(
+            "QEMU_IMG",
+            "qemu-img",
+            &[
+                "create",
+                "-f",
+                "qcow2",
+                "-o",
+                "cluster_size=4096,size=7340544",
+            ],
+        );
+        add_bitmap(image, "coarse", "4096");
+    }
+    for image in [&reference, &destination, &hosted] {
+        image.qemu(
+            "QEMU_IO",
+            "qemu-io",
+            &["-f", "qcow2", "-c", "write -P 4 8192 512"],
+        );
+    }
+    let fine = BitmapName::new(b"fine").unwrap();
+    let coarse = BitmapName::new(b"coarse").unwrap();
+    let mut disk = WritableImage::open(destination.open()).unwrap();
+
+    let short = TempImage::new();
+    short.qemu(
+        "QEMU_IMG",
+        "qemu-img",
+        &["create", "-f", "qcow2", "-o", "size=4M"],
+    );
+    assert!(matches!(
+        disk.merge_bitmap_from(&mut short.open(), fine, coarse),
+        Err(WriteError::Bitmap(BitmapFault::CapacityMismatch {
+            source_capacity,
+            destination_capacity,
+        })) if source_capacity.bytes() == 4 << 20 && destination_capacity.bytes() == 7_340_544
+    ));
+
+    let malformed = TempImage::new();
+    fs::copy(&source.0, &malformed.0).unwrap();
+    let mut broken = malformed.open();
+    let directory = rusty_box_bximage::qcow2::Header::read(&mut broken)
+        .unwrap()
+        .bitmap_directory()
+        .unwrap();
+    let mut table = [0; 8];
+    broken
+        .read_exact_at(directory.offset(), &mut table)
+        .unwrap();
+    let table_start = u64::from_be_bytes(table);
+    let mut compact_pages = [0; 16];
+    broken
+        .read_exact_at(FileOffset::from_bytes(table_start + 8), &mut compact_pages)
+        .unwrap();
+    assert_eq!(compact_pages[..8], 1u64.to_be_bytes());
+    assert_eq!(compact_pages[8..], 0u64.to_be_bytes());
+    // Earlier runs would be applied before this page if validation were deferred.
+    let slot = FileOffset::from_bytes(table_start + 24);
+    broken.write_all_at(slot, &2u64.to_be_bytes()).unwrap();
+
+    let original_destination = fs::read(&destination.0).unwrap();
+    assert!(matches!(
+        disk.merge_bitmap_from(&mut broken, fine, coarse),
+        Err(WriteError::Bitmap(BitmapFault::TableEntry { offset })) if offset == slot
+    ));
+    assert_eq!(fs::read(&destination.0).unwrap(), original_destination);
+
+    let original_source = fs::read(&source.0).unwrap();
+    disk.merge_bitmap_from(&mut FileStore(File::open(&source.0).unwrap()), fine, coarse)
+        .unwrap();
+    drop(disk);
+    files::merge_qcow2_bitmap(&source.0, fine, &hosted.0, coarse).unwrap();
+    assert!(matches!(
+        files::merge_qcow2_bitmap(&source.0, fine, &source.0, fine),
+        Err(files::FileImageError::Lock { .. })
+    ));
+    assert_eq!(fs::read(&source.0).unwrap(), original_source);
+    destination.check();
+
+    qemu_merge(&source, "fine", &reference, "coarse");
+    qemu_merge(&hosted, "coarse", &readback, "coarse");
+    let mut files = [
+        destination.open(),
+        hosted.open(),
+        reference.open(),
+        readback.open(),
+    ];
+    for offset in (0..7_340_544).step_by(4096) {
+        let expected =
+            if [0, 8192, 7_340_032].contains(&offset) || (2_093_056..4_194_304).contains(&offset) {
+                BitmapBit::Dirty
+            } else {
+                BitmapBit::Clean
+            };
+        for file in &mut files {
+            assert_eq!(
+                bitmap_bit(file, coarse, GuestOffset::from_bytes(offset)).unwrap(),
+                expected,
+                "bitmap bit covering byte {offset}"
+            );
+        }
+    }
+}
+
+#[test]
 fn resizes_qemu_bitmaps_without_reviving_discarded_bits() {
     use rusty_box_bximage::qcow2::write::{BitmapBit, BitmapName, BitmapTracking, bitmap_bit};
 

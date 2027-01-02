@@ -112,6 +112,13 @@ pub enum BitmapFault {
     NotFound,
     #[error("bitmap name identifies more than one entry")]
     Ambiguous,
+    #[error(
+        "cannot merge bitmaps from images with capacities {source_capacity:?} and {destination_capacity:?}"
+    )]
+    CapacityMismatch {
+        source_capacity: GuestCapacity,
+        destination_capacity: GuestCapacity,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -356,9 +363,7 @@ pub fn bitmap_bit<S: ReadStore>(
     let header = Header::read(store).map_err(WriteError::ImageRead)?;
     GuestRange::checked(offset, ByteCount::from_bytes(1), header.capacity())?;
     let length = store.length().map_err(WriteError::StoreLength)?;
-    let directory = BitmapDirectory::load(store, header, length)?.ok_or(BitmapFault::NotFound)?;
-    let bitmap = directory.find(store, header, length, name)?;
-    bitmap.ensure_consistent()?;
+    let bitmap = find_bitmap(store, header, length, name)?;
     let index = offset.bytes() / bitmap.granularity.bytes().bytes();
     let cluster = header.layout().cluster_size().bytes();
     let entry = bitmap.table.offset().bytes() + (index / 8 / cluster) * 8;
@@ -431,11 +436,7 @@ impl<S: WriteStore, C: CompressionDecoder, A: super::WritableAuxiliary<S::Error>
     fn find_bitmap(&mut self, name: BitmapName<'_>) -> Result<BitmapEntry, WriteError<S::Error>> {
         let header = self.image.header();
         let length = self.image.store.length().map_err(WriteError::StoreLength)?;
-        let directory = BitmapDirectory::load(&mut self.image.store, header, length)?
-            .ok_or(BitmapFault::NotFound)?;
-        let entry = directory.find(&mut self.image.store, header, length, name)?;
-        entry.ensure_consistent()?;
-        Ok(entry)
+        find_bitmap(&mut self.image.store, header, length, name)
     }
 
     pub(super) fn check_bitmap_resize(
@@ -695,9 +696,7 @@ impl<S: WriteStore, C: CompressionDecoder, A: super::WritableAuxiliary<S::Error>
             return Err(BitmapFault::Entry { offset: to.offset }.into());
         }
 
-        self.begin_mutation()?;
-        to.set_flags(&mut self.image.store, to.flags | IN_USE)?;
-        self.image.store.flush().map_err(WriteError::StoreFlush)?;
+        self.begin_bitmap_merge(to)?;
         if !same_granularity {
             self.merge_mixed_granularities(from, to)?;
             return self.finish_mutation();
@@ -716,6 +715,68 @@ impl<S: WriteStore, C: CompressionDecoder, A: super::WritableAuxiliary<S::Error>
             self.merge_page(source, destination, FileOffset::from_bytes(to_at))?;
         }
         self.finish_mutation()
+    }
+
+    /// Merge dirty regions from a bitmap in a separate image opened for reading.
+    ///
+    /// Both images must have the same guest capacity. Dirty regions expand
+    /// to the destination bitmap's granularity, and its tracking mode is preserved.
+    /// Keep the source independent of the destination and stable for the whole
+    /// operation. I/O failure during mutation leaves the destination marked
+    /// dirty for recovery, as with other writable image operations.
+    pub fn merge_bitmap_from<R: ReadStore<Error = S::Error>>(
+        &mut self,
+        source_image: &mut R,
+        source: BitmapName<'_>,
+        destination: BitmapName<'_>,
+    ) -> Result<(), WriteError<S::Error>> {
+        self.require_ready()?;
+        let header = Header::read(source_image).map_err(WriteError::ImageRead)?;
+        let source_capacity = header.capacity();
+        let destination_capacity = self.image.header().capacity();
+        if source_capacity != destination_capacity {
+            return Err(BitmapFault::CapacityMismatch {
+                source_capacity,
+                destination_capacity,
+            }
+            .into());
+        }
+        let length = source_image.length().map_err(WriteError::StoreLength)?;
+        let from = find_bitmap(source_image, header, length, source)?;
+        let to = self.find_bitmap(destination)?;
+
+        let cluster = header.layout().cluster_size().bytes();
+        for offset in (0..from.table.length().bytes()).step_by(8) {
+            let slot = FileOffset::from_bytes(from.table.offset().bytes() + offset);
+            let word = read_word(source_image, slot.bytes())?;
+            BitmapPage::decode(word, slot, cluster, length)?;
+        }
+
+        let mut started = false;
+        merge::visit_dirty_ranges(
+            from,
+            header,
+            length,
+            &mut (&mut *self, source_image),
+            |(_, store), offset, bytes| read_at(*store, offset.bytes(), bytes),
+            |(image, _), range| {
+                if !started {
+                    image.begin_bitmap_merge(to)?;
+                    started = true;
+                }
+                image.mark_bitmap(to, range)
+            },
+        )?;
+        if started {
+            self.finish_mutation()?;
+        }
+        Ok(())
+    }
+
+    fn begin_bitmap_merge(&mut self, destination: BitmapEntry) -> Result<(), WriteError<S::Error>> {
+        self.begin_mutation()?;
+        destination.set_flags(&mut self.image.store, destination.flags | IN_USE)?;
+        self.image.store.flush().map_err(WriteError::StoreFlush)
     }
 
     fn merge_page(
@@ -886,4 +947,16 @@ fn extension_end<S: ReadStore>(
         end = payload.offset().bytes() + payload.length().bytes().next_multiple_of(8);
     }
     Ok(end)
+}
+
+fn find_bitmap<S: ReadStore>(
+    store: &mut S,
+    header: Header,
+    length: FileLength,
+    name: BitmapName<'_>,
+) -> Result<BitmapEntry, WriteError<S::Error>> {
+    let directory = BitmapDirectory::load(store, header, length)?.ok_or(BitmapFault::NotFound)?;
+    let entry = directory.find(store, header, length, name)?;
+    entry.ensure_consistent()?;
+    Ok(entry)
 }

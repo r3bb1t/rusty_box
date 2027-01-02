@@ -12,7 +12,7 @@ use crate::disk::{
     AttachableDisk, Attachment, AttachmentError, ByteCount, DiskAccess, GuestCapacity, GuestOffset,
     ReadDisk, WriteDisk,
 };
-use crate::qcow2::write::{self, CreateOptions, WritableImage, WriteError};
+use crate::qcow2::write::{self, BitmapName, CreateOptions, WritableImage, WriteError};
 use crate::qcow2::{
     Header, OwnedCompression, OwnedSnapshot, QcowError, SnapshotEntry, SnapshotGeneration,
     SnapshotId, SnapshotKey, SnapshotName, ViewSize, VmStateOffset,
@@ -194,6 +194,11 @@ pub enum FileImageError {
     },
     #[error("could not commit the QCOW2 overlay")]
     Commit {
+        #[source]
+        source: WriteError<io::Error>,
+    },
+    #[error("could not merge the QCOW2 bitmaps")]
+    BitmapMerge {
         #[source]
         source: WriteError<io::Error>,
     },
@@ -492,6 +497,25 @@ pub fn open_writable_qcow2(path: &Path) -> Result<QcowFileWriter, FileImageError
         .map_err(|source| FileImageError::Open { source })?;
     let store = qcow_snapshot_store(path, file, DiskAccess::ReadWrite)?;
     writable_qcow_graph(path, store)
+}
+
+/// Merge persistent bitmaps while retaining a stable lease on the source
+/// and an exclusive lease on the destination.
+/// Linux and Android use QEMU-compatible file locks.
+pub fn merge_qcow2_bitmap(
+    source_path: &Path,
+    source: BitmapName<'_>,
+    destination_path: &Path,
+    destination: BitmapName<'_>,
+) -> Result<(), FileImageError> {
+    let file = open_handle(source_path, DiskAccess::ReadOnly)
+        .map_err(|source| FileImageError::Open { source })?;
+    lock_immutable(&file)?;
+    let mut store = FileStore::new(file);
+    let mut writer = open_writable_qcow2(destination_path)?;
+    writer
+        .merge_bitmap_from(&mut store, source, destination)
+        .map_err(|source| FileImageError::BitmapMerge { source })
 }
 
 fn writable_qcow_graph(path: &Path, store: FileStore) -> Result<QcowFileWriter, FileImageError> {
